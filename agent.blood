@@ -620,13 +620,12 @@ pub fn run_hosted_traced(model: bloodpie.ai.Model, system: str, history: Vec<blo
     let empty_loaded: Vec<bloodpie.ai.ToolDecl> = []
     let loaded_box = std.sync.Shared.new_mutex(move empty_loaded)
     defer std.sync.Shared.release_mutex(move loaded_box)
-    let tokens_before = bloodpie.providers.estimate_context_tokens(st.system.clone(), st.messages.clone(), tools.clone())
+    let tokens_before = bloodpie.providers.estimate_context_tokens(st.system, st.messages, tools)
     let compacted: (u64, str, u64, u64, str) = (0, "", 0, 0, "")
     {
-        let tokens_now = bloodpie.ai.estimate_tokens(st.messages.clone())
-        let cut0 = compact_cut(st.messages.clone(), keep_recent)
-        let want_compact = compact_on && cut0 > 0 && bloodpie.session.should_compact(tokens_now, model.context_window, reserve)
-        if want_compact {
+        let tokens_now = tokens_before
+        let cut0 = if compact_on { context_cut(st.messages, tokens_now, model.context_window, reserve, keep_recent) } else { 0 }
+        if cut0 > 0 {
             bloodpie.ai.Deltas.event("compaction_start", "{\"reason\":\"threshold\"}")
             let verdict = bloodpie.ext.hook_json_first(exts.clone(), "on_session_before_compact", "{\"tokensBefore\":$tokens_now,\"cutMessages\":$cut0}", cwd.clone(), .Some(ui_state.share()))
             let cancelled = false
@@ -654,7 +653,7 @@ pub fn run_hosted_traced(model: bloodpie.ai.Model, system: str, history: Vec<blo
                     for m in kept0 { st.messages.push(move m.clone()) }
                     compacted = (cut0, custom.clone(), 0, 0, details0)
                 } else {
-                    match try maybe_compact(model.clone(), mut st.messages, model.context_window, compact_on, reserve, keep_recent) {
+                    match try maybe_compact(model, mut st.messages, model.context_window, compact_on, reserve, keep_recent, tokens_now) {
                         .Ok(cv) => compacted = cv,
                         .Err(ce) => { bloodpie.ext.emit(exts.clone(), "session_compact_failed", "{\"error\":\"${bloodpie.rpc.esc(ce.message.clone())}\"}", cwd.clone(), .Some(ui_state.share())); bloodpie.ai.Deltas.event("compaction_end", "{\"reason\":\"threshold\",\"aborted\":false,\"willRetry\":false,\"errorMessage\":\"${bloodpie.rpc.esc(ce.message.clone())}\"}") },
                     }
@@ -675,7 +674,6 @@ pub fn run_hosted_traced(model: bloodpie.ai.Model, system: str, history: Vec<blo
     let vstate = virtual_state.clone()
     let routed_ref = ""
     let routed_lvl = ""
-    let last_routed: Option<bloodpie.ai.Model> = .None
     for d in bloodpie.ext.emit(exts.clone(), "agent_start", "{\"prompt\":\"${bloodpie.rpc.esc(prompt.clone())}\"}", cwd.clone(), .Some(ui_state.share())) { drafts_all.push(move d.clone()) }
     bloodpie.ai.Deltas.event("agent_start", "")
     { let um = "{\"message\":${bloodpie.rpc.message_json(bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text(prompt.clone())] }, "", "", bloodpie.cli.now_ms())}}"
@@ -713,7 +711,6 @@ pub fn run_hosted_traced(model: bloodpie.ai.Model, system: str, history: Vec<blo
             routed_ref = "${eff_model.provider}/${eff_model.id}".clone()
             routed_lvl = { let n = bloodpie.ai.effort_name(eff_level); if n.is_empty() { "off".clone() } else { n } }
             vstate = routed.2.clone()
-            last_routed = .Some(eff_model.clone())
         }
         bloodpie.ai.Deltas.event("message_start", pending_json(eff_model.clone(), bloodpie.cli.now_ms()))
         for d in bloodpie.ext.emit(exts.clone(), "message_start", "{\"role\":\"assistant\"}", cwd.clone(), .Some(ui_state.share())) { drafts_all.push(move d.clone()) }
@@ -1083,15 +1080,30 @@ pub fn summarize_branch(model: bloodpie.ai.Model, abandoned: Vec<bloodpie.ai.Mes
 pub struct Turn { reply: bloodpie.ai.Message, compacted: u64 = 0, summary: str = "", compact_input: u64 = 0, compact_output: u64 = 0, compact_details: str = "", routed_model: str = "", virtual_state: str = "", transcript: Vec<bloodpie.ai.Message> = [], system_final: str = "", tools_json: str = "[]", tokens_before: u64 = 0, appended_entries: Vec<bloodpie.session.Entry> = [] }
 
 /// Compact in place when over threshold; returns (dropped count, summary).
-pub fn maybe_compact(model: bloodpie.ai.Model, mut messages: Vec<bloodpie.ai.Message>, window: u64, enabled: bool = true, reserve: u64 = 16384, keep_recent: u64 = 20000) -> (u64, str, u64, u64, str) needs { bloodpie.ai.Transport, bloodpie.ai.Deltas, std.sys.Clock } fails { bloodpie.ai.ProviderError } {
-    if !enabled { return (0, "", 0, 0, "") }
-    if !bloodpie.session.should_compact(bloodpie.ai.estimate_tokens(messages.clone()), window, reserve) { return (0, "", 0, 0, "") }
-    let cut = compact_cut(messages.clone(), keep_recent)
+pub fn maybe_compact(model: bloodpie.ai.Model, mut messages: Vec<bloodpie.ai.Message>, window: u64, enabled: bool = true, reserve: u64 = 16384, keep_recent: u64 = 20000, context_tokens: u64 = 0) -> (u64, str, u64, u64, str) needs { bloodpie.ai.Transport, bloodpie.ai.Deltas, std.sys.Clock } fails { bloodpie.ai.ProviderError } {
+    let tokens = if context_tokens > 0 { context_tokens } else { bloodpie.ai.estimate_tokens(messages) }
+    let cut = if enabled { context_cut(messages, tokens, window, reserve, keep_recent) } else { 0 }
     if cut == 0 { return (0, "", 0, 0, "") }
+    summarize_prefix(model, mut messages, cut, tokens)?
+}
+
+// Count system and tool declarations in the threshold. Leave room for the
+// summary even on models whose window is smaller than the default reserve.
+fn context_cut(messages: Vec<bloodpie.ai.Message>, tokens: u64, window: u64, reserve: u64, keep: u64) -> u64 {
+    let size = if window == 0 { 128000 } else { window }
+    let budget = if reserve >= size { size / 2 } else { size - reserve }
+    if !bloodpie.session.should_compact(tokens, size, size - budget) { return 0 }
+    let body = bloodpie.ai.estimate_tokens(messages)
+    let overhead = if tokens > body { tokens - body } else { 0 }
+    let recent = if budget > overhead { (budget - overhead) / 2 } else { 1 }
+    compact_cut(messages, if keep < recent { keep } else { recent })
+}
+
+fn summarize_prefix(model: bloodpie.ai.Model, mut messages: Vec<bloodpie.ai.Message>, cut: u64, tokens_before_all: u64) -> (u64, str, u64, u64, str) needs { bloodpie.ai.Transport, bloodpie.ai.Deltas, std.sys.Clock } fails { bloodpie.ai.ProviderError } {
     let dropped = messages.slice(0, cut)
     let kept = messages.slice(cut, messages.len())
-    let tokens_before_all = bloodpie.ai.estimate_tokens(messages.clone())
     let (summary, usage, details) = summarize_with_usage(model, dropped, "")?
+    if summary.trim().is_empty() { fail bloodpie.ai.ProviderError { message: "Empty compaction summary" } }
     messages.clear()
     messages.push(move bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text("(session summary) $summary")], is_compaction: true, compact_details: details.clone(), compact_tokens_before: tokens_before_all })
     for m in kept { messages.push(move m.clone()) }
@@ -1146,7 +1158,12 @@ pub fn compact_cut(messages: Vec<bloodpie.ai.Message>, keep_tokens: u64) -> u64 
     let i = messages.len()
     while i > 0 {
         acc += bloodpie.ai.estimate_message(messages[i - 1].clone())
-        if acc >= keep_tokens { return i - 1 }
+        if acc >= keep_tokens {
+            // A provider cannot replay an orphaned tool result.
+            let start = i - 1
+            while start > 0 && messages[start].role is .ToolResult { start -= 1 }
+            return start
+        }
         i -= 1
     }
     0
@@ -1290,5 +1307,30 @@ test "prepare_turn hook fires per round" {
         let seen = ""
         for e in turns { if e.0 == "turns" { seen = e.1.clone() } }
         assert seen.contains("\"turn\":0") && seen.contains("\"turn\":1")
+    }
+}
+
+test "small context budgets compact without orphaning tool results" {
+    let messages: Vec<bloodpie.ai.Message> = [
+        bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text("earlier")] },
+        bloodpie.ai.Message { role: .Assistant, content: [bloodpie.ai.Content.ToolCall { id: "1", name: "read", arguments: "{}" }] },
+        bloodpie.ai.Message { role: .ToolResult, tool_call_id: "1", content: [bloodpie.ai.Content.Text("result")] },
+        bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text("next")] },
+    ]
+    assert compact_cut(messages, 3) == 1
+    assert context_cut(messages, 12, 32, 16384, 20000) == 0
+    assert context_cut(messages, 20, 32, 16384, 20000) > 0
+}
+
+test "compaction helper applies a summary only when enabled" {
+    provide { bloodpie.ai.Faux, bloodpie.ai.NoDeltas, std.sys.Clock.Fixed } {
+        let model = bloodpie.ai.Model { id: "demo", name: "Demo", provider: "faux", api: .PiMessages }
+        let messages: Vec<bloodpie.ai.Message> = []
+        for i in 0..10 { messages.push(move bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text("message $i")] }) }
+        let skipped = maybe_compact(model, mut messages, 24, false)?
+        assert skipped.0 == 0 && messages.len() == 10
+        let compacted = maybe_compact(model, mut messages, 24)?
+        assert compacted.0 > 0 && messages[0].is_compaction
+        assert bloodpie.ai.message_text(messages[messages.len() - 1]) == "message 9"
     }
 }

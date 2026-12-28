@@ -9,22 +9,38 @@ pub struct DeviceCode { device_code: str = "", user_code: str = "", verification
 @derive(std.Show)
 pub struct OAuthError { message: str }
 
-/// Public device-flow client id used by editor integrations for Copilot.
-/// Extract `code` from a callback request line or pasted redirect URL.
+/// Registered browser callback for each authorization server.
+pub fn redirect_uri(provider: str) -> str {
+    if provider == "openai-codex" { "http://localhost:1455/auth/callback" } else { "http://localhost:53692/callback" }
+}
+
+fn query_param(url: str, key: str) -> str {
+    let query = url.find("?") ?? url.len()
+    if query == url.len() { return "" }
+    for pair in url[query + 1..url.len()].clone().split("&") {
+        if pair.starts_with("$key=") {
+            let result = ""
+            std.enc.push_percent_decode_form(mut result, pair[key.len() + 1..pair.len()]) catch { std.Malformed { .. } => return "" }
+            return result
+        }
+    }
+    ""
+}
+
 pub fn code_from(text: str) -> str {
-    let at = text.find("code=") ?? std.u64.MAX
-    if at == std.u64.MAX { return "" }
-    let rest = text[at + 5..text.len()]
-    let end_amp = rest.find("&") ?? rest.len()
-    let end_sp = rest.find(" ") ?? rest.len()
-    let end = if end_amp < end_sp { end_amp } else { end_sp }
-    rest[0..end].clone()
+    let url = if text.starts_with("GET ") { text.split(" ").get_cloned(1) ?? "" } else { text.trim() }
+    query_param(url, "code")
+}
+
+pub fn checked_code(url: str, redirect: str, state: str) -> str {
+    if !url.starts_with("$redirect?") || state.is_empty() || query_param(url, "state") != state { return "" }
+    query_param(url, "code")
 }
 
 /// One-shot loopback redirect listener (Pi auth callback server): waits up to
 /// `timeout_s` for `GET /callback?code=...` on 127.0.0.1:`port`, replies with a
 /// small HTML page, and returns the code ("" on timeout). Bind failure raises.
-pub fn wait_for_code(port: u16, timeout_s: u64) -> str needs { std.sys.Net, std.sys.Clock } fails { OAuthError } {
+pub fn wait_for_code(port: u16, timeout_s: u64, state: str = "", path: str = "", cancel: Option<std.tasks.CancelToken> = .None) -> str needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { OAuthError } {
     let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001 }, port }
     let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {}) catch {
         std.sys.IoError { .. } => fail OAuthError { message: "oauth: cannot listen on 127.0.0.1:$port" },
@@ -34,22 +50,42 @@ pub fn wait_for_code(port: u16, timeout_s: u64) -> str needs { std.sys.Net, std.
     let waited: u64 = 0
     let code = ""
     while waited < timeout_s * 10 {
-        let conn = try std.sys.Net.accept(listener)
+        if cancel is .Some(tok) && tok.is_cancelled() { return "" }
+        waited += 1
+        let conn = try std.sys.Net.accept_nonblocking(listener)
         match conn {
             .Ok(fd) => {
                 let buf = std.bytes.Bytes.new()
-                let _n = std.sys.Net.recv_upto(fd, mut buf, 8192) catch { std.sys.IoError { .. } => 0 }
-                let req = std.bytes.to_str(buf.view_of()) catch { std.Malformed { .. } => "" }
+                let req = ""
+                for _ in 0..80 {
+                    if cancel is .Some(t) && t.is_cancelled() { break }
+                    let n = std.sys.Net.recv_upto(fd, mut buf, 8192) catch {
+                        std.sys.IoError { kind: .WouldBlock, .. } => { std.sys.Clock.sleep(std.time.millis(25)); continue },
+                        _ => break,
+                    }
+                    req = std.bytes.to_str(buf.view_of()) catch { std.Malformed { .. } => "" }
+                    if n == 0 || req.contains("\r\n") || buf.len() >= 8192 { break }
+                }
+                let target = if req.starts_with("GET ") { req.split(" ").get_cloned(1) ?? "" } else { "" }
+                let found = if state.is_empty() { code_from(target) } else { checked_code(target, path, state) }
+                if found.is_empty() {
+                    let _sent = try std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\nInvalid or cancelled sign-in. Please return to Bloodpie.").view_of())
+                    std.sys.Net.close_quiet(move fd)
+                    if !state.is_empty() && query_param(target, "state") == state && !query_param(target, "error").is_empty() {
+                        fail OAuthError { message: "Sign-in denied or cancelled" }
+                    }
+                    continue
+                }
                 let page = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<html><body><h1>bloodpie: authorization received</h1><p>You can close this tab.</p></body></html>"
                 let _sent = try std.sys.Net.send(fd, std.bytes.of_str(page).view_of())
                 std.sys.Net.close_quiet(move fd)
-                let found = code_from(req)
-                if !found.is_empty() { code = found; break }
+                code = found
+                break
             },
             .Err(std.sys.IoError { kind, .. }) => {
                 if kind is .WouldBlock {
                     std.sys.Clock.sleep(std.time.millis(100))
-                    waited += 1
+
                 } else { break }
             }
         }
@@ -143,7 +179,9 @@ pub fn device_login(provider: str) -> TokenSet needs { http.Client, std.sys.Stdi
 }
 
 fn form_escape(v: str) -> str {
-    v.replace(" ", "%20")
+    let encoded = ""
+    std.enc.push_percent(mut encoded, v, .Component)
+    encoded
 }
 
 fn token_error(body: Vec<u8>) -> str {
@@ -246,14 +284,15 @@ pub fn pkce_config(provider: str) -> (str, str, str) {
 
 pub fn authorize_url(provider: str, challenge: str, state: str, redirect: str) -> str {
     let cfg = pkce_config(provider)
-    "${cfg.0}?response_type=code&client_id=${cfg.2}&redirect_uri=$redirect&code_challenge=$challenge&code_challenge_method=S256&state=$state"
+    let extra = if provider == "openai-codex" { "&scope=openid%20profile%20email%20offline_access&id_token_add_organizations=true&codex_cli_simplified_flow=true&originator=bloodpie" } else { "" }
+    "${cfg.0}?response_type=code&client_id=${cfg.2}&redirect_uri=${form_escape(redirect)}&code_challenge=$challenge&code_challenge_method=S256&state=$state$extra"
 }
 
 /// Exchange an authorization code (+ PKCE verifier) for tokens.
 pub fn exchange_code(provider: str, code: str, verifier: str, redirect: str) -> TokenSet needs { http.Client } fails { OAuthError } {
     let cfg = pkce_config(provider.clone())
     if cfg.1.is_empty() { fail OAuthError { message: "oauth: no PKCE config for $provider" } }
-    let body = post_form(cfg.1, "grant_type=authorization_code&client_id=${cfg.2}&code=$code&redirect_uri=$redirect&code_verifier=$verifier")?
+    let body = post_form(cfg.1, "grant_type=authorization_code&client_id=${cfg.2}&code=${form_escape(code)}&redirect_uri=${form_escape(redirect)}&code_verifier=${form_escape(verifier)}")?
     let set = parse_token_set(body) catch { std.json.Bad { .. } => fail OAuthError { message: "oauth: bad token response" } }
     if set.access.is_empty() { fail OAuthError { message: "oauth: token exchange failed" } }
     set
@@ -274,7 +313,7 @@ pub fn refresh_tokens(provider: str, refresh: str) -> TokenSet needs { http.Clie
         (cfg.1.clone(), cfg.2.clone())
     }
     if tok_url.is_empty() { fail OAuthError { message: "oauth: no refresh config for $provider" } }
-    let body = post_form(tok_url, "grant_type=refresh_token&client_id=$client&refresh_token=$refresh")?
+    let body = post_form(tok_url, "grant_type=refresh_token&client_id=$client&refresh_token=${form_escape(refresh)}")?
     let set = parse_token_set(body) catch { std.json.Bad { .. } => fail OAuthError { message: "oauth: bad refresh response" } }
     if set.access.is_empty() { fail OAuthError { message: "oauth: refresh failed" } }
     if set.refresh.is_empty() { set.refresh = refresh.clone() }
@@ -580,4 +619,34 @@ test "dpop proof via openssl" {
         let sig = std.enc.base64_decode_vec(std.bytes.of_str(parts[2].clone()).view_of(), .UrlNoPad)?
         assert sig.len() == 64
     }
+}
+
+/// Account routing hint from the access token issued by the OAuth server.
+/// Authentication and validation of the bearer token remain server-side.
+pub fn codex_account(access: str) -> str {
+    let parts = access.split(".")
+    if parts.len() != 3 { return "" }
+    try {
+        let payload = std.enc.base64_decode_vec(std.bytes.of_str(parts[1]).view_of(), .UrlNoPad)?
+        let claims = std.json.Cursor.new(payload.view_of())
+        claims.field("https://api.openai.com/auth")?.opt_str("chatgpt_account_id")? ?? ""
+    } catch { _ => "" }
+}
+
+pub fn save_codex(root: str, tokens: TokenSet) needs { std.sys.Fs, std.sys.Clock } fails { OAuthError } {
+    let account = codex_account(tokens.access)
+    if account.is_empty() { fail OAuthError { message: "Codex sign-in returned no ChatGPT account ID" } }
+    let expires = if tokens.expires_in > 0 && tokens.expires_in < 31536000 { bloodpie.cli.now_ms() + tokens.expires_in * 1000 } else { 0 }
+    let entry = "\"openai-codex\":{\"type\":\"oauth\",\"access\":\"${bloodpie.rpc.esc(tokens.access)}\",\"refresh\":\"${bloodpie.rpc.esc(tokens.refresh)}\",\"accountId\":\"${bloodpie.rpc.esc(account)}\",\"expires\":$expires}"
+    bloodpie.config.upsert_auth_entry_in(root, "openai-codex", entry) catch { std.sys.IoError { .. } => fail OAuthError { message: "Cannot update $root/auth.json" } }
+}
+
+test "Codex callbacks bind state and path and decode form values" {
+    let uri = redirect_uri("openai-codex")
+    assert uri == "http://localhost:1455/auth/callback"
+    let url = authorize_url("openai-codex", "challenge", "state", uri)
+    assert url.contains("offline_access") && url.contains("localhost%3A1455%2Fauth%2Fcallback")
+    assert checked_code("$uri?state=s&code=a%2Bb%3D", uri, "s") == "a+b="
+    assert checked_code("$uri?state=x&code=a", uri, "s").is_empty()
+    assert checked_code("/wrong?state=s&code=a", uri, "s").is_empty()
 }

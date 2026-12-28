@@ -2,7 +2,8 @@
 # Build and install bloodpie from this checkout (Pi's installer equivalent).
 set -eu
 PREFIX="${1:-$HOME/.local/bin}"
-export PATH="$HOME/.blood/bin:$PATH"
+cd "$(dirname "$0")/.."
+export PATH="$PATH:$HOME/.blood/bin"
 command -v blood >/dev/null 2>&1 || { echo "blood not found: curl -fsSL https://blood-lang.org/install.sh | sh" >&2; exit 1; }
 mkdir -p "$PREFIX"
 blood build bloodpie.main -o "$PREFIX/bloodpie"
@@ -12,5 +13,5 @@ cp catalog.json "$PREFIX/catalog.json"
 # Catalog fallback next to the agent dir, so bloodpie finds its full model
 # catalog from any working directory (./catalog.json still wins when present).
 mkdir -p "$HOME/.bloodpie/agent"
-cp catalog.json "$HOME/.bloodpie/agent/catalog.json"
+[ -e "$HOME/.bloodpie/agent/catalog.json" ] || cp catalog.json "$HOME/.bloodpie/agent/catalog.json"
 echo "installed: $PREFIX/bloodpie $PREFIX/bloodpie-tui $PREFIX/bloodpie-chord (catalog.json in $PREFIX and ~/.bloodpie/agent/)"

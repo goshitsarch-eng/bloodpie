@@ -483,6 +483,7 @@ pub fn endpoint(model: bloodpie.ai.Model) -> str {
     let base = if model.base_url.is_empty() {
         match model.api {
             .AnthropicMessages => "https://api.anthropic.com",
+            .OpenaiCodexResponses => "https://chatgpt.com/backend-api",
             .GoogleGenerativeAi => "https://generativelanguage.googleapis.com",
             .GoogleInteractions => "https://generativelanguage.googleapis.com/v1beta",
             .BedrockConverseStream => "https://bedrock-runtime.us-east-1.amazonaws.com",
@@ -494,6 +495,7 @@ pub fn endpoint(model: bloodpie.ai.Model) -> str {
     let root = if base.ends_with("/") { base[0..base.len() - 1].clone() } else { base.clone() }
     match model.api {
         .AnthropicMessages => if root.ends_with("/v1") { "$root/messages" } else { "$root/v1/messages" },
+        .OpenaiCodexResponses => if root.ends_with("/codex/responses") { root.clone() } else if root.ends_with("/codex") { "$root/responses" } else { "$root/codex/responses" },
         .OpenaiResponses => if root.ends_with("/v1") { "$root/responses" } else { "$root/v1/responses" },
         .AzureOpenaiResponses => if root.ends_with("/v1") { "$root/responses" } else { "$root/v1/responses" },
         .GoogleGenerativeAi => if root.ends_with("/v1beta") || root.ends_with("/v1") { "$root/models/${model.id}:generateContent" } else { "$root/v1beta/models/${model.id}:generateContent" },
@@ -599,8 +601,8 @@ pub fn responses_tools_json(tools: Vec<bloodpie.ai.ToolDecl>, strict: bool = tru
 /// OpenAI Responses payload (also Azure/Codex responses).
 pub fn responses_json(model: bloodpie.ai.Model, system: str, messages: Vec<bloodpie.ai.Message>, tools_json: str = "", effort: str = "", max_tokens: u64 = 0, retention: str = "", cache_key: str = "", custom_names: Vec<str> = []) -> str {
     let reason_json = if effort.is_empty() { "" } else { ",\"reasoning\":{\"effort\":\"$effort\",\"summary\":\"auto\"},\"include\":[\"reasoning.encrypted_content\"]" }
-    let max_json = if max_tokens == 0 { "" } else { ",\"max_output_tokens\":${if max_tokens < 16 { 16 } else { max_tokens }}" }
-    let retention_json = if retention == "long" { ",\"prompt_cache_retention\":\"24h\"" } else { "" }
+    let max_json = if model.api == .OpenaiCodexResponses || max_tokens == 0 { "" } else { ",\"max_output_tokens\":${if max_tokens < 16 { 16 } else { max_tokens }}" }
+    let retention_json = if model.api == .OpenaiCodexResponses { ",\"store\":false" } else if retention == "long" { ",\"prompt_cache_retention\":\"24h\"" } else { "" }
     let out = "{\"model\":\"${esc(bloodpie.ai.wire_model_id(model.clone()))}\",\"instructions\":\"${esc(system)}\"$reason_json$max_json$retention_json,\"input\":["
     let first = true
     for m in messages {
@@ -958,7 +960,7 @@ fn url_encode(v: str) -> str {
 
 /// Pre-load provider keys at startup (env, then auth.json) so the shareable
 /// Http layer never touches Env/Fs inside worker tasks.
-pub fn load_keys() -> Vec<(str, str)> needs { std.sys.Env, std.sys.Fs, std.sys.Process, http.Client } {
+pub fn load_keys(include_stored: bool = true) -> Vec<(str, str)> needs { std.sys.Env, std.sys.Fs, std.sys.Process, http.Client } {
     let out: Vec<(str, str)> = []
     let home = std.sys.Env.var("HOME") ?? ""
     let aws_region = std.sys.Env.var("AWS_REGION") ?? std.sys.Env.var("AWS_DEFAULT_REGION") ?? ""
@@ -989,7 +991,7 @@ pub fn load_keys() -> Vec<(str, str)> needs { std.sys.Env, std.sys.Fs, std.sys.P
     }
     for p in bloodpie.config.known_providers() {
         // Pi precedence: stored credential (auth.json) beats environment.
-        let entry = bloodpie.config.auth_entry(home.clone(), p.clone())
+        let entry = if include_stored { bloodpie.config.auth_entry(home, p) } else { ("", "") }
         if !entry.0.is_empty() {
             let v = if entry.1.is_empty() { entry.0.clone() } else { "${entry.0}|${entry.1}" }
             out.push(move (p.clone(), v))
@@ -1021,7 +1023,7 @@ pub fn load_keys() -> Vec<(str, str)> needs { std.sys.Env, std.sys.Fs, std.sys.P
         for m in bloodpie.catalog.apply_models_json([], text) {
             let seen = false
             for e in out { if e.0 == m.provider { seen = true } }
-            if !seen {
+            if !seen && include_stored {
                 let entry = bloodpie.config.auth_entry(home.clone(), m.provider.clone())
                 if !entry.0.is_empty() { out.push(move (m.provider.clone(), entry.0.clone())) }
             }
@@ -1104,6 +1106,28 @@ pub fn credentialed_provider_names(home: str) -> Vec<str> needs { std.sys.Env, s
         }
     }
     names
+}
+
+fn renew_codex(root: str, refresh: str) -> str needs { std.sys.Fs, std.sys.Clock, http.Client } fails { bloodpie.ai.ProviderError } {
+    let set = bloodpie.oauth.refresh_tokens("openai-codex", refresh) catch {
+        bloodpie.oauth.OAuthError { .. } => fail bloodpie.ai.ProviderError { message: "Codex refresh failed. Run /login openai-codex" },
+    }
+    bloodpie.oauth.save_codex(root, set) catch { bloodpie.oauth.OAuthError { message } => fail bloodpie.ai.ProviderError { message } }
+    set.access.clone()
+}
+
+// Stored keys override the environment and are re-read after login/logout.
+fn request_keys(keys: Vec<(str, str)>, root: str, model: bloodpie.ai.Model, opts: bloodpie.ai.Options) -> Vec<(str, str)> needs { std.sys.Fs, std.sys.Clock, http.Client } fails { bloodpie.ai.ProviderError } {
+    if root.is_empty() || !opts.api_key.is_empty() { return keys.clone() }
+    let entry = bloodpie.config.auth_entry_in(root, model.provider)
+    if entry.0.is_empty() { return keys.clone() }
+    if model.api == .OpenaiCodexResponses && !entry.1.is_empty() {
+        let exp = bloodpie.config.auth_expires_in(root, model.provider)
+        if exp > 0 && exp <= bloodpie.cli.now_ms() + 60000 {
+            return [(model.provider.clone(), renew_codex(root, entry.1)?)]
+        }
+    }
+    [(model.provider.clone(), if entry.1.is_empty() { entry.0.clone() } else { "${entry.0}|${entry.1}" })]
 }
 
 /// Real HTTP transport selection: BLOODPIE_HTTP=1 forces it on, =0 forces
@@ -1803,6 +1827,9 @@ fn build_request(keys: Vec<(str, str)>, model: bloodpie.ai.Model, system: str, m
     // Keyless loopback servers (llama.cpp and local OpenAI-compatible
     // endpoints) legitimately run without credentials.
     let loopback = model.base_url.contains("://127.0.0.1") || model.base_url.contains("://localhost") || model.base_url.contains("://[::1]")
+    if model.api == .OpenaiCodexResponses && bloodpie.oauth.codex_account(key).is_empty() {
+        fail bloodpie.ai.ProviderError { message: "Sign in to ChatGPT with /login openai-codex or bloodpie auth login openai-codex" }
+    }
     if key.is_empty() && !loopback {
         fail bloodpie.ai.ProviderError { message: "no API key for provider ${model.provider} (set ${bloodpie.config.provider_env_key(model.provider.clone())} or pass --api-key)" }
     }
@@ -1903,6 +1930,10 @@ fn build_request(keys: Vec<(str, str)>, model: bloodpie.ai.Model, system: str, m
     } else {
         try {
             match model.api {
+                .OpenaiCodexResponses => {
+                    let r = req.with_bearer(key.clone())?.with_header("ChatGPT-Account-Id", bloodpie.oauth.codex_account(key))?.with_header("originator", "bloodpie")?.with_header("OpenAI-Beta", "responses=experimental")?.with_header("Accept", "text/event-stream")?
+                    if opts.session_id.is_empty() { r } else { r.with_header("session-id", opts.session_id)?.with_header("x-client-request-id", opts.session_id)? }
+                },
                 .AzureOpenaiResponses => req.with_header("api-key", key.clone())?,
                 .OpenaiCompletions => {
                     let r1 = if model.provider == "azure" { req.with_header("api-key", key.clone())? } else { req.with_bearer(key.clone())? }
@@ -1955,8 +1986,7 @@ fn build_request(keys: Vec<(str, str)>, model: bloodpie.ai.Model, system: str, m
 
 pub fn retryable(status: u16) -> bool { status == 429 || status >= 500 }
 
-fn http_complete(keys: Vec<(str, str)>, model: bloodpie.ai.Model, system: str, messages: Vec<bloodpie.ai.Message>, tools: Vec<bloodpie.ai.ToolDecl>, opts: bloodpie.ai.Options, retry_max: u64 = 2, retry_delay_ms: u64 = 500, timeout_ms: u64 = 3600000, idle_ms: u64 = 0, retention: str = "") -> bloodpie.ai.Message needs { http.Client, std.sys.Clock, bloodpie.ai.Deltas } fails { bloodpie.ai.ProviderError } {
-    let attempt: u64 = 0
+fn http_complete(keys: Vec<(str, str)>, model: bloodpie.ai.Model, system: str, messages: Vec<bloodpie.ai.Message>, tools: Vec<bloodpie.ai.ToolDecl>, opts: bloodpie.ai.Options, retry_max: u64 = 2, retry_delay_ms: u64 = 500, timeout_ms: u64 = 3600000, idle_ms: u64 = 0, retention: str = "") -> bloodpie.ai.Message needs { std.sys.Fs, http.Client, std.sys.Clock, bloodpie.ai.Deltas } fails { bloodpie.ai.ProviderError } {
     let api_key2 = opts.api_key.clone()
     let resp = loop (n: u64 = 0) {
         let now = amz_now()
@@ -1965,7 +1995,6 @@ fn http_complete(keys: Vec<(str, str)>, model: bloodpie.ai.Model, system: str, m
         let r = http.Client.execute(req) catch {
             e => fail bloodpie.ai.ProviderError { message: "http: ${http.ClientError.describe(e)}" },
         }
-        attempt = n
         if r.status == 401 && n == 0 {
             let refresh = refresh_part(keys.clone(), model.provider.clone())
             if !refresh.is_empty() {
@@ -2010,7 +2039,7 @@ pub fn parse_buffered(model: bloodpie.ai.Model, body: Vec<u8>) -> bloodpie.ai.Me
 }
 
 /// Streaming accumulator for SSE deltas (pure; unit-tested with recorded events).
-pub struct SseAcc { text: str = "", tool_id: str = "", tool_name: str = "", tool_args: str = "", done: bool = false, in_tokens: u64 = 0, out_tokens: u64 = 0, cache_read: u64 = 0, cache_write: u64 = 0, thinking_text: str = "", thinking_sig: str = "", status: str = "", calls: Vec<bloodpie.ai.Content> = [], cache_write_1h: u64 = 0, reasoning: u64 = 0, resp_model: str = "", resp_id: str = "", reasoning_items: Vec<str> = [], reasoning_texts: Vec<str> = [], custom_tool: bool = false }
+pub struct SseAcc { problem: str = "", text: str = "", tool_id: str = "", tool_name: str = "", tool_args: str = "", done: bool = false, in_tokens: u64 = 0, out_tokens: u64 = 0, cache_read: u64 = 0, cache_write: u64 = 0, thinking_text: str = "", thinking_sig: str = "", status: str = "", calls: Vec<bloodpie.ai.Content> = [], cache_write_1h: u64 = 0, reasoning: u64 = 0, resp_model: str = "", resp_id: str = "", reasoning_items: Vec<str> = [], reasoning_texts: Vec<str> = [], custom_tool: bool = false }
 
 /// Mistral 9-char tool-call id derivation (Pi deriveMistralToolCallId).
 pub fn mistral_tool_call_id(id: str) -> str {
@@ -2337,12 +2366,30 @@ pub fn sse_openai_event(mut acc: SseAcc, data: str) -> str {
 }
 
 /// OpenAI Responses streaming events (response.output_text.delta, function-call args deltas).
+// Finalize each tool separately so adjacent calls cannot share arguments.
+fn finish_stream_call(mut acc: SseAcc) {
+    if acc.tool_name.is_empty() { return }
+    let arguments = if acc.custom_tool { "{\"code\":\"${esc(acc.tool_args)}\"}" } else if acc.tool_args.is_empty() { "{}" } else { acc.tool_args.clone() }
+    acc.calls.push(move bloodpie.ai.Content.ToolCall { id: acc.tool_id.clone(), name: acc.tool_name.clone(), arguments })
+    acc.tool_name = ""
+    acc.tool_id = ""
+    acc.tool_args = ""
+    acc.custom_tool = false
+}
+
 pub fn sse_responses_event(mut acc: SseAcc, data: str) -> str {
     if data == "[DONE]" { acc.done = true; return "" }
     try {
         let root = std.json.Cursor.new(std.bytes.of_str(data.clone()).view_of())
         let kind = root.opt_str("type")? ?? ""
-        if kind == "response.output_text.delta" {
+        if kind == "error" || kind == "response.failed" {
+            acc.done = true
+            acc.problem = root.opt_str("message")? ?? "Responses request failed"
+            if root.get_field("response")? is .Some(resp) && resp.get_field("error")? is .Some(err) {
+                acc.problem = err.opt_str("message")? ?? acc.problem
+            }
+            ""
+        } else if kind == "response.output_text.delta" {
             let t = root.opt_str("delta")? ?? ""
             acc.text.push(t.clone())
             t
@@ -2368,7 +2415,14 @@ pub fn sse_responses_event(mut acc: SseAcc, data: str) -> str {
             ""
         } else if kind == "response.output_item.done" {
             let item = root.field("item")?
-            if (item.opt_str("type")? ?? "") == "reasoning" {
+            let item_kind = item.opt_str("type")? ?? ""
+            if item_kind == "function_call" || item_kind == "custom_tool_call" {
+                acc.custom_tool = item_kind == "custom_tool_call"
+                acc.tool_id = item.opt_str("call_id")? ?? acc.tool_id
+                acc.tool_name = item.opt_str("name")? ?? acc.tool_name
+                acc.tool_args = item.opt_str(if acc.custom_tool { "input" } else { "arguments" })? ?? acc.tool_args
+                finish_stream_call(mut acc)
+            } else if item_kind == "reasoning" {
                 // Pi persists the whole reasoning item as the thinking
                 // signature and replays it verbatim next turn.
                 let raw = std.bytes.to_str(std.json.Cursor.raw(item.clone())) catch { _ => "" }
@@ -2402,7 +2456,8 @@ pub fn sse_responses_event(mut acc: SseAcc, data: str) -> str {
         } else if kind == "response.function_call_arguments.delta" {
             acc.tool_args.push(root.opt_str("delta")? ?? "")
             ""
-        } else if kind == "response.completed" {
+        } else if kind == "response.completed" || kind == "response.incomplete" {
+            if kind == "response.incomplete" { acc.status = "incomplete" }
             acc.done = true
             if root.get_field("response")? is .Some(resp) {
                 // Azure can deliver encrypted_content only here: backfill.
@@ -2638,7 +2693,15 @@ pub fn sse_anthropic_event(mut acc: SseAcc, data: str) -> str {
     try {
         let root = std.json.Cursor.new(std.bytes.of_str(data.clone()).view_of())
         let kind = root.opt_str("type")? ?? ""
-        if kind == "message_start" {
+        if kind == "error" {
+            acc.problem = "Anthropic stream failed"
+            if root.get_field("error")? is .Some(err) { acc.problem = err.opt_str("message")? ?? acc.problem }
+            acc.done = true
+            ""
+        } else if kind == "content_block_stop" {
+            finish_stream_call(mut acc)
+            ""
+        } else if kind == "message_start" {
             if root.get_field("message")? is .Some(msg) {
                 acc.resp_model = msg.opt_str("model")? ?? ""
                 acc.resp_id = msg.opt_str("id")? ?? ""
@@ -2708,7 +2771,7 @@ pub fn sse_finish(acc: SseAcc) -> bloodpie.ai.Message {
     bloodpie.ai.Message { role: .Assistant, content, response_model: acc.resp_model.clone(), response_id: acc.resp_id.clone(), stop: if acc.status == "incomplete" { .Length } else if has_call { .ToolUse } else { .Stop }, usage: bloodpie.ai.Usage { input: acc.in_tokens, output: acc.out_tokens, cache_read: acc.cache_read, cache_write: acc.cache_write, total: acc.in_tokens + acc.out_tokens + acc.cache_read + acc.cache_write, cache_write_1h: acc.cache_write_1h, reasoning: acc.reasoning } }
 }
 
-fn http_stream(keys: Vec<(str, str)>, model: bloodpie.ai.Model, system: str, messages: Vec<bloodpie.ai.Message>, tools: Vec<bloodpie.ai.ToolDecl>, opts: bloodpie.ai.Options, retry_max: u64 = 2, retry_delay_ms: u64 = 500, timeout_ms: u64 = 3600000, idle_ms: u64 = 0, retention: str = "") -> bloodpie.ai.Message needs { http.Client, std.sys.Clock, bloodpie.ai.Deltas, std.tasks.Tasks } fails { bloodpie.ai.ProviderError } {
+fn http_stream(keys: Vec<(str, str)>, model: bloodpie.ai.Model, system: str, messages: Vec<bloodpie.ai.Message>, tools: Vec<bloodpie.ai.ToolDecl>, opts: bloodpie.ai.Options, retry_max: u64 = 2, retry_delay_ms: u64 = 500, timeout_ms: u64 = 3600000, idle_ms: u64 = 0, retention: str = "", root: str = "") -> bloodpie.ai.Message needs { std.sys.Fs, http.Client, std.sys.Clock, bloodpie.ai.Deltas, std.tasks.Tasks } fails { bloodpie.ai.ProviderError } {
     match model.api {
         .OpenaiCompletions => {},
         .AnthropicMessages => {},
@@ -2723,14 +2786,18 @@ fn http_stream(keys: Vec<(str, str)>, model: bloodpie.ai.Model, system: str, mes
         _ => return http_complete(keys, model, system, messages, tools, opts, retry_max, retry_delay_ms, timeout_ms, idle_ms)?,
     }
     // Retry the open on 429/5xx before any bytes stream (Pi retry semantics).
-    let open_attempt: u64 = 0
+    let new_key = opts.api_key.clone()
     let parts = loop (n: u64 = 0) {
-        let req = build_request(keys.clone(), model.clone(), system.clone(), messages.clone(), tools.clone(), opts.clone(), true, "", "", timeout_ms, idle_ms, retention.clone())?
+        let req = build_request(keys.clone(), model.clone(), system.clone(), messages.clone(), tools.clone(), bloodpie.ai.Options { api_key: new_key.clone(), ..opts.clone() }, true, "", "", timeout_ms, idle_ms, retention.clone())?
         let candidate = http.Client.open(req) catch {
             e => fail bloodpie.ai.ProviderError { message: "http: ${http.ClientError.describe(e)}" },
         }
         let opened_parts = candidate.into_parts()
-        open_attempt = n
+        if opened_parts.0 == 401 && n == 0 && model.api == .OpenaiCodexResponses && opts.api_key.is_empty() && !root.is_empty() && !refresh_part(keys, model.provider).is_empty() {
+            http.BodyHandle.close_quiet(move opened_parts.2)
+            new_key = renew_codex(root, refresh_part(keys, model.provider))?
+            continue(n + 1)
+        }
         if retryable(opened_parts.0) && n < retry_max {
             http.BodyHandle.close_quiet(move opened_parts.2)
             let delay = retry_delay_ms * (n + 1) * (n + 1)
@@ -2791,14 +2858,18 @@ fn http_stream(keys: Vec<(str, str)>, model: bloodpie.ai.Model, system: str, mes
                 if !ok { failed = "bad SSE stream"; break }
             }
         }
-        if chunk.done { break }
+        if chunk.done || !acc.problem.is_empty() { break }
         continue(guard + 1)
     }
     http.BodyHandle.close_quiet(move handle)
     if !failed.is_empty() { fail bloodpie.ai.ProviderError { message: "stream: $failed" } }
+    if !aborted && !acc.problem.is_empty() { fail bloodpie.ai.ProviderError { message: acc.problem } }
+    if !aborted && model.api == .OpenaiCodexResponses && !acc.done {
+        fail bloodpie.ai.ProviderError { message: "Codex stream ended before completion" }
+    }
     // Some OpenAI-compatible servers ignore `stream: true` and return one
     // buffered JSON body; if no SSE events arrived, parse it whole.
-    if acc.text.is_empty() && acc.tool_name.is_empty() && buf.len() > 0 && !is_bedrock {
+    if !aborted && acc.text.is_empty() && acc.calls.is_empty() && acc.tool_name.is_empty() && buf.len() > 0 && !is_bedrock {
         let body = buf.into_vec()
         match try parse_buffered(model.clone(), body) {
             .Ok(m) => {
@@ -2816,16 +2887,24 @@ fn http_stream(keys: Vec<(str, str)>, model: bloodpie.ai.Model, system: str, mes
 
 /// Real HTTP transport (Blood `pkg/http`); keys pre-loaded via `load_keys()`
 /// (--api-key opts still win per call). Shareable: safe in task workers.
-pub layer Http(move keys: Vec<(str, str)>, retry_max: u64, retry_delay_ms: u64, timeout_ms: u64, idle_ms: u64, retention: str): bloodpie.ai.Transport needs { http.Client, std.sys.Clock, bloodpie.ai.Deltas, std.tasks.Tasks } {
+pub layer Http(move keys: Vec<(str, str)>, retry_max: u64, retry_delay_ms: u64, timeout_ms: u64, idle_ms: u64, retention: str, root: str): bloodpie.ai.Transport needs { std.sys.Fs, http.Client, std.sys.Clock, bloodpie.ai.Deltas, std.tasks.Tasks } {
     fn complete(model: bloodpie.ai.Model, system: str, messages: Vec<bloodpie.ai.Message>, tools: Vec<bloodpie.ai.ToolDecl>, opts: bloodpie.ai.Options) -> bloodpie.ai.Message fails { bloodpie.ai.ProviderError } {
-        if model.api == .GoogleInteractions {
-            http_stream(keys, model, system, messages, tools, opts, retry_max, retry_delay_ms, timeout_ms, idle_ms, retention.clone())?
+        if model.provider == "faux" {
+            return provide { bloodpie.ai.Faux } { bloodpie.ai.Transport.complete(model, system, messages, tools, opts)? }
+        }
+        let keys = request_keys(keys, root, model, opts)?
+        if model.api == .GoogleInteractions || model.api == .OpenaiCodexResponses {
+            http_stream(keys, model, system, messages, tools, opts, retry_max, retry_delay_ms, timeout_ms, idle_ms, retention, root)?
         } else {
             http_complete(keys, model, system, messages, tools, opts, retry_max, retry_delay_ms, timeout_ms, idle_ms, retention.clone())?
         }
     }
     fn stream(model: bloodpie.ai.Model, system: str, messages: Vec<bloodpie.ai.Message>, tools: Vec<bloodpie.ai.ToolDecl>, opts: bloodpie.ai.Options) -> bloodpie.ai.Message fails { bloodpie.ai.ProviderError } {
-        http_stream(keys, model, system, messages, tools, opts, retry_max, retry_delay_ms, timeout_ms, idle_ms, retention.clone())?
+        if model.provider == "faux" {
+            return provide { bloodpie.ai.Faux } { bloodpie.ai.Transport.stream(model, system, messages, tools, opts)? }
+        }
+        let keys = request_keys(keys, root, model, opts)?
+        http_stream(keys, model, system, messages, tools, opts, retry_max, retry_delay_ms, timeout_ms, idle_ms, retention, root)?
     }
 }
 
@@ -3130,7 +3209,7 @@ test "provider payloads" {
 }
 
 test "http transport via stub" {
-    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, bloodpie.ai.NoDeltas, std.tasks.PoolTasks, Http([], 0, 0, 60000, 0, "") } {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, bloodpie.ai.NoDeltas, std.tasks.PoolTasks, std.sys.MemFs, Http([], 0, 0, 60000, 0, "", "") } {
         http.ClientStubCtrl.on_post("/v1/chat/completions", 200, "{\"choices\":[{\"message\":{\"content\":\"live-ish\"}}],\"usage\":{\"total_tokens\":9}}")
         let m = bloodpie.ai.Model { id: "gpt-5-mini", name: "x", provider: "openai", api: .OpenaiCompletions }
         let msgs: Vec<bloodpie.ai.Message> = [bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text("q")] }]
@@ -3440,8 +3519,9 @@ fn llama_classify(keys: Vec<(str, str)>, model: bloodpie.ai.Model, state_json: s
     out
 }
 
-pub layer HttpClassifier(move keys: Vec<(str, str)>): bloodpie.ai.Classifier needs { http.Client } {
+pub layer HttpClassifier(move keys: Vec<(str, str)>, root: str): bloodpie.ai.Classifier needs { http.Client, std.sys.Fs, std.sys.Clock } {
     fn classify(model: bloodpie.ai.Model, state_json: str, questions: Vec<bloodpie.ai.ClassifierQuestion>, api_key: str, images: Vec<bloodpie.ai.ClassifierImage>, temperature: f64) -> bloodpie.ai.ClassifierResult fails { bloodpie.ai.ProviderError } {
+        let keys = request_keys(keys, root, model, bloodpie.ai.Options { api_key: api_key.clone() })?
         check_classifier_images(model.clone(), images.clone(), if model.api == .PiDecision { "Pi Decision" } else if model.api == .OpenaiDecisions { "OpenAI Decisions" } else { "System One API" })?
         if model.api == .CloudflareSystemOne {
             return system_one_classify(keys, model, state_json, questions, api_key, images)?
@@ -3715,6 +3795,9 @@ fn typesafe_classify(keys: Vec<(str, str)>, model: bloodpie.ai.Model, state_json
         found
     }
     let loopback = model.base_url.starts_with("http://127.0.0.1") || model.base_url.starts_with("http://localhost") || model.base_url.starts_with("http://[::1]")
+    if model.api == .OpenaiCodexResponses && bloodpie.oauth.codex_account(key).is_empty() {
+        fail bloodpie.ai.ProviderError { message: "Sign in to ChatGPT with /login openai-codex or bloodpie auth login openai-codex" }
+    }
     if key.is_empty() && !loopback {
         fail bloodpie.ai.ProviderError { message: "no API key for provider ${model.provider}" }
     }
@@ -3913,8 +3996,9 @@ fn parse_openrouter_images_result(body: Vec<u8>, label: str) -> bloodpie.ai.Imag
 }
 
 /// HTTP image generation (OpenRouter Images + Chat Images, Pi Images).
-pub layer HttpImageGen(move keys: Vec<(str, str)>): bloodpie.ai.ImageGen needs { http.Client } {
+pub layer HttpImageGen(move keys: Vec<(str, str)>, root: str): bloodpie.ai.ImageGen needs { http.Client, std.sys.Fs, std.sys.Clock } {
     fn generate(model: bloodpie.ai.Model, input: Vec<bloodpie.ai.ImageIn>, aspect: str, size: str, api_key: str) -> bloodpie.ai.ImagesResult fails { bloodpie.ai.ProviderError } {
+        let keys = request_keys(keys, root, model, bloodpie.ai.Options { api_key: api_key.clone() })?
         let label = match model.api { .OpenrouterChatImages => "OpenRouter chat image API", .PiImage => "Pi Images", _ => "OpenRouter image API" }
         if model.api != .OpenrouterImages && model.api != .OpenrouterChatImages && model.api != .PiImage {
             fail bloodpie.ai.ProviderError { message: "unsupported image API for ${model.id}" }
@@ -4013,4 +4097,48 @@ pub layer HttpImageGen(move keys: Vec<(str, str)>): bloodpie.ai.ImageGen needs {
         if resp.status >= 400 { return image_http_error(label.clone(), resp) }
         parse_openrouter_images_result(std.bytes.of_str(resp.text() catch { _ => "" }), label.clone())
     }
+}
+
+test "Codex reads rotated credentials, routes by account and streams responses" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, bloodpie.ai.NoDeltas, std.tasks.PoolTasks, std.sys.MemFs, Http([], 0, 0, 60000, 0, "", "/agent") } {
+        let m = bloodpie.ai.Model { provider: "openai-codex", id: "gpt-5.4", name: "Codex", api: .OpenaiCodexResponses, base_url: "https://chatgpt.com/backend-api" }
+        let claims = "{\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"acct-test\"}}"
+        let data = std.enc.base64_str(std.bytes.of_str(claims).view_of(), .UrlNoPad)
+        let token = "head.$data.sig"
+        http.ClientStubCtrl.on_post("/oauth/token", 200, "{\"access_token\":\"$token\",\"refresh_token\":\"new-refresh\",\"expires_in\":3600}")
+        let result = bloodpie.oauth.exchange_code("openai-codex", "fixture", "verifier", bloodpie.oauth.redirect_uri("openai-codex"))?
+        assert result.access == token
+        bloodpie.oauth.save_codex("/agent", bloodpie.oauth.TokenSet { access: token.clone(), refresh: "old-refresh", expires_in: 1 })?
+        let keys = request_keys([], "/agent", m, bloodpie.ai.Options {})?
+        let req = build_request(keys, m, "sys", [], [], bloodpie.ai.Options { session_id: "test-session" }, true)?
+        assert req.url == "https://chatgpt.com/backend-api/codex/responses"
+        assert bloodpie.config.auth_entry_in("/agent", "openai-codex").1 == "new-refresh"
+        assert req.headers.get("originator") == .Some("bloodpie")
+        assert req.headers.get("x-client-request-id") == .Some("test-session")
+        assert req.headers.get("chatgpt-account-id") == .Some("acct-test")
+        if req.body is .Json { data: body } {
+            assert body.contains("\"store\":false") && body.contains("\"stream\":true")
+            assert !body.contains("max_output_tokens")
+        } else { assert false }
+        http.ClientStubCtrl.on_post("/backend-api/codex/responses", 200, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\ndata: {\"type\":\"response.completed\"}\n\n")
+        let reply = bloodpie.ai.Transport.complete(m, "sys", [], [], bloodpie.ai.Options {})?
+        assert bloodpie.ai.message_text(reply) == "hello"
+        let acc = SseAcc {}
+        let _ = sse_responses_event(mut acc, "{\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"plan unavailable\"}}}")
+        assert acc.problem == "plan unavailable"
+    }
+}
+
+test "independent streamed tool calls and provider errors" {
+    let acc = SseAcc {}
+    for id in ["a", "b"] {
+        let _ = sse_responses_event(mut acc, "{\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"call_id\":\"$id\",\"name\":\"ls\",\"arguments\":\"{}\"}}")
+    }
+    assert acc.calls.len() == 2 && acc.tool_name.is_empty()
+    let ant = SseAcc {}
+    let _ = sse_anthropic_event(mut ant, "{\"type\":\"content_block_start\",\"content_block\":{\"type\":\"tool_use\",\"name\":\"ls\",\"id\":\"a\"}}")
+    let _ = sse_anthropic_event(mut ant, "{\"type\":\"content_block_stop\"}")
+    assert ant.calls.len() == 1 && ant.tool_name.is_empty()
+    let _ = sse_anthropic_event(mut ant, "{\"type\":\"error\",\"error\":{\"message\":\"overloaded\"}}")
+    assert ant.problem == "overloaded"
 }

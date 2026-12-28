@@ -4,7 +4,7 @@ Goal: 100% feature parity with [earendil-works/pi](https://github.com/earendil-w
 
 Verify anytime: `export PATH="$HOME/.blood/bin:$PATH" BLOOD_CC="$HOME/.local/bin/blood-cc" && blood check && blood test && blood build bloodpie.main -o ./bloodpie && ./scripts/eval.sh`
 
-Rough earned parity: **~99%** (agent estimate against the rows below). What remains is enumerated, not hidden: separate products (tldraw Roam canvas, workerd-style hosting, curl-distributed binaries), Blood platform limits (terminal images, full CommonMark widget, custom extension components, HTTP proxy), and key-gated flows (live-model eval matrix, Google Ultra, classifier-model decision API). Everything else is implemented and verified by the gates above.
+This is a historical implementation inventory. Check marks describe earlier development checks. For current release coverage and unverified integrations, see [RELEASE-AUDIT.md](RELEASE-AUDIT.md).
 
 ## Packages
 

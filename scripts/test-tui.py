@@ -1,0 +1,98 @@
+"""Exercise the real interactive binary with an isolated offline session on a PTY."""
+import fcntl
+import json
+import os
+from pathlib import Path
+import pty
+import select
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+
+
+def wait_for(fd, marker, timeout=15):
+    output = bytearray()
+    deadline = time.monotonic() + timeout
+    while marker not in output:
+        left = deadline - time.monotonic()
+        if left <= 0 or not select.select([fd], [], [], left)[0]:
+            raise AssertionError((marker, output[-500:]))
+        output.extend(os.read(fd, 65536))
+    return output
+
+
+def wait_for_reply(fd, sessions, suffix):
+    # A terminal diff can paint one reply in several disjoint writes.
+    # Wait for the persisted turn while continuing to drain the PTY.
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        if select.select([fd], [], [], .01)[0]:
+            os.read(fd, 65536)
+        for path in sessions.glob("*/*.jsonl"):
+            with path.open("rb") as file:
+                file.seek(max(0, os.fstat(file.fileno()).st_size - 4096))
+                if suffix in file.read():
+                    return
+    raise AssertionError(f"Missing saved response ending in {suffix!r}")
+
+
+def run(binary, home, count):
+    settings = Path(home, ".bloodpie/agent/settings.json")
+    settings.parent.mkdir(parents=True)
+    settings.write_text(json.dumps({"compaction": {"keepRecentTokens": 40}}))
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 16, 72, 0, 0))
+    env = dict(HOME=home, PWD=home, PATH=os.environ["PATH"], TERM="xterm-256color",
+               BLOODPIE_HTTP="0", PI_OFFLINE="1")
+    proc = subprocess.Popen([binary], cwd=home, env=env, stdin=slave, stdout=slave,
+                            stderr=slave, start_new_session=True)
+    os.close(slave)
+    try:
+        sessions = settings.parent / "sessions"
+        wait_for(master, b"Enter sends")
+        # Exceed the 64-message inbox in one turn, then submit another prompt.
+        os.write(master, b"\x1b[200~" + b"word " * 500 + b"end-of-stream\x1b[201~\r")
+        wait_for_reply(master, sessions, b'end-of-stream"')
+        os.write(master, b"question after stream\r")
+        wait_for_reply(master, sessions, b'faux(faux-1): question after stream"')
+        for i in range(count):
+            os.write(master, f"question {i}\r".encode())
+            wait_for_reply(master, sessions, f'faux(faux-1): question {i}"'.encode())
+        os.write(master, b"\x1b[5~")
+        wait_for(master, "↓".encode())
+        os.write(master, b"\x1b[6~")
+        wait_for(master, b"faux/faux-1")
+        os.write(master, b"/compact\r")
+        wait_for(master, b"(compacted ")
+        os.write(master, b"after checkpoint\r")
+        wait_for_reply(master, sessions, b'faux(faux-1): after checkpoint"')
+        os.write(master, b"\x04")
+        assert proc.wait(timeout=5) == 0
+        path, = Path(home, ".bloodpie/agent/sessions").glob("*/*.jsonl")
+        assert path.stat().st_mode & 0o777 == 0o600
+        entries = [json.loads(line) for line in path.read_text().splitlines()]
+        replies = [e["message"] for e in entries if e.get("message", {}).get("role") == "assistant"]
+        assert any(e["type"] == "compaction" for e in entries)
+        assert len(replies) == count + 3
+        assert replies[0]["content"][0]["text"].endswith("end-of-stream")
+        assert [r["content"][0]["text"] for r in replies[2:-1]] == [
+            f"faux(faux-1): question {i}" for i in range(count)]
+        assert replies[-1]["content"][0]["text"].endswith("after checkpoint")
+    finally:
+        os.close(master)
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+
+if __name__ == "__main__":
+    count = int(sys.argv[2]) if len(sys.argv) > 2 else 100
+    if count < 20:
+        sys.exit("Use at least 20 prompts to exercise paging and compaction.")
+    binary = Path(sys.argv[1] if len(sys.argv) > 1 else "./bloodpie").resolve()
+    with tempfile.TemporaryDirectory() as home:
+        run(binary, home, count)
+    print(f"Passed {count + 3} offline turns, paging, compaction, exit and session persistence")

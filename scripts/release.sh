@@ -1,36 +1,60 @@
 #!/bin/sh
-# Build a distributable bloodpie tarball for the current platform:
-# dist/bloodpie-<version>-<os>-<arch>.tar.gz (+ .sha256) containing the three
-# binaries (run from the extracted directory so ./catalog.json resolves).
+# Build and exercise a local release candidate. This never uploads files.
 set -eu
 cd "$(dirname "$0")/.."
-export PATH="$HOME/.blood/bin:$PATH"
-VERSION="$(./bloodpie --version 2>/dev/null | awk '{print $2}' || echo 0.1.0)"
-[ -x ./bloodpie ] || VERSION="0.1.0"
-OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
-ARCH="$(uname -m)"
-NAME="bloodpie-${VERSION}-${OS}-${ARCH}"
-STAGE="dist/${NAME}"
-
+export PATH="$PATH:$HOME/.blood/bin"
+mkdir -p dist
+work="$(mktemp -d "$PWD/dist/.candidate.XXXXXXXX")"
+trap 'rm -rf "$work"' EXIT
+trap 'exit 1' INT TERM
 blood check
-blood build bloodpie.main -o ./bloodpie
-blood build bloodpie.tuiapp.main -o ./bloodpie-tui
-blood build bloodpie.chordapp.main -o ./bloodpie-chord
+blood test
+blood build bloodpie.main -o "$work/bloodpie"
+blood build bloodpie.tuiapp.main -o "$work/bloodpie-tui"
+blood build bloodpie.chordapp.main -o "$work/bloodpie-chord"
 
-rm -rf "$STAGE"
-mkdir -p "$STAGE"
-cp bloodpie bloodpie-tui bloodpie-chord catalog.json README.md PARITY.md "$STAGE/"
-cat > "$STAGE/INSTALL" <<EOF
-bloodpie ${VERSION} (${OS}-${ARCH})
+mkdir "$work/home"
+reported="$(cd "$work/home" && env -i PATH="$PATH" HOME="$PWD" BLOODPIE_HTTP=0 ../bloodpie --version)"
+version="$(printf '%s\n' "$reported" | awk 'NR==1 && $1=="bloodpie" {print $2}')"
+case "$version" in ''|*[!0-9A-Za-z.-]*) echo "Invalid binary version" >&2; exit 1;; esac
+name="bloodpie-$version-rc-$(uname -s | tr '[:upper:]' '[:lower:]')-$(uname -m)"
+stage="$work/$name"
+mkdir "$stage"
+mv "$work/bloodpie" "$work/bloodpie-tui" "$work/bloodpie-chord" "$stage/"
+cp catalog.json README.md PARITY.md RELEASE-AUDIT.md LICENSE "$stage/"
+cat >"$stage/INSTALL" <<'EOF'
+Bloodpie preview build
+Read RELEASE-AUDIT.md before connecting accounts. Use a compatible native
+runtime. On Linux the binaries require glibc. No Blood compiler is needed.
 
-Run in place:   ./bloodpie
-Or install:     cp bloodpie bloodpie-tui bloodpie-chord catalog.json ~/.local/bin/
-                (keep catalog.json next to wherever you run bloodpie from,
-                 or set BLOODPIE_CATALOG_URL to a hosted catalog copy)
-Requires: nothing at runtime (static user-space binaries).
-Real providers: automatic when a provider API key is set (ANTHROPIC_API_KEY, ... or /login); BLOODPIE_HTTP=0 forces offline.
+Run locally with BLOODPIE_HTTP=0 ./bloodpie or install from this directory
+    mkdir -p "$HOME/.local/bin" "$HOME/.bloodpie/agent"
+    cp bloodpie bloodpie-tui bloodpie-chord "$HOME/.local/bin/"
+    test -e "$HOME/.bloodpie/agent/catalog.json" || cp catalog.json "$HOME/.bloodpie/agent/"
+Add ~/.local/bin to PATH. If an older catalog exists, review before replacing.
 EOF
-tar -czf "dist/${NAME}.tar.gz" -C dist "$NAME"
-(cd dist && sha256sum "${NAME}.tar.gz" > "${NAME}.tar.gz.sha256")
-echo "dist/${NAME}.tar.gz"
-cat "dist/${NAME}.tar.gz.sha256"
+
+sh scripts/eval.sh "$stage/bloodpie"
+python3 scripts/test-models.py "$stage/bloodpie"
+python3 scripts/test-login.py "$stage/bloodpie"
+python3 scripts/test-tui.py "$stage/bloodpie" 1000
+python3 scripts/test-tui.py "$stage/bloodpie-tui" 25
+"${ROAM_PYTHON:-python3}" scripts/test-roam.py "$stage/bloodpie-chord"
+
+tar -czf "$work/$name.tar.gz" -C "$work" "$name"
+(
+    cd "$work"
+    if command -v sha256sum >/dev/null; then
+        sha256sum "$name.tar.gz" >"$name.tar.gz.sha256"
+        sha256sum -c "$name.tar.gz.sha256"
+    else
+        shasum -a 256 "$name.tar.gz" >"$name.tar.gz.sha256"
+        shasum -a 256 -c "$name.tar.gz.sha256"
+    fi
+    cd home
+    tar -xzf "../$name.tar.gz"
+    env -i HOME="$PWD" PATH="$PATH" BLOODPIE_HTTP=0 "./$name/bloodpie" --offline -p "release smoke" | grep -F "release smoke"
+)
+mv "$work/$name.tar.gz" "$work/$name.tar.gz.sha256" dist/
+echo "dist/$name.tar.gz"
+cat "dist/$name.tar.gz.sha256"

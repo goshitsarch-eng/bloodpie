@@ -15,7 +15,8 @@ RUN dnf install -y --setopt=install_weak_deps=False bash ca-certificates git rip
   && dnf clean all
 
 COPY bloodpie bloodpie-tui bloodpie-chord catalog.json /usr/local/lib/bloodpie/
-RUN ln -s /usr/local/lib/bloodpie/bloodpie /usr/local/bin/bloodpie \
+RUN mkdir -p /root/.bloodpie/agent && cp /usr/local/lib/bloodpie/catalog.json /root/.bloodpie/agent/ \
+  && ln -s /usr/local/lib/bloodpie/bloodpie /usr/local/bin/bloodpie \
   && ln -s /usr/local/lib/bloodpie/bloodpie-tui /usr/local/bin/bloodpie-tui \
   && ln -s /usr/local/lib/bloodpie/bloodpie-chord /usr/local/bin/bloodpie-chord
 
