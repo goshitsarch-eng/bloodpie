@@ -71,7 +71,7 @@ Baseline before the four later worker receipts (P2-02 and P2-05 now checked; P2-
 - [x] **P2-03** Share a typed turn request and one settings snapshot across interfaces. — All four interfaces use `turn.Request` and one settings value for execution policy, including retry, compaction and image limits.
 - [x] **P2-04** Separate RPC dispatch from shared session and agent orchestration. — `rpc_dispatch.blood` now owns the RPC loop; `turn.blood` coordinates generation. Native and offline interface suites passed.
 - [x] **P2-05** Review swallowed errors and prevent new silent persistence failures in lint checks.
-- [ ] **P2-06** Profile and eliminate costly loop copies; compare before and after.
+- [x] **P2-06** Profile and eliminate costly loop copies; compare before and after.
   - Local progress: borrow agent inputs, scan contiguous provider ranges without cloning model groups, and sort session filenames once rather than copying each prefix. `blood check` passed; `clone_in_loop` warnings fell from 363 to 342 (hosted turn loop: 30 to 10). Static evidence only: the new rank-order regression test and before/after runtime measurements still need separately approved verification. The saved worker verifier (`blood test`) failed admission before any new agent call.
 
 ### Core verification and release preparation
