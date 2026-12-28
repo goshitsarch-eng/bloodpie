@@ -11,7 +11,7 @@ blood build bloodpie.tuiapp.main -o "$PREFIX/bloodpie-tui"
 blood build bloodpie.chordapp.main -o "$PREFIX/bloodpie-chord"
 cp catalog.json bloodpie-goal.py bloodpie_memory.py "$PREFIX/"
 # Catalog fallback next to the agent dir, so bloodpie finds its full model
-# catalog from any working directory (./catalog.json still wins when present).
+# catalog from any working directory (the working directory's catalog.json is never read).
 mkdir -p "$HOME/.bloodpie/agent"
 [ -e "$HOME/.bloodpie/agent/catalog.json" ] || cp catalog.json "$HOME/.bloodpie/agent/catalog.json"
 echo "installed: $PREFIX/bloodpie $PREFIX/bloodpie-tui $PREFIX/bloodpie-chord (catalog.json in $PREFIX and ~/.bloodpie/agent/)"
