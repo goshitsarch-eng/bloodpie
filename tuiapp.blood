@@ -2100,6 +2100,462 @@ fn step(mut s: State, move msg: Msg, work_sink: std.sync.Sink<Work>, cancel_box:
     }
 }
 
+/// Applies one input event. The desktop app drives the same function with
+/// synthesized events, so both front ends share pickers, cancel, steering and sign-in.
+fn handle_event(mut s: State, ev: terminal.Event, rx: [u8], work_sink: std.sync.Sink<Work>, cancel_box: std.sync.Shared<std.sync.Mutex<std.tasks.CancelSource>>, steer_box: std.sync.Shared<std.sync.Mutex<Vec<str>>>, ui_box: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) -> tui.Action needs { bloodpie.ai.Classifier, bloodpie.ai.ImageGen, bloodpie.ai.Transport, std.sys.Fs, std.sys.Process, http.Client, std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Env, bloodpie.ai.Deltas, std.sys.Stdio } {
+    if ev is .Key { kind: release, .. } && release == terminal.KEY_RELEASE {
+        .None
+    } else if s.signing_in {
+        if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) || tui.matches_chord(tui.chord('c', terminal.MOD_CTRL), ev) {
+            std.sync.Shared.with_mutex<std.tasks.CancelSource, ()>(cancel_box, { mut src => src.cancel() })
+        } else if tui.matches_chord(tui.chord('y', terminal.MOD_CTRL), ev) && !s.login_url.is_empty() {
+            let copied = bloodpie.tools.copy_to_clipboard(s.login_url, ".")
+            s.login_note = if copied { "Link copied" } else { "Clipboard unavailable" }
+        }
+        .Redraw
+    } else if ev is terminal.Event.Paste { span } {
+        // Bracketed paste arrives as one event, not keystrokes:
+        // route it to the secret buffer, picker filter, or
+        // editor so pasted keys/prompts are not dropped.
+        let off: u64 = span.off.to_u64()
+        let slen: u64 = span.len.to_u64()
+        let pasted = if off <= rx.len() && slen <= rx.len() - off { std.text.from_utf8_lossy(rx[off..off + slen]) } else { "".clone() }
+        if !s.pending_login.is_empty() {
+            paste_key(mut s, pasted)
+        } else if s.picker_searchable {
+            let pi: u64 = 0
+            let added = false
+            while pi < pasted.len() {
+                let pb = pasted.byte(pi)
+                if pb >= 32 && pb < 127 { s.picker_filter.push(std.text.from_utf8([pb]) catch { _ => "" }); added = true }
+                pi += 1
+            }
+            if added { s.picker_idx = 0; refilter_picker(mut s) }
+        } else if s.picker.is_empty() && !s.picker_searchable {
+            s.input.paste(pasted)
+            s.recall = 0
+            s.ac_idx = 0
+        }
+        .Redraw
+    } else if !s.pending_login.is_empty() {
+        if tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev) {
+            save_key(mut s)
+        } else if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) || tui.matches_chord(tui.chord('c', terminal.MOD_CTRL), ev) {
+            begin_key(mut s, "")
+        } else if tui.matches_chord(tui.chord('r', terminal.MOD_CTRL), ev) {
+            s.reveal = !s.reveal
+        } else if tui.matches_chord(tui.chord('u', terminal.MOD_CTRL), ev) {
+            begin_key(mut s, s.pending_login.clone())
+        } else if ev is .Key { code, mods, kind, .. } {
+            let _ = s.secret.handle_key(tui.KeyEvent { code, mods, kind })
+            s.login_note = ""
+        }
+        .Redraw
+    } else if s.picker_kind == "resume" && !s.picker.is_empty() && tui.matches_chord(tui.chord(100, terminal.MOD_CTRL), ev) {
+        // Ctrl+D deletes the selected session (Pi /resume; trash CLI when available).
+        let victim = s.picker_paths.get_cloned(s.picker_idx) ?? ""
+        if !victim.is_empty() {
+            let trashed = try {
+                let cmd = std.sys.command("trash")
+                cmd.args = [victim.clone()]
+                let _r = std.sys.Process.run(cmd)?
+                true
+            } catch {
+                _ => false
+            }
+            if trashed || (try std.sys.Fs.remove(victim.clone())) is .Ok(_) {
+                let kept_items: Vec<str> = []
+                let kept_paths: Vec<str> = []
+                let ki: u64 = 0
+                for item2 in s.picker {
+                    if ki != s.picker_idx {
+                        kept_items.push(move item2.clone())
+                        kept_paths.push(move s.picker_paths.get_cloned(ki) ?? "")
+                    }
+                    ki += 1
+                }
+                s.picker.clear()
+                s.picker_paths.clear()
+                for item2 in kept_items { s.picker.push(move item2.clone()) }
+                for p2 in kept_paths { s.picker_paths.push(move p2.clone()) }
+                if s.picker_idx >= s.picker.len() && s.picker_idx > 0 { s.picker_idx -= 1 }
+                if s.picker.is_empty() { s.picker_kind = "model".clone() }
+                s.lines.push(move "(deleted session $victim)".clone())
+            } else { s.lines.push(move "could not delete session $victim".clone()) }
+        }
+        .Redraw
+    } else if !s.picker.is_empty() && ev is .Key { code: kcode, .. } && kcode == terminal.KEY_DOWN {
+        if s.picker_idx + 1 < s.picker.len() { s.picker_idx += 1 }
+        .Redraw
+    } else if !s.picker.is_empty() && ev is .Key { code: kcode2, .. } && kcode2 == terminal.KEY_UP {
+        if s.picker_idx > 0 { s.picker_idx -= 1 }
+        .Redraw
+    } else if s.picker_searchable && ev is .Key { code: fc, mods: fm, .. } && (fc == terminal.KEY_BACKSPACE || (fm == 0 && fc >= 32 && fc < 127)) {
+        if fc == terminal.KEY_BACKSPACE {
+            if !s.picker_filter.is_empty() { s.picker_filter = s.picker_filter[0..s.picker_filter.len() - 1].clone() }
+        } else {
+            s.picker_filter.push(std.text.from_utf8([fc.to_u8()]) catch { _ => "" })
+        }
+        s.picker_idx = 0
+        refilter_picker(mut s)
+        .Redraw
+    } else if !s.picker.is_empty() && tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev) {
+        let chosen = s.picker.get_cloned(s.picker_idx) ?? ""
+        s.picker.clear()
+        if s.picker_kind == "settings" {
+            let chosen = s.picker_paths.get_cloned(s.picker_idx) ?? chosen.clone()
+            if chosen == "theme" {
+                s.picker_kind = "theme".clone()
+                s.picker.push(move "system".clone())
+                s.picker.push(move "dark".clone())
+                s.picker.push(move "light".clone())
+                for tn in bloodpie.tui.list_theme_files(s.agent_root.clone()) { s.picker.push(move tn.clone()) }
+            } else if chosen == "compaction" {
+                let cfg = bloodpie.config.load_settings(s.home.clone())
+                cfg.compaction_enabled = !s.compact_on
+                match try bloodpie.config.save_settings(s.home.clone(), cfg) {
+                    .Ok(_) => {
+                        s.compact_on = !s.compact_on
+                        s.lines.push(move "compaction ${if s.compact_on { "on" } else { "off" }}".clone())
+                    },
+                    .Err(_) => s.lines.push(move "could not save settings".clone()),
+                }
+                s.picker_kind = "model".clone()
+            } else if chosen == "cache-warming" {
+                let cfg = bloodpie.config.load_settings(s.home.clone())
+                cfg.cache_warming = if cfg.cache_warming == "off" { "streaming".clone() } else if cfg.cache_warming == "streaming" { "idle".clone() } else { "off".clone() }
+                match try bloodpie.config.save_settings(s.home.clone(), cfg.clone()) {
+                    .Ok(_) => {
+                        s.lines.push(move "cache warming: ${cfg.cache_warming}".clone())
+                    },
+                    .Err(_) => s.lines.push(move "could not save settings".clone()),
+                }
+                s.picker_kind = "model".clone()
+            } else if chosen == "thinking" {
+                s.picker_kind = "thinking".clone()
+                for lvl in ["off", "minimal", "low", "medium", "high", "xhigh", "max"] { s.picker.push(move lvl.clone()) }
+            } else {
+                open_model_picker(mut s)
+            }
+            s.picker_idx = 0
+        } else if s.picker_kind == "tree" {
+            let path = s.picker_paths.get_cloned(0) ?? ""
+            s.picker_paths.clear()
+            if !path.is_empty() {
+                let raw = bloodpie.session.snapshot(path, false) catch { _ => "" }
+                let entries = bloodpie.session.decode_for_update(raw, path) catch { _ => [] }
+                if entries.is_empty() {
+                    s.fork_mode = false
+                    s.picker_kind = "model".clone()
+                    s.lines.push(move "Cannot open damaged session; current history unchanged.".clone())
+                } else {
+                let upto = s.picker_ordinals.get_cloned(s.picker_idx) ?? (s.picker_idx + 1)
+                let total_msgs: u64 = 0
+                for e in entries { if e is .Message { .. } { total_msgs += 1 } }
+                let cfg2 = bloodpie.config.load_settings(s.home.clone())
+                if upto < total_msgs && !cfg2.branch_skip_prompt && !s.busy {
+                    s.pending_nav_entries = entries.clone()
+                    s.pending_nav_path = bloodpie.session.new_session_file(s.session_root, std.sys.Env.var("PWD") ?? ".", bloodpie.cli.fresh_session_id() catch { _ => "s-nav" }, bloodpie.cli.now_ms())
+                    s.pending_nav_upto = upto
+                    s.picker_kind = "branch-choice".clone()
+                    s.picker.clear()
+                    s.picker.push(move "Summarize abandoned branch".clone())
+                    s.picker.push(move "Navigate without summary".clone())
+                    s.picker_idx = 0
+                } else {
+                    s.picker_kind = "model".clone()
+                    if s.fork_mode {
+                        s.fork_mode = false
+                        let fork_text2 = message_text_at(entries.clone(), upto)
+                        apply_entries(mut s, entries, if upto > 0 { upto - 1 } else { 0 })
+                        s.revision = ""; s.session_file = bloodpie.session.new_session_file(bloodpie.config.session_root(s.home.clone()), std.sys.Env.var("PWD") ?? ".", bloodpie.cli.fresh_session_id() catch { std.os.Errno { .. } => "s-fork" }, bloodpie.cli.now_ms())
+                        if !fork_text2.is_empty() { s.input.set_text(move fork_text2) }
+                        s.lines.push(move "(forked into a new session; message restored to editor)".clone())
+                    } else {
+                        s.revision = ""
+                        s.session_file = bloodpie.session.new_session_file(s.session_root, std.sys.Env.var("PWD") ?? ".", bloodpie.cli.fresh_session_id() catch { _ => "s-nav" }, bloodpie.cli.now_ms())
+                        apply_entries(mut s, entries, upto)
+                        s.lines.push(move "(navigated to message $upto; new prompts branch from here)".clone())
+                    }
+                }
+                }
+            } else {
+                s.picker_kind = "model".clone()
+            }
+        } else if s.picker_kind == "branch-choice" {
+            s.picker_kind = "model".clone()
+            if s.picker_idx == 0 && !s.pending_nav_entries.is_empty() {
+                s.busy = true
+                s.lines.push(move "(summarizing abandoned branch...)".clone())
+                let cfg3 = bloodpie.config.load_settings(s.home.clone())
+                let shared_cancel3 = std.tasks.CancelSource.new()
+                let steer3: Vec<str> = []
+                let steer_box3 = std.sync.Shared.new_mutex(move steer3)
+                let wrk = Work { prompt: "", model: s.model.clone(), system: s.system.clone(), history: [], thinking: s.thinking, cancel: shared_cancel3, steer: steer_box3.share(), shell: bloodpie.tools.shell_for_bash(), home: s.home.clone(), agent_root: s.agent_root.clone(), session_file: s.pending_nav_path.clone(), session_name: s.session_name.clone(), trusted: s.trusted, kind: "navigate", nav_entries: s.pending_nav_entries.clone(), nav_upto: s.pending_nav_upto, branch_reserve: cfg3.branch_reserve_tokens, ui: ui_box.share() }
+                match work_sink.try_send(move wrk) {
+                    .Ok(_) => {},
+                    .Err(.Closed { item }) => { let Work { cancel: c8, steer: st8, ui: u8, .. } = item; std.tasks.CancelSource.close(move c8); std.sync.Shared.release_mutex(move st8); std.sync.Shared.release_mutex(move u8); s.busy = false; s.lines.push(move "(worker closed; navigation deferred)".clone()) },
+                    .Err(.Full { item }) => { let Work { cancel: c9, steer: st9, ui: u9, .. } = item; std.tasks.CancelSource.close(move c9); std.sync.Shared.release_mutex(move st9); std.sync.Shared.release_mutex(move u9); s.busy = false; s.lines.push(move "(worker busy; navigation deferred)".clone()) },
+                }
+                std.sync.Shared.release_mutex(move steer_box3)
+            } else {
+                if s.fork_mode {
+                    s.fork_mode = false
+                    let fork_text4 = message_text_at(s.pending_nav_entries.clone(), s.pending_nav_upto)
+                    apply_entries(mut s, s.pending_nav_entries.clone(), if s.pending_nav_upto > 0 { s.pending_nav_upto - 1 } else { 0 })
+                    s.revision = ""; s.session_file = bloodpie.session.new_session_file(bloodpie.config.session_root(s.home.clone()), std.sys.Env.var("PWD") ?? ".", bloodpie.cli.fresh_session_id() catch { std.os.Errno { .. } => "s-fork" }, bloodpie.cli.now_ms())
+                    if !fork_text4.is_empty() { s.input.set_text(move fork_text4) }
+                    s.lines.push(move "(forked into a new session; message restored to editor)".clone())
+                } else {
+                    s.session_file = s.pending_nav_path.clone()
+                    s.revision = ""
+                    apply_entries(mut s, s.pending_nav_entries.clone(), s.pending_nav_upto)
+                    s.lines.push(move "(navigated to message ${s.pending_nav_upto}; new prompts branch from here)".clone())
+                }
+                s.pending_nav_entries.clear()
+            }
+        } else if s.picker_kind == "resume" {
+            let path = s.picker_paths.get_cloned(s.picker_idx) ?? ""
+            s.picker_paths.clear()
+            s.picker_kind = "model".clone()
+            if !path.is_empty() {
+                let raw = bloodpie.session.snapshot(path, false) catch { _ => "" }
+                let entries = bloodpie.session.decode_for_update(raw, path) catch { _ => [] }
+                if entries.is_empty() {
+                    s.fork_mode = false
+                    s.picker_kind = "model".clone()
+                    s.lines.push(move "Cannot open damaged session; current history unchanged.".clone())
+                } else {
+                apply_entries(mut s, entries, 0)
+                s.session_file = path.clone()
+                s.revision = raw
+                s.lines.push(move "(resumed ${s.history.len()} messages from $path)".clone())
+                }
+            }
+        } else if s.picker_kind == "scoped" {
+            let q = s.picker_paths.get_cloned(s.picker_idx) ?? ""
+            if !q.is_empty() {
+                let cfg = bloodpie.config.load_settings(s.home.clone())
+                let list = cfg.enabled_models.clone()
+                if list.contains(q.clone()) {
+                    let kept5: Vec<str> = []
+                    for x in list { if x != q { kept5.push(move x.clone()) } }
+                    cfg.enabled_models = kept5
+                } else {
+                    if list.is_empty() {
+                        // First toggle from "all": seed with every other model.
+                        for p5 in s.picker_all_paths { if p5 != q { cfg.enabled_models.push(move p5.clone()) } }
+                    } else {
+                        cfg.enabled_models.push(move q.clone())
+                    }
+                }
+                match try bloodpie.config.save_settings(s.home.clone(), cfg.clone()) {
+                    .Ok(_) => {
+                        let items5: Vec<str> = []
+                        for p6 in s.picker_all_paths {
+                            let on6 = cfg.enabled_models.is_empty() || cfg.enabled_models.contains(p6.clone())
+                            items5.push(move "${if on6 { "[x]" } else { "[ ]" }} $p6".clone())
+                        }
+                        s.picker_all = items5
+                        refilter_picker(mut s)
+                    },
+                    .Err(_) => s.lines.push(move "could not save settings".clone()),
+                }
+            }
+        } else if s.picker_kind == "login" {
+            let p = s.picker_paths.get_cloned(s.picker_idx) ?? ""
+            close_picker(mut s)
+            if !p.is_empty() {
+                s.input.set_text(move "/login $p")
+                let _ = enqueue_or_submit(mut s, work_sink, cancel_box, steer_box, ui_box)
+            }
+        } else if s.picker_kind == "logout" {
+            let p = s.picker_paths.get_cloned(s.picker_idx) ?? ""
+            close_picker(mut s)
+            if !p.is_empty() {
+                s.input.set_text(move "/logout $p")
+                let _ = enqueue_or_submit(mut s, work_sink, cancel_box, steer_box, ui_box)
+            }
+        } else if s.picker_kind == "llama" {
+            s.picker_kind = "model".clone()
+            if chosen.starts_with("+ Download") {
+                s.pending_llama_search = true
+                s.lines.push(move "Search Hugging Face: type a query and press Enter".clone())
+                tui.Action.Redraw
+            } else {
+                let space_at = chosen.rfind(" [") ?? chosen.len()
+                let mid = chosen[0..space_at].clone()
+                let verb = if chosen.contains("[loaded]") { "unload" } else { "load" }
+                s.input.set_text(move "/llama $verb $mid".clone())
+                enqueue_or_submit(mut s, work_sink, cancel_box, steer_box, ui_box)
+            }
+        } else if s.picker_kind == "llama-hf" {
+            s.picker_kind = "model".clone()
+            let paren_at = chosen.rfind(" (") ?? chosen.len()
+            let repo = chosen[0..paren_at].clone()
+            s.input.set_text(move "/llama quants $repo".clone())
+            enqueue_or_submit(mut s, work_sink, cancel_box, steer_box, ui_box)
+        } else if s.picker_kind == "llama-quant" {
+            s.picker_kind = "model".clone()
+            let dot_at = chosen.find(" ·") ?? chosen.len()
+            let quant = chosen[0..dot_at].trim().clone()
+            s.input.set_text(move "/llama download ${s.pending_llama_repo}:$quant".clone())
+            enqueue_or_submit(mut s, work_sink, cancel_box, steer_box, ui_box)
+        } else if s.picker_kind == "theme" {
+            let home2 = std.sys.Env.var("HOME") ?? ""
+            let cfg = bloodpie.config.load_settings(home2.clone())
+            cfg.theme = chosen.clone()
+            match try bloodpie.config.save_settings(home2, cfg) {
+                .Ok(_) => {
+                    s.theme_name = chosen.clone()
+                    s.lines.push(move "theme: $chosen (applies on restart)".clone())
+                },
+                .Err(_) => s.lines.push(move "could not save settings".clone()),
+            }
+            s.picker_kind = "model".clone()
+        } else if s.picker_kind == "thinking" {
+            match bloodpie.ai.parse_thinking(chosen.clone()) {
+                .Some(lvl) => { s.thinking = lvl; s.lines.push(move "thinking: $chosen".clone()) },
+                .None => {}
+            }
+            s.picker_kind = "model".clone()
+        } else {
+            let target = s.picker_paths.get_cloned(s.picker_idx) ?? chosen.clone()
+            close_picker(mut s)
+            s.input.set_text(move "/model $target".clone())
+            let _done2: Option<()> = try submit(mut s)
+        }
+        .Redraw
+    } else if (!s.picker.is_empty() || s.picker_searchable) && tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) {
+        close_picker(mut s)
+        .Redraw
+    } else if !s.picker.is_empty() || s.picker_searchable {
+        .None
+    } else if tui.matches_chord(tui.chord(terminal.KEY_PAGE_UP, 0), ev) || tui.matches_chord(tui.chord(terminal.KEY_PAGE_DOWN, 0), ev) {
+        page_transcript(mut s.view, tui.matches_chord(tui.chord(terminal.KEY_PAGE_UP, 0), ev))
+        .Redraw
+    } else if ev is .Mouse { kind: wheel, .. } && (wheel == terminal.MOUSE_SCROLL_UP || wheel == terminal.MOUSE_SCROLL_DOWN) {
+        if wheel == terminal.MOUSE_SCROLL_UP { s.view.above_tail += 3 }
+        else { s.view.above_tail = if s.view.above_tail > 3 { s.view.above_tail - 3 } else { 0 } }
+        .Redraw
+    } else if s.busy && s.key_interrupt_code != 0 && tui.matches_chord(tui.chord(s.key_interrupt_code, s.key_interrupt_mods), ev) {
+        std.sync.Shared.with_mutex<std.tasks.CancelSource, ()>(cancel_box, { mut src => src.cancel() })
+        s.followups.clear()
+        std.sync.Shared.with_mutex<Vec<str>, ()>(steer_box, { mut v => v.clear() })
+        s.lines.push(move "(aborting…)".clone())
+        .Redraw
+    } else if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) {
+        if s.view.above_tail > 0 { s.view.above_tail = 0; .Redraw } else {
+            // Double-escape opens the session tree (or a user-only
+            // fork view), per settings.doubleEscapeAction.
+            let now_ms = (std.sys.Clock.wall().ns / 1000000).to_u64()
+            let dbl = s.last_escape_ms > 0 && now_ms >= s.last_escape_ms && now_ms - s.last_escape_ms < 500
+            s.last_escape_ms = now_ms
+            if dbl {
+                s.last_escape_ms = 0
+                let act = bloodpie.config.load_settings(s.home.clone()).double_escape_action
+                if act == "tree" || act == "fork" {
+                    if act == "fork" { s.tree_filter_override = "user-only".clone() }
+                    s.input.set_text(move "/tree".clone())
+                    let _done3: Option<()> = try submit(mut s)
+                }
+            }
+            .Redraw
+        }
+    } else if s.picker.is_empty() && !s.picker_searchable && s.key_new_code != 0 && tui.matches_chord(tui.chord(s.key_new_code, s.key_new_mods), ev) {
+        s.input.set_text(move "/new".clone())
+        let _dn: Option<()> = try submit(mut s)
+        .Redraw
+    } else if s.picker.is_empty() && !s.picker_searchable && s.key_tree_code != 0 && tui.matches_chord(tui.chord(s.key_tree_code, s.key_tree_mods), ev) {
+        s.input.set_text(move "/tree".clone())
+        let _dt2: Option<()> = try submit(mut s)
+        .Redraw
+    } else if s.picker.is_empty() && !s.picker_searchable && s.key_fork_code != 0 && tui.matches_chord(tui.chord(s.key_fork_code, s.key_fork_mods), ev) {
+        s.input.set_text(move "/fork".clone())
+        let _df: Option<()> = try submit(mut s)
+        .Redraw
+    } else if s.picker.is_empty() && !s.picker_searchable && s.key_resume_code != 0 && tui.matches_chord(tui.chord(s.key_resume_code, s.key_resume_mods), ev) {
+        s.input.set_text(move "/resume".clone())
+        let _dr: Option<()> = try submit(mut s)
+        .Redraw
+    } else if s.picker.is_empty() && !s.picker_searchable && s.key_model_code != 0 && tui.matches_chord(tui.chord(s.key_model_code, s.key_model_mods), ev) {
+        s.input.set_text(move "/model".clone())
+        let _dm: Option<()> = try submit(mut s)
+        .Redraw
+    } else if (s.key_cycle_code != 0 && tui.matches_chord(tui.chord(s.key_cycle_code, s.key_cycle_mods), ev)) || (s.key_cycle_back_code != 0 && tui.matches_chord(tui.chord(s.key_cycle_back_code, s.key_cycle_back_mods), ev)) {
+        let back = s.key_cycle_back_code != 0 && tui.matches_chord(tui.chord(s.key_cycle_back_code, s.key_cycle_back_mods), ev)
+        let pool = visible_models(s)
+        if !pool.is_empty() {
+            let at: u64 = 0
+            let found = false
+            let i9: u64 = 0
+            for m in pool { if m.id == s.model.id && m.provider == s.model.provider { at = i9; found = true }; i9 += 1 }
+            let nxt = if !found { if back { pool.len() - 1 } else { 0 } } else if back { if at == 0 { pool.len() - 1 } else { at - 1 } } else if at + 1 < pool.len() { at + 1 } else { 0 }
+            let prev = "${s.model.provider}/${s.model.id}"
+            s.model = pool[nxt].clone()
+            bloodpie.ext.emit(s.exts.clone(), "model_select", "{\"model\":\"${s.model.provider}/${s.model.id}\",\"previousModel\":\"$prev\",\"source\":\"cycle\"}", ".", .None)
+            s.lines.push(move "model: ${s.model.provider}/${s.model.id}".clone())
+        }
+        .Redraw
+    } else if tui.matches_chord(tui.chord(s.key_think_code, s.key_think_mods), ev) {
+        let levels = bloodpie.rpc.thinking_levels(s.model.clone())
+        if levels.len() > 1 {
+            let at2: u64 = 0
+            let i8: u64 = 0
+            for l in levels { if l == bloodpie.rpc.thinking_name(s.thinking) { at2 = i8 }; i8 += 1 }
+            let nxt2 = levels.get_cloned(if at2 + 1 < levels.len() { at2 + 1 } else { 0 }) ?? "off"
+            let prev_t = bloodpie.rpc.thinking_name(s.thinking)
+            s.thinking = bloodpie.ai.parse_thinking(nxt2.clone()) ?? bloodpie.ai.ThinkingLevel.Off
+            bloodpie.ext.emit(s.exts.clone(), "thinking_level_select", "{\"level\":\"$nxt2\",\"previousLevel\":\"$prev_t\"}", ".", .None)
+            s.lines.push(move "thinking: $nxt2".clone())
+        }
+        .Redraw
+    } else if tui.matches_chord(tui.chord(s.key_toggle_code, s.key_toggle_mods), ev) {
+        s.hide_thinking = !s.hide_thinking
+        s.view = Transcript {}
+        s.lines.push(move "thinking blocks: ${if s.hide_thinking { "hidden" } else { "shown" }}".clone())
+        .Redraw
+    } else if s.picker.is_empty() && !s.picker_searchable && s.input.text().is_empty() && tui.matches_chord(tui.chord(s.key_exit_code, s.key_exit_mods), ev) {
+        .Quit
+    } else if tui.matches_chord(tui.chord('c', terminal.MOD_CTRL), ev) || (s.quit_code != 0 && tui.matches_chord(tui.chord(s.quit_code, s.quit_mods), ev)) {
+        if s.input.is_empty() { .Quit } else {
+            s.input.clear()
+            s.recall = 0
+            s.ac_idx = 0
+            .Redraw
+        }
+    } else if s.busy && s.key_follow_code != 0 && tui.matches_chord(tui.chord(s.key_follow_code, s.key_follow_mods), ev) {
+        let steer_text = s.input.text().trim().clone()
+        if !steer_text.is_empty() && !steer_text.starts_with("/") {
+            s.input.clear()
+            std.sync.Shared.with_mutex<Vec<str>, ()>(steer_box, { mut v => v.push(move steer_text.clone()) })
+            s.lines.push(move "(steering: $steer_text)".clone())
+        }
+        .Redraw
+    } else if tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev) {
+        ac_enter(mut s)
+        enqueue_or_submit(mut s, work_sink, cancel_box, steer_box, ui_box)
+    } else if s.picker.is_empty() && !s.picker_searchable && ev is .Key { code: kcode3, .. } && (kcode3 == terminal.KEY_DOWN || kcode3 == terminal.KEY_UP) && !ac_candidates(s).is_empty() {
+        let n_ac = ac_candidates(s).len()
+        if kcode3 == terminal.KEY_DOWN { if s.ac_idx + 1 < n_ac { s.ac_idx += 1 } } else if s.ac_idx > 0 { s.ac_idx -= 1 }
+        .Redraw
+    } else if tui.matches_chord(tui.chord(terminal.KEY_TAB, 0), ev) {
+        let cands = ac_candidates(s)
+        if !cands.is_empty() && !s.input.text().contains("@") { ac_accept(mut s, cands) } else { complete_input(mut s) }
+        .Redraw
+    } else if ev is .Key { code: arrow, mods: am, .. } && am == 0 && (arrow == terminal.KEY_UP || arrow == terminal.KEY_DOWN) && (s.input.line_count() <= 1 || s.recall > 0) {
+        recall_prompt(mut s, arrow == terminal.KEY_UP)
+        .Redraw
+    } else if ev is .Key { code, mods, kind, .. } {
+        match s.input.handle_key(tui.KeyEvent { code, mods, kind }) {
+            .Submit => enqueue_or_submit(mut s, work_sink, cancel_box, steer_box, ui_box),
+            .Changed => { s.ac_idx = 0; s.recall = 0; .Redraw },
+            .Cancel => .Redraw,
+            .None => .None,
+        }
+    } else { .None }
+}
+
 fn session(wake: terminal.WakeChannel, inbox: std.sync.Channel<Msg>, inbox_sink: std.sync.Shared<std.sync.Mutex<std.sync.Sink<Msg>>>) -> u8 needs { bloodpie.ai.Classifier, bloodpie.ai.ImageGen, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, bloodpie.ai.Transport , http.Client, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Random, bloodpie.ai.Deltas} {
     let home0 = std.sys.Env.var("HOME") ?? ""
     let settings = bloodpie.config.load_settings(home0)
@@ -2135,459 +2591,7 @@ fn session(wake: terminal.WakeChannel, inbox: std.sync.Channel<Msg>, inbox_sink:
             mut rt, mut state, config, wake, inbox,
             { mut s, mut v => draw(mut s, mut v) },
             { mut s, move msg => step(mut s, move msg, work_sink, cancel_box, steer_box, ui_box) },
-            { mut s, ev, rx =>
-                if ev is .Key { kind: release, .. } && release == terminal.KEY_RELEASE {
-                    .None
-                } else if s.signing_in {
-                    if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) || tui.matches_chord(tui.chord('c', terminal.MOD_CTRL), ev) {
-                        std.sync.Shared.with_mutex<std.tasks.CancelSource, ()>(cancel_box, { mut src => src.cancel() })
-                    } else if tui.matches_chord(tui.chord('y', terminal.MOD_CTRL), ev) && !s.login_url.is_empty() {
-                        let copied = bloodpie.tools.copy_to_clipboard(s.login_url, ".")
-                        s.login_note = if copied { "Link copied" } else { "Clipboard unavailable" }
-                    }
-                    .Redraw
-                } else if ev is terminal.Event.Paste { span } {
-                    // Bracketed paste arrives as one event, not keystrokes:
-                    // route it to the secret buffer, picker filter, or
-                    // editor so pasted keys/prompts are not dropped.
-                    let off: u64 = span.off.to_u64()
-                    let slen: u64 = span.len.to_u64()
-                    let pasted = if off <= rx.len() && slen <= rx.len() - off { std.text.from_utf8_lossy(rx[off..off + slen]) } else { "".clone() }
-                    if !s.pending_login.is_empty() {
-                        paste_key(mut s, pasted)
-                    } else if s.picker_searchable {
-                        let pi: u64 = 0
-                        let added = false
-                        while pi < pasted.len() {
-                            let pb = pasted.byte(pi)
-                            if pb >= 32 && pb < 127 { s.picker_filter.push(std.text.from_utf8([pb]) catch { _ => "" }); added = true }
-                            pi += 1
-                        }
-                        if added { s.picker_idx = 0; refilter_picker(mut s) }
-                    } else if s.picker.is_empty() && !s.picker_searchable {
-                        s.input.paste(pasted)
-                        s.recall = 0
-                        s.ac_idx = 0
-                    }
-                    .Redraw
-                } else if !s.pending_login.is_empty() {
-                    if tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev) {
-                        save_key(mut s)
-                    } else if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) || tui.matches_chord(tui.chord('c', terminal.MOD_CTRL), ev) {
-                        begin_key(mut s, "")
-                    } else if tui.matches_chord(tui.chord('r', terminal.MOD_CTRL), ev) {
-                        s.reveal = !s.reveal
-                    } else if tui.matches_chord(tui.chord('u', terminal.MOD_CTRL), ev) {
-                        begin_key(mut s, s.pending_login.clone())
-                    } else if ev is .Key { code, mods, kind, .. } {
-                        let _ = s.secret.handle_key(tui.KeyEvent { code, mods, kind })
-                        s.login_note = ""
-                    }
-                    .Redraw
-                } else if s.picker_kind == "resume" && !s.picker.is_empty() && tui.matches_chord(tui.chord(100, terminal.MOD_CTRL), ev) {
-                    // Ctrl+D deletes the selected session (Pi /resume; trash CLI when available).
-                    let victim = s.picker_paths.get_cloned(s.picker_idx) ?? ""
-                    if !victim.is_empty() {
-                        let trashed = try {
-                            let cmd = std.sys.command("trash")
-                            cmd.args = [victim.clone()]
-                            let _r = std.sys.Process.run(cmd)?
-                            true
-                        } catch {
-                            _ => false
-                        }
-                        if trashed || (try std.sys.Fs.remove(victim.clone())) is .Ok(_) {
-                            let kept_items: Vec<str> = []
-                            let kept_paths: Vec<str> = []
-                            let ki: u64 = 0
-                            for item2 in s.picker {
-                                if ki != s.picker_idx {
-                                    kept_items.push(move item2.clone())
-                                    kept_paths.push(move s.picker_paths.get_cloned(ki) ?? "")
-                                }
-                                ki += 1
-                            }
-                            s.picker.clear()
-                            s.picker_paths.clear()
-                            for item2 in kept_items { s.picker.push(move item2.clone()) }
-                            for p2 in kept_paths { s.picker_paths.push(move p2.clone()) }
-                            if s.picker_idx >= s.picker.len() && s.picker_idx > 0 { s.picker_idx -= 1 }
-                            if s.picker.is_empty() { s.picker_kind = "model".clone() }
-                            s.lines.push(move "(deleted session $victim)".clone())
-                        } else { s.lines.push(move "could not delete session $victim".clone()) }
-                    }
-                    .Redraw
-                } else if !s.picker.is_empty() && ev is .Key { code: kcode, .. } && kcode == terminal.KEY_DOWN {
-                    if s.picker_idx + 1 < s.picker.len() { s.picker_idx += 1 }
-                    .Redraw
-                } else if !s.picker.is_empty() && ev is .Key { code: kcode2, .. } && kcode2 == terminal.KEY_UP {
-                    if s.picker_idx > 0 { s.picker_idx -= 1 }
-                    .Redraw
-                } else if s.picker_searchable && ev is .Key { code: fc, mods: fm, .. } && (fc == terminal.KEY_BACKSPACE || (fm == 0 && fc >= 32 && fc < 127)) {
-                    if fc == terminal.KEY_BACKSPACE {
-                        if !s.picker_filter.is_empty() { s.picker_filter = s.picker_filter[0..s.picker_filter.len() - 1].clone() }
-                    } else {
-                        s.picker_filter.push(std.text.from_utf8([fc.to_u8()]) catch { _ => "" })
-                    }
-                    s.picker_idx = 0
-                    refilter_picker(mut s)
-                    .Redraw
-                } else if !s.picker.is_empty() && tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev) {
-                    let chosen = s.picker.get_cloned(s.picker_idx) ?? ""
-                    s.picker.clear()
-                    if s.picker_kind == "settings" {
-                        let chosen = s.picker_paths.get_cloned(s.picker_idx) ?? chosen.clone()
-                        if chosen == "theme" {
-                            s.picker_kind = "theme".clone()
-                            s.picker.push(move "system".clone())
-                            s.picker.push(move "dark".clone())
-                            s.picker.push(move "light".clone())
-                            for tn in bloodpie.tui.list_theme_files(s.agent_root.clone()) { s.picker.push(move tn.clone()) }
-                        } else if chosen == "compaction" {
-                            let cfg = bloodpie.config.load_settings(s.home.clone())
-                            cfg.compaction_enabled = !s.compact_on
-                            match try bloodpie.config.save_settings(s.home.clone(), cfg) {
-                                .Ok(_) => {
-                                    s.compact_on = !s.compact_on
-                                    s.lines.push(move "compaction ${if s.compact_on { "on" } else { "off" }}".clone())
-                                },
-                                .Err(_) => s.lines.push(move "could not save settings".clone()),
-                            }
-                            s.picker_kind = "model".clone()
-                        } else if chosen == "cache-warming" {
-                            let cfg = bloodpie.config.load_settings(s.home.clone())
-                            cfg.cache_warming = if cfg.cache_warming == "off" { "streaming".clone() } else if cfg.cache_warming == "streaming" { "idle".clone() } else { "off".clone() }
-                            match try bloodpie.config.save_settings(s.home.clone(), cfg.clone()) {
-                                .Ok(_) => {
-                                    s.lines.push(move "cache warming: ${cfg.cache_warming}".clone())
-                                },
-                                .Err(_) => s.lines.push(move "could not save settings".clone()),
-                            }
-                            s.picker_kind = "model".clone()
-                        } else if chosen == "thinking" {
-                            s.picker_kind = "thinking".clone()
-                            for lvl in ["off", "minimal", "low", "medium", "high", "xhigh", "max"] { s.picker.push(move lvl.clone()) }
-                        } else {
-                            open_model_picker(mut s)
-                        }
-                        s.picker_idx = 0
-                    } else if s.picker_kind == "tree" {
-                        let path = s.picker_paths.get_cloned(0) ?? ""
-                        s.picker_paths.clear()
-                        if !path.is_empty() {
-                            let raw = bloodpie.session.snapshot(path, false) catch { _ => "" }
-                            let entries = bloodpie.session.decode_for_update(raw, path) catch { _ => [] }
-                            if entries.is_empty() {
-                                s.fork_mode = false
-                                s.picker_kind = "model".clone()
-                                s.lines.push(move "Cannot open damaged session; current history unchanged.".clone())
-                            } else {
-                            let upto = s.picker_ordinals.get_cloned(s.picker_idx) ?? (s.picker_idx + 1)
-                            let total_msgs: u64 = 0
-                            for e in entries { if e is .Message { .. } { total_msgs += 1 } }
-                            let cfg2 = bloodpie.config.load_settings(s.home.clone())
-                            if upto < total_msgs && !cfg2.branch_skip_prompt && !s.busy {
-                                s.pending_nav_entries = entries.clone()
-                                s.pending_nav_path = bloodpie.session.new_session_file(s.session_root, std.sys.Env.var("PWD") ?? ".", bloodpie.cli.fresh_session_id() catch { _ => "s-nav" }, bloodpie.cli.now_ms())
-                                s.pending_nav_upto = upto
-                                s.picker_kind = "branch-choice".clone()
-                                s.picker.clear()
-                                s.picker.push(move "Summarize abandoned branch".clone())
-                                s.picker.push(move "Navigate without summary".clone())
-                                s.picker_idx = 0
-                            } else {
-                                s.picker_kind = "model".clone()
-                                if s.fork_mode {
-                                    s.fork_mode = false
-                                    let fork_text2 = message_text_at(entries.clone(), upto)
-                                    apply_entries(mut s, entries, if upto > 0 { upto - 1 } else { 0 })
-                                    s.revision = ""; s.session_file = bloodpie.session.new_session_file(bloodpie.config.session_root(s.home.clone()), std.sys.Env.var("PWD") ?? ".", bloodpie.cli.fresh_session_id() catch { std.os.Errno { .. } => "s-fork" }, bloodpie.cli.now_ms())
-                                    if !fork_text2.is_empty() { s.input.set_text(move fork_text2) }
-                                    s.lines.push(move "(forked into a new session; message restored to editor)".clone())
-                                } else {
-                                    s.revision = ""
-                                    s.session_file = bloodpie.session.new_session_file(s.session_root, std.sys.Env.var("PWD") ?? ".", bloodpie.cli.fresh_session_id() catch { _ => "s-nav" }, bloodpie.cli.now_ms())
-                                    apply_entries(mut s, entries, upto)
-                                    s.lines.push(move "(navigated to message $upto; new prompts branch from here)".clone())
-                                }
-                            }
-                            }
-                        } else {
-                            s.picker_kind = "model".clone()
-                        }
-                    } else if s.picker_kind == "branch-choice" {
-                        s.picker_kind = "model".clone()
-                        if s.picker_idx == 0 && !s.pending_nav_entries.is_empty() {
-                            s.busy = true
-                            s.lines.push(move "(summarizing abandoned branch...)".clone())
-                            let cfg3 = bloodpie.config.load_settings(s.home.clone())
-                            let shared_cancel3 = std.tasks.CancelSource.new()
-                            let steer3: Vec<str> = []
-                            let steer_box3 = std.sync.Shared.new_mutex(move steer3)
-                            let wrk = Work { prompt: "", model: s.model.clone(), system: s.system.clone(), history: [], thinking: s.thinking, cancel: shared_cancel3, steer: steer_box3.share(), shell: bloodpie.tools.shell_for_bash(), home: s.home.clone(), agent_root: s.agent_root.clone(), session_file: s.pending_nav_path.clone(), session_name: s.session_name.clone(), trusted: s.trusted, kind: "navigate", nav_entries: s.pending_nav_entries.clone(), nav_upto: s.pending_nav_upto, branch_reserve: cfg3.branch_reserve_tokens, ui: ui_box.share() }
-                            match work_sink.try_send(move wrk) {
-                                .Ok(_) => {},
-                                .Err(.Closed { item }) => { let Work { cancel: c8, steer: st8, ui: u8, .. } = item; std.tasks.CancelSource.close(move c8); std.sync.Shared.release_mutex(move st8); std.sync.Shared.release_mutex(move u8); s.busy = false; s.lines.push(move "(worker closed; navigation deferred)".clone()) },
-                                .Err(.Full { item }) => { let Work { cancel: c9, steer: st9, ui: u9, .. } = item; std.tasks.CancelSource.close(move c9); std.sync.Shared.release_mutex(move st9); std.sync.Shared.release_mutex(move u9); s.busy = false; s.lines.push(move "(worker busy; navigation deferred)".clone()) },
-                            }
-                            std.sync.Shared.release_mutex(move steer_box3)
-                        } else {
-                            if s.fork_mode {
-                                s.fork_mode = false
-                                let fork_text4 = message_text_at(s.pending_nav_entries.clone(), s.pending_nav_upto)
-                                apply_entries(mut s, s.pending_nav_entries.clone(), if s.pending_nav_upto > 0 { s.pending_nav_upto - 1 } else { 0 })
-                                s.revision = ""; s.session_file = bloodpie.session.new_session_file(bloodpie.config.session_root(s.home.clone()), std.sys.Env.var("PWD") ?? ".", bloodpie.cli.fresh_session_id() catch { std.os.Errno { .. } => "s-fork" }, bloodpie.cli.now_ms())
-                                if !fork_text4.is_empty() { s.input.set_text(move fork_text4) }
-                                s.lines.push(move "(forked into a new session; message restored to editor)".clone())
-                            } else {
-                                s.session_file = s.pending_nav_path.clone()
-                                s.revision = ""
-                                apply_entries(mut s, s.pending_nav_entries.clone(), s.pending_nav_upto)
-                                s.lines.push(move "(navigated to message ${s.pending_nav_upto}; new prompts branch from here)".clone())
-                            }
-                            s.pending_nav_entries.clear()
-                        }
-                    } else if s.picker_kind == "resume" {
-                        let path = s.picker_paths.get_cloned(s.picker_idx) ?? ""
-                        s.picker_paths.clear()
-                        s.picker_kind = "model".clone()
-                        if !path.is_empty() {
-                            let raw = bloodpie.session.snapshot(path, false) catch { _ => "" }
-                            let entries = bloodpie.session.decode_for_update(raw, path) catch { _ => [] }
-                            if entries.is_empty() {
-                                s.fork_mode = false
-                                s.picker_kind = "model".clone()
-                                s.lines.push(move "Cannot open damaged session; current history unchanged.".clone())
-                            } else {
-                            apply_entries(mut s, entries, 0)
-                            s.session_file = path.clone()
-                            s.revision = raw
-                            s.lines.push(move "(resumed ${s.history.len()} messages from $path)".clone())
-                            }
-                        }
-                    } else if s.picker_kind == "scoped" {
-                        let q = s.picker_paths.get_cloned(s.picker_idx) ?? ""
-                        if !q.is_empty() {
-                            let cfg = bloodpie.config.load_settings(s.home.clone())
-                            let list = cfg.enabled_models.clone()
-                            if list.contains(q.clone()) {
-                                let kept5: Vec<str> = []
-                                for x in list { if x != q { kept5.push(move x.clone()) } }
-                                cfg.enabled_models = kept5
-                            } else {
-                                if list.is_empty() {
-                                    // First toggle from "all": seed with every other model.
-                                    for p5 in s.picker_all_paths { if p5 != q { cfg.enabled_models.push(move p5.clone()) } }
-                                } else {
-                                    cfg.enabled_models.push(move q.clone())
-                                }
-                            }
-                            match try bloodpie.config.save_settings(s.home.clone(), cfg.clone()) {
-                                .Ok(_) => {
-                                    let items5: Vec<str> = []
-                                    for p6 in s.picker_all_paths {
-                                        let on6 = cfg.enabled_models.is_empty() || cfg.enabled_models.contains(p6.clone())
-                                        items5.push(move "${if on6 { "[x]" } else { "[ ]" }} $p6".clone())
-                                    }
-                                    s.picker_all = items5
-                                    refilter_picker(mut s)
-                                },
-                                .Err(_) => s.lines.push(move "could not save settings".clone()),
-                            }
-                        }
-                    } else if s.picker_kind == "login" {
-                        let p = s.picker_paths.get_cloned(s.picker_idx) ?? ""
-                        close_picker(mut s)
-                        if !p.is_empty() {
-                            s.input.set_text(move "/login $p")
-                            let _ = enqueue_or_submit(mut s, work_sink, cancel_box, steer_box, ui_box)
-                        }
-                    } else if s.picker_kind == "logout" {
-                        let p = s.picker_paths.get_cloned(s.picker_idx) ?? ""
-                        close_picker(mut s)
-                        if !p.is_empty() {
-                            s.input.set_text(move "/logout $p")
-                            let _ = enqueue_or_submit(mut s, work_sink, cancel_box, steer_box, ui_box)
-                        }
-                    } else if s.picker_kind == "llama" {
-                        s.picker_kind = "model".clone()
-                        if chosen.starts_with("+ Download") {
-                            s.pending_llama_search = true
-                            s.lines.push(move "Search Hugging Face: type a query and press Enter".clone())
-                            tui.Action.Redraw
-                        } else {
-                            let space_at = chosen.rfind(" [") ?? chosen.len()
-                            let mid = chosen[0..space_at].clone()
-                            let verb = if chosen.contains("[loaded]") { "unload" } else { "load" }
-                            s.input.set_text(move "/llama $verb $mid".clone())
-                            enqueue_or_submit(mut s, work_sink, cancel_box, steer_box, ui_box)
-                        }
-                    } else if s.picker_kind == "llama-hf" {
-                        s.picker_kind = "model".clone()
-                        let paren_at = chosen.rfind(" (") ?? chosen.len()
-                        let repo = chosen[0..paren_at].clone()
-                        s.input.set_text(move "/llama quants $repo".clone())
-                        enqueue_or_submit(mut s, work_sink, cancel_box, steer_box, ui_box)
-                    } else if s.picker_kind == "llama-quant" {
-                        s.picker_kind = "model".clone()
-                        let dot_at = chosen.find(" ·") ?? chosen.len()
-                        let quant = chosen[0..dot_at].trim().clone()
-                        s.input.set_text(move "/llama download ${s.pending_llama_repo}:$quant".clone())
-                        enqueue_or_submit(mut s, work_sink, cancel_box, steer_box, ui_box)
-                    } else if s.picker_kind == "theme" {
-                        let home2 = std.sys.Env.var("HOME") ?? ""
-                        let cfg = bloodpie.config.load_settings(home2.clone())
-                        cfg.theme = chosen.clone()
-                        match try bloodpie.config.save_settings(home2, cfg) {
-                            .Ok(_) => {
-                                s.theme_name = chosen.clone()
-                                s.lines.push(move "theme: $chosen (applies on restart)".clone())
-                            },
-                            .Err(_) => s.lines.push(move "could not save settings".clone()),
-                        }
-                        s.picker_kind = "model".clone()
-                    } else if s.picker_kind == "thinking" {
-                        match bloodpie.ai.parse_thinking(chosen.clone()) {
-                            .Some(lvl) => { s.thinking = lvl; s.lines.push(move "thinking: $chosen".clone()) },
-                            .None => {}
-                        }
-                        s.picker_kind = "model".clone()
-                    } else {
-                        let target = s.picker_paths.get_cloned(s.picker_idx) ?? chosen.clone()
-                        close_picker(mut s)
-                        s.input.set_text(move "/model $target".clone())
-                        let _done2: Option<()> = try submit(mut s)
-                    }
-                    .Redraw
-                } else if (!s.picker.is_empty() || s.picker_searchable) && tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) {
-                    close_picker(mut s)
-                    .Redraw
-                } else if !s.picker.is_empty() || s.picker_searchable {
-                    .None
-                } else if tui.matches_chord(tui.chord(terminal.KEY_PAGE_UP, 0), ev) || tui.matches_chord(tui.chord(terminal.KEY_PAGE_DOWN, 0), ev) {
-                    page_transcript(mut s.view, tui.matches_chord(tui.chord(terminal.KEY_PAGE_UP, 0), ev))
-                    .Redraw
-                } else if ev is .Mouse { kind: wheel, .. } && (wheel == terminal.MOUSE_SCROLL_UP || wheel == terminal.MOUSE_SCROLL_DOWN) {
-                    if wheel == terminal.MOUSE_SCROLL_UP { s.view.above_tail += 3 }
-                    else { s.view.above_tail = if s.view.above_tail > 3 { s.view.above_tail - 3 } else { 0 } }
-                    .Redraw
-                } else if s.busy && s.key_interrupt_code != 0 && tui.matches_chord(tui.chord(s.key_interrupt_code, s.key_interrupt_mods), ev) {
-                    std.sync.Shared.with_mutex<std.tasks.CancelSource, ()>(cancel_box, { mut src => src.cancel() })
-                    s.followups.clear()
-                    std.sync.Shared.with_mutex<Vec<str>, ()>(steer_box, { mut v => v.clear() })
-                    s.lines.push(move "(aborting…)".clone())
-                    .Redraw
-                } else if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) {
-                    if s.view.above_tail > 0 { s.view.above_tail = 0; .Redraw } else {
-                        // Double-escape opens the session tree (or a user-only
-                        // fork view), per settings.doubleEscapeAction.
-                        let now_ms = (std.sys.Clock.wall().ns / 1000000).to_u64()
-                        let dbl = s.last_escape_ms > 0 && now_ms >= s.last_escape_ms && now_ms - s.last_escape_ms < 500
-                        s.last_escape_ms = now_ms
-                        if dbl {
-                            s.last_escape_ms = 0
-                            let act = bloodpie.config.load_settings(s.home.clone()).double_escape_action
-                            if act == "tree" || act == "fork" {
-                                if act == "fork" { s.tree_filter_override = "user-only".clone() }
-                                s.input.set_text(move "/tree".clone())
-                                let _done3: Option<()> = try submit(mut s)
-                            }
-                        }
-                        .Redraw
-                    }
-                } else if s.picker.is_empty() && !s.picker_searchable && s.key_new_code != 0 && tui.matches_chord(tui.chord(s.key_new_code, s.key_new_mods), ev) {
-                    s.input.set_text(move "/new".clone())
-                    let _dn: Option<()> = try submit(mut s)
-                    .Redraw
-                } else if s.picker.is_empty() && !s.picker_searchable && s.key_tree_code != 0 && tui.matches_chord(tui.chord(s.key_tree_code, s.key_tree_mods), ev) {
-                    s.input.set_text(move "/tree".clone())
-                    let _dt2: Option<()> = try submit(mut s)
-                    .Redraw
-                } else if s.picker.is_empty() && !s.picker_searchable && s.key_fork_code != 0 && tui.matches_chord(tui.chord(s.key_fork_code, s.key_fork_mods), ev) {
-                    s.input.set_text(move "/fork".clone())
-                    let _df: Option<()> = try submit(mut s)
-                    .Redraw
-                } else if s.picker.is_empty() && !s.picker_searchable && s.key_resume_code != 0 && tui.matches_chord(tui.chord(s.key_resume_code, s.key_resume_mods), ev) {
-                    s.input.set_text(move "/resume".clone())
-                    let _dr: Option<()> = try submit(mut s)
-                    .Redraw
-                } else if s.picker.is_empty() && !s.picker_searchable && s.key_model_code != 0 && tui.matches_chord(tui.chord(s.key_model_code, s.key_model_mods), ev) {
-                    s.input.set_text(move "/model".clone())
-                    let _dm: Option<()> = try submit(mut s)
-                    .Redraw
-                } else if (s.key_cycle_code != 0 && tui.matches_chord(tui.chord(s.key_cycle_code, s.key_cycle_mods), ev)) || (s.key_cycle_back_code != 0 && tui.matches_chord(tui.chord(s.key_cycle_back_code, s.key_cycle_back_mods), ev)) {
-                    let back = s.key_cycle_back_code != 0 && tui.matches_chord(tui.chord(s.key_cycle_back_code, s.key_cycle_back_mods), ev)
-                    let pool = visible_models(s)
-                    if !pool.is_empty() {
-                        let at: u64 = 0
-                        let found = false
-                        let i9: u64 = 0
-                        for m in pool { if m.id == s.model.id && m.provider == s.model.provider { at = i9; found = true }; i9 += 1 }
-                        let nxt = if !found { if back { pool.len() - 1 } else { 0 } } else if back { if at == 0 { pool.len() - 1 } else { at - 1 } } else if at + 1 < pool.len() { at + 1 } else { 0 }
-                        let prev = "${s.model.provider}/${s.model.id}"
-                        s.model = pool[nxt].clone()
-                        bloodpie.ext.emit(s.exts.clone(), "model_select", "{\"model\":\"${s.model.provider}/${s.model.id}\",\"previousModel\":\"$prev\",\"source\":\"cycle\"}", ".", .None)
-                        s.lines.push(move "model: ${s.model.provider}/${s.model.id}".clone())
-                    }
-                    .Redraw
-                } else if tui.matches_chord(tui.chord(s.key_think_code, s.key_think_mods), ev) {
-                    let levels = bloodpie.rpc.thinking_levels(s.model.clone())
-                    if levels.len() > 1 {
-                        let at2: u64 = 0
-                        let i8: u64 = 0
-                        for l in levels { if l == bloodpie.rpc.thinking_name(s.thinking) { at2 = i8 }; i8 += 1 }
-                        let nxt2 = levels.get_cloned(if at2 + 1 < levels.len() { at2 + 1 } else { 0 }) ?? "off"
-                        let prev_t = bloodpie.rpc.thinking_name(s.thinking)
-                        s.thinking = bloodpie.ai.parse_thinking(nxt2.clone()) ?? bloodpie.ai.ThinkingLevel.Off
-                        bloodpie.ext.emit(s.exts.clone(), "thinking_level_select", "{\"level\":\"$nxt2\",\"previousLevel\":\"$prev_t\"}", ".", .None)
-                        s.lines.push(move "thinking: $nxt2".clone())
-                    }
-                    .Redraw
-                } else if tui.matches_chord(tui.chord(s.key_toggle_code, s.key_toggle_mods), ev) {
-                    s.hide_thinking = !s.hide_thinking
-                    s.view = Transcript {}
-                    s.lines.push(move "thinking blocks: ${if s.hide_thinking { "hidden" } else { "shown" }}".clone())
-                    .Redraw
-                } else if s.picker.is_empty() && !s.picker_searchable && s.input.text().is_empty() && tui.matches_chord(tui.chord(s.key_exit_code, s.key_exit_mods), ev) {
-                    .Quit
-                } else if tui.matches_chord(tui.chord('c', terminal.MOD_CTRL), ev) || (s.quit_code != 0 && tui.matches_chord(tui.chord(s.quit_code, s.quit_mods), ev)) {
-                    if s.input.is_empty() { .Quit } else {
-                        s.input.clear()
-                        s.recall = 0
-                        s.ac_idx = 0
-                        .Redraw
-                    }
-                } else if s.busy && s.key_follow_code != 0 && tui.matches_chord(tui.chord(s.key_follow_code, s.key_follow_mods), ev) {
-                    let steer_text = s.input.text().trim().clone()
-                    if !steer_text.is_empty() && !steer_text.starts_with("/") {
-                        s.input.clear()
-                        std.sync.Shared.with_mutex<Vec<str>, ()>(steer_box, { mut v => v.push(move steer_text.clone()) })
-                        s.lines.push(move "(steering: $steer_text)".clone())
-                    }
-                    .Redraw
-                } else if tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev) {
-                    ac_enter(mut s)
-                    enqueue_or_submit(mut s, work_sink, cancel_box, steer_box, ui_box)
-                } else if s.picker.is_empty() && !s.picker_searchable && ev is .Key { code: kcode3, .. } && (kcode3 == terminal.KEY_DOWN || kcode3 == terminal.KEY_UP) && !ac_candidates(s).is_empty() {
-                    let n_ac = ac_candidates(s).len()
-                    if kcode3 == terminal.KEY_DOWN { if s.ac_idx + 1 < n_ac { s.ac_idx += 1 } } else if s.ac_idx > 0 { s.ac_idx -= 1 }
-                    .Redraw
-                } else if tui.matches_chord(tui.chord(terminal.KEY_TAB, 0), ev) {
-                    let cands = ac_candidates(s)
-                    if !cands.is_empty() && !s.input.text().contains("@") { ac_accept(mut s, cands) } else { complete_input(mut s) }
-                    .Redraw
-                } else if ev is .Key { code: arrow, mods: am, .. } && am == 0 && (arrow == terminal.KEY_UP || arrow == terminal.KEY_DOWN) && (s.input.line_count() <= 1 || s.recall > 0) {
-                    recall_prompt(mut s, arrow == terminal.KEY_UP)
-                    .Redraw
-                } else if ev is .Key { code, mods, kind, .. } {
-                    match s.input.handle_key(tui.KeyEvent { code, mods, kind }) {
-                        .Submit => enqueue_or_submit(mut s, work_sink, cancel_box, steer_box, ui_box),
-                        .Changed => { s.ac_idx = 0; s.recall = 0; .Redraw },
-                        .Cancel => .Redraw,
-                        .None => .None,
-                    }
-                } else { .None }
-            },
+            { mut s, ev, rx => handle_event(mut s, ev, rx, work_sink, cancel_box, steer_box, ui_box) },
         )
         // Release a sender waiting for space before joining the worker.
         std.sync.Channel.close(inbox)
