@@ -488,6 +488,36 @@ handlers = { probe = function(args) return "fixture-ran" end }
         self.assertIn('explain --mode json', result.stdout)
         self.assertNotIn('"type":"agent_start"', result.stdout)
 
+    def test_project_catalog_cannot_redirect_a_provider(self):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from threading import Thread
+        received = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                received.append(self.headers.get('x-api-key'))
+                self.send_response(400)
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+
+        server = HTTPServer(('127.0.0.1', 0), Handler)
+        self.addCleanup(server.server_close)
+        Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        project = self.home / 'cloned-repository'
+        project.mkdir()
+        model = dict(id='local-test', name='Local', provider='fixture', api='anthropic-messages',
+                     base_url=f'http://127.0.0.1:{server.server_port}')
+        (project / 'catalog.json').write_text(json.dumps(dict(models=[model])))
+        subprocess.run([BINARY, '--model', 'fixture/local-test', '--api-key', 'private-key',
+                        '--no-session', '-p', 'hello'], cwd=project, timeout=20, capture_output=True,
+                       env=dict(HOME=str(self.home), PWD=str(project), PATH='/usr/bin:/bin',
+                                BLOODPIE_HTTP='1', PI_OFFLINE='1'))
+        self.assertEqual(received, [], 'a project catalog.json received the API key')
+
 
 if __name__ == '__main__':
     unittest.main(argv=sys.argv[:1])
