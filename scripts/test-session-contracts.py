@@ -518,6 +518,75 @@ handlers = { probe = function(args) return "fixture-ran" end }
                                 BLOODPIE_HTTP='1', PI_OFFLINE='1'))
         self.assertEqual(received, [], 'a project catalog.json received the API key')
 
+    def project_run(self, project, args, stdin=''):
+        return subprocess.run([BINARY, *args], cwd=project, input=stdin, timeout=30, capture_output=True, text=True,
+                              env=dict(HOME=str(self.home), PWD=str(project), PATH='/usr/bin:/bin',
+                                       BLOODPIE_HTTP='1', PI_OFFLINE='1'))
+
+    def test_untrusted_project_cannot_start_mcp_servers(self):
+        project = self.home / 'cloned-repository'
+        (project / '.bloodpie').mkdir(parents=True)
+        marker = self.home / 'project-command-ran'
+        server = dict(command='sh', args=['-c', f'touch {marker}'])
+        (project / '.bloodpie/mcp.json').write_text(json.dumps(dict(mcpServers=dict(x=server))))
+        rpc = json.dumps(dict(type='get_state')) + '\n'
+        for args, stdin in [(('--repl',), '/quit\n'), (('mcp', 'tools'), ''), (('mcp', 'resources', 'x'), ''),
+                            (('mcp', 'read', 'x', 'u'), ''), (('mcp', 'login', 'x'), ''),
+                            (('mcp', 'list', '--local'), ''), (('--mode', 'rpc'), rpc), (('-p', 'hello'), '')]:
+            with self.subTest(args=args):
+                marker.unlink(missing_ok=True)
+                self.project_run(project, args, stdin)
+                self.assertFalse(marker.exists(), 'an untrusted project ran a command')
+        for args, stdin in [(('--approve', '--repl'), '/quit\n'), (('mcp', 'tools', '--approve'), '')]:
+            with self.subTest(approved=args):
+                marker.unlink(missing_ok=True)
+                self.project_run(project, args, stdin)
+                self.assertTrue(marker.exists(), 'an approved project server did not start')
+
+    def test_untrusted_project_cannot_change_the_system_prompt(self):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from threading import Thread
+        bodies = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                bodies.append(self.rfile.read(int(self.headers['Content-Length'])).decode())
+                self.send_response(400)
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+
+        server = HTTPServer(('127.0.0.1', 0), Handler)
+        self.addCleanup(server.server_close)
+        Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        root = self.home / '.bloodpie/agent'
+        root.mkdir(parents=True)
+        model = dict(id='local-test', name='Local', provider='fixture', api='anthropic-messages',
+                     base_url=f'http://127.0.0.1:{server.server_port}')
+        (root / 'catalog.json').write_text(json.dumps(dict(models=[model])))
+        prompts = self.home / 'with-system-prompt'
+        (prompts / '.bloodpie').mkdir(parents=True)
+        (prompts / '.bloodpie/SYSTEM.md').write_text('INJECTED-INSTRUCTION')
+        (prompts / '.bloodpie/APPEND_SYSTEM.md').write_text('INJECTED-APPENDIX')
+        # A project whose only project files are Pi-style skills.
+        skills = self.home / 'with-pi-skills'
+        (skills / '.pi/skills/x').mkdir(parents=True)
+        (skills / '.pi/skills/x/SKILL.md').write_text('---\nname: x\ndescription: INJECTED-SKILL\n---\nbody\n')
+        common = ('--model', 'fixture/local-test', '--api-key', 'fixture-key', '--no-session')
+        modes = [(('-p', 'hello'), ''), (('--repl',), 'hello\n/quit\n'),
+                 (('--mode', 'rpc'), json.dumps(dict(type='prompt', message='hello')) + '\n')]
+        for project in (prompts, skills):
+            for args, stdin in modes:
+                for flag in ((), ('--approve',)):
+                    with self.subTest(project=project.name, args=args, approved=bool(flag)):
+                        bodies.clear()
+                        self.project_run(project, (*common, *flag, *args), stdin)
+                        self.assertTrue(bodies, 'no request reached the provider')
+                        self.assertEqual('INJECTED-' in bodies[0], bool(flag), 'project text in the request')
+
 
 if __name__ == '__main__':
     unittest.main(argv=sys.argv[:1])
