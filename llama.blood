@@ -1,0 +1,861 @@
+/// llama.cpp router management (Pi's built-in llama extension): list,
+/// load, and unload models on a llama.cpp server running in router
+/// mode. Download/load progress is surfaced from polled
+/// status.progress (Pi also polls authoritatively; its SSE watch is a
+/// latency layer we do not port); load
+/// and unload wait by polling `/models`.
+namespace bloodpie.llama
+
+/// Normalize a llama.cpp server URL (strip trailing slashes and /v1).
+pub fn normalize_server_url(value: str) -> str {
+    let v = value.trim().clone()
+    while v.ends_with("/") && v.len() > 8 { v = v[0..v.len() - 1].clone() }
+    if v.ends_with("/v1") { v[0..v.len() - 3].clone() } else { v }
+}
+
+/// Server URL: LLAMA_BASE_URL env, then models.json `llama.cpp`
+/// provider baseUrl, then the local default.
+pub fn server_url(home: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    normalize_server_url(server_url_in(bloodpie.config.agent_root(home.clone()), std.sys.Env.var("LLAMA_BASE_URL") ?? ""))
+}
+
+pub fn server_url_in(root: str, env_url: str) -> str needs { std.sys.Fs } {
+    if !env_url.trim().is_empty() { return normalize_server_url(env_url) }
+    let cred_url = bloodpie.config.auth_env_in(root.clone(), "llama.cpp", "LLAMA_BASE_URL")
+    if !cred_url.trim().is_empty() { return normalize_server_url(cred_url) }
+    try {
+        let text = std.sys.Fs.read_text("$root/models.json") catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+        if text.is_empty() { return "http://127.0.0.1:9931" }
+        let cur = std.json.Cursor.new(std.bytes.of_str(text).view_of())
+        let provs = cur.field("providers")?
+        match provs.get_field("llama.cpp")? {
+            .Some(lp) => normalize_server_url(lp.opt_str("baseUrl")? ?? "http://127.0.0.1:9931"),
+            .None => "http://127.0.0.1:9931",
+        }
+    } catch {
+        _ => "http://127.0.0.1:9931",
+    }
+}
+
+pub struct LlamaError { message: str }
+
+fn request(url: str, api_key: str, body: str) -> str needs { http.Client } fails { LlamaError } {
+    let req = if body.is_empty() {
+        http.ClientRequest.get(url.clone())
+    } else {
+        http.ClientRequest.post(url.clone()).with_json_body(body.clone())
+    }
+    let req = if api_key.is_empty() { req } else { req.with_bearer(api_key.clone()) catch { _ => fail LlamaError { message: "invalid llama.cpp API key" } } }
+    let resp = http.Client.execute(req) catch { e => fail LlamaError { message: "could not connect to the server (${http.ClientError.describe(e)})" } }
+    let text = resp.text() catch { _ => fail LlamaError { message: "llama.cpp returned HTTP ${resp.status}" } }
+    if resp.status >= 400 {
+        let msg = bloodpie.tools.json_str(text.clone(), "message")
+        fail LlamaError { message: if msg.is_empty() { "llama.cpp returned HTTP ${resp.status}" } else { msg } }
+    }
+    text
+}
+
+/// (id, status) pairs from `GET /models` (router mode).
+pub fn list(server: str, api_key: str) -> Vec<(str, str)> needs { http.Client } fails { LlamaError } {
+    let text = request("$server/models", api_key.clone(), "")?
+    let out: Vec<(str, str)> = []
+    try {
+        let cur = std.json.Cursor.new(std.bytes.of_str(text.clone()).view_of())
+        let root = cur.clone()
+        match cur.get_field("data")? {
+            .Some(arr) => {
+                let walk = arr.clone()
+                loop (guard: u64 = 0) {
+                    if guard > 4096 { break }
+                    match walk.next_elem()? {
+                        .Some(item) => {
+                            let id = item.opt_str("id")? ?? ""
+                            let status = match item.get_field("status")? {
+                                .Some(st) => st.opt_str("value")? ?? "",
+                                .None => "",
+                            }
+                            if id.is_empty() || status.is_empty() {
+                                fail LlamaError { message: "Server is not running in llama.cpp router mode" }
+                            }
+                            out.push(move (id, status))
+                        },
+                        .None => break,
+                    }
+                    continue(guard + 1)
+                }
+            },
+            .None => fail LlamaError { message: "llama.cpp returned an invalid model catalog" },
+        }
+        let _root = root
+    } catch {
+        std.json.Bad { .. } => fail LlamaError { message: "llama.cpp returned an invalid model catalog" },
+        LlamaError { message } => fail LlamaError { message },
+    }
+    out
+}
+
+pub fn load(server: str, api_key: str, model: str) needs { http.Client } fails { LlamaError } {
+    let _r = request("$server/models/load", api_key.clone(), "{\"model\":\"${bloodpie.rpc.esc(model.clone())}\"}")?
+}
+
+pub fn unload(server: str, api_key: str, model: str) needs { http.Client } fails { LlamaError } {
+    let _r = request("$server/models/unload", api_key.clone(), "{\"model\":\"${bloodpie.rpc.esc(model.clone())}\"}")?
+}
+
+/// Poll until the model's status equals `want` (or timeout). Returns the
+/// last seen status.
+/// Pi formatBytes.
+pub fn format_bytes(bytes: u64) -> str {
+    if bytes < 1024 { return "$bytes B" }
+    let units: Vec<str> = ["KiB", "MiB", "GiB", "TiB"]
+    let value = bytes.to_f64() / 1024.0
+    let ui: u64 = 0
+    while ui + 1 < 4 && value >= 1024.0 { value = value / 1024.0; ui += 1 }
+    let whole = value.to_u64()
+    let frac = ((value - whole.to_f64()) * 10.0).to_u64()
+    "$whole.$frac ${units.get_cloned(ui) ?? "KiB"}"
+}
+
+/// One-line progress for a list entry (Pi LlamaProgress rendering); ""
+/// when the router reports nothing displayable.
+pub fn progress_line(e: LlamaEntry) -> str {
+    if e.status == "downloading" && e.dl_total > 0 {
+        let pct = e.dl_done * 100 / e.dl_total
+        return "Downloading model: ${format_bytes(e.dl_done)} / ${format_bytes(e.dl_total)} ($pct%)"
+    }
+    if e.status == "loading" || !e.load_stage.is_empty() {
+        let stage_txt = e.load_stage.replace("_", " ")
+        let msg = if stage_txt.is_empty() { "Loading model".clone() } else { "Loading $stage_txt".clone() }
+        if e.load_has_pct { return "$msg (${e.load_pct}%)".clone() }
+        return msg
+    }
+    ""
+}
+
+fn entry_of(entries: Vec<LlamaEntry>, model: str) -> Option<LlamaEntry> {
+    let found: Option<LlamaEntry> = .None
+    for e in entries { if e.id == model { found = .Some(e.clone()) } }
+    found
+}
+
+/// Progress line for one /models/sse event payload ("" to ignore).
+pub fn sse_event_line(data_json: str, model: str) -> str {
+    try {
+        let cur = std.json.Cursor.new(std.bytes.of_str(data_json.clone()).view_of())
+        let mid = cur.opt_str("model")? ?? ""
+        if mid != model { return "" }
+        match cur.get_field("data")? {
+            .Some(data) => {
+                let pp = parse_progress(data.clone())?
+                progress_line(LlamaEntry { id: model.clone(), status: "", dl_done: pp.0, dl_total: pp.1, load_stage: pp.2.clone(), load_pct: pp.3, load_has_pct: pp.4 })
+            },
+            .None => "",
+        }
+    } catch {
+        _ => ""
+    }
+}
+
+/// Pi llama watch: consume /models/sse for low-latency progress while the
+/// caller polls authoritatively. Best-effort; stops on `stop`, stream end,
+/// or any error.
+pub fn watch_sse(server: str, api_key: str, model: str, stop: std.sync.Shared<std.sync.Mutex<bool>>) needs { http.Client, bloodpie.ai.Deltas } {
+    let req0 = http.ClientRequest.get("$server/models/sse")
+    let req = if api_key.is_empty() { req0 } else { match try req0.with_bearer(api_key.clone()) { .Ok(r2) => r2, .Err(_) => return } }
+    let opened = match try http.Client.open(req) { .Ok(o) => o, .Err(_) => return }
+    let parts = opened.into_parts()
+    if parts.0 >= 400 { http.BodyHandle.close_quiet(move parts.2); return }
+    let handle = parts.2
+    let parser = http.SseParser.new()
+    let buf = std.bytes.Bytes.new()
+    let fed: u64 = 0
+    let last_line = ""
+    loop (guard: u64 = 0) {
+        if guard > 100000 { break }
+        let halted = false
+        std.sync.Shared.with_mutex<bool, ()>(stop, { mut b => halted = b })
+        if halted { break }
+        let chunk = http.Client.read_body(mut handle, 8192) catch { _ => break }
+        if chunk.data.len() > 0 {
+            buf.push_bytes(chunk.data.view_of())
+            let ok = parser.feed(buf, fed, buf.len(), { ev =>
+                let line = sse_event_line(ev.data.clone(), model.clone())
+                if !line.is_empty() && line != last_line { last_line = line.clone(); bloodpie.ai.Deltas.event("llama_progress", line) }
+                true
+            }) catch { http.BadReply { .. } => false }
+            fed = buf.len()
+            if !ok { break }
+        }
+        if chunk.done { break }
+        continue(guard + 1)
+    }
+    http.BodyHandle.close_quiet(move handle)
+}
+
+fn watch_stop(stop: std.sync.Shared<std.sync.Mutex<bool>>) {
+    std.sync.Shared.with_mutex<bool, ()>(stop, { mut b => b = true })
+}
+
+pub fn wait_status(server: str, api_key: str, model: str, want: str, timeout_s: u64) -> str needs { http.Client, std.tasks.Tasks, bloodpie.ai.Deltas } fails { LlamaError } {
+    let stop = std.sync.Shared.new_mutex(false)
+    defer std.sync.Shared.release_mutex(move stop)
+    let stop2 = stop.share()
+    defer std.sync.Shared.release_mutex(move stop2)
+    let poll_err = ""
+    let result = scope {
+        let _watcher = fork { watch_sse(server.clone(), api_key.clone(), model.clone(), stop2) }
+        let last = ""
+        let last_line = ""
+        let waited: u64 = 0
+        let done = false
+        while waited < timeout_s && !done {
+            match try list_entries(server.clone(), api_key.clone()) {
+                .Ok(entries) => match entry_of(entries, model.clone()) {
+                    .Some(e) => {
+                        last = e.status.clone()
+                        let line = progress_line(e.clone())
+                        if !line.is_empty() && line != last_line { last_line = line.clone(); bloodpie.ai.Deltas.event("llama_progress", line) }
+                    },
+                    .None => {}
+                },
+                .Err(le) => { poll_err = le.message.clone(); done = true },
+            }
+            if last == want { done = true }
+            if want == "loaded" && last == "unloaded" && waited > 2 { done = true }
+            if !done {
+                let _sl: Option<()> = try std.tasks.sleep(std.time.seconds(1))
+                waited += 1
+            }
+        }
+        watch_stop(stop)
+        std.tasks.Task.cancel(move _watcher)
+        last
+    }
+    if !poll_err.is_empty() { fail LlamaError { message: poll_err } }
+    result
+}
+
+/// One /llama interaction: optional load/unload (waited), then list.
+/// Returns (models, note) where note carries errors or status text.
+pub fn act_and_list(server: str, api_key: str, verb: str, target: str) -> (Vec<(str, str)>, str) needs { http.Client, std.tasks.Tasks, bloodpie.ai.Deltas } {
+    let note = ""
+    if verb == "download" {
+        match try download_and_wait(server.clone(), api_key.clone(), target.clone(), 3600) {
+            .Ok(st) => note = "downloaded $target ($st)".clone(),
+            .Err(e) => note = "llama: ${e.message}".clone(),
+        }
+    }
+    if verb == "load" || verb == "unload" {
+        let r: Result<str, LlamaError> = try {
+            if verb == "load" { load(server.clone(), api_key.clone(), target.clone())? } else { unload(server.clone(), api_key.clone(), target.clone())? }
+            wait_status(server.clone(), api_key.clone(), target.clone(), if verb == "load" { "loaded" } else { "unloaded" }, 180)?
+        }
+        match r {
+            .Ok(st) => note = "$target: $st".clone(),
+            .Err(e) => note = "llama: ${e.message}".clone(),
+        }
+    }
+    match try list(server.clone(), api_key.clone()) {
+        .Ok(models) => (models, note),
+        .Err(e) => ([], if note.is_empty() { "llama: ${e.message} ($server)".clone() } else { note }),
+    }
+}
+
+/// Hugging Face token: HF_TOKEN, HF_TOKEN_PATH, HF_HOME/token,
+/// XDG cache, then ~/.cache/huggingface/token (Pi order).
+pub fn find_hf_token(home: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let from_env = (std.sys.Env.var("HF_TOKEN") ?? "").trim().clone()
+    if !from_env.is_empty() { return from_env }
+    let candidates: Vec<str> = []
+    let p1 = std.sys.Env.var("HF_TOKEN_PATH") ?? ""
+    if !p1.is_empty() { candidates.push(move p1.clone()) }
+    let hf_home = std.sys.Env.var("HF_HOME") ?? ""
+    if !hf_home.is_empty() { candidates.push(move "$hf_home/token".clone()) }
+    let xdg = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
+    if !xdg.is_empty() { candidates.push(move "$xdg/huggingface/token".clone()) }
+    candidates.push(move "$home/.cache/huggingface/token".clone())
+    for path in candidates {
+        let tok = (std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }).trim().clone()
+        if !tok.is_empty() { return tok }
+    }
+    ""
+}
+
+fn hf_get(path: str, token: str) -> str needs { http.Client } fails { LlamaError } {
+    let req = http.ClientRequest.get("https://huggingface.co$path")
+    let req = if token.is_empty() { req } else { req.with_bearer(token.clone()) catch { _ => fail LlamaError { message: "invalid HF_TOKEN" } } }
+    let resp = http.Client.execute(req) catch { e => fail LlamaError { message: "Hugging Face unreachable (${http.ClientError.describe(e)})" } }
+    let text = resp.text() catch { _ => fail LlamaError { message: "Hugging Face returned HTTP ${resp.status}" } }
+    if resp.status >= 400 { fail LlamaError { message: "Hugging Face returned HTTP ${resp.status}" } }
+    text
+}
+
+fn url_encode_component(v: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < v.len() {
+        let c = v.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~' {
+            out.push(v[i..i + 1].clone())
+        } else {
+            let hex = "0123456789ABCDEF"
+            out.push("%${hex[(c / 16).to_u64()..(c / 16).to_u64() + 1]}${hex[(c % 16).to_u64()..(c % 16).to_u64() + 1]}")
+        }
+        i += 1
+    }
+    out
+}
+
+/// Search GGUF models: (id, downloads).
+pub fn hf_search(query: str, token: str) -> Vec<(str, u64)> needs { http.Client } fails { LlamaError } {
+    let text = hf_get("/api/models?search=${url_encode_component(query)}&filter=gguf&sort=downloads&direction=-1&limit=20", token.clone())?
+    let out: Vec<(str, u64)> = []
+    try {
+        let cur = std.json.Cursor.new(std.bytes.of_str(text.clone()).view_of())
+        let walk = cur.clone()
+        loop (guard: u64 = 0) {
+            if guard > 64 { break }
+            match walk.next_elem()? {
+                .Some(item) => {
+                    let id = item.opt_str("id")? ?? ""
+                    if !id.is_empty() { out.push(move (id, item.opt_u64("downloads")? ?? 0)) }
+                },
+                .None => break,
+            }
+            continue(guard + 1)
+        }
+    } catch {
+        _ => fail LlamaError { message: "Hugging Face returned invalid search results" },
+    }
+    out
+}
+
+fn is_quant_token(t: str) -> bool {
+    let u = t.upper()
+    if u == "BF16" || u == "F16" || u == "F32" { return true }
+    if u.starts_with("Q") && u.len() > 1 && u.byte(1) >= '0' && u.byte(1) <= '9' { return true }
+    if u.starts_with("IQ") && u.len() > 2 && u.byte(2) >= '0' && u.byte(2) <= '9' { return true }
+    if u.starts_with("MXFP") && u.len() > 4 && u.byte(4) >= '0' && u.byte(4) <= '9' { return true }
+    false
+}
+
+fn quant_of(filename: str) -> str {
+    let lower = filename.lower()
+    if !lower.ends_with(".gguf") { return "" }
+    let slash_at = lower.rfind("/") ?? 18446744073709551615
+    let base = if slash_at < lower.len() { lower[slash_at + 1..lower.len()].clone() } else { lower.clone() }
+    if base.starts_with("mmproj") { return "" }
+    let stem0 = base[0..base.len() - 5].clone()
+    let stem = if stem0.len() > 16 {
+        let tail = stem0[stem0.len() - 16..stem0.len()].clone()
+        if tail.starts_with("-") && tail.contains("-of-") { stem0[0..stem0.len() - 16].clone() } else { stem0 }
+    } else { stem0 }
+    // The quant name runs from the last separator before a quant-looking
+    // token to the end of the stem (it may contain underscores).
+    let toks: Vec<str> = []
+    for seg0 in std.text.split(stem.clone(), "-") {
+        for seg1 in std.text.split(seg0.clone(), ".") { toks.push(move seg1.clone()) }
+    }
+    if toks.is_empty() { return "" }
+    let last_tok = toks[toks.len() - 1].clone()
+    // first underscore-separated piece of the last dash/dot token decides
+    let head = std.text.split(last_tok.clone(), "_").get_cloned(0) ?? last_tok.clone()
+    if !is_quant_token(head) { return "" }
+    let up_stem = stem.upper()
+    let at = up_stem.rfind(head.upper().clone()) ?? 0
+    let full = stem[at..stem.len()].upper().clone()
+    if (up_stem.contains("-UD-") || up_stem.starts_with("UD-")) && !full.starts_with("UD-") { "UD-$full" } else { full }
+}
+
+/// Quantizations of a repo: (name, total bytes; 0 = unknown), Q4_K_M
+/// first. Also returns the gated state ("", "auto", or "manual").
+pub fn hf_quants(repo: str, token: str) -> (Vec<(str, u64)>, str) needs { http.Client } fails { LlamaError } {
+    let encoded = {
+        let parts2 = std.text.split(repo.clone(), "/")
+        let enc: Vec<str> = []
+        for pp in parts2 { enc.push(move url_encode_component(pp.clone())) }
+        std.text.join(enc, "/")
+    }
+    let text = hf_get("/api/models/$encoded?blobs=true", token.clone())?
+    let sizes: Vec<(str, u64, bool)> = []
+    let gated = ""
+    try {
+        let cur = std.json.Cursor.new(std.bytes.of_str(text.clone()).view_of())
+        gated = match cur.get_field("gated")? {
+            .Some(gv) => gv.as_str() catch { _ => "" },
+            .None => "",
+        }
+        match cur.get_field("siblings")? {
+            .Some(sibs) => {
+                let walk = sibs.clone()
+                loop (guard: u64 = 0) {
+                    if guard > 2048 { break }
+                    match walk.next_elem()? {
+                        .Some(f) => {
+                            let name = f.opt_str("rfilename")? ?? ""
+                            let q = quant_of(name.clone())
+                            if !q.is_empty() {
+                                let sz = f.opt_u64("size")?
+                                let at: u64 = 0
+                                let found = false
+                                let i2: u64 = 0
+                                for e in sizes { if e.0 == q { at = i2; found = true }; i2 += 1 }
+                                if found {
+                                    let cur2 = sizes[at].clone()
+                                    sizes[at] = (q.clone(), cur2.1 + (sz ?? 0), cur2.2 && (sz is .Some(_)))
+                                } else {
+                                    sizes.push(move (q.clone(), sz ?? 0, sz is .Some(_)))
+                                }
+                            }
+                        },
+                        .None => break,
+                    }
+                    continue(guard + 1)
+                }
+            },
+            .None => {}
+        }
+    } catch {
+        _ => fail LlamaError { message: "Hugging Face returned invalid model details" },
+    }
+    let out: Vec<(str, u64)> = []
+    for e in sizes { if e.0 == "Q4_K_M" { out.push(move (e.0.clone(), if e.2 { e.1 } else { 0 })) } }
+    // simple insertion sort by size (unknown = largest), then name
+    let rest: Vec<(str, u64, bool)> = []
+    for e in sizes { if e.0 != "Q4_K_M" { rest.push(move e.clone()) } }
+    let ri: u64 = 0
+    while !rest.is_empty() {
+        let best_at: u64 = 0
+        let bi: u64 = 0
+        for e in rest {
+            let cur_best = rest[best_at].clone()
+            let e_key = if e.2 { e.1 } else { 18446744073709551615 }
+            let b_key = if cur_best.2 { cur_best.1 } else { 18446744073709551615 }
+            if e_key < b_key || (e_key == b_key && e.0 < cur_best.0) { best_at = bi }
+            bi += 1
+        }
+        let chosen = rest[best_at].clone()
+        out.push(move (chosen.0.clone(), if chosen.2 { chosen.1 } else { 0 }))
+        let _rm = try rest.remove(best_at)
+        ri += 1
+        if ri > 512 { break }
+    }
+    (out, gated)
+}
+
+/// Ask the router to download a model (`repo` or `repo:QUANT`).
+pub fn download(server: str, api_key: str, model: str) needs { http.Client } fails { LlamaError } {
+    let _r = request("$server/models", api_key.clone(), "{\"model\":\"${bloodpie.rpc.esc(model.clone())}\"}")?
+}
+
+/// Download, then poll until the model appears and leaves `downloading`.
+pub fn download_and_wait(server: str, api_key: str, model: str, timeout_s: u64) -> str needs { http.Client, std.tasks.Tasks, bloodpie.ai.Deltas } fails { LlamaError } {
+    let stop = std.sync.Shared.new_mutex(false)
+    defer std.sync.Shared.release_mutex(move stop)
+    let stop2 = stop.share()
+    defer std.sync.Shared.release_mutex(move stop2)
+    let poll_err = ""
+    let result = scope {
+        let _watcher = fork { watch_sse(server.clone(), api_key.clone(), model.clone(), stop2) }
+        match try download(server.clone(), api_key.clone(), model.clone()) {
+            .Ok(_) => {},
+            .Err(le) => poll_err = le.message.clone(),
+        }
+        bloodpie.ai.Deltas.event("llama_progress", "Downloading model")
+        let saw_downloading = false
+        let polls: u64 = 0
+        let last = ""
+        let last_line = ""
+        let done = false
+        while polls < timeout_s && !done && poll_err.is_empty() {
+            let st = ""
+            match try list_entries(server.clone(), api_key.clone()) {
+                .Ok(entries) => match entry_of(entries, model.clone()) {
+                    .Some(e) => {
+                        st = e.status.clone()
+                        let line = progress_line(e.clone())
+                        if !line.is_empty() && line != last_line { last_line = line.clone(); bloodpie.ai.Deltas.event("llama_progress", line) }
+                    },
+                    .None => {}
+                },
+                .Err(le) => poll_err = le.message.clone(),
+            }
+            polls += 1
+            if st == "downloading" { saw_downloading = true; last = st }
+            else if !st.is_empty() && (saw_downloading || polls >= 2) { last = st; done = true }
+            if !done {
+                let _sl: Option<()> = try std.tasks.sleep(std.time.seconds(1))
+            }
+        }
+        watch_stop(stop)
+        std.tasks.Task.cancel(move _watcher)
+        if last.is_empty() { "downloading".clone() } else { last }
+    }
+    if !poll_err.is_empty() { fail LlamaError { message: poll_err } }
+    result
+}
+
+/// One router catalog entry with the fields the model catalog needs.
+pub struct LlamaEntry { id: str, status: str, context_length: u64 = 0, chat: bool = true, failed: bool = false, dl_done: u64 = 0, dl_total: u64 = 0, load_stage: str = "", load_pct: u64 = 0, load_has_pct: bool = false, source: str = "", args: Vec<str> = [], decision: bool = false, input_image: bool = false }
+
+/// Detailed `GET /models` parse (context, modalities, download progress).
+/// Parse a status `progress` object (load stages or download file maps)
+/// into (dl_done, dl_total, load_stage, load_pct, load_has_pct).
+fn parse_progress(st: std.json.Cursor) -> (u64, u64, str, u64, bool) fails { std.json.Bad } {
+    let dl_done: u64 = 0
+    let dl_total: u64 = 0
+    let load_stage = ""
+    let load_pct: u64 = 0
+    let load_has_pct = false
+    match st.get_field("progress")? {
+        .Some(prog) => {
+            let stage = prog.opt_str("current")? ?? (prog.opt_str("stage")? ?? "")
+            if !stage.is_empty() || (prog.get_field("stages")? is .Some(_)) || (prog.get_field("value")? is .Some(_)) {
+                load_stage = stage.clone()
+                let stage_ratio = match prog.opt_f64("value")? { .Some(v) => v, .None => -1.0 }
+                let ratio = stage_ratio
+                if prog.get_field("stages")? is .Some(stages) {
+                    let sw = stages.clone()
+                    let count: u64 = 0
+                    let at: u64 = 0
+                    let found = false
+                    loop (g4: u64 = 0) {
+                        if g4 > 32 { break }
+                        match sw.next_elem()? {
+                            .Some(sv) => { if (sv.as_str() catch { _ => "" }) == stage { at = count; found = true }; count += 1 },
+                            .None => break,
+                        }
+                        continue(g4 + 1)
+                    }
+                    if found && count > 0 { ratio = (at.to_f64() + if stage_ratio < 0.0 { 0.0 } else { stage_ratio }) / count.to_f64() }
+                }
+                if ratio >= 0.0 { load_has_pct = true; load_pct = (ratio * 100.0).to_u64() }
+            } else {
+                let files = match prog.get_field("progress")? { .Some(inner) => inner.clone(), .None => prog.clone() }
+                let fw = files.clone()
+                loop (g3: u64 = 0) {
+                    if g3 > 256 { break }
+                    match fw.next_field()? {
+                        .Some(f) => {
+                            dl_done += f.value.opt_u64("done")? ?? 0
+                            dl_total += f.value.opt_u64("total")? ?? 0
+                        },
+                        .None => break,
+                    }
+                    continue(g3 + 1)
+                }
+            }
+        },
+        .None => {}
+    }
+    
+    (dl_done, dl_total, load_stage, load_pct, load_has_pct)
+}
+
+pub fn list_entries(server: str, api_key: str) -> Vec<LlamaEntry> needs { http.Client } fails { LlamaError } {
+    let text = request("$server/models", api_key.clone(), "")?
+    let out: Vec<LlamaEntry> = []
+    try {
+        let cur = std.json.Cursor.new(std.bytes.of_str(text.clone()).view_of())
+        match cur.get_field("data")? {
+            .Some(arr) => {
+                let walk = arr.clone()
+                loop (guard: u64 = 0) {
+                    if guard > 4096 { break }
+                    match walk.next_elem()? {
+                        .Some(item) => {
+                            let id = item.opt_str("id")? ?? ""
+                            let st = match item.get_field("status")? { .Some(x) => x.clone(), .None => item.clone() }
+                            let status = st.opt_str("value")? ?? ""
+                            if id.is_empty() || status.is_empty() {
+                                fail LlamaError { message: "Server is not running in llama.cpp router mode" }
+                            }
+                            let ctx = match item.get_field("meta")? {
+                                .Some(meta) => meta.opt_u64("n_ctx_train")? ?? 0,
+                                .None => 0,
+                            }
+                            let ctx = if ctx > 0 { ctx } else { item.opt_u64("context_length")? ?? 0 }
+                            let failed = st.opt_bool("failed")? ?? false
+                            let decision = false
+                            let input_image = false
+                            try {
+                                match item.get_field("architecture")? {
+                                    .Some(arch2) => match arch2.get_field("input_modalities")? {
+                                        .Some(mm) => { let wm = mm.clone(); loop (g8: u64 = 0) { if g8 > 8 { break }; match wm.next_elem()? { .Some(x) => if (x.as_str() catch { _ => "" }) == "image" { input_image = true }, .None => break }; continue(g8 + 1) } },
+                                        .None => {}
+                                    },
+                                    .None => {}
+                                }
+                            } catch {
+                                _ => {}
+                            }
+                            let source = item.opt_str("source")? ?? ""
+                            let eargs: Vec<str> = []
+                            match st.get_field("args")? {
+                                .Some(av) => {
+                                    let aw = av.clone()
+                                    loop (g9: u64 = 0) {
+                                        if g9 > 256 { break }
+                                        match aw.next_elem()? { .Some(x) => eargs.push(move (x.as_str() catch { _ => "" })), .None => break }
+                                        continue(g9 + 1)
+                                    }
+                                },
+                                .None => {}
+                            }
+                            // decision-only models (output modalities has
+                            // "decisions" without "text") are not chat models.
+                            let chat = true
+                            match item.get_field("architecture")? {
+                                .Some(arch) => {
+                                    match arch.get_field("output_modalities")? {
+                                        .Some(mods) => {
+                                            let has_decisions = false
+                                            let has_text = false
+                                            let mw = mods.clone()
+                                            loop (g2: u64 = 0) {
+                                                if g2 > 16 { break }
+                                                match mw.next_elem()? {
+                                                    .Some(mv) => {
+                                                        let mname = mv.as_str() catch { _ => "" }
+                                                        if mname == "decisions" { has_decisions = true }
+                                                        if mname == "text" { has_text = true }
+                                                    },
+                                                    .None => break,
+                                                }
+                                                continue(g2 + 1)
+                                            }
+                                            if has_decisions { decision = true }
+                                            if has_decisions && !has_text { chat = false }
+                                        },
+                                        .None => {}
+                                    }
+                                },
+                                .None => {}
+                            }
+                            let pp = parse_progress(st.clone())?
+                            let dl_done = pp.0
+                            let dl_total = pp.1
+                            let load_stage = pp.2.clone()
+                            let load_pct = pp.3
+                            let load_has_pct = pp.4
+out.push(move LlamaEntry { id, status, context_length: ctx, chat, failed, dl_done, dl_total, load_stage, load_pct, load_has_pct, source, args: eargs, decision, input_image })
+                        },
+                        .None => break,
+                    }
+                    continue(guard + 1)
+                }
+            },
+            .None => fail LlamaError { message: "llama.cpp returned an invalid model catalog" },
+        }
+    } catch {
+        std.json.Bad { .. } => fail LlamaError { message: "llama.cpp returned an invalid model catalog" },
+        LlamaError { message } => fail LlamaError { message },
+    }
+    out
+}
+
+/// Configured llama.cpp server, "" when the user never configured one
+/// (no env, no models.json provider): the dynamic catalog stays off.
+pub fn configured_server(home: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let env_url = std.sys.Env.var("LLAMA_BASE_URL") ?? ""
+    if !env_url.trim().is_empty() { return normalize_server_url(env_url) }
+    let root = bloodpie.config.agent_root(home.clone())
+    let cred_url = bloodpie.config.auth_env_in(root.clone(), "llama.cpp", "LLAMA_BASE_URL")
+    if !cred_url.trim().is_empty() { return normalize_server_url(cred_url) }
+    let has_auth = !bloodpie.config.auth_key_in(root.clone(), "llama.cpp").is_empty()
+    try {
+        let text = std.sys.Fs.read_text("$root/models.json") catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+        if text.is_empty() { return if has_auth { "http://127.0.0.1:9931" } else { "" } }
+        let cur = std.json.Cursor.new(std.bytes.of_str(text).view_of())
+        let provs = cur.field("providers")?
+        match provs.get_field("llama.cpp")? {
+            .Some(lp) => normalize_server_url(lp.opt_str("baseUrl")? ?? "http://127.0.0.1:9931"),
+            .None => if has_auth { "http://127.0.0.1:9931" } else { "" },
+        }
+    } catch {
+        _ => if has_auth { "http://127.0.0.1:9931" } else { "" },
+    }
+}
+
+fn router_autoload(server: str, api_key: str) -> bool needs { http.Client } {
+    match try request("$server/props", api_key.clone(), "") {
+        .Ok(text) => {
+            try {
+                let cur = std.json.Cursor.new(std.bytes.of_str(text.clone()).view_of())
+                cur.opt_bool("models_autoload")? ?? false
+            } catch {
+                _ => false,
+            }
+        },
+        .Err(_) => false,
+    }
+}
+
+/// Selectable chat models from a router (Pi provider catalog): loaded or
+/// sleeping always; unloaded only when the router autoloads.
+/// Pi llama model kinds: preset / models-dir / hf cache (+ preset second
+/// entries), with rank + label for pickers and resolution.
+pub fn llama_kind(e: LlamaEntry, entries: Vec<LlamaEntry>) -> (u64, str) {
+    if e.source == "preset" { return (0, "preset") }
+    if e.source == "models_dir" { return (0, "models-dir") }
+    if e.source == "cache" {
+        let lower = e.id.lower()
+        for flag in ["--hf-repo", "--hf-repo-draft"] {
+            for p in entries {
+                if p.source != "preset" { continue }
+                let i: u64 = 0
+                while i + 1 < p.args.len() {
+                    if (p.args.get_cloned(i) ?? "") == flag {
+                        let repo = (p.args.get_cloned(i + 1) ?? "").lower()
+                        let hit = if repo.contains(":") { lower == repo } else { lower.starts_with("${repo}:") }
+                        if hit {
+                            return if flag == "--hf-repo" { (2, "hf cache · same repo as ${p.id}") } else { (3, "hf cache · draft for ${p.id}") }
+                        }
+                    }
+                    i += 1
+                }
+            }
+        }
+        return (1, "hf cache")
+    }
+    (0, "")
+}
+
+/// Thinking capability from a model's /props (Pi thinkingFromProps):
+/// distinct effort levels -> chat-template format with an exact level map;
+/// enable_thinking-only templates -> qwen-chat-template on/off.
+fn thinking_from_props(server: str, api_key: str, model_id: str) -> (bool, str, Vec<str>, Vec<str>, Vec<str>) needs { http.Client } {
+    let empty: Vec<str> = []
+    let text = match try request("$server/props?model=${model_id.replace(" ", "%20")}&autoload=false", api_key.clone(), "") { .Ok(t) => t, .Err(_) => return (false, "", empty.clone(), empty.clone(), empty.clone()) }
+    try {
+        let cur = std.json.Cursor.new(std.bytes.of_str(text.clone()).view_of())
+        let levels: Vec<str> = []
+        match cur.get_field("chat_template_caps")? {
+            .Some(caps) => match caps.get_field("reasoning_effort_levels")? {
+                .Some(arr) => {
+                    let walk = arr.clone()
+                    loop (g: u64 = 0) {
+                        if g > 16 { break }
+                        match walk.next_elem()? { .Some(el) => levels.push(move (el.as_str() catch { _ => "" }).clone()), .None => break }
+                        continue(g + 1)
+                    }
+                },
+                .None => {}
+            },
+            .None => {}
+        }
+        let effort_levels: Vec<str> = ["minimal", "low", "medium", "high", "xhigh", "max"]
+        let any_effort = false
+        for el in effort_levels { if levels.contains(el.clone()) { any_effort = true } }
+        if any_effort {
+            let keys: Vec<str> = []
+            let vals: Vec<str> = []
+            let hidden: Vec<str> = []
+            if levels.contains("none".clone()) { keys.push(move "off".clone()); vals.push(move "none".clone()) }
+            for el in effort_levels {
+                if levels.contains(el.clone()) { keys.push(move el.clone()); vals.push(move el.clone()) } else { hidden.push(move el.clone()) }
+            }
+            return (true, "chat-template", keys, vals, hidden)
+        }
+        let tpl = cur.opt_str("chat_template")? ?? ""
+        if tpl.contains("enable_thinking") {
+            return (true, "qwen-chat-template", ["off", "medium"], ["off", "medium"], ["minimal", "low", "high", "xhigh", "max"])
+        }
+        (false, "", empty.clone(), empty.clone(), empty.clone())
+    } catch {
+        _ => (false, "", empty.clone(), empty.clone(), empty.clone())
+    }
+}
+
+pub fn catalog_models(server: str, api_key: str) -> Vec<bloodpie.ai.Model> needs { http.Client } {
+    let entries = list_entries(server.clone(), api_key.clone()) catch { LlamaError { .. } => return [] }
+    let any_unloaded = false
+    for e in entries { if e.status == "unloaded" { any_unloaded = true } }
+    let autoload = if any_unloaded { router_autoload(server.clone(), api_key.clone()) } else { false }
+    let out: Vec<bloodpie.ai.Model> = []
+    for e in entries {
+        let selectable = e.status == "loaded" || e.status == "sleeping" || (autoload && e.status == "unloaded" && !e.failed)
+        if !selectable || !e.chat { continue }
+        let ctx = if e.context_length > 0 { e.context_length } else { 128000 }
+        let kind = llama_kind(e.clone(), entries.clone())
+        // Thinking caps from /props for loaded/sleeping models (asking does
+        // not wake a sleeping model); unloaded keep no levels until loaded.
+        let think: (bool, str, Vec<str>, Vec<str>, Vec<str>) = if e.status == "loaded" || e.status == "sleeping" { thinking_from_props(server.clone(), api_key.clone(), e.id.clone()) } else { (false, "", [], [], []) }
+        out.push(move bloodpie.ai.Model { id: e.id.clone(), name: e.id.clone(), provider: "llama.cpp", api: .OpenaiCompletions, base_url: "$server/v1", context_window: ctx, max_tokens: ctx, rank: kind.0, label: kind.1.clone(), reasoning: think.0, thinking_format: think.1.clone(), thinking_map_keys: think.2.clone(), thinking_map_vals: think.3.clone(), thinking_hidden: think.4.clone() })
+    }
+    out
+}
+
+/// Classifier view of router models (Pi llama provider): decision models
+/// answer natively over System One; chat models use the readout classifier.
+pub fn classifier_models(server: str, entries: Vec<LlamaEntry>) -> Vec<bloodpie.ai.Model> {
+    let out: Vec<bloodpie.ai.Model> = []
+    for e in entries {
+        let kind = llama_kind(e.clone(), entries.clone())
+        let ctx = if e.context_length > 0 { e.context_length } else { 128000 }
+        if e.decision {
+            out.push(move bloodpie.ai.Model { id: e.id.clone(), name: e.id.clone(), provider: "llama.cpp", api: .TypesafeSystemOne, base_url: "$server/v1", context_window: ctx, max_tokens: 1, rank: kind.0, label: kind.1.clone(), input_images: e.input_image, compat_image_input: if e.input_image { "images" } else { "" } })
+        } else {
+            out.push(move bloodpie.ai.Model { id: e.id.clone(), name: e.id.clone(), provider: "llama.cpp", api: .LlamaCppClassify, base_url: server.clone(), context_window: ctx, max_tokens: 1, rank: kind.0, label: kind.1.clone() })
+        }
+    }
+    out
+}
+
+/// Whether models.json configures a llama.cpp router (gates router probes).
+pub fn configured(root: str) -> bool needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("$root/models.json") catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+    text.contains("\"llama.cpp\"")
+}
+
+/// Router classifier models when a llama.cpp server is configured.
+pub fn router_classifiers(root: str) -> Vec<bloodpie.ai.Model> needs { std.sys.Fs, http.Client } {
+    if !configured(root.clone()) { return [] }
+    let server = server_url_in(root.clone(), "")
+    match try list_entries(server.clone(), "") {
+        .Ok(entries) => classifier_models(server.clone(), entries),
+        .Err(_) => [],
+    }
+}
+
+/// Download status for one model: (status, downloaded bytes, total bytes).
+pub fn download_status(server: str, api_key: str, model: str) -> (str, u64, u64) needs { http.Client } {
+    match try list_entries(server, api_key) {
+        .Ok(entries) => {
+            for e in entries { if e.id == model { return (e.status.clone(), e.dl_done, e.dl_total) } }
+            ("", 0, 0)
+        },
+        .Err(_) => ("", 0, 0),
+    }
+}
+test "llama progress parse and format" {
+    assert format_bytes(512) == "512 B"
+    assert format_bytes(2048) == "2.0 KiB"
+    assert format_bytes(5 * 1024 * 1024) == "5.0 MiB"
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/models", 200, "{\"data\":[{\"id\":\"dl-1\",\"status\":{\"value\":\"downloading\",\"progress\":{\"file-a.gguf\":{\"done\":524288,\"total\":1048576},\"mmproj.gguf\":{\"done\":0,\"total\":1048576}}}},{\"id\":\"ld-1\",\"status\":{\"value\":\"loading\",\"progress\":{\"stages\":[\"text_model\",\"mmproj_model\"],\"current\":\"text_model\",\"value\":0.5}}}]}")
+        let entries: Vec<LlamaEntry> = match try list_entries("http://127.0.0.1:9", "") { .Ok(es) => es, .Err(_) => { assert false; [] } }
+        assert entries.len() == 2
+        let dl = entry_of(entries.clone(), "dl-1")
+        match dl {
+            .Some(e) => {
+                assert e.dl_done == 524288
+                assert e.dl_total == 2097152
+                assert progress_line(e.clone()) == "Downloading model: 512.0 KiB / 2.0 MiB (25%)"
+            },
+            .None => assert false,
+        }
+        let ld = entry_of(entries.clone(), "ld-1")
+        match ld {
+            .Some(e) => {
+                assert e.load_stage == "text_model"
+                assert e.load_has_pct
+                assert e.load_pct == 25
+                assert progress_line(e.clone()) == "Loading text model (25%)"
+                assert sse_event_line("{\"model\":\"m2\",\"event\":\"status_change\",\"data\":{\"progress\":{\"stages\":[\"text_model\",\"mmproj_model\"],\"current\":\"text_model\",\"value\":0.5}}}", "m2") == "Loading text model (25%)"
+                assert sse_event_line("{\"model\":\"other\",\"data\":{}}", "m2").is_empty()
+            },
+            .None => assert false,
+        }
+    }
+}

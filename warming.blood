@@ -1,0 +1,149 @@
+/// Prompt cache warming host support (Pi `core/cache-warmer.ts`): after a
+/// request settles, re-send it with a one-token cap before its cache entry
+/// expires, while the economics (bloodpie.ai.evaluate_cache_warming) pay.
+/// Hosts fork `run_popped` inside their own `scope {}` (Blood fork is
+/// lexical); jobs transfer through the shared state, never by capture.
+namespace bloodpie.warming
+
+/// A validated refresh job.
+pub struct Job {
+    model: bloodpie.ai.Model,
+    system: str,
+    messages: Vec<bloodpie.ai.Message>,
+    tools: Vec<bloodpie.ai.ToolDecl>,
+    thinking: bloodpie.ai.ThinkingLevel = bloodpie.ai.ThinkingLevel.Off,
+    api_key: str = "",
+    thinking_budgets: Option<bloodpie.ai.ThinkingBudgets> = .None,
+    delay_ms: u64 = 0,
+    horizon_ms: u64 = 0,
+    gen: u64 = 0,
+    prompt_tokens: u64 = 0,
+    idle: bool = false,
+    exts: Vec<bloodpie.ext.Extension> = [],
+    cwd: str = ".",
+}
+
+/// Cancellation generation + pending jobs, shared host <-> refresh tasks.
+pub struct State { generation: u64 = 0, pending: Vec<Job> = [], usages: Vec<(str, u64, u64, u64, u64, u64)> = [] }
+
+pub fn new_state() -> std.sync.Shared<std.sync.Mutex<State>> {
+    std.sync.Shared.new_mutex(State {})
+}
+
+/// Invalidate any pending refresh (new prompt, model switch, shutdown).
+pub fn cancel(w: std.sync.Shared<std.sync.Mutex<State>>) {
+    std.sync.Shared.with_mutex<State, ()>(w, { mut st => st.generation += 1 })
+}
+
+fn generation(w: std.sync.Shared<std.sync.Mutex<State>>) -> u64 {
+    let got: Vec<u64> = []
+    std.sync.Shared.with_mutex<State, ()>(w, { st => got.push(move st.generation) })
+    got.get_cloned(0) ?? 0
+}
+
+/// Cancel every task in the list (consumes it; use via `defer` so every
+/// host exit path, including `?` failures, stops live refresh tasks).
+pub fn cancel_tasks(move tasks: Vec<std.tasks.Task<(), std.tasks.NoError>>) needs { std.tasks.Tasks } {
+    for t in move tasks { std.tasks.Task.cancel(move t) }
+}
+
+/// Cancel the state generation and every tracked refresh task; returns an
+/// empty list for the host binding.
+pub fn stop_all(w: std.sync.Shared<std.sync.Mutex<State>>, move tasks: Vec<std.tasks.Task<(), std.tasks.NoError>>) -> Vec<std.tasks.Task<(), std.tasks.NoError>> needs { std.tasks.Tasks } {
+    cancel(w)
+    cancel_tasks(move tasks)
+    []
+}
+
+/// Tool declarations exactly as the agent sends them (cache prefix parity).
+pub fn snapshot_tools(exts: Vec<bloodpie.ext.Extension>, mcp_clients: bloodpie.mcp.Pool, only: Vec<str> = []) -> Vec<bloodpie.ai.ToolDecl> {
+    bloodpie.agent.assemble_tools(exts, mcp_clients, only).0
+}
+
+/// Validate a settled request for warming under `mode`
+/// ("off"|"streaming"|"idle") and queue it for `run_popped`. False when
+/// disabled, not replayable, no known cache lifetime, or economics stop.
+/// Bumps the generation so any older refresh task ends at its next wake.
+pub fn plan(w: std.sync.Shared<std.sync.Mutex<State>>, mode: str, model: bloodpie.ai.Model, system: str, messages: Vec<bloodpie.ai.Message>, tools: Vec<bloodpie.ai.ToolDecl>, thinking: bloodpie.ai.ThinkingLevel, api_key: str, thinking_budgets: Option<bloodpie.ai.ThinkingBudgets>, prompt_tokens: u64, exts: Vec<bloodpie.ext.Extension> = [], cwd: str = ".", retention: str = "") -> bool {
+    if mode == "off" { return false }
+    if !bloodpie.ai.cache_warming_replayable(model.clone(), !(thinking is .Off)) { return false }
+    let ttl_ms = match bloodpie.ai.prompt_cache_ttl_ms(model.clone(), retention.clone()) {
+        .Some(t) => t,
+        .None => return false,
+    }
+    let delay_ms = match bloodpie.ai.cache_warming_delay_ms(ttl_ms) {
+        .Some(d) => d,
+        .None => return false,
+    }
+    let idle = mode == "idle"
+    // Pi schedules first and evaluates economics at refresh time, where an
+    // extension may still override the decision either way.
+    cancel(w)
+    let job = Job {
+        model: model.clone(), system: system.clone(), messages: messages.clone(), tools: tools.clone(),
+        thinking, api_key: api_key.clone(), thinking_budgets,
+        delay_ms, horizon_ms: if idle { 1800000 } else { 3600000 }, gen: generation(w),
+        prompt_tokens, idle, exts: exts.clone(), cwd: cwd.clone(),
+    }
+    std.sync.Shared.with_mutex<State, ()>(w, { mut st => st.pending.push(move job.clone()) })
+    true
+}
+
+/// Mid-run (streaming-phase) plan: queue a streaming-phase refresh for
+/// the about-to-run request prefix (Pi warms during active runs too).
+/// The post-run plan replaces it via generation invalidation.
+pub fn plan_midrun(w: std.sync.Shared<std.sync.Mutex<State>>, mode: str, model: bloodpie.ai.Model, system: str, messages: Vec<bloodpie.ai.Message>, tools: Vec<bloodpie.ai.ToolDecl>, thinking: bloodpie.ai.ThinkingLevel, api_key: str, thinking_budgets: Option<bloodpie.ai.ThinkingBudgets>, exts: Vec<bloodpie.ext.Extension> = [], cwd: str = ".", retention: str = "") -> bool {
+    if mode == "off" { return false }
+    let est = bloodpie.providers.estimate_context_tokens(system.clone(), messages.clone(), tools.clone())
+    plan(w, "streaming", model, system, messages, tools, thinking, api_key, thinking_budgets, est, exts, cwd, retention)
+}
+
+/// Refresh loop body: pop the queued job, sleep to 90% of TTL, replay at
+/// one output token, repeat until the generation changes or the safety
+/// horizon passes (Pi: 60 min streaming / 30 min idle). Hosts fork it as
+/// `fork { bloodpie.warming.run_popped(warm_state.share()) }`.
+pub fn run_popped(move w: std.sync.Shared<std.sync.Mutex<State>>) needs { bloodpie.ai.Transport, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, bloodpie.ai.Deltas } {
+    defer std.sync.Shared.release_mutex(move w)
+    let jobs: Vec<Job> = []
+    std.sync.Shared.with_mutex<State, ()>(w, { mut st =>
+        if !st.pending.is_empty() {
+            let top = st.pending[st.pending.len() - 1].clone()
+            let _rm = try st.pending.remove(st.pending.len() - 1)
+            jobs.push(move top)
+        }
+    })
+    if jobs.is_empty() { return }
+    let job = jobs[0].clone()
+    let started: u64 = (std.sys.Clock.wall().ns / 1000000).to_u64()
+    loop {
+        let slept: Option<()> = try std.tasks.sleep(std.time.millis(job.delay_ms.to_i64()))
+        if slept is .None { break }
+        if generation(w) != job.gen { break }
+        let now: u64 = (std.sys.Clock.wall().ns / 1000000).to_u64()
+        if now >= started && now - started >= job.horizon_ms { break }
+        let dec = bloodpie.ai.evaluate_cache_warming(job.model.clone(), job.prompt_tokens, job.idle)
+        let do_warm = dec.warm
+        if !job.exts.is_empty() {
+            let payload = "{\"action\":\"${if dec.warm { "warm" } else { "stop" }}\",\"phase\":\"${if job.idle { "idle" } else { "streaming" }}\",\"prompt_tokens\":${job.prompt_tokens},\"warm_cost_micro\":${(dec.warm_cost * 1000000.0).to_u64()},\"miss_cost_micro\":${(dec.miss_cost * 1000000.0).to_u64()},\"model\":\"${bloodpie.rpc.esc(job.model.id.clone())}\"}"
+            let ov = bloodpie.ext.decide_warming(job.exts.clone(), payload, job.cwd.clone())
+            if ov == "stop" { break }
+            if ov == "warm" { do_warm = true }
+        }
+        if !do_warm { break }
+        let _warmed: Option<bloodpie.ai.Message> = try bloodpie.ai.Transport.complete(job.model.clone(), job.system.clone(), job.messages.clone(), job.tools.clone(), bloodpie.ai.Options { thinking: job.thinking, max_tokens: 1, api_key: job.api_key.clone(), thinking_budgets: job.thinking_budgets })
+        if _warmed is .Some(wmsg) {
+            let rec = ("${job.model.provider}/${job.model.id}".clone(), wmsg.usage.input, wmsg.usage.output, wmsg.usage.cache_read, wmsg.usage.cache_write, now)
+            std.sync.Shared.with_mutex<State, ()>(w, { mut st => st.usages.push(move rec.clone()) })
+        }
+        if generation(w) != job.gen { break }
+    }
+}
+
+
+/// Drain recorded warm-request usages: (model_key, input, output,
+/// cache_read, cache_write, timestamp_ms) for session `usage` entries.
+pub fn take_usages(w: std.sync.Shared<std.sync.Mutex<State>>) -> Vec<(str, u64, u64, u64, u64, u64)> {
+    let out: Vec<(str, u64, u64, u64, u64, u64)> = []
+    std.sync.Shared.with_mutex<State, ()>(w, { mut st => for u in st.usages { out.push(move u.clone()) }; st.usages.clear() })
+    out
+}

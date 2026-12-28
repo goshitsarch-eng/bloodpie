@@ -1,0 +1,2224 @@
+/// Hosted terminal UI (Pi interactive mode) on Blood `pkg/tui` + `pkg/terminal`.
+/// Generation runs on a worker task: deltas stream into the transcript live via
+/// a channel + terminal waker (the `pkg/tui` guide pattern), so the UI stays
+/// responsive while the model works. Run: bare `bloodpie` in a terminal.
+namespace bloodpie.tuiapp
+
+@derive(std.Eq, std.Show)
+pub enum Msg {
+    Send,
+    Delta { text: str },
+    Done { prompt: str, text: str, tokens: u64, cost_micro: u64 = 0, thinking: str = "", routed_model: str = "", virtual_state: str = "", sys_extra: str = "", extra_texts: Vec<str> = [], extra_show: Vec<bool> = [] },
+    Failed { text: str },
+    Note { text: str },
+    Status { text: str },
+    Title { text: str },
+    Widget { text: str },
+    Header { text: str },
+    Footer { text: str },
+    EditorText { text: str },
+    Navigated { summary: str },
+    Compacted { summary: str, cut: u64, cost_micro: u64 = 0, details: str = "", tokens_before: u64 = 0 },
+    LlamaList { items: Vec<str>, note: str = "", picker: str = "llama", repo: str = "" },
+}
+
+/// One unit of generation work for the worker task.
+pub struct Work { shell: str = "sh", compact_on: bool = true, home: str = "", agent_root: str = "", session_name: str = "", trusted: bool = false, budgets: Option<bloodpie.ai.ThinkingBudgets> = .None, retention: str = "", kind: str = "prompt", llama_url: str = "", route_catalog: Vec<bloodpie.ai.Model> = [], virtual_state: str = "", system_extra: str = "", nav_entries: Vec<bloodpie.session.Entry> = [], nav_upto: u64 = 0, branch_reserve: u64 = 16384, session_file: str = "", ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>,
+    prompt: str,
+    model: bloodpie.ai.Model,
+    system: str,
+    history: Vec<bloodpie.ai.Message>,
+    thinking: bloodpie.ai.ThinkingLevel = bloodpie.ai.ThinkingLevel.Off,
+    cancel: std.tasks.CancelSource,
+    steer: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+}
+
+/// Deltas -> TUI inbox channel + waker (provided around the worker's agent run).
+pub layer ChannelDeltas(sink: std.sync.Shared<std.sync.Mutex<std.sync.Sink<Msg>>>, waker: terminal.Waker): bloodpie.ai.Deltas needs { terminal.TermWakeSys } {
+    fn delta(text: str) {
+        std.sync.Shared.with_mutex<std.sync.Sink<Msg>, ()>(sink, { mut sk => { let _sent = sk.try_send(move Msg.Delta(text.clone())) } })
+        let _woke = waker.wake()
+    }
+    fn event(kind: str, text: str) {
+        if kind == "extension_ui" {
+            std.sync.Shared.with_mutex<std.sync.Sink<Msg>, ()>(sink, { mut sk => { let _sent = sk.try_send(move Msg.Note { text: "[ui] $text" }) } })
+            let _woke = waker.wake()
+        }
+        if kind == "llama_progress" {
+            std.sync.Shared.with_mutex<std.sync.Sink<Msg>, ()>(sink, { mut sk => { let _sent = sk.try_send(move Msg.Status { text: text.clone() }) } })
+            let _woke = waker.wake()
+        }
+        if kind == "ui_status" {
+            std.sync.Shared.with_mutex<std.sync.Sink<Msg>, ()>(sink, { mut sk => { let _sent = sk.try_send(move Msg.Status { text: text.clone() }) } })
+            let _woke = waker.wake()
+        }
+        if kind == "ui_title" {
+            std.sync.Shared.with_mutex<std.sync.Sink<Msg>, ()>(sink, { mut sk => { let _sent = sk.try_send(move Msg.Title { text: text.clone() }) } })
+            let _woke = waker.wake()
+        }
+        if kind == "ui_widget" {
+            std.sync.Shared.with_mutex<std.sync.Sink<Msg>, ()>(sink, { mut sk => { let _sent = sk.try_send(move Msg.Widget { text: text.clone() }) } })
+            let _woke = waker.wake()
+        }
+        if kind == "ui_header" {
+            std.sync.Shared.with_mutex<std.sync.Sink<Msg>, ()>(sink, { mut sk => { let _sent = sk.try_send(move Msg.Header { text: text.clone() }) } })
+            let _woke = waker.wake()
+        }
+        if kind == "ui_footer" {
+            std.sync.Shared.with_mutex<std.sync.Sink<Msg>, ()>(sink, { mut sk => { let _sent = sk.try_send(move Msg.Footer { text: text.clone() }) } })
+            let _woke = waker.wake()
+        }
+        if kind == "ui_editor_text" {
+            std.sync.Shared.with_mutex<std.sync.Sink<Msg>, ()>(sink, { mut sk => { let _sent = sk.try_send(move Msg.EditorText { text: text.clone() }) } })
+            let _woke = waker.wake()
+        }
+        if kind == "tool_execution_start" {
+            std.sync.Shared.with_mutex<std.sync.Sink<Msg>, ()>(sink, { mut sk => { let _sent = sk.try_send(move Msg.Note { text: "[tool] $text" }) } })
+            let _woke = waker.wake()
+        }
+    }
+}
+
+fn send_msg(sink: std.sync.Shared<std.sync.Mutex<std.sync.Sink<Msg>>>, move msg: Msg) {
+    std.sync.Shared.with_mutex<std.sync.Sink<Msg>, ()>(sink, { mut sk => { let _sent = sk.try_send(move msg) } })
+}
+
+pub struct State {
+    lines: Vec<str>,
+    live: str = "",
+    busy: bool = false,
+    input: tui.TextInputState,
+    model: bloodpie.ai.Model,
+    models: Vec<bloodpie.ai.Model>,
+    available: Vec<str> = [],
+    filter_available: bool = false,
+    http_transport: bool = false,
+    startup_providers: Vec<str> = [],
+    history: Vec<bloodpie.ai.Message> = [],
+    system: str = "",
+    total_tokens: u64 = 0,
+    total_cost_micro: u64 = 0,
+    quit_code: u32 = 0,
+    quit_mods: u8 = 0,
+    key_model_code: u32 = 108,
+    key_model_mods: u8 = 4,
+    key_cycle_code: u32 = 112,
+    key_cycle_mods: u8 = 4,
+    key_think_code: u32 = 9,
+    key_think_mods: u8 = 1,
+    key_toggle_code: u32 = 116,
+    key_toggle_mods: u8 = 4,
+    key_exit_code: u32 = 100,
+    key_exit_mods: u8 = 4,
+    key_cycle_back_code: u32 = 112,
+    key_cycle_back_mods: u8 = 5,
+    key_interrupt_code: u32 = 27,
+    key_interrupt_mods: u8 = 0,
+    key_follow_code: u32 = 13,
+    key_follow_mods: u8 = 2,
+    key_new_code: u32 = 0,
+    key_new_mods: u8 = 0,
+    key_tree_code: u32 = 0,
+    key_tree_mods: u8 = 0,
+    key_fork_code: u32 = 0,
+    key_fork_mods: u8 = 0,
+    key_resume_code: u32 = 0,
+    key_resume_mods: u8 = 0,
+    picker: Vec<str> = [],
+    picker_idx: u64 = 0,
+    picker_kind: str = "model",
+    picker_paths: Vec<str> = [],
+    picker_ordinals: Vec<u64> = [],
+    picker_all: Vec<str> = [],
+    picker_all_paths: Vec<str> = [],
+    picker_filter: str = "",
+    picker_searchable: bool = false,
+    picker_filtered_for: str = "",
+    ac_idx: u64 = 0,
+    secret_buf: str = "",
+    pending_nav_entries: Vec<bloodpie.session.Entry> = [],
+    pending_nav_path: str = "",
+    quit_wanted: bool = false,
+    pending_login: str = "",
+    fork_mode: bool = false,
+    pending_nav_upto: u64 = 0,
+    tree_filter_override: str = "",
+    last_escape_ms: u64 = 0,
+    autocomplete_max: u64 = 5,
+    session_file: str = "",
+    output_pad: u64 = 1,
+    editor_pad: u64 = 0,
+    session_root: str = "",
+    home: str = "",
+    agent_root: str = "",
+    exts: Vec<bloodpie.ext.Extension> = [],
+    thinking: bloodpie.ai.ThinkingLevel = bloodpie.ai.ThinkingLevel.Off,
+    theme_name: str = "dark",
+    llama_url: str = "",
+    hf_token: str = "",
+    pending_llama_search: bool = false,
+    pending_llama_repo: str = "",
+    theme_colors: Vec<(str, u32)> = [],
+    mention_idx: u64 = 0,
+    mention_prefix: str = "",
+    mention_files: Vec<str> = [],
+    mention_query: str = "",
+    mention_head: str = "",
+    compact_on: bool = true,
+    session_name: str = "",
+    trusted: bool = false,
+    hide_thinking: bool = false,
+    virtual_state: str = "", system_extra: str = "", notice_compaction_costs: bool = false,
+    followups: Vec<str> = [],
+    pending_followup: bool = false,
+    statuses: Vec<(str, str)> = [],
+    widgets: Vec<(str, str)> = [],
+    header_text: str = "",
+    footer_text: str = "",
+    custom_title: str = "",
+}
+
+pub fn State.new() -> State {
+    State {
+        lines: ["bloodpie - Pi in Blood. Enter sends, Shift+Enter newline, /help for commands."],
+        input: tui.TextInputState.multiline(),
+        model: bloodpie.ai.Model { id: "faux-1", name: "Faux", provider: "faux", api: .PiMessages },
+        models: bloodpie.ai.builtin_models(),
+    }
+}
+
+/// Markdown-lite line rendering (headings, bullets, fences, **bold**, `code`).
+/// Full CommonMark goes through pkg/md to HTML for exports; the TUI renders spans.
+/// Foreground color for a Pi theme token (terminal default when unset).
+fn theme_fg(s: State, token: str, fallback: str = "") -> tui.Color {
+    let packed = bloodpie.tui.theme_lookup(s.theme_colors.clone(), token.clone())
+    let p2 = if packed == 0 && !fallback.is_empty() { bloodpie.tui.theme_lookup(s.theme_colors.clone(), fallback) } else { packed }
+    if p2 == 0 { tui.Color.default() } else { tui.Color.rgb(((p2 / 65536) % 256).to_u8(), ((p2 / 256) % 256).to_u8(), (p2 % 256).to_u8()) }
+}
+
+fn draw_md_line(mut v: tui.View<Msg>, line: str, in_code: bool, s: State) {
+    if in_code {
+        v.text_untrusted(line.clone(), .{ dim: true, foreground: theme_fg(s.clone(), "mdCodeBlock", "muted") })
+        return
+    }
+    // outputPad spaces prefix the line; classify on the unpadded core.
+    let lead: u64 = 0
+    while lead < line.len() && line.byte(lead) == ' ' { lead += 1 }
+    let core = line[lead..line.len()].clone()
+    let pad = line[0..lead].clone()
+    if core.starts_with("#") {
+        let cut: u64 = 0
+        while cut < core.len() && core.byte(cut) == '#' { cut += 1 }
+        v.text_untrusted("$pad${core[cut..core.len()].trim()}".clone(), .{ bold: true, foreground: theme_fg(s.clone(), "mdHeading", "accent") })
+        return
+    }
+    if core.trim() == "---" || core.trim() == "***" {
+        v.text_untrusted("${pad}──────", .{ dim: true, foreground: theme_fg(s.clone(), "muted") })
+        return
+    }
+    if core.starts_with("> ") {
+        v.text_untrusted("${pad}│ ${core[2..core.len()]}", .{ dim: true, foreground: theme_fg(s.clone(), "muted") })
+        return
+    }
+    let body = if core.starts_with("- ") || core.starts_with("* ") { "${pad}• ${core[2..core.len()]}" } else { line.clone() }
+    // Inline rendering via the real CommonMark parser (pkg/md): entities,
+    // nested emphasis, code spans, links, autolinks, images.
+    let runs = std.sync.Shared.new_mutex<Vec<(str, u64)>>([])
+    md.parse_events(body.clone(), .Gfm, { batch, mut sc =>
+        for ev in batch.events {
+            let span = match ev {
+                .Para { text, .. } => text,
+                .Heading { text, .. } => text,
+                _ => md.Span { start: 0, end: 0 },
+            }
+            if span.end > span.start {
+                let strong: u64 = 0
+                let em: u64 = 0
+                let in_link: u64 = 0
+                let link_dest = ""
+                md.Inlines.parse(mut sc, batch.text[span.start..span.end], { iev =>
+                    match iev {
+                        .Text { text } => {
+                            let tag: u64 = (if strong > 0 { 1 } else { 0 }) + (if em > 0 { 2 } else { 0 }) + (if in_link > 0 { 4 } else { 0 })
+                            let piece = std.bytes.to_str(text) catch { std.Malformed { .. } => "" }
+                            if !piece.is_empty() { std.sync.Shared.with_mutex<Vec<(str, u64)>, ()>(runs, { mut v2 => v2.push(move (piece, tag)) }) }
+                        },
+                        .Code { text } => {
+                            let piece = std.bytes.to_str(text) catch { std.Malformed { .. } => "" }
+                            if !piece.is_empty() { std.sync.Shared.with_mutex<Vec<(str, u64)>, ()>(runs, { mut v2 => v2.push(move (piece, 8)) }) }
+                        },
+                        .Open { tag } => match tag { .Strong => strong += 1, .Em => em += 1, .Del => em += 1 },
+                        .Close { tag } => match tag { .Strong => if strong > 0 { strong -= 1 }, .Em => if em > 0 { em -= 1 }, .Del => if em > 0 { em -= 1 } },
+                        .Link { dest, .. } => { in_link += 1; link_dest = std.bytes.to_str(dest) catch { std.Malformed { .. } => "" } },
+                        .EndLink => {
+                            if in_link > 0 { in_link -= 1 }
+                            if !link_dest.is_empty() { std.sync.Shared.with_mutex<Vec<(str, u64)>, ()>(runs, { mut v2 => v2.push(move (" ($link_dest)", 0)) }) }
+                        },
+                        .Autolink { text, .. } => {
+                            let piece = std.bytes.to_str(text) catch { std.Malformed { .. } => "" }
+                            if !piece.is_empty() { std.sync.Shared.with_mutex<Vec<(str, u64)>, ()>(runs, { mut v2 => v2.push(move (piece, 4)) }) }
+                        },
+                        .Image { dest, .. } => {
+                            let piece = std.bytes.to_str(dest) catch { std.Malformed { .. } => "" }
+                            std.sync.Shared.with_mutex<Vec<(str, u64)>, ()>(runs, { mut v2 => v2.push(move ("[image: $piece]", 8)) })
+                        },
+                        .Break { .. } => std.sync.Shared.with_mutex<Vec<(str, u64)>, ()>(runs, { mut v2 => v2.push(move (" ", 0)) }),
+                        .Html { .. } | .EndImage => {},
+                    }
+                })
+            }
+        }
+    })
+    let collected: Vec<(str, u64)> = []
+    std.sync.Shared.with_mutex<Vec<(str, u64)>, ()>(runs, { mut v2 => for e in v2 { collected.push(move e.clone()) } })
+    std.sync.Shared.release_mutex(move runs)
+    v.rich(.{}) { mut v =>
+        for run in collected {
+            let tag = run.1
+            let style: tui.Style = if tag >= 8 { .{ dim: true } } else { .{ bold: tag % 2 == 1, italic: (tag / 2) % 2 == 1, underline: tag >= 4 } }
+            v.span(run.0.clone(), style)
+        }
+    }
+
+}
+
+fn draw(mut s: State, mut v: tui.View<Msg>) {
+    let viewport: u64 = if v.height() > 9 { (v.height() - 9).to_u64() } else { 1 }
+    let total = s.lines.len() + if s.busy { 2 } else { 0 }
+    let off: u32 = if total > viewport { (total - viewport).to_u32() } else { 0 }
+    v.col_keyed("root", .fill()) { mut v =>
+      if !s.custom_title.is_empty() {
+          v.text_untrusted(s.custom_title.clone(), .{ bold: true, foreground: theme_fg(s.clone(), "accent") })
+      }
+      if !s.header_text.is_empty() {
+          for hline in s.header_text.split("\n") { v.text_untrusted(hline.clone(), .{ dim: true }) }
+      }
+      v.scroll("transcript", width: .Fill, height: .Fill, offset_y: off, focusable: true) { mut v =>
+        let in_code = false
+        let padstr = ""
+        let pn: u64 = 0
+        while pn < s.output_pad { padstr.push(" "); pn += 1 }
+        let li: u64 = 0
+        while li < s.lines.len() {
+            let line = s.lines[li].clone()
+            // Markdown tables: header row + separator + body rows render aligned.
+            if !in_code && line.trim().starts_with("|") && li + 1 < s.lines.len() && bloodpie.tui.is_table_separator(s.lines[li + 1].clone()) {
+                let rows: Vec<Vec<str>> = []
+                rows.push(move bloodpie.tui.table_cells(line.clone()))
+                let aligns: Vec<str> = []
+                for cell in bloodpie.tui.table_cells(s.lines[li + 1].clone()) {
+                    let c2 = cell.trim().clone()
+                    aligns.push(move if c2.starts_with(":") && c2.ends_with(":") { "center".clone() } else if c2.ends_with(":") { "right".clone() } else { "".clone() })
+                }
+                let rj: u64 = li + 2
+                while rj < s.lines.len() && s.lines[rj].trim().starts_with("|") {
+                    rows.push(move bloodpie.tui.table_cells(s.lines[rj].clone()))
+                    rj += 1
+                }
+                for fline in bloodpie.tui.format_table(rows, aligns) {
+                    v.text_untrusted("$padstr$fline".clone(), .{ foreground: theme_fg(s.clone(), "mdTable", "text") })
+                }
+                li = rj
+                continue
+            }
+            if line.starts_with("```") {
+                in_code = !in_code
+            } else if line.starts_with("you:") {
+                v.text_untrusted("$padstr$line".clone(), .{ foreground: theme_fg(s.clone(), "userMessageText", "accent") })
+            } else {
+                draw_md_line(mut v, "$padstr$line".clone(), in_code, s.clone())
+            }
+            li += 1
+        }
+        if s.busy {
+            v.text_untrusted(s.live.clone(), .{})
+            v.text("working...", .{ dim: true })
+        }
+      }
+        if !s.picker.is_empty() || s.picker_searchable {
+            if s.picker_searchable { v.text("  / ${s.picker_filter}_  (${s.picker.len()})", .{ dim: true }) }
+            if s.picker.is_empty() { v.text("  (no matches)", .{ dim: true }) }
+            // Window the picker to autocompleteMaxVisible rows around the cursor.
+            let cap: u64 = if s.autocomplete_max < 1 { 1 } else { s.autocomplete_max }
+            let total = s.picker.len()
+            let win_start: u64 = if total <= cap || s.picker_idx < cap { 0 } else if s.picker_idx + 1 >= total { total - cap } else { s.picker_idx - cap / 2 }
+            let win_end: u64 = if win_start + cap < total { win_start + cap } else { total }
+            if win_start > 0 { v.text("  ...", .{ dim: true }) }
+            let pi: u64 = 0
+            for item in s.picker {
+                if pi >= win_start && pi < win_end {
+                    let mark = if pi == s.picker_idx { ">" } else { " " }
+                    v.text_untrusted("$mark $item".clone(), if pi == s.picker_idx { .{ bold: true } } else { .{} })
+                }
+                pi += 1
+            }
+            if win_end < total { v.text("  ...", .{ dim: true }) }
+        }
+        if s.picker.is_empty() && !s.picker_searchable && s.pending_login.is_empty() {
+            let cands = ac_candidates(s.clone())
+            if !cands.is_empty() {
+                let cap_a: u64 = if s.autocomplete_max < 1 { 1 } else { s.autocomplete_max }
+                let total_a = cands.len()
+                let sel_a: u64 = if s.ac_idx < total_a { s.ac_idx } else { 0 }
+                let start_a: u64 = if total_a <= cap_a || sel_a < cap_a { 0 } else if sel_a + 1 >= total_a { total_a - cap_a } else { sel_a - cap_a / 2 }
+                let end_a: u64 = if start_a + cap_a < total_a { start_a + cap_a } else { total_a }
+                if start_a > 0 { v.text("  ...", .{ dim: true }) }
+                let ai: u64 = 0
+                for cand in cands {
+                    if ai >= start_a && ai < end_a {
+                        let mark = if ai == sel_a { ">" } else { " " }
+                        v.text_untrusted("$mark ${cand.1}".clone(), if ai == sel_a { .{ bold: true } } else { .{ dim: true } })
+                    }
+                    ai += 1
+                }
+                if end_a < total_a { v.text("  ...", .{ dim: true }) }
+            }
+        }
+        if !s.pending_login.is_empty() {
+            let stars = ""
+            let si: u64 = 0
+            while si < s.secret_buf.len() { stars.push("*"); si += 1 }
+            v.text("API key for ${s.pending_login}: $stars", .{ dim: true })
+        }
+        for wgt in s.widgets {
+            for wline in wgt.1.split("\n") {
+                v.text_untrusted(wline.clone(), .{ dim: true })
+            }
+        }
+        if s.editor_pad > 0 {
+            let pad_u8: u8 = if s.editor_pad > 255 { 255 } else { s.editor_pad.to_u8() }
+            v.row_keyed("input-row", .{ padding: .{ left: pad_u8, right: pad_u8 } }) { mut v =>
+                tui.text_input_themed(mut v, "input", mut s.input, "prompt...", height: .fixed(3))
+            }
+        } else {
+            tui.text_input_themed(mut v, "input", mut s.input, "prompt...", height: .fixed(3))
+        }
+        if !s.statuses.is_empty() {
+            let status_line = ""
+            let first = true
+            for kv in s.statuses {
+                if !first { status_line.push(" · ") }
+                first = false
+                status_line.push("${kv.0}: ${kv.1}")
+            }
+            v.text_untrusted(status_line.clone(), .{ dim: true })
+        }
+        v.text("Enter sends - q quits on empty input - model: ${s.model.provider}/${s.model.id} - tokens: ${s.total_tokens} - cost: $$${s.total_cost_micro / 1000000}.${(s.total_cost_micro % 1000000) / 10000}", .{ dim: true })
+        if !s.footer_text.is_empty() {
+            for fline in s.footer_text.split("\n") { v.text_untrusted(fline.clone(), .{ dim: true }) }
+        }
+    }
+}
+
+/// Handle the input: slash commands locally; prompts go to the worker task
+/// (or run inline when no worker is attached, e.g. headless tests).
+/// Rebuild transcript+history from session entries (all, or first `upto` messages).
+/// Text of the n-th message entry (1-based), "" when absent.
+fn message_text_at(entries: Vec<bloodpie.session.Entry>, at: u64) -> str {
+    let n: u64 = 0
+    for e in entries {
+        if e is .Message { text, .. } {
+            n += 1
+            if n == at { return text.clone() }
+        }
+    }
+    ""
+}
+
+fn apply_entries(mut s: State, entries: Vec<bloodpie.session.Entry>, upto: u64) {
+    s.virtual_state = bloodpie.cli.latest_virtual_state(entries.clone())
+    { let st = bloodpie.session.system_state(entries.clone()); if !st.0.is_empty() || !st.1.is_empty() { s.system_extra = bloodpie.session.system_fragment(st.0.clone(), bloodpie.session.system_tools_json(entries.clone())) } }
+    let edits = bloodpie.session.context_edits(entries.clone())
+    s.history.clear()
+    s.lines.clear()
+    let n: u64 = 0
+    for e in entries {
+        match e {
+            .Message { id, role, text, blocks, tool_call_id, tool_name, is_error, model_key, api, extra, thinking_level, .. } => {
+                if role != "system" || extra.is_empty() {
+                    if upto > 0 && n >= upto { break }
+                    n += 1
+                    let edit = bloodpie.session.context_edit_for(edits.clone(), id.clone())
+                    let m = bloodpie.session.entry_message(role.clone(), text.clone(), blocks.clone(), tool_call_id.clone(), tool_name.clone(), is_error, model_key.clone(), api.clone(), thinking_level.clone())
+                    let first_line = true
+                    if role != "system" {
+                        for part in text.split("\n") {
+                            s.lines.push(move if role == "assistant" { part.clone() } else if first_line { "you: $part".clone() } else { part.clone() })
+                            first_line = false
+                        }
+                    }
+                    if !(edit.0 && edit.1) { s.history.push(move if edit.0 { let rc = bloodpie.session.replacement_content(edit.2.clone()); bloodpie.session.entry_message(role.clone(), rc.0, rc.1, tool_call_id.clone(), tool_name.clone(), is_error, model_key.clone(), api.clone(), thinking_level.clone()) } else { m }) }
+                }
+            },
+                        .CustomMessage { text, blocks, display, .. } => {
+                if display { for part in text.split("\n") { s.lines.push(move part.clone()) } }
+                s.history.push(move bloodpie.session.entry_message("user", text.clone(), blocks.clone(), "", "", false))
+            },
+                        .BashExecution { command, output, exit_code, cancelled, truncated, full_output_path, excluded, .. } => {
+                s.lines.push(move "$$ $command".clone())
+                for part in output.split("\n") { s.lines.push(move part.clone()) }
+                s.history.push(move bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text(bloodpie.session.bash_execution_text(command.clone(), output.clone(), exit_code, cancelled, truncated, full_output_path.clone()))], bash_command: command.clone(), bash_output: output.clone(), bash_exit: exit_code, bash_excluded: excluded })
+            },
+.Compaction { summary, tokens_before, details, .. } => s.history.push(move bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text("(session summary) $summary")], is_compaction: true, compact_details: details.clone(), compact_tokens_before: tokens_before }),
+            .BranchSummary { summary, .. } => s.history.push(move bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text("${bloodpie.agent.branch_summary_preamble()}$summary")] }),
+            _ => {}
+        }
+    }
+}
+
+/// Case-insensitive subsequence match (Pi SelectList search feel).
+/// Allocation-free ASCII fold: this runs per row per keystroke.
+fn fuzzy_match(query: str, text: str) -> bool {
+    if query.is_empty() { return true }
+    let qi: u64 = 0
+    let ti: u64 = 0
+    while qi < query.len() && ti < text.len() {
+        let qb = query.byte(qi)
+        let tb = text.byte(ti)
+        let qf: u8 = if qb >= 65 && qb <= 90 { qb + 32 } else { qb }
+        let tf: u8 = if tb >= 65 && tb <= 90 { tb + 32 } else { tb }
+        if qf == tf { qi += 1 }
+        ti += 1
+    }
+    qi >= query.len()
+}
+
+/// Rebuild the visible picker rows under the current filter. Subsequence
+/// matching is monotone, so a filter that only grew rescans just the
+/// current matches instead of the whole list (keeps keystrokes cheap).
+fn refilter_picker(mut s: State) {
+    let incremental = !s.picker_filtered_for.is_empty() && s.picker_filter.starts_with(s.picker_filtered_for.clone()) && s.picker_filter.len() > s.picker_filtered_for.len()
+    if incremental {
+        let kept: Vec<str> = []
+        let kept_paths: Vec<str> = []
+        let i: u64 = 0
+        for label in s.picker {
+            if fuzzy_match(s.picker_filter.clone(), label.clone()) {
+                kept.push(move label.clone())
+                kept_paths.push(move s.picker_paths.get_cloned(i) ?? label.clone())
+            }
+            i += 1
+        }
+        s.picker = kept
+        s.picker_paths = kept_paths
+    } else {
+        s.picker.clear()
+        s.picker_paths.clear()
+        let i: u64 = 0
+        for label in s.picker_all {
+            if fuzzy_match(s.picker_filter.clone(), label.clone()) {
+                s.picker.push(move label.clone())
+                s.picker_paths.push(move s.picker_all_paths.get_cloned(i) ?? label.clone())
+            }
+            i += 1
+        }
+    }
+    s.picker_filtered_for = s.picker_filter.clone()
+    if s.picker_idx >= s.picker.len() { s.picker_idx = if s.picker.is_empty() { 0 } else { s.picker.len() - 1 } }
+}
+
+/// Open a (optionally searchable) picker over parallel label/value lists.
+fn open_picker(mut s: State, kind: str, move labels: Vec<str>, move paths: Vec<str>, searchable: bool) {
+    s.picker_kind = kind.clone()
+    s.picker_all = labels.clone()
+    s.picker_all_paths = if paths.is_empty() { labels.clone() } else { paths }
+    s.picker_filter = ""
+    s.picker_filtered_for = ""
+    s.picker_searchable = searchable
+    s.picker_ordinals.clear()
+    s.picker_idx = 0
+    refilter_picker(mut s)
+}
+
+/// Close any picker, including searchable bookkeeping.
+fn close_picker(mut s: State) {
+    s.picker.clear()
+    s.picker_paths.clear()
+    s.picker_all.clear()
+    s.picker_all_paths.clear()
+    s.picker_filter = ""
+    s.picker_filtered_for = ""
+    s.picker_searchable = false
+    s.picker_kind = "model".clone()
+    s.picker_idx = 0
+}
+
+/// Whether a model passes the credentialed-provider filter (Pi
+/// getAvailable). Unfiltered in the offline faux transport.
+fn model_available(s: State, m: bloodpie.ai.Model) -> bool {
+    !s.filter_available || bloodpie.ai.model_is_available(m.clone(), s.available.clone())
+}
+
+fn visible_models(s: State) -> Vec<bloodpie.ai.Model> {
+    if !s.filter_available { return s.models.clone() }
+    bloodpie.ai.available_models(s.models.clone(), s.available.clone())
+}
+
+/// Recompute credentialed providers after /login or /logout. Filtering
+/// only applies when this process runs the real HTTP transport; a faux
+/// session keeps the full catalog (and needs a restart to go live).
+fn refresh_available(mut s: State) needs { std.sys.Env, std.sys.Fs } {
+    if !s.http_transport { s.filter_available = false; s.available = []; return }
+    s.filter_available = true
+    s.available = bloodpie.providers.credentialed_provider_names(s.home.clone())
+}
+
+/// The /model selector: every model, searchable, starting at the current one.
+fn open_model_picker(mut s: State) {
+    let labels: Vec<str> = []
+    let paths: Vec<str> = []
+    let at: u64 = 0
+    let i: u64 = 0
+    for m in bloodpie.ai.sort_by_rank(visible_models(s.clone())) {
+        let q = "${m.provider}/${m.id}"
+        if m.provider == s.model.provider && m.id == s.model.id { at = i }
+        labels.push(move "${q}${if m.label.is_empty() { "" } else { " [${m.label}]" }}".clone())
+        paths.push(move q)
+        i += 1
+    }
+    if labels.is_empty() {
+        s.lines.push(move "(no authenticated providers - /login to add one)".clone())
+        return
+    }
+    open_picker(mut s, "model".clone(), labels, paths, true)
+    s.picker_idx = at
+}
+
+/// Slash-argument/command completion candidates for the current editor text:
+/// (insert text, display row). Empty when a modal picker owns the screen.
+fn ac_candidates(s: State) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if !s.picker.is_empty() || s.picker_searchable || !s.pending_login.is_empty() { return out }
+    let text = s.input.text().clone()
+    if !text.starts_with("/") { return out }
+    if text.starts_with("/model ") {
+        let pat = text[7..text.len()].clone()
+        for m in bloodpie.ai.sort_by_rank(visible_models(s.clone())) {
+            let q = "${m.provider}/${m.id}"
+            if fuzzy_match(pat.clone(), q.clone()) { out.push(move ("/model $q".clone(), q.clone())) }
+            if out.len() >= 128 { break }
+        }
+        return out
+    }
+    if text.starts_with("/login ") || text.starts_with("/logout ") {
+        let cmd = if text.starts_with("/login ") { "/login" } else { "/logout" }
+        let pat = text[cmd.len() + 1..text.len()].clone()
+        for p in bloodpie.config.known_providers() {
+            if p != "faux" && fuzzy_match(pat.clone(), p.clone()) { out.push(move ("$cmd ${p}".clone(), p.clone())) }
+        }
+        return out
+    }
+    if text.starts_with("/thinking ") {
+        let pat = text[10..text.len()].clone()
+        for l in bloodpie.rpc.thinking_levels(s.model.clone()) {
+            if fuzzy_match(pat.clone(), l.clone()) { out.push(move ("/thinking ${l}".clone(), l.clone())) }
+        }
+        return out
+    }
+    if text.contains(" ") { return out }
+    for kv in bloodpie.coding.slash_command_menu() {
+        if fuzzy_match(text.clone(), kv.0.clone()) { out.push(move (kv.0.clone(), "${kv.0} — ${kv.1}".clone())) }
+    }
+    out
+}
+
+/// Commands that take an argument get a trailing space on completion.
+fn ac_accept(mut s: State, cands: Vec<(str, str)>) {
+    if cands.is_empty() { return }
+    let pick = cands.get_cloned(if s.ac_idx < cands.len() { s.ac_idx } else { 0 }) ?? ("", "")
+    let arg_cmds: Vec<str> = ["/model", "/thinking", "/login", "/logout", "/name", "/compact", "/export", "/import", "/llama", "/bug", "/share"]
+    let suffix = if arg_cmds.contains(pick.0.clone()) { " " } else { "" }
+    s.input.set_text(move "${pick.0}$suffix".clone())
+    s.ac_idx = 0
+}
+
+pub fn submit(mut s: State) needs { bloodpie.ai.Classifier, bloodpie.ai.ImageGen, bloodpie.ai.Transport, std.sys.Fs, std.sys.Process, http.Client , std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Env, bloodpie.ai.Deltas, std.sys.Stdio} fails { bloodpie.ai.ProviderError, std.sys.IoError } {
+    let text = s.input.text().trim().clone()
+    if text.is_empty() { return }
+    s.input.clear()
+    if text == "/help" {
+        s.lines.push(move "commands: /model <pattern> /settings /resume /new /tree /quit (or Ctrl-C)")
+        return
+    }
+    if text == "/tree" {
+        let root = bloodpie.config.session_root(s.home.clone())
+        let files = bloodpie.session.list_sessions(root)
+        s.picker.clear()
+        s.picker_paths.clear()
+        if !files.is_empty() {
+            let live = if !s.session_file.is_empty() && (std.sys.Fs.exists(s.session_file.clone()) catch { std.sys.IoError { .. } => false }) { s.session_file.clone() } else { "" }
+            let path = if !live.is_empty() { live } else { files.get_cloned(0) ?? "" }
+            let entries = bloodpie.session.load(path.clone()) catch { std.sys.IoError { .. } => [], std.Malformed { .. } => [] }
+            s.picker_paths.push(move path)
+            let labels = bloodpie.session.labels_of(entries.clone())
+            let filter_mode = if !s.tree_filter_override.is_empty() { s.tree_filter_override.clone() } else { bloodpie.config.load_settings(s.home.clone()).tree_filter_mode }
+            s.tree_filter_override = ""
+            s.picker_ordinals.clear()
+            let n: u64 = 0
+            for e in entries {
+                if e is .Message { id, role, text, .. } {
+                    n += 1
+                    let label = ""
+                    for kv in labels { if kv.0 == id { label = " [${kv.1}]" } }
+                    let include = if filter_mode == "user-only" { role == "user" } else if filter_mode == "labeled-only" { !label.is_empty() } else { true }
+                    if include {
+                        let preview = text.replace("\n", " ")
+                        s.picker.push(move "#$n $role$label: ${preview[0..(if preview.len() < 48 { preview.len() } else { 48 })]}".clone())
+                        s.picker_ordinals.push(move n)
+                    }
+                }
+            }
+        }
+        if s.picker.is_empty() {
+            s.lines.push(move "no session history yet".clone())
+        } else {
+            s.picker_kind = "tree".clone()
+            s.picker_idx = 0
+        }
+        return
+    }
+    if text == "/resume" {
+        let root = bloodpie.config.session_root(s.home.clone())
+        s.picker.clear()
+        s.picker_paths.clear()
+        for f in bloodpie.session.list_sessions(root) {
+            let entries = bloodpie.session.load(f.clone()) catch { std.sys.IoError { .. } => [], std.Malformed { .. } => [] }
+            // Pi selector label: session name, else first user message.
+            let label = bloodpie.session.session_name(entries.clone())
+            if label.is_empty() {
+                for e in entries {
+                    if e is .Message { role: "user", text, .. } { label = text.replace("\n", " "); break }
+                }
+            }
+            let short = if label.len() > 44 { "${label[0..44]}..." } else { label.clone() }
+            let base = f.clone()
+            let slash_at = base.rfind("/") ?? 0
+            let fname = if slash_at + 1 < base.len() { base[slash_at + 1..base.len()].clone() } else { base.clone() }
+            s.picker.push(move "$short (${bloodpie.session.message_count(entries.clone())} msgs, $fname)".clone())
+            s.picker_paths.push(move f.clone())
+        }
+        if s.picker.is_empty() {
+            s.lines.push(move "no saved sessions".clone())
+        } else {
+            s.picker_kind = "resume".clone()
+            s.picker_idx = 0
+        }
+        return
+    }
+    if text == "/settings" {
+        let cfg_s = bloodpie.config.load_settings(s.home.clone())
+        open_picker(mut s, "settings".clone(),
+            ["theme — ${s.theme_name}".clone(), "thinking — ${bloodpie.rpc.thinking_name(s.thinking)}".clone(), "model — ${s.model.provider}/${s.model.id}".clone(), "compaction — ${if s.compact_on { "on" } else { "off" }}".clone(), "cache-warming — ${cfg_s.cache_warming}".clone()],
+            ["theme".clone(), "thinking".clone(), "model".clone(), "compaction".clone(), "cache-warming".clone()], false)
+        return
+    }
+    if text.starts_with("!") && text.len() > 1 {
+        let excl = text.starts_with("!!")
+        let cmd = text[if excl { 2 } else { 1 }..text.len()].clone()
+        let (cmd, r) = bloodpie.cli.run_user_bash(s.exts.clone(), cmd.clone(), excl, ".", .None)?
+        s.lines.push(move "$$ $cmd".clone())
+        s.lines.push(move r.text.clone())
+        { let bout = if r.raw.is_empty() { r.text.clone() } else { r.raw.clone() }
+        s.history.push(move bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text(bloodpie.session.bash_execution_text(cmd.clone(), bout.clone(), r.exit_code, false, r.truncated, r.full_output_path.clone()))], bash_command: cmd.clone(), bash_output: bout, bash_exit: r.exit_code, bash_excluded: excl, bash_truncated: r.truncated, bash_full_path: r.full_output_path.clone() }) }
+        return
+    }
+    if text.starts_with("/name") {
+        let label = if text.len() > 6 { text[6..text.len()].trim().clone() } else { "" }
+        if label.is_empty() {
+            s.lines.push(move "session name: ${if s.session_name.is_empty() { "(unset)" } else { s.session_name.clone() }}".clone())
+        } else {
+            s.session_name = label.clone()
+            s.lines.push(move "session named: $label".clone())
+        }
+        return
+    }
+    if text == "/debug" {
+        let dbg_path = "${bloodpie.config.agent_root(s.home.clone())}/pi-debug.log"
+        let parts: Vec<str> = ["=== rendered lines ==="]
+        for l in s.lines { parts.push(move l.clone()) }
+        parts.push(move "=== messages ===".clone())
+        for m in s.history { parts.push(move bloodpie.rpc.message_json(m.clone(), s.model.provider.clone(), s.model.id.clone(), 0)) }
+        let _dw = std.sys.write_text(dbg_path.clone(), std.text.join(parts, "\n")) catch { std.sys.IoError { .. } => () }
+        s.lines.push(move "debug log: $dbg_path".clone())
+        return
+    }
+    if text == "/copy" {
+        let last_text = ""
+        for m in s.history { if m.role is .Assistant { last_text = bloodpie.ai.message_text(m.clone()) } }
+        if last_text.is_empty() {
+            s.lines.push(move "(nothing to copy)".clone())
+        } else if bloodpie.tools.copy_to_clipboard(last_text.clone(), ".") {
+            s.lines.push(move "copied last reply to clipboard".clone())
+        } else {
+            s.lines.push(move "(no clipboard tool found)".clone())
+            s.lines.push(move last_text)
+        }
+        return
+    }
+    if text == "/new" {
+        s.history.clear()
+        s.session_name = ""
+        s.session_file = bloodpie.session.new_session_file(bloodpie.config.session_root(s.home.clone()), std.sys.Env.var("PWD") ?? ".", bloodpie.cli.fresh_session_id() catch { std.os.Errno { .. } => "s-new" }, bloodpie.cli.now_ms())
+        s.lines.push(move "(new session)")
+        return
+    }
+    if text == "/quit" {
+        s.quit_wanted = true
+        return
+    }
+    if text == "/hotkeys" {
+        s.lines.push(move "enter submit · tab complete · esc abort/close · double-esc tree/fork".clone())
+        s.lines.push(move "app.clear ${bloodpie.tui.chord_name(s.quit_code, s.quit_mods)} · app.exit ${bloodpie.tui.chord_name(s.key_exit_code, s.key_exit_mods)} · app.interrupt ${bloodpie.tui.chord_name(s.key_interrupt_code, s.key_interrupt_mods)}".clone())
+        s.lines.push(move "app.model.select ${bloodpie.tui.chord_name(s.key_model_code, s.key_model_mods)} · app.model.cycleForward ${bloodpie.tui.chord_name(s.key_cycle_code, s.key_cycle_mods)} · app.model.cycleBackward ${bloodpie.tui.chord_name(s.key_cycle_back_code, s.key_cycle_back_mods)}".clone())
+        s.lines.push(move "app.thinking.cycle ${bloodpie.tui.chord_name(s.key_think_code, s.key_think_mods)} · app.thinking.toggle ${bloodpie.tui.chord_name(s.key_toggle_code, s.key_toggle_mods)} · app.message.followUp ${bloodpie.tui.chord_name(s.key_follow_code, s.key_follow_mods)}".clone())
+        s.lines.push(move "app.session.new ${bloodpie.tui.chord_name(s.key_new_code, s.key_new_mods)} · app.session.tree ${bloodpie.tui.chord_name(s.key_tree_code, s.key_tree_mods)} · app.session.fork ${bloodpie.tui.chord_name(s.key_fork_code, s.key_fork_mods)} · app.session.resume ${bloodpie.tui.chord_name(s.key_resume_code, s.key_resume_mods)} (keybindings.json to change)".clone())
+        return
+    }
+    if text == "/changelog" {
+        s.lines.push(move "${bloodpie.version()} — Pi parity, see PARITY.md in the repo".clone())
+        return
+    }
+    if text.starts_with("/thinking") {
+        let arg = if text.len() > 10 { text[10..text.len()].trim().clone() } else { "".clone() }
+        if arg.is_empty() {
+            s.picker_kind = "thinking".clone()
+            s.picker.clear()
+            let cur_t = bloodpie.rpc.thinking_name(s.thinking)
+            let ti: u64 = 0
+            for l in bloodpie.rpc.thinking_levels(s.model.clone()) { if l == cur_t { s.picker_idx = ti }; s.picker.push(move l.clone()); ti += 1 }
+        } else {
+            match bloodpie.ai.parse_thinking(arg.clone()) {
+                .Some(lvl) => { s.thinking = lvl; s.lines.push(move "thinking: $arg".clone()) },
+                .None => s.lines.push(move "unknown thinking level: $arg".clone()),
+            }
+        }
+        return
+    }
+    if text.starts_with("/trust") {
+        let arg = if text.len() > 7 { text[7..text.len()].trim().clone() } else { "".clone() }
+        let cwd_abs = std.sys.Env.var("PWD") ?? "."
+        if arg == "on" || arg == "off" {
+            s.trusted = arg == "on"
+            let _sv2 = try bloodpie.config.set_trust(s.home.clone(), cwd_abs, s.trusted)
+            s.lines.push(move "project trust: $arg (saved)".clone())
+        } else {
+            s.lines.push(move "project trust: ${if s.trusted { "on" } else { "off" }} — /trust on|off to change".clone())
+        }
+        return
+    }
+    if text.starts_with("/export") || text == "/share" {
+        let arg = if text.len() > 8 { text[8..text.len()].trim().clone() } else { "".clone() }
+        let out_path = if text.starts_with("/export") && !arg.is_empty() { arg } else { "./bloodpie-session.html".clone() }
+        match try std.sys.write_text(out_path.clone(), bloodpie.session.export_html(entries_of_history(s.history.clone(), s.session_name.clone()), "bloodpie session")) {
+            .Ok(_) => s.lines.push(move "exported: $out_path".clone()),
+            .Err(_) => s.lines.push(move "(export failed)".clone()),
+        }
+        return
+    }
+    if text == "/bug" {
+        let _code: Option<u8> = try bloodpie.cli.bug_report(s.home.clone())
+        s.lines.push(move "bug report written: ./bloodpie-bug-report.md (attach it to a GitHub issue)".clone())
+        return
+    }
+    if text.starts_with("/import") {
+        let path = if text.len() > 8 { text[8..text.len()].trim().clone() } else { "".clone() }
+        if path.is_empty() {
+            s.lines.push(move "usage: /import <session.jsonl>".clone())
+            return
+        }
+        let entries = bloodpie.session.load(path.clone()) catch { std.sys.IoError { .. } => [], std.Malformed { .. } => [] }
+        if entries.is_empty() {
+            s.lines.push(move "could not import: $path".clone())
+        } else {
+            apply_entries(mut s, entries, 0)
+            s.session_file = bloodpie.session.new_session_file(bloodpie.config.session_root(s.home.clone()), std.sys.Env.var("PWD") ?? ".", bloodpie.cli.fresh_session_id() catch { std.os.Errno { .. } => "s-import" }, bloodpie.cli.now_ms())
+            s.lines.push(move "(imported ${s.history.len()} messages into a new session)".clone())
+        }
+        return
+    }
+    if text == "/clone" {
+        let new_file = bloodpie.session.new_session_file(bloodpie.config.session_root(s.home.clone()), std.sys.Env.var("PWD") ?? ".", bloodpie.cli.fresh_session_id() catch { std.os.Errno { .. } => "s-clone" }, bloodpie.cli.now_ms())
+        let slash4 = new_file.rfind("/") ?? 0
+        if slash4 > 0 { std.sys.Fs.make_dir_all(new_file[0..slash4].clone()) catch { std.sys.IoError { .. } => {} } }
+        match try bloodpie.session.save(new_file.clone(), bloodpie.session.stamp_entries(entries_of_history(s.history.clone(), s.session_name.clone()), bloodpie.cli.now_ms())) {
+            .Ok(_) => { s.session_file = new_file.clone(); s.lines.push(move "cloned session: $new_file".clone()) },
+            .Err(_) => s.lines.push(move "(clone failed)".clone()),
+        }
+        return
+    }
+    if text == "/fork" {
+        s.fork_mode = true
+        s.tree_filter_override = "user-only".clone()
+        s.input.set_text(move "/tree".clone())
+        let _done4: Option<()> = try submit(mut s)
+        return
+    }
+    if text == "/reload" {
+        s.system = bloodpie.coding.load_system_prompt(s.home.clone(), std.sys.Env.var("PWD") ?? ".", s.trusted)
+        apply_keybindings(mut s, s.home.clone())
+        s.lines.push(move "(reloaded system prompt, skills, prompts, keybindings; extensions reload each turn)".clone())
+        return
+    }
+    if text.starts_with("/login") {
+        let provider = if text.len() > 7 { text[7..text.len()].trim().clone() } else { "".clone() }
+        let oauth_providers: Vec<str> = ["anthropic", "openai-codex", "github-copilot", "google-ai-ultra"]
+        if provider.is_empty() {
+            let labels: Vec<str> = []
+            let paths: Vec<str> = []
+            for p in bloodpie.config.known_providers() {
+                if p == "faux" { continue }
+                let env_name = bloodpie.config.provider_env_key(p.clone())
+                let status = if oauth_providers.contains(p.clone()) { "OAuth sign-in".clone() } else if !(bloodpie.config.auth_entry(s.home.clone(), p.clone()).0.is_empty()) { "key saved".clone() } else if !env_name.is_empty() && !(std.sys.Env.var(env_name) ?? "").is_empty() { "env key set".clone() } else { "no key".clone() }
+                labels.push(move "$p — $status".clone())
+                paths.push(move p.clone())
+            }
+            open_picker(mut s, "login".clone(), labels, paths, true)
+        } else if oauth_providers.contains(provider.clone()) {
+            s.lines.push(move "$provider uses browser OAuth: quit and run: bloodpie auth login $provider".clone())
+        } else {
+            s.pending_login = provider.clone()
+            s.secret_buf = ""
+            s.lines.push(move "enter API key for $provider (hidden; Enter saves, Esc cancels)".clone())
+        }
+        return
+    }
+    if text.starts_with("/logout") {
+        let provider = if text.len() > 8 { text[8..text.len()].trim().clone() } else { "".clone() }
+        if provider.is_empty() {
+            let have: Vec<str> = []
+            for p in bloodpie.config.known_providers() {
+                if !(bloodpie.config.auth_entry(s.home.clone(), p.clone()).0.is_empty()) { have.push(move p.clone()) }
+            }
+            if have.is_empty() {
+                s.lines.push(move "(no stored credentials)".clone())
+            } else {
+                open_picker(mut s, "logout".clone(), have.clone(), have, true)
+            }
+        } else if bloodpie.config.remove_auth_entry(s.home.clone(), provider.clone()) {
+            s.lines.push(move "logged out: $provider".clone())
+            refresh_available(mut s)
+        } else {
+            s.lines.push(move "no stored credentials for $provider".clone())
+        }
+        return
+    }
+    if text == "/mcp" {
+        let configs = bloodpie.mcp.load_configs_in(s.agent_root.clone(), ".", s.trusted)
+        if configs.is_empty() {
+            s.lines.push(move "no MCP servers configured (bloodpie mcp add ...)".clone())
+        } else {
+            for cfg in configs {
+                let desc = if cfg.description.is_empty() { "".clone() } else { " — ${cfg.description}".clone() }
+                s.lines.push(move "mcp ${cfg.name} [${cfg.exposure}]${if cfg.disabled { " (disabled)" } else { "" }}$desc".clone())
+            }
+            s.lines.push(move "(tools connect per turn; /reload after config changes)".clone())
+        }
+        return
+    }
+    if text == "/scoped-models" {
+        let enabled = bloodpie.config.load_settings(s.home.clone()).enabled_models
+        let labels: Vec<str> = []
+        let paths: Vec<str> = []
+        for m in bloodpie.ai.sort_by_rank(visible_models(s.clone())) {
+            let q = "${m.provider}/${m.id}"
+            let on = enabled.is_empty() || enabled.contains(q.clone())
+            labels.push(move "${if on { "[x]" } else { "[ ]" }} $q${if m.label.is_empty() { "" } else { " [${m.label}]" }}".clone())
+            paths.push(move q)
+        }
+        open_picker(mut s, "scoped".clone(), labels, paths, true)
+        s.lines.push(move "(scoped models: type to filter, Enter toggles, Esc closes; empty = all enabled)".clone())
+        return
+    }
+    if text == "/tree" || text == "/session" {
+        s.lines.push(move "messages: ${s.history.len()}  model: ${s.model.provider}/${s.model.id}".clone())
+        return
+    }
+    if text.starts_with("/model") {
+        let pat = if text.len() > 6 { text[6..text.len()].trim().clone() } else { "" }
+        if pat.is_empty() {
+            open_model_picker(mut s)
+            return
+        }
+        match bloodpie.ai.resolve_model(s.models.clone(), pat.clone()) {
+            .Some(m) => { let prev = "${s.model.provider}/${s.model.id}"; s.model = m.clone(); bloodpie.ext.emit(s.exts.clone(), "model_select", "{\"model\":\"${m.provider}/${m.id}\",\"previousModel\":\"$prev\",\"source\":\"set\"}", ".", .None); s.lines.push(move "model: ${m.provider}/${m.id}".clone()) },
+            .None => s.lines.push(move "no model matches: $pat".clone()),
+        }
+        return
+    }
+    if text.starts_with("/") {
+        s.lines.push(move "unknown command: $text".clone())
+        return
+    }
+    s.lines.push(move "you: $text".clone())
+    let sys = if s.system.is_empty() { bloodpie.coding.default_system_prompt() } else { s.system.clone() }
+    let no_mcp = bloodpie.mcp.Pool.empty()
+    defer bloodpie.mcp.Pool.close(move no_mcp)
+    let reply = bloodpie.agent.run_hosted(s.model.clone(), sys, s.history.clone(), text.clone(), s.thinking, ".", mut no_mcp, "", [], .None, .None, bloodpie.tools.shell_for_bash(), [], true, 16384, 20000, "", false, .None, bloodpie.config.thinking_budgets(bloodpie.config.load_settings(s.home.clone())))?
+    s.history.push(move bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text(text)] })
+    s.history.push(move reply.clone())
+    s.total_tokens += reply.usage.total
+    s.total_cost_micro += bloodpie.ai.usage_cost_micro(s.model.clone(), reply.usage)
+    s.lines.push(move bloodpie.ai.message_text(reply))
+}
+
+fn on(mut s: State, move msg: Msg) -> tui.Action {
+    match msg {
+        .Send => .Redraw,
+        .Delta(t) => { s.live.push(t); .Redraw },
+        .Note { text } => {
+            s.lines.push(move text.clone())
+            tui.Action.Redraw
+        },
+        .Status { text } => {
+            let tab = text.find("\t") ?? text.len()
+            let key = text[0..tab].clone()
+            let val = if tab < text.len() { text[tab + 1..text.len()].clone() } else { "" }
+            let kept: Vec<(str, str)> = []
+            for kv in s.statuses { if kv.0 != key { kept.push(move kv.clone()) } }
+            if !val.is_empty() { kept.push(move (key, val)) }
+            s.statuses = kept
+            .Redraw
+        },
+        .Title { text } => { s.custom_title = text.clone(); .Redraw },
+        .Widget { text } => {
+            let tab = text.find("\t") ?? text.len()
+            let key = text[0..tab].clone()
+            let val = if tab < text.len() { text[tab + 1..text.len()].clone() } else { "" }
+            let kept: Vec<(str, str)> = []
+            for kv in s.widgets { if kv.0 != key { kept.push(move kv.clone()) } }
+            if !val.is_empty() { kept.push(move (key, val)) }
+            s.widgets = kept
+            .Redraw
+        },
+        .EditorText { text } => { s.input.set_text(move text.clone()); .Redraw },
+        .Header { text } => { s.header_text = text.clone(); .Redraw },
+        .Footer { text } => { s.footer_text = text.clone(); .Redraw },
+        .LlamaList { items, note, picker, repo } => {
+            s.busy = false
+            if !note.is_empty() { s.lines.push(move note.clone()) }
+            if !repo.is_empty() { s.pending_llama_repo = repo.clone() }
+            if items.is_empty() {
+                if note.is_empty() { s.lines.push(move "no llama.cpp router models (set LLAMA_BASE_URL or models.json llama.cpp baseUrl)".clone()) }
+            } else {
+                s.picker_kind = picker.clone()
+                s.picker.clear()
+                for it in items { s.picker.push(move it.clone()) }
+                s.picker_idx = 0
+                s.lines.push(move if picker == "llama-hf" { "Hugging Face results — Enter picks a repository".clone() } else if picker == "llama-quant" { "Select quantization — Enter downloads".clone() } else { "llama.cpp models — Enter toggles load/unload, Esc closes".clone() })
+            }
+            .Redraw
+        },
+        .Compacted { summary, cut, cost_micro, details, tokens_before } => {
+            if cut == 0 || summary.is_empty() {
+                s.lines.push(move "(nothing to compact)".clone())
+            } else {
+                let kept = s.history.slice(cut, s.history.len())
+                s.history.clear()
+                s.history.push(move bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text("(session summary) $summary")], is_compaction: true, compact_details: details.clone(), compact_tokens_before: tokens_before })
+                for m in kept { s.history.push(move m.clone()) }
+                s.lines.clear()
+                s.lines.push(move "(compacted $cut messages; summary in context${if s.notice_compaction_costs && cost_micro > 0 { "; cost ~$$${cost_micro / 1000000}.${(cost_micro % 1000000) / 10000}" } else { "" }})".clone())
+                for m in s.history { s.lines.push(move if m.role is .Assistant { bloodpie.ai.message_text(m.clone()) } else { "you: ${bloodpie.ai.message_text(m.clone())}".clone() }) }
+            }
+            s.busy = false
+            .Redraw
+        },
+        .Navigated { summary } => {
+            if !s.pending_nav_path.is_empty() { s.session_file = s.pending_nav_path.clone() }
+            if s.fork_mode {
+                s.fork_mode = false
+                let fork_text3 = message_text_at(s.pending_nav_entries.clone(), s.pending_nav_upto)
+                s.session_file = bloodpie.session.new_session_file(s.session_root.clone(), ".", "s-fork", 0)
+                if !fork_text3.is_empty() { s.input.set_text(move fork_text3) }
+            }
+            apply_entries(mut s, s.pending_nav_entries.clone(), s.pending_nav_upto)
+            s.pending_nav_entries.clear()
+            if !summary.is_empty() {
+                let upto2 = s.pending_nav_upto
+                s.history.push(move bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text("${bloodpie.agent.branch_summary_preamble()}$summary")] })
+                s.lines.push(move "(navigated to message $upto2 with branch summary attached)".clone())
+            } else {
+                s.lines.push(move "(navigated to message ${s.pending_nav_upto}; new prompts branch from here)".clone())
+            }
+            s.busy = false
+            .Redraw
+        },
+        .Done { prompt, text, tokens, cost_micro, thinking, routed_model, virtual_state, sys_extra, extra_texts, extra_show } => {
+            if !sys_extra.is_empty() { s.system_extra = sys_extra.clone() }
+            if !virtual_state.is_empty() { s.virtual_state = virtual_state.clone() }
+            if !routed_model.is_empty() { s.lines.push(move "(routed: $routed_model)".clone()) }
+            if !s.hide_thinking && !thinking.trim().is_empty() {
+                s.lines.push(move "thinking: ${thinking.trim()}".clone())
+            }
+            s.busy = false
+            s.total_tokens += tokens
+            s.total_cost_micro += cost_micro
+            s.live = ""
+            s.history.push(move bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text(prompt)] })
+            s.history.push(move bloodpie.ai.Message { role: .Assistant, content: [bloodpie.ai.Content.Text(text.clone())] })
+            { let xi: u64 = 0; for xt in extra_texts { s.history.push(move bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text(xt.clone())] }); if extra_show.get_cloned(xi) ?? true { s.lines.push(move xt.clone()) }; xi += 1 } }
+            s.lines.push(move text)
+            if !s.followups.is_empty() { s.pending_followup = true }
+            .Redraw
+        },
+        .Failed(t) => {
+            s.busy = false
+            s.live = ""
+            s.lines.push(move "error: $t".clone())
+            .Redraw
+        },
+    }
+}
+
+/// Worker loop: runs the agent per Work item, streaming deltas to the UI inbox.
+fn worker(work: std.sync.Channel<Work>, inbox: std.sync.Shared<std.sync.Mutex<std.sync.Sink<Msg>>>, waker: terminal.Waker) needs { bloodpie.ai.Classifier, bloodpie.ai.ImageGen, bloodpie.ai.Transport, std.sys.Fs, std.sys.Process, terminal.TermWakeSys, http.Client, std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Stdio , bloodpie.ai.Deltas} {
+    let warm_state = bloodpie.warming.new_state()
+    defer std.sync.Shared.release_mutex(move warm_state)
+    scope {
+    let warm_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+    defer bloodpie.warming.cancel_tasks(move warm_tasks)
+    loop (guard: u64 = 0) {
+        if guard > 100000 { break }
+        match try work.recv() {
+            .Err(_) => break,
+            .Ok(item) => {
+                let Work { shell, compact_on, home, agent_root, session_name, trusted, budgets, retention, kind, nav_entries, nav_upto, branch_reserve, session_file, route_catalog, virtual_state, system_extra, ui, prompt, model, system, history, thinking, cancel, steer } = item
+                if kind == "llama" {
+                    let server = bloodpie.llama.server_url_in(agent_root.clone(), prompt.split("\n").get_cloned(0) ?? "")
+                    let lkey = bloodpie.config.auth_key_in(agent_root.clone(), "llama.cpp")
+                    let action = prompt.split("\n").get_cloned(1) ?? ""
+                    let hf_tok = prompt.split("\n").get_cloned(2) ?? ""
+                    if action.starts_with("search:") {
+                        let sitems: Vec<str> = []
+                        let snote = ""
+                        match try bloodpie.llama.hf_search(action[7..action.len()].clone(), hf_tok.clone()) {
+                            .Ok(found) => { for f in found { sitems.push(move "${f.0} (${f.1} downloads)".clone()) } },
+                            .Err(e) => snote = "llama: ${e.message}".clone(),
+                        }
+                        std.sync.Shared.release_mutex(move ui)
+                        std.tasks.CancelSource.close(move cancel)
+                        std.sync.Shared.release_mutex(move steer)
+                        send_msg(inbox, move Msg.LlamaList { items: sitems, note: snote, picker: "llama-hf" })
+                        let _woke5 = waker.wake()
+                        continue(guard + 1)
+                    }
+                    if action.starts_with("quants:") {
+                        let repo = action[7..action.len()].clone()
+                        let qitems: Vec<str> = []
+                        let qnote = ""
+                        match try bloodpie.llama.hf_quants(repo.clone(), hf_tok.clone()) {
+                            .Ok(pair) => { if !pair.1.is_empty() { qnote = "gated repo (${pair.1}): the server needs HF_TOKEN with access".clone() }; for q in pair.0 { qitems.push(move "${q.0}${if q.1 > 0 { " · ${q.1 / 1048576} MiB".clone() } else { "".clone() }}${if q.0 == "Q4_K_M" { " · recommended".clone() } else { "".clone() }}".clone()) } },
+                            .Err(e) => qnote = "llama: ${e.message}".clone(),
+                        }
+                        std.sync.Shared.release_mutex(move ui)
+                        std.tasks.CancelSource.close(move cancel)
+                        std.sync.Shared.release_mutex(move steer)
+                        send_msg(inbox, move Msg.LlamaList { items: qitems, note: qnote, picker: "llama-quant", repo })
+                        let _woke6 = waker.wake()
+                        continue(guard + 1)
+                    }
+                    let verb = if action.starts_with("load:") { "load" } else if action.starts_with("unload:") { "unload" } else if action.starts_with("download:") { "download" } else { "" }
+                    let target = if verb.is_empty() { "".clone() } else { action[verb.len() + 1..action.len()].clone() }
+                    let res = provide { ChannelDeltas(inbox, waker), std.sys.SystemStdio } { bloodpie.llama.act_and_list(server, lkey, verb.clone(), target) }
+                    let items: Vec<str> = []
+                    items.push(move "+ Download model from Hugging Face".clone())
+                    for m in res.0 { items.push(move "${m.0} [${m.1}]".clone()) }
+                    std.sync.Shared.release_mutex(move ui)
+                    std.tasks.CancelSource.close(move cancel)
+                    std.sync.Shared.release_mutex(move steer)
+                    send_msg(inbox, move Msg.LlamaList { items, note: res.1.clone() })
+                    let _woke4 = waker.wake()
+                    continue(guard + 1)
+                }
+                if kind == "compact" {
+                    let cut = bloodpie.agent.compact_cut(history.clone(), bloodpie.cli.keep_for(bloodpie.config.load_settings_in(agent_root.clone()), model.clone()))
+                    let compact_cost: u64 = 0
+                    let compact_details2 = ""
+                    let summary = if cut == 0 { "".clone() } else {
+                        match try bloodpie.agent.summarize_with_usage(model.clone(), history.slice(0, cut), prompt.clone()) {
+                            .Ok(pair) => { compact_cost = bloodpie.ai.usage_cost_micro(model.clone(), pair.1.clone()); compact_details2 = pair.2.clone(); pair.0.clone() },
+                            .Err(_) => "(summary unavailable)".clone(),
+                        }
+                    }
+                    std.sync.Shared.release_mutex(move ui)
+                    std.tasks.CancelSource.close(move cancel)
+                    std.sync.Shared.release_mutex(move steer)
+                    send_msg(inbox, move Msg.Compacted { summary, cut, cost_micro: compact_cost, details: compact_details2, tokens_before: bloodpie.ai.estimate_tokens(history.clone()) })
+                    let _woke3 = waker.wake()
+                    continue(guard + 1)
+                }
+                if kind == "navigate" {
+                    if bloodpie.ext.hook_cancelled(bloodpie.ext.load_extensions_in(agent_root.clone(), home.clone(), ".", trusted), "on_session_before_tree", "{\"upto\":$nav_upto}", ".", .Some(ui.share())) {
+                        std.sync.Shared.release_mutex(move ui)
+                        std.tasks.CancelSource.close(move cancel)
+                        std.sync.Shared.release_mutex(move steer)
+                        send_msg(inbox, move Msg.Navigated { summary: "(navigation cancelled by extension)" })
+                        let _woke2x = waker.wake()
+                        continue(guard + 1)
+                    }
+                    // Branch navigation with summary (Pi navigateTree):
+                    // summarize entries past the target, persist a
+                    // BranchSummary entry as the new leaf, report back.
+                    let abandoned: Vec<bloodpie.ai.Message> = []
+                    let kept_entries: Vec<bloodpie.session.Entry> = []
+                    let n2: u64 = 0
+                    let target_id = ""
+                    let leaf_id = ""
+                    for e in nav_entries {
+                        match e {
+                            .Message { id, role, text, .. } => {
+                                leaf_id = id.clone()
+                                n2 += 1
+                                if n2 <= nav_upto {
+                                    target_id = id.clone()
+                                    kept_entries.push(move e.clone())
+                                } else {
+                                    abandoned.push(move bloodpie.ai.Message { role: if role == "assistant" { .Assistant } else { .User }, content: [bloodpie.ai.Content.Text(text.clone())] })
+                                }
+                            },
+                            _ => { if n2 <= nav_upto { kept_entries.push(move e.clone()) } },
+                        }
+                    }
+                    let summary_pair: (str, bloodpie.ai.Usage, str) = if abandoned.is_empty() { ("".clone(), bloodpie.ai.Usage {}, "".clone()) } else {
+                        match try bloodpie.agent.summarize_branch(model.clone(), abandoned, if branch_reserve > 0 { branch_reserve } else { 16384 }) { .Ok(pr) => pr, .Err(_) => ("".clone(), bloodpie.ai.Usage {}, "".clone()) }
+                    }
+                    let summary = summary_pair.0.clone()
+                    if !summary.is_empty() {
+                        kept_entries.push(move bloodpie.session.Entry.BranchSummary { id: "bs-$n2", parent: target_id.clone(), summary: summary.clone(), usage_input: summary_pair.1.input, usage_output: summary_pair.1.output, from_id: leaf_id.clone(), details: summary_pair.2.clone() })
+                    }
+                    let nav_file = if !session_file.is_empty() { session_file.clone() } else { "${bloodpie.config.session_root_in(agent_root.clone(), home.clone())}/${bloodpie.session.session_dir_name(".")}/session.jsonl" }
+                    let slash2 = nav_file.rfind("/") ?? 0
+                    if slash2 > 0 { std.sys.Fs.make_dir_all(nav_file[0..slash2].clone()) catch { std.sys.IoError { .. } => {} } }
+                    let _sv = try bloodpie.session.save(nav_file, bloodpie.session.stamp_entries(kept_entries, bloodpie.cli.now_ms()))
+                    bloodpie.ext.emit(bloodpie.ext.load_extensions_in(agent_root.clone(), home.clone(), ".", trusted), "session_tree", "{\"targetId\":\"${bloodpie.rpc.esc(target_id.clone())}\"}", ".", .Some(ui.share()))
+                    std.sync.Shared.release_mutex(move ui)
+                    std.tasks.CancelSource.close(move cancel)
+                    std.sync.Shared.release_mutex(move steer)
+                    send_msg(inbox, move Msg.Navigated { summary })
+                    let _woke2 = waker.wake()
+                    continue(guard + 1)
+                }
+                warm_tasks = bloodpie.warming.stop_all(warm_state, move warm_tasks)
+                let warm_ctx = history.clone()
+                warm_ctx.push(move bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text(prompt.clone())] })
+                let worker_settings = bloodpie.config.load_settings_in(agent_root.clone())
+                let no_mcp = if bloodpie.config.disabled_builtins(worker_settings.clone()).contains("mcp") { bloodpie.mcp.Pool.empty() } else { bloodpie.mcp.connect_all_in(bloodpie.mcp.load_configs_in(agent_root.clone(), ".", trusted), agent_root.clone()) }
+                defer bloodpie.mcp.Pool.close(move no_mcp)
+                no_mcp.auto_codemode = bloodpie.mcp.auto_enable_codemode_in(agent_root.clone(), ".", trusted)
+                let exts = bloodpie.ext.load_extensions_in(agent_root.clone(), home.clone(), ".", trusted)
+                let worker_tools = bloodpie.config.select_tools(bloodpie.cli.tool_names_of(exts.clone(), no_mcp), worker_settings.clone(), [], [], false, false)
+                if bloodpie.warming.plan_midrun(warm_state, worker_settings.cache_warming.clone(), model.clone(), system.clone(), warm_ctx.clone(), bloodpie.warming.snapshot_tools(exts.clone(), no_mcp, worker_tools.clone()), thinking, "", budgets, exts.clone(), ".", retention.clone()) {
+                    warm_tasks.push(move fork { bloodpie.warming.run_popped(warm_state.share()) })
+                }
+                let tok = cancel.token()
+                let reply_turn: Option<bloodpie.agent.Turn> = provide { ChannelDeltas(inbox, waker) , std.sys.SystemStdio } {
+                    try {
+                        .Some(bloodpie.agent.run_hosted_traced(model.clone(), system.clone(), history.clone(), prompt.clone(), thinking, ".", mut no_mcp, "", exts.clone(), .Some(tok), move .Some(steer), shell, worker_tools, compact_on, bloodpie.cli.reserve_for(worker_settings.clone(), model.clone()), bloodpie.cli.keep_for(worker_settings.clone(), model.clone()), worker_settings.steering_mode.clone(), "", false, .Some(ui.share()), budgets, worker_settings.image_auto_resize, route_catalog.clone(), virtual_state.clone(), bloodpie.session.session_id_of_file(session_file.clone()), session_file.clone(), agent_root.clone(), [], bloodpie.config.agent_retry_budget(worker_settings.clone()).0, bloodpie.config.agent_retry_budget(worker_settings.clone()).1, bloodpie.config.agent_retry_budget(worker_settings.clone()).2)?)
+                    } catch {
+                        _ => .None,
+                    }
+                }
+                let reply: Option<bloodpie.ai.Message> = match reply_turn { .Some(tn) => .Some(tn.reply.clone()), .None => .None }
+                if reply is .Some(r2) {
+                    if worker_settings.show_cache_miss_notices {
+                        if bloodpie.session.detect_cache_miss(entries_of_history(history.clone(), ""), r2.usage.input, r2.usage.cache_read, r2.usage.cache_write, "${model.provider}/${model.id}", bloodpie.cli.now_ms(), "") is .Some(miss) {
+                            let est_micro = miss.missed_tokens * (if model.cost.input_micro > model.cost.cache_read_micro { model.cost.input_micro - model.cost.cache_read_micro } else { 0 }) / 1000000
+                            if miss.missed_tokens >= 20000 || est_micro >= 100000 {
+                                let label = if miss.idle_ms >= 300000 { "Cache miss after ${miss.idle_ms / 60000}m idle" } else { "Cache miss" }
+                                let cost = if est_micro >= 10000 { " (~$$${est_micro / 1000000}.${(est_micro % 1000000) / 10000})" } else { "" }
+                                send_msg(inbox, move Msg.Note { text: "$label: ${miss.missed_tokens} tokens re-billed$cost".clone() })
+                            }
+                        }
+                    }
+                    let full = history.clone()
+                    full.push(move bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text(prompt.clone())] })
+                    full.push(move r2.clone())
+                    persist_history(home.clone(), agent_root.clone(), session_file.clone(), session_name.clone(), full, match reply_turn { .Some(tn) => if tn.virtual_state.is_empty() { virtual_state.clone() } else { tn.virtual_state.clone() }, .None => virtual_state.clone() }, match reply_turn { .Some(tn) => bloodpie.session.system_fragment(tn.system_final.clone(), tn.tools_json.clone()), .None => system_extra.clone() }, match reply_turn { .Some(tn) => tn.appended_entries.clone(), .None => [] })
+                    let warm_tokens = r2.usage.input + r2.usage.cache_read + r2.usage.cache_write
+                    if bloodpie.warming.plan(warm_state, worker_settings.cache_warming.clone(), model.clone(), system.clone(), warm_ctx, bloodpie.warming.snapshot_tools(exts.clone(), no_mcp, worker_tools.clone()), thinking, "", budgets, warm_tokens, exts.clone(), ".", retention.clone()) {
+                        warm_tasks.push(move fork { bloodpie.warming.run_popped(warm_state.share()) })
+                    }
+                }
+                std.sync.Shared.release_mutex(move ui)
+                std.tasks.CancelSource.close(move cancel)
+                let out = match reply {
+                    .Some(r) => {
+                        let xts: Vec<str> = []
+                        let xsh: Vec<bool> = []
+                        if reply_turn is .Some(tn2) { for de in tn2.appended_entries { match de { .CustomMessage { text: cmt, display: cmd2, .. } => { xts.push(move cmt.clone()); xsh.push(cmd2) }, _ => {} } } }
+                        Msg.Done { prompt: prompt.clone(), text: bloodpie.ai.message_text(r.clone()), tokens: r.usage.total, cost_micro: bloodpie.ai.usage_cost_micro(model.clone(), r.usage), thinking: bloodpie.ai.message_thinking(r.clone()), routed_model: match reply_turn { .Some(tn) => tn.routed_model.clone(), .None => "".clone() }, virtual_state: match reply_turn { .Some(tn) => tn.virtual_state.clone(), .None => "".clone() }, sys_extra: match reply_turn { .Some(tn) => bloodpie.session.system_fragment(tn.system_final.clone(), tn.tools_json.clone()), .None => "".clone() }, extra_texts: xts, extra_show: xsh }
+                    },
+                    .None => Msg.Failed("provider error"),
+                }
+                send_msg(inbox, move out)
+                let _woke = waker.wake()
+                continue(guard + 1)
+            }
+        }
+    }
+    }
+}
+
+/// Prompt turns go to the worker; slash commands stay on the UI thread.
+/// Persist the TUI transcript to the per-directory session file (Pi TUI
+/// keeps sessions just like print/REPL modes).
+/// Session entries for a message history (TUI persist/export/clone).
+fn entries_of_history(full: Vec<bloodpie.ai.Message>, name: str, vstate: str = "", sys_extra: str = "", appended: Vec<bloodpie.session.Entry> = []) -> Vec<bloodpie.session.Entry> {
+    let entries: Vec<bloodpie.session.Entry> = [bloodpie.session.Entry.Header { id: "h", cwd: ".", timestamp: 0 }]
+    if !sys_extra.is_empty() { entries.push(move bloodpie.session.Entry.Message { id: "sys", parent: "h", role: "system", text: "", extra: sys_extra.clone() }) }
+    let idx: u64 = 0
+    for m in full {
+        idx += 1
+        if m.is_compaction {
+            let raw = bloodpie.ai.message_text(m.clone())
+            let summ = if raw.starts_with("(session summary) ") { raw[18..raw.len()].clone() } else { raw }
+            entries.push(move bloodpie.session.Entry.Compaction { id: "$idx", parent: "h", summary: summ, first_kept: "${idx + 1}", tokens_before: m.compact_tokens_before, details: m.compact_details.clone() })
+            continue
+        }
+        if !m.bash_command.is_empty() {
+            entries.push(move bloodpie.session.Entry.BashExecution { id: "$idx", parent: "h", command: m.bash_command.clone(), output: m.bash_output.clone(), exit_code: m.bash_exit, truncated: m.bash_truncated, full_output_path: m.bash_full_path.clone(), excluded: m.bash_excluded })
+            continue
+        }
+        entries.push(move bloodpie.session.Entry.Message { id: "$idx", parent: "h", role: if m.role is .Assistant { "assistant" } else if m.role is .ToolResult { "toolResult" } else { "user" }, model_key: if m.provider.is_empty() { "".clone() } else { "${m.provider}/${m.response_model}" }, text: bloodpie.ai.message_text(m.clone()), input_tokens: m.usage.input, output_tokens: m.usage.output, cache_read: m.usage.cache_read, cache_write: m.usage.cache_write, blocks: bloodpie.session.blocks_json(m.content.clone()), tool_call_id: m.tool_call_id.clone(), tool_name: m.tool_name.clone(), is_error: m.is_error, api: m.api.clone(), stop_reason: if m.role is .Assistant { bloodpie.ai.stop_name(m.stop) } else { "".clone() }, thinking_level: m.thinking_level.clone(), response_model: m.response_model.clone(), response_id: m.response_id.clone(), nested_calls: m.nested_calls.clone(), details: m.details.clone() })
+    }
+    if !name.is_empty() {
+        idx += 1
+        entries.push(move bloodpie.session.Entry.Custom { id: "$idx", parent: "h", kind: "session_name", data: name.clone() })
+    }
+    if !vstate.is_empty() {
+        idx += 1
+        entries.push(move bloodpie.session.Entry.Custom { id: "$idx", parent: "h", kind: "virtual_state", data: vstate.clone() })
+    }
+    for de in appended {
+        idx += 1
+        entries.push(move bloodpie.session.reid(move de.clone(), "$idx", "h"))
+    }
+    entries
+}
+
+fn persist_history(home: str, root: str, file: str, name: str, full: Vec<bloodpie.ai.Message>, vstate: str = "", sys_extra: str = "", appended: Vec<bloodpie.session.Entry> = []) needs { std.sys.Fs, std.sys.Clock } {
+    let entries = entries_of_history(full, name, vstate, sys_extra, appended)
+    let target = if !file.is_empty() { file.clone() } else { "${bloodpie.config.session_root_in(root.clone(), home.clone())}/${bloodpie.session.session_dir_name(".")}/session.jsonl" }
+    let slash3 = target.rfind("/") ?? 0
+    if slash3 > 0 { std.sys.Fs.make_dir_all(target[0..slash3].clone()) catch { std.sys.IoError { .. } => {} } }
+    let _saved = try bloodpie.session.save(target, bloodpie.session.stamp_entries(entries, bloodpie.cli.now_ms()))
+}
+
+fn enqueue_or_submit(mut s: State, sink: std.sync.Sink<Work>, cancel_box: std.sync.Shared<std.sync.Mutex<std.tasks.CancelSource>>, steer_box: std.sync.Shared<std.sync.Mutex<Vec<str>>>, ui_box: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) -> tui.Action needs { bloodpie.ai.Classifier, bloodpie.ai.ImageGen, bloodpie.ai.Transport, std.sys.Fs, std.sys.Process , http.Client, std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Env, bloodpie.ai.Deltas, std.sys.Stdio} {
+    let text = s.input.text().trim().clone()
+    if !bloodpie.codemode.ui_pending(ui_box).is_empty() {
+        // An extension dialog is waiting: this submission is its answer.
+        bloodpie.codemode.ui_answer(ui_box, text.clone())
+        s.input.clear()
+        s.lines.push(move "you (dialog): $text".clone())
+        return .Redraw
+    }
+    if !s.pending_login.is_empty() && !text.is_empty() && !text.starts_with("/") {
+        let provider = s.pending_login.clone()
+        s.pending_login = ""
+        s.input.clear()
+        match try bloodpie.config.save_api_key_entry(s.home.clone(), provider.clone(), text.clone()) {
+            .Ok(_) => {
+                s.lines.push(move "logged in: $provider (key stored)".clone())
+                let was_ready = s.http_transport && s.startup_providers.contains(provider.clone())
+                refresh_available(mut s)
+                if !was_ready { s.lines.push(move "(restart bloodpie to use the new credential)".clone()) }
+            },
+            .Err(_) => s.lines.push(move "(could not save key)".clone()),
+        }
+        return .Redraw
+    }
+    if s.pending_llama_search && !text.is_empty() && !text.starts_with("/") {
+        s.pending_llama_search = false
+        s.input.set_text(move "/llama search $text".clone())
+        return enqueue_or_submit(mut s, sink, cancel_box, steer_box, ui_box)
+    }
+    if (text == "/llama" || text.starts_with("/llama ")) && bloodpie.config.disabled_builtins(bloodpie.config.load_settings(s.home.clone())).contains("llama.cpp") {
+        s.lines.push(move "llama.cpp is disabled (-builtin:llama.cpp)".clone())
+        return .Redraw
+    }
+    if text == "/llama" || text.starts_with("/llama ") {
+        if s.busy { s.lines.push(move "(busy; try after this turn)".clone()); return .Redraw }
+        let rest = if text.len() > 7 { text[7..text.len()].trim().clone() } else { "".clone() }
+        let action = if rest.starts_with("load ") { "load:${rest[5..rest.len()].trim()}".clone() } else if rest.starts_with("unload ") { "unload:${rest[7..rest.len()].trim()}".clone() } else if rest.starts_with("search ") { "search:${rest[7..rest.len()].trim()}".clone() } else if rest.starts_with("quants ") { "quants:${rest[7..rest.len()].trim()}".clone() } else if rest.starts_with("download ") { "download:${rest[9..rest.len()].trim()}".clone() } else { "".clone() }
+        s.input.clear()
+        s.busy = true
+        s.lines.push(move "(llama: contacting router...)".clone())
+        let ll_cancel = std.tasks.CancelSource.new()
+        let ll_steer_v: Vec<str> = []
+        let ll_steer = std.sync.Shared.new_mutex(move ll_steer_v)
+        let wrk_ll = Work { prompt: "${s.llama_url}\n$action\n${s.hf_token}".clone(), model: s.model.clone(), system: s.system.clone(), history: [], thinking: s.thinking, cancel: ll_cancel, steer: ll_steer.share(), shell: bloodpie.tools.shell_for_bash(), home: s.home.clone(), agent_root: s.agent_root.clone(), session_file: s.session_file.clone(), session_name: s.session_name.clone(), trusted: s.trusted, kind: "llama", ui: ui_box.share() }
+        match sink.try_send(move wrk_ll) {
+            .Ok(_) => {},
+            .Err(.Full { item }) => { let Work { cancel: cc, steer: stc, ui: uc, .. } = item; std.tasks.CancelSource.close(move cc); std.sync.Shared.release_mutex(move stc); std.sync.Shared.release_mutex(move uc); s.busy = false; s.lines.push(move "(llama request dropped)".clone()) },
+            .Err(.Closed { item }) => { let Work { cancel: cc2, steer: stc2, ui: uc2, .. } = item; std.tasks.CancelSource.close(move cc2); std.sync.Shared.release_mutex(move stc2); std.sync.Shared.release_mutex(move uc2); s.busy = false; s.lines.push(move "(llama request dropped)".clone()) },
+        }
+        std.sync.Shared.release_mutex(move ll_steer)
+        return .Redraw
+    }
+    if text == "/compact" || text.starts_with("/compact ") {
+        if s.busy { s.lines.push(move "(busy; try after this turn)".clone()); return .Redraw }
+        let instructions = if text.len() > 9 { text[9..text.len()].trim().clone() } else { "".clone() }
+        s.input.clear()
+        s.busy = true
+        s.lines.push(move "(compacting...)".clone())
+        let shared_cancel9 = std.tasks.CancelSource.new()
+        let steer9: Vec<str> = []
+        let steer_box9 = std.sync.Shared.new_mutex(move steer9)
+        let wrk9 = Work { prompt: instructions, model: s.model.clone(), system: s.system.clone(), history: s.history.clone(), thinking: s.thinking, cancel: shared_cancel9, steer: steer_box9.share(), shell: bloodpie.tools.shell_for_bash(), home: s.home.clone(), agent_root: s.agent_root.clone(), session_file: s.session_file.clone(), session_name: s.session_name.clone(), trusted: s.trusted, kind: "compact", ui: ui_box.share() }
+        match sink.try_send(move wrk9) {
+            .Ok(_) => {},
+            .Err(.Full { item }) => { let Work { cancel: cc, steer: stc, ui: uc, .. } = item; std.tasks.CancelSource.close(move cc); std.sync.Shared.release_mutex(move stc); std.sync.Shared.release_mutex(move uc); s.busy = false },
+            .Err(.Closed { item }) => { let Work { cancel: cc2, steer: stc2, ui: uc2, .. } = item; std.tasks.CancelSource.close(move cc2); std.sync.Shared.release_mutex(move stc2); std.sync.Shared.release_mutex(move uc2); s.busy = false },
+        }
+        std.sync.Shared.release_mutex(move steer_box9)
+        return .Redraw
+    }
+    if text.is_empty() || text.starts_with("/") {
+        let _done: Option<()> = try submit(mut s)
+        if s.quit_wanted { return .Quit }
+        return .Redraw
+    }
+    if s.busy {
+        // Pi follow-up queue: runs after the current turn settles.
+        s.input.clear()
+        s.followups.push(move text.clone())
+        s.lines.push(move "(queued follow-up: $text)".clone())
+        return .Redraw
+    }
+    s.input.clear()
+    s.lines.push(move "you: $text".clone())
+    s.busy = true
+    s.live = ""
+    let sys = if s.system.is_empty() { bloodpie.coding.default_system_prompt() } else { s.system.clone() }
+    let shared_cancel = std.sync.Shared.with_mutex<std.tasks.CancelSource, std.tasks.CancelSource>(cancel_box, { mut src =>
+        if src.is_cancelled() {
+            std.tasks.CancelSource.close(move src)
+            src = std.tasks.CancelSource.new()
+        }
+        src.share()
+    })
+    match sink.try_send(move Work { prompt: text, model: s.model.clone(), system: sys, history: s.history.clone(), thinking: s.thinking, cancel: shared_cancel, steer: steer_box.share(), shell: bloodpie.tools.shell_for_bash(), compact_on: s.compact_on, home: s.home.clone(), agent_root: s.agent_root.clone(), session_file: s.session_file.clone(), session_name: s.session_name.clone(), trusted: s.trusted, budgets: bloodpie.config.thinking_budgets(bloodpie.config.load_settings(s.home.clone())), retention: std.sys.Env.var("PI_CACHE_RETENTION") ?? "", route_catalog: if s.model.is_virtual { s.models.clone() } else { [] }, virtual_state: s.virtual_state.clone(), system_extra: s.system_extra.clone(), ui: ui_box.share() }) {
+        .Ok(_) => {},
+        .Err(.Full { item }) => { let Work { cancel: c1, steer: st1, ui: u1, .. } = item; std.tasks.CancelSource.close(move c1); std.sync.Shared.release_mutex(move st1); std.sync.Shared.release_mutex(move u1); s.busy = false },
+        .Err(.Closed { item }) => { let Work { cancel: c2, steer: st2, ui: u2, .. } = item; std.tasks.CancelSource.close(move c2); std.sync.Shared.release_mutex(move st2); std.sync.Shared.release_mutex(move u2); s.busy = false },
+    }
+    .Redraw
+}
+
+/// The `@partial` token at the end of `text`: (head before `@`, partial), ("", "") if none.
+fn mention_token(text: str) -> (str, str) {
+    let parts = text.split("@")
+    if parts.len() < 2 { return ("", "") }
+    let partial = ""
+    for p in parts { partial = p.clone() }
+    if partial.contains(" ") || partial.contains("\n") { return ("", "") }
+    let head = ""
+    let seen: u64 = 0
+    for p in parts {
+        seen += 1
+        if seen < parts.len() {
+            if !head.is_empty() { head.push("@") }
+            head.push(p.clone())
+        }
+    }
+    (head, partial)
+}
+
+/// Tab completion: slash commands, then model patterns after `/model `.
+fn complete_input(mut s: State) {
+    let raw_text = s.input.text().clone()
+    // A completed mention ends with a space; Tab again cycles with the stored query.
+    let cycling = !s.mention_prefix.is_empty() && raw_text == "${s.mention_prefix} "
+    let mention = if cycling { (s.mention_head.clone(), s.mention_query.clone()) } else { mention_token(raw_text.clone()) }
+    let text = raw_text.clone()
+    if !mention.1.is_empty() || text.ends_with("@") {
+        let hits: Vec<str> = []
+        for f in s.mention_files {
+            if mention.1.is_empty() || f.contains(mention.1.clone()) { hits.push(move f.clone()) }
+            if hits.len() >= 64 { break }
+        }
+        if !hits.is_empty() {
+            if cycling {
+                s.mention_idx += 1
+            } else {
+                s.mention_idx = 0
+                s.mention_query = mention.1.clone()
+                s.mention_head = mention.0.clone()
+            }
+            let pick = ""
+            let seen: u64 = 0
+            for h in hits {
+                if seen == s.mention_idx { pick = h.clone() }
+                seen += 1
+                if seen > s.mention_idx { break }
+            }
+            if pick.is_empty() {
+                s.mention_idx = 0
+                pick = hits.get_cloned(0) ?? ""
+            }
+            s.input.set_text(move "${mention.0}@$pick ".clone())
+            s.mention_prefix = "${mention.0}@$pick".clone()
+            return
+        }
+    }
+    if text.starts_with("/model ") {
+        let pat = text[7..text.len()].clone()
+        match bloodpie.ai.resolve_model(s.models.clone(), pat) {
+            .Some(m) => s.input.set_text(move "/model ${m.provider}/${m.id}".clone()),
+            .None => {}
+        }
+        return
+    }
+    if !text.starts_with("/") || text.contains(" ") { return }
+    for cmd in bloodpie.coding.slash_commands() {
+        if cmd.starts_with(text.clone()) && cmd != text {
+            s.input.set_text(move cmd.clone())
+            return
+        }
+    }
+}
+
+/// One TUI session; callers (the two mains) provide the terminal host stack.
+/// Apply keybindings.json (Pi action ids) onto the key slots; first
+/// binding per slot wins, an empty binding disables the slot.
+fn apply_keybindings(mut s: State, home: str) needs { std.sys.Fs, std.sys.Env } {
+    let seen: Vec<str> = []
+    for kv in bloodpie.tui.load_keybindings(home, ".") {
+        if seen.contains(kv.0.clone()) { continue }
+        seen.push(move kv.0.clone())
+        let chord: (u32, u8) = if kv.1.is_empty() { (0, 0) } else { bloodpie.tui.parse_chord(kv.1.clone()) }
+        if kv.0 == "quit" { s.quit_code = chord.0; s.quit_mods = chord.1 }
+        else if kv.0 == "exit" { s.key_exit_code = chord.0; s.key_exit_mods = chord.1 }
+        else if kv.0 == "interrupt" { s.key_interrupt_code = chord.0; s.key_interrupt_mods = chord.1 }
+        else if kv.0 == "model" { s.key_model_code = chord.0; s.key_model_mods = chord.1 }
+        else if kv.0 == "cycle-model" { s.key_cycle_code = chord.0; s.key_cycle_mods = chord.1 }
+        else if kv.0 == "cycle-model-back" { s.key_cycle_back_code = chord.0; s.key_cycle_back_mods = chord.1 }
+        else if kv.0 == "cycle-thinking" { s.key_think_code = chord.0; s.key_think_mods = chord.1 }
+        else if kv.0 == "toggle-thinking" { s.key_toggle_code = chord.0; s.key_toggle_mods = chord.1 }
+        else if kv.0 == "follow-up" { s.key_follow_code = chord.0; s.key_follow_mods = chord.1 }
+        else if kv.0 == "session-new" { s.key_new_code = chord.0; s.key_new_mods = chord.1 }
+        else if kv.0 == "session-tree" { s.key_tree_code = chord.0; s.key_tree_mods = chord.1 }
+        else if kv.0 == "session-fork" { s.key_fork_code = chord.0; s.key_fork_mods = chord.1 }
+        else if kv.0 == "session-resume" { s.key_resume_code = chord.0; s.key_resume_mods = chord.1 }
+    }
+}
+
+pub fn session() -> u8 needs { bloodpie.ai.Classifier, bloodpie.ai.ImageGen, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, bloodpie.ai.Transport , http.Client, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Random, bloodpie.ai.Deltas} {
+    let home0 = std.sys.Env.var("HOME") ?? ""
+    let settings = bloodpie.config.load_settings(home0)
+    let theme_setting = {
+        let raw = settings.theme.trim().clone()
+        if raw.contains("/") {
+            let parts = std.text.split(raw.clone(), "/")
+            let fg_bg = std.sys.Env.var("COLORFGBG") ?? ""
+            let bg = { let segs = std.text.split(fg_bg, ";"); if segs.len() > 1 { segs[segs.len() - 1].clone() } else { "".clone() } }
+            let lightish = bg == "7" || bg == "9" || bg == "15"
+            if lightish { parts.get_cloned(0) ?? "dark" } else { parts.get_cloned(1) ?? parts.get_cloned(0) ?? "dark" }
+        } else { raw }
+    }
+    let root_for_theme = bloodpie.config.agent_root(home0.clone())
+    let empty_colors: Vec<(str, u32)> = []
+    let custom_theme = if theme_setting.is_empty() || theme_setting == "dark" || theme_setting == "light" || theme_setting == "system" { ("".clone(), empty_colors, "".clone()) } else { bloodpie.tui.load_theme_path_checked("$root_for_theme/themes/${theme_setting}.json") }
+    let theme = if theme_setting == "light" || custom_theme.0 == "light" { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
+    let config = tui.RunConfig { title: "bloodpie" }
+    let rt = tui.Runtime.new<Msg>(80, 24, theme, terminal.caps_from_env(), config)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let waker = wake.waker()
+    let inbox = std.sync.Channel.new<Msg>(64)
+    defer std.sync.Channel.release(inbox)
+    let work = std.sync.Channel.new<Work>(4)
+    defer std.sync.Channel.close_drain(move work) { move item => { std.tasks.CancelSource.close(move item.cancel); std.sync.Shared.release_mutex(move item.steer); std.sync.Shared.release_mutex(move item.ui) } }
+    let inbox_sink = std.sync.Shared.new_mutex(inbox.sink())
+    let cancel_box = std.sync.Shared.new_mutex(std.tasks.CancelSource.new())
+    let steer_box = std.sync.Shared.new_mutex<Vec<str>>([])
+    let ui_box = bloodpie.codemode.ui_new("tui")
+    let state = State.new()
+    let home = std.sys.Env.var("HOME") ?? ""
+    state.models = bloodpie.catalog.resolve_model_headers(bloodpie.catalog.load_models_json(bloodpie.catalog.merge(bloodpie.ai.builtin_models(), bloodpie.catalog.load_catalog(home.clone())), "${bloodpie.config.agent_dir("", home.clone())}/models.json"))
+    let mention_files: Vec<str> = []
+    bloodpie.tools.walk(".", 4, mut mention_files)
+    state.mention_files = mention_files
+    let trusted = bloodpie.cli.resolve_trust(home.clone(), true) catch { std.sys.IoError { .. } => false }
+    state.trusted = trusted
+    bloodpie.packages.reconcile_at_startup(home.clone(), ".", trusted, (std.sys.Env.var("PI_OFFLINE") ?? "") == "1")
+    let upd_lines = bloodpie.packages.extension_update_lines(home.clone(), ".", trusted)
+    if !upd_lines.is_empty() {
+        state.lines.push(move "Extension Updates".clone())
+        for ul in upd_lines { state.lines.push(move ul.clone()) }
+    }
+    let startup_exts = bloodpie.ext.load_extensions(home.clone(), ".", trusted)
+    state.exts = startup_exts.clone()
+    let startup_regs = bloodpie.ext.all_provider_regs(startup_exts.clone())
+    if !startup_regs.is_empty() { state.models = bloodpie.catalog.apply_provider_regs(state.models.clone(), startup_regs) }
+    for vm in bloodpie.ext.virtual_models(startup_exts.clone()) { state.models.push(move vm.clone()) }
+    state.home = home.clone()
+    state.http_transport = bloodpie.providers.http_transport_enabled(home.clone())
+    if state.http_transport {
+        state.available = bloodpie.providers.credentialed_provider_names(home.clone())
+        state.startup_providers = state.available.clone()
+        state.filter_available = true
+    }
+    // Initial model: settings default (provider/id), else keep faux offline
+    // or take the first catalog model when serving over HTTP.
+    {
+        let want = if !settings.default_provider.is_empty() && !settings.default_model.is_empty() { "${settings.default_provider}/${settings.default_model}" } else { settings.default_model.clone() }
+        let picked: Option<bloodpie.ai.Model> = if want.is_empty() { .None } else { bloodpie.ai.resolve_model(state.models.clone(), want) }
+        match picked {
+            .Some(pm) => state.model = pm.clone(),
+            .None => if state.http_transport {
+                for cand in state.models { if cand.provider != "faux" && model_available(state.clone(), cand.clone()) { state.model = cand.clone(); break } }
+            },
+        }
+    }
+    let tui_discovered = bloodpie.ext.resources_discover(startup_exts.clone(), ".", "startup")
+    state.system = bloodpie.coding.load_system_prompt(home.clone(), std.sys.Env.var("PWD") ?? ".", trusted, false, false, tui_discovered.0.clone())
+    state.home = home.clone()
+    state.agent_root = bloodpie.config.agent_root(home.clone())
+    state.session_root = bloodpie.config.session_root(home.clone())
+    state.session_file = bloodpie.session.new_session_file(state.session_root.clone(), std.sys.Env.var("PWD") ?? ".", bloodpie.cli.fresh_session_id() catch { std.os.Errno { .. } => "s-tui" }, bloodpie.cli.now_ms())
+    state.theme_name = settings.theme.clone()
+    state.llama_url = std.sys.Env.var("LLAMA_BASE_URL") ?? ""
+    state.hf_token = bloodpie.llama.find_hf_token(home.clone())
+    state.theme_colors = custom_theme.1.clone()
+    if !custom_theme.2.is_empty() { state.lines.push(move "(theme $theme_setting invalid: ${custom_theme.2})".clone()) }
+    if state.theme_colors.is_empty() && !theme_setting.is_empty() && theme_setting != "dark" && theme_setting != "light" && theme_setting != "system" {
+        // Project themes (after trust), settings `themes` entries, packages.
+        let candidates: Vec<str> = []
+        if trusted {
+            candidates.push(move "./.bloodpie/themes/${theme_setting}.json".clone())
+            candidates.push(move "./.pi/themes/${theme_setting}.json".clone())
+        }
+        let extra_t = bloodpie.config.extra_resources(home.clone(), settings.themes.clone())
+        for inc in extra_t.0 {
+            if inc.ends_with(".json") { candidates.push(move inc.clone()) } else { candidates.push(move "$inc/${theme_setting}.json".clone()) }
+        }
+        for inc in tui_discovered.2 {
+            if inc.ends_with(".json") { candidates.push(move inc.clone()) } else { candidates.push(move "$inc/${theme_setting}.json".clone()) }
+        }
+        let tpkg = bloodpie.packages.theme_path(root_for_theme, ".", trusted, theme_setting.clone())
+        if !tpkg.is_empty() { candidates.push(move tpkg.clone()) }
+        for cand in candidates {
+            let got = bloodpie.tui.load_theme_path_checked(cand.clone())
+            if !got.2.is_empty() { state.lines.push(move "(theme $theme_setting invalid: ${got.2})".clone()); continue }
+            if !got.1.is_empty() { state.theme_colors = got.1.clone(); break }
+        }
+    }
+    state.thinking = bloodpie.ai.parse_thinking(settings.default_thinking.clone()) ?? bloodpie.ai.ThinkingLevel.Off
+    state.compact_on = settings.compaction_enabled
+    state.hide_thinking = settings.hide_thinking_block
+    state.notice_compaction_costs = settings.notice_compaction_costs
+    state.autocomplete_max = settings.autocomplete_max_visible
+    state.output_pad = settings.output_pad
+    state.editor_pad = settings.editor_padding_x
+    apply_keybindings(mut state, home.clone())
+    let work_sink = work.sink()
+    let status = scope {
+        let task = fork { worker(work, inbox_sink, waker) }
+        let st = tui.run(
+            mut rt, mut state, config, wake, inbox,
+            { mut s, mut v => draw(mut s, mut v) },
+            { mut s, move msg =>
+                if msg is .Send {
+                    enqueue_or_submit(mut s, work_sink, cancel_box, steer_box, ui_box)
+                } else {
+                    let act = on(mut s, move msg)
+                    if s.pending_followup {
+                        s.pending_followup = false
+                        let next = s.followups.get_cloned(0) ?? ""
+                        if !next.is_empty() {
+                            let rest: Vec<str> = []
+                            let fi: u64 = 0
+                            for f in s.followups { if fi > 0 { rest.push(move f.clone()) }; fi += 1 }
+                            s.followups = rest
+                            s.input.set_text(move next.clone())
+                            enqueue_or_submit(mut s, work_sink, cancel_box, steer_box, ui_box)
+                        } else { act }
+                    } else { act }
+                }
+            },
+            { mut s, ev, rx =>
+                if ev is terminal.Event.Paste { span } {
+                    // Bracketed paste arrives as one event, not keystrokes:
+                    // route it to the secret buffer, picker filter, or
+                    // editor so pasted keys/prompts are not dropped.
+                    let off: u64 = span.off.to_u64()
+                    let slen: u64 = span.len.to_u64()
+                    let pasted = if off <= rx.len() && slen <= rx.len() - off { std.text.from_utf8_lossy(rx[off..off + slen]) } else { "".clone() }
+                    if !s.pending_login.is_empty() {
+                        let pi: u64 = 0
+                        while pi < pasted.len() {
+                            let pb = pasted.byte(pi)
+                            if pb > 32 && pb < 127 { s.secret_buf.push(std.text.from_utf8([pb]) catch { _ => "" }) }
+                            pi += 1
+                        }
+                    } else if s.picker_searchable {
+                        let pi: u64 = 0
+                        let added = false
+                        while pi < pasted.len() {
+                            let pb = pasted.byte(pi)
+                            if pb >= 32 && pb < 127 { s.picker_filter.push(std.text.from_utf8([pb]) catch { _ => "" }); added = true }
+                            pi += 1
+                        }
+                        if added { s.picker_idx = 0; refilter_picker(mut s) }
+                    } else if s.picker.is_empty() && !s.picker_searchable {
+                        s.input.paste(pasted)
+                        s.ac_idx = 0
+                    }
+                    .Redraw
+                } else if !s.pending_login.is_empty() {
+                    // Hidden API-key entry: keys go to the secret buffer only,
+                    // never to the editor or its history.
+                    if tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev) {
+                        let provider = s.pending_login.clone()
+                        let key_text = s.secret_buf.clone()
+                        s.pending_login = ""
+                        s.secret_buf = ""
+                        if key_text.is_empty() {
+                            s.lines.push(move "(login cancelled)".clone())
+                        } else {
+                            match try bloodpie.config.save_api_key_entry(s.home.clone(), provider.clone(), key_text) {
+                                .Ok(_) => {
+                                    s.lines.push(move "logged in: $provider (key stored in auth.json)".clone())
+                                    let was_ready = s.http_transport && s.startup_providers.contains(provider.clone())
+                                    refresh_available(mut s)
+                                    if !was_ready { s.lines.push(move "(restart bloodpie to use the new credential)".clone()) }
+                                },
+                                .Err(_) => s.lines.push(move "(could not save key)".clone()),
+                            }
+                        }
+                        .Redraw
+                    } else if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) || tui.matches_chord(tui.chord('c', terminal.MOD_CTRL), ev) {
+                        s.pending_login = ""
+                        s.secret_buf = ""
+                        s.lines.push(move "(login cancelled)".clone())
+                        .Redraw
+                    } else if ev is .Key { code: sc, .. } && sc == terminal.KEY_BACKSPACE {
+                        if !s.secret_buf.is_empty() { s.secret_buf = s.secret_buf[0..s.secret_buf.len() - 1].clone() }
+                        .Redraw
+                    } else if ev is .Key { code: sc2, mods: sm2, .. } && sm2 == 0 && sc2 >= 32 && sc2 < 127 {
+                        s.secret_buf.push(std.text.from_utf8([sc2.to_u8()]) catch { _ => "" })
+                        .Redraw
+                    } else { .Redraw }
+                } else if s.picker_kind == "resume" && !s.picker.is_empty() && tui.matches_chord(tui.chord(100, terminal.MOD_CTRL), ev) {
+                    // Ctrl+D deletes the selected session (Pi /resume; trash CLI when available).
+                    let victim = s.picker_paths.get_cloned(s.picker_idx) ?? ""
+                    if !victim.is_empty() {
+                        let trashed = try {
+                            let cmd = std.sys.command("trash")
+                            cmd.args = [victim.clone()]
+                            let _r = std.sys.Process.run(cmd)?
+                            true
+                        } catch {
+                            _ => false
+                        }
+                        if !trashed { let _rm = try std.sys.Fs.remove(victim.clone()) }
+                        let kept_items: Vec<str> = []
+                        let kept_paths: Vec<str> = []
+                        let ki: u64 = 0
+                        for item2 in s.picker {
+                            if ki != s.picker_idx {
+                                kept_items.push(move item2.clone())
+                                kept_paths.push(move s.picker_paths.get_cloned(ki) ?? "")
+                            }
+                            ki += 1
+                        }
+                        s.picker.clear()
+                        s.picker_paths.clear()
+                        for item2 in kept_items { s.picker.push(move item2.clone()) }
+                        for p2 in kept_paths { s.picker_paths.push(move p2.clone()) }
+                        if s.picker_idx >= s.picker.len() && s.picker_idx > 0 { s.picker_idx -= 1 }
+                        if s.picker.is_empty() { s.picker_kind = "model".clone() }
+                        s.lines.push(move "(deleted session $victim)".clone())
+                    }
+                    .Redraw
+                } else if !s.picker.is_empty() && ev is .Key { code: kcode, .. } && kcode == terminal.KEY_DOWN {
+                    if s.picker_idx + 1 < s.picker.len() { s.picker_idx += 1 }
+                    .Redraw
+                } else if !s.picker.is_empty() && ev is .Key { code: kcode2, .. } && kcode2 == terminal.KEY_UP {
+                    if s.picker_idx > 0 { s.picker_idx -= 1 }
+                    .Redraw
+                } else if s.picker_searchable && ev is .Key { code: fc, mods: fm, .. } && (fc == terminal.KEY_BACKSPACE || (fm == 0 && fc >= 32 && fc < 127)) {
+                    if fc == terminal.KEY_BACKSPACE {
+                        if !s.picker_filter.is_empty() { s.picker_filter = s.picker_filter[0..s.picker_filter.len() - 1].clone() }
+                    } else {
+                        s.picker_filter.push(std.text.from_utf8([fc.to_u8()]) catch { _ => "" })
+                    }
+                    s.picker_idx = 0
+                    refilter_picker(mut s)
+                    .Redraw
+                } else if !s.picker.is_empty() && tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev) {
+                    let chosen = s.picker.get_cloned(s.picker_idx) ?? ""
+                    s.picker.clear()
+                    if s.picker_kind == "settings" {
+                        let chosen = s.picker_paths.get_cloned(s.picker_idx) ?? chosen.clone()
+                        if chosen == "theme" {
+                            s.picker_kind = "theme".clone()
+                            s.picker.push(move "system".clone())
+                            s.picker.push(move "dark".clone())
+                            s.picker.push(move "light".clone())
+                            for tn in bloodpie.tui.list_theme_files(s.agent_root.clone()) { s.picker.push(move tn.clone()) }
+                        } else if chosen == "compaction" {
+                            s.compact_on = !s.compact_on
+                            let cfg = bloodpie.config.load_settings(s.home.clone())
+                            cfg.compaction_enabled = s.compact_on
+                            let _saved = try bloodpie.config.save_settings(s.home.clone(), cfg)
+                            s.lines.push(move "compaction ${if s.compact_on { "on" } else { "off" }}".clone())
+                            s.picker_kind = "model".clone()
+                        } else if chosen == "cache-warming" {
+                            let cfg = bloodpie.config.load_settings(s.home.clone())
+                            cfg.cache_warming = if cfg.cache_warming == "off" { "streaming".clone() } else if cfg.cache_warming == "streaming" { "idle".clone() } else { "off".clone() }
+                            let _saved = try bloodpie.config.save_settings(s.home.clone(), cfg.clone())
+                            s.lines.push(move "cache warming: ${cfg.cache_warming}".clone())
+                            s.picker_kind = "model".clone()
+                        } else if chosen == "thinking" {
+                            s.picker_kind = "thinking".clone()
+                            for lvl in ["off", "minimal", "low", "medium", "high", "xhigh", "max"] { s.picker.push(move lvl.clone()) }
+                        } else {
+                            open_model_picker(mut s)
+                        }
+                        s.picker_idx = 0
+                    } else if s.picker_kind == "tree" {
+                        let path = s.picker_paths.get_cloned(0) ?? ""
+                        s.picker_paths.clear()
+                        if !path.is_empty() {
+                            let entries = bloodpie.session.load(path.clone()) catch { std.sys.IoError { .. } => [], std.Malformed { .. } => [] }
+                            let upto = s.picker_ordinals.get_cloned(s.picker_idx) ?? (s.picker_idx + 1)
+                            let total_msgs: u64 = 0
+                            for e in entries { if e is .Message { .. } { total_msgs += 1 } }
+                            let cfg2 = bloodpie.config.load_settings(s.home.clone())
+                            if upto < total_msgs && !cfg2.branch_skip_prompt && !s.busy {
+                                s.pending_nav_entries = entries.clone()
+                                s.pending_nav_path = path.clone()
+                                s.pending_nav_upto = upto
+                                s.picker_kind = "branch-choice".clone()
+                                s.picker.clear()
+                                s.picker.push(move "Summarize abandoned branch".clone())
+                                s.picker.push(move "Navigate without summary".clone())
+                                s.picker_idx = 0
+                            } else {
+                                s.picker_kind = "model".clone()
+                                if s.fork_mode {
+                                    s.fork_mode = false
+                                    let fork_text2 = message_text_at(entries.clone(), upto)
+                                    apply_entries(mut s, entries, if upto > 0 { upto - 1 } else { 0 })
+                                    s.session_file = bloodpie.session.new_session_file(bloodpie.config.session_root(s.home.clone()), std.sys.Env.var("PWD") ?? ".", bloodpie.cli.fresh_session_id() catch { std.os.Errno { .. } => "s-fork" }, bloodpie.cli.now_ms())
+                                    if !fork_text2.is_empty() { s.input.set_text(move fork_text2) }
+                                    s.lines.push(move "(forked into a new session; message restored to editor)".clone())
+                                } else {
+                                    apply_entries(mut s, entries, upto)
+                                    s.lines.push(move "(navigated to message $upto; new prompts branch from here)".clone())
+                                }
+                            }
+                        } else {
+                            s.picker_kind = "model".clone()
+                        }
+                    } else if s.picker_kind == "branch-choice" {
+                        s.picker_kind = "model".clone()
+                        if s.picker_idx == 0 && !s.pending_nav_entries.is_empty() {
+                            s.busy = true
+                            s.lines.push(move "(summarizing abandoned branch...)".clone())
+                            let cfg3 = bloodpie.config.load_settings(s.home.clone())
+                            let shared_cancel3 = std.tasks.CancelSource.new()
+                            let steer3: Vec<str> = []
+                            let steer_box3 = std.sync.Shared.new_mutex(move steer3)
+                            let wrk = Work { prompt: "", model: s.model.clone(), system: s.system.clone(), history: [], thinking: s.thinking, cancel: shared_cancel3, steer: steer_box3.share(), shell: bloodpie.tools.shell_for_bash(), home: s.home.clone(), agent_root: s.agent_root.clone(), session_file: s.pending_nav_path.clone(), session_name: s.session_name.clone(), trusted: s.trusted, kind: "navigate", nav_entries: s.pending_nav_entries.clone(), nav_upto: s.pending_nav_upto, branch_reserve: cfg3.branch_reserve_tokens, ui: ui_box.share() }
+                            match work_sink.try_send(move wrk) {
+                                .Ok(_) => {},
+                                .Err(.Closed { item }) => { let Work { cancel: c8, steer: st8, ui: u8, .. } = item; std.tasks.CancelSource.close(move c8); std.sync.Shared.release_mutex(move st8); std.sync.Shared.release_mutex(move u8); s.busy = false; s.lines.push(move "(worker closed; navigation deferred)".clone()) },
+                                .Err(.Full { item }) => { let Work { cancel: c9, steer: st9, ui: u9, .. } = item; std.tasks.CancelSource.close(move c9); std.sync.Shared.release_mutex(move st9); std.sync.Shared.release_mutex(move u9); s.busy = false; s.lines.push(move "(worker busy; navigation deferred)".clone()) },
+                            }
+                            std.sync.Shared.release_mutex(move steer_box3)
+                        } else {
+                            if s.fork_mode {
+                                s.fork_mode = false
+                                let fork_text4 = message_text_at(s.pending_nav_entries.clone(), s.pending_nav_upto)
+                                apply_entries(mut s, s.pending_nav_entries.clone(), if s.pending_nav_upto > 0 { s.pending_nav_upto - 1 } else { 0 })
+                                s.session_file = bloodpie.session.new_session_file(bloodpie.config.session_root(s.home.clone()), std.sys.Env.var("PWD") ?? ".", bloodpie.cli.fresh_session_id() catch { std.os.Errno { .. } => "s-fork" }, bloodpie.cli.now_ms())
+                                if !fork_text4.is_empty() { s.input.set_text(move fork_text4) }
+                                s.lines.push(move "(forked into a new session; message restored to editor)".clone())
+                            } else {
+                                apply_entries(mut s, s.pending_nav_entries.clone(), s.pending_nav_upto)
+                                s.lines.push(move "(navigated to message ${s.pending_nav_upto}; new prompts branch from here)".clone())
+                            }
+                            s.pending_nav_entries.clear()
+                        }
+                    } else if s.picker_kind == "resume" {
+                        let path = s.picker_paths.get_cloned(s.picker_idx) ?? ""
+                        s.picker_paths.clear()
+                        s.picker_kind = "model".clone()
+                        if !path.is_empty() {
+                            let entries = bloodpie.session.load(path.clone()) catch { std.sys.IoError { .. } => [], std.Malformed { .. } => [] }
+                            apply_entries(mut s, entries, 0)
+                            s.session_file = path.clone()
+                            s.lines.push(move "(resumed ${s.history.len()} messages from $path)".clone())
+                        }
+                    } else if s.picker_kind == "scoped" {
+                        let q = s.picker_paths.get_cloned(s.picker_idx) ?? ""
+                        if !q.is_empty() {
+                            let cfg = bloodpie.config.load_settings(s.home.clone())
+                            let list = cfg.enabled_models.clone()
+                            if list.contains(q.clone()) {
+                                let kept5: Vec<str> = []
+                                for x in list { if x != q { kept5.push(move x.clone()) } }
+                                cfg.enabled_models = kept5
+                            } else {
+                                if list.is_empty() {
+                                    // First toggle from "all": seed with every other model.
+                                    for p5 in s.picker_all_paths { if p5 != q { cfg.enabled_models.push(move p5.clone()) } }
+                                } else {
+                                    cfg.enabled_models.push(move q.clone())
+                                }
+                            }
+                            let _sv5 = try bloodpie.config.save_settings(s.home.clone(), cfg.clone())
+                            let items5: Vec<str> = []
+                            for p6 in s.picker_all_paths {
+                                let on6 = cfg.enabled_models.is_empty() || cfg.enabled_models.contains(p6.clone())
+                                items5.push(move "${if on6 { "[x]" } else { "[ ]" }} $p6".clone())
+                            }
+                            s.picker_all = items5
+                            refilter_picker(mut s)
+                        }
+                    } else if s.picker_kind == "login" {
+                        let p = s.picker_paths.get_cloned(s.picker_idx) ?? ""
+                        close_picker(mut s)
+                        let oauth_providers2: Vec<str> = ["anthropic", "openai-codex", "github-copilot", "google-ai-ultra"]
+                        if oauth_providers2.contains(p.clone()) {
+                            s.lines.push(move "$p uses browser OAuth: quit and run: bloodpie auth login $p".clone())
+                        } else if !p.is_empty() {
+                            s.pending_login = p.clone()
+                            s.secret_buf = ""
+                            s.lines.push(move "enter API key for $p (hidden; Enter saves, Esc cancels)".clone())
+                        }
+                    } else if s.picker_kind == "logout" {
+                        let p = s.picker_paths.get_cloned(s.picker_idx) ?? ""
+                        close_picker(mut s)
+                        if !p.is_empty() && bloodpie.config.remove_auth_entry(s.home.clone(), p.clone()) {
+                            s.lines.push(move "logged out: $p".clone())
+                            refresh_available(mut s)
+                        } else if !p.is_empty() {
+                            s.lines.push(move "no stored credentials for $p".clone())
+                        }
+                    } else if s.picker_kind == "llama" {
+                        s.picker_kind = "model".clone()
+                        if chosen.starts_with("+ Download") {
+                            s.pending_llama_search = true
+                            s.lines.push(move "Search Hugging Face: type a query and press Enter".clone())
+                            tui.Action.Redraw
+                        } else {
+                            let space_at = chosen.rfind(" [") ?? chosen.len()
+                            let mid = chosen[0..space_at].clone()
+                            let verb = if chosen.contains("[loaded]") { "unload" } else { "load" }
+                            s.input.set_text(move "/llama $verb $mid".clone())
+                            enqueue_or_submit(mut s, work_sink, cancel_box, steer_box, ui_box)
+                        }
+                    } else if s.picker_kind == "llama-hf" {
+                        s.picker_kind = "model".clone()
+                        let paren_at = chosen.rfind(" (") ?? chosen.len()
+                        let repo = chosen[0..paren_at].clone()
+                        s.input.set_text(move "/llama quants $repo".clone())
+                        enqueue_or_submit(mut s, work_sink, cancel_box, steer_box, ui_box)
+                    } else if s.picker_kind == "llama-quant" {
+                        s.picker_kind = "model".clone()
+                        let dot_at = chosen.find(" ·") ?? chosen.len()
+                        let quant = chosen[0..dot_at].trim().clone()
+                        s.input.set_text(move "/llama download ${s.pending_llama_repo}:$quant".clone())
+                        enqueue_or_submit(mut s, work_sink, cancel_box, steer_box, ui_box)
+                    } else if s.picker_kind == "theme" {
+                        s.theme_name = chosen.clone()
+                        let home2 = std.sys.Env.var("HOME") ?? ""
+                        let cfg = bloodpie.config.load_settings(home2.clone())
+                        cfg.theme = chosen.clone()
+                        let _saved = try bloodpie.config.save_settings(home2, cfg)
+                        s.lines.push(move "theme: $chosen (applies on restart)".clone())
+                        s.picker_kind = "model".clone()
+                    } else if s.picker_kind == "thinking" {
+                        match bloodpie.ai.parse_thinking(chosen.clone()) {
+                            .Some(lvl) => { s.thinking = lvl; s.lines.push(move "thinking: $chosen".clone()) },
+                            .None => {}
+                        }
+                        s.picker_kind = "model".clone()
+                    } else {
+                        let target = s.picker_paths.get_cloned(s.picker_idx) ?? chosen.clone()
+                        close_picker(mut s)
+                        s.input.set_text(move "/model $target".clone())
+                        let _done2: Option<()> = try submit(mut s)
+                    }
+                    .Redraw
+                } else if (!s.picker.is_empty() || s.picker_searchable) && tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) {
+                    close_picker(mut s)
+                    .Redraw
+                } else if s.busy && s.key_interrupt_code != 0 && tui.matches_chord(tui.chord(s.key_interrupt_code, s.key_interrupt_mods), ev) {
+                    std.sync.Shared.with_mutex<std.tasks.CancelSource, ()>(cancel_box, { mut src => src.cancel() })
+                    s.lines.push(move "(aborting...)".clone())
+                    .Redraw
+                } else if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) {
+                    // Double-escape opens the session tree (or a user-only
+                    // fork view), per settings.doubleEscapeAction.
+                    let now_ms = (std.sys.Clock.wall().ns / 1000000).to_u64()
+                    let dbl = s.last_escape_ms > 0 && now_ms >= s.last_escape_ms && now_ms - s.last_escape_ms < 500
+                    s.last_escape_ms = now_ms
+                    if dbl {
+                        s.last_escape_ms = 0
+                        let act = bloodpie.config.load_settings(s.home.clone()).double_escape_action
+                        if act == "tree" || act == "fork" {
+                            if act == "fork" { s.tree_filter_override = "user-only".clone() }
+                            s.input.set_text(move "/tree".clone())
+                            let _done3: Option<()> = try submit(mut s)
+                        }
+                    }
+                    .Redraw
+                } else if s.picker.is_empty() && !s.picker_searchable && s.key_new_code != 0 && tui.matches_chord(tui.chord(s.key_new_code, s.key_new_mods), ev) {
+                    s.input.set_text(move "/new".clone())
+                    let _dn: Option<()> = try submit(mut s)
+                    .Redraw
+                } else if s.picker.is_empty() && !s.picker_searchable && s.key_tree_code != 0 && tui.matches_chord(tui.chord(s.key_tree_code, s.key_tree_mods), ev) {
+                    s.input.set_text(move "/tree".clone())
+                    let _dt2: Option<()> = try submit(mut s)
+                    .Redraw
+                } else if s.picker.is_empty() && !s.picker_searchable && s.key_fork_code != 0 && tui.matches_chord(tui.chord(s.key_fork_code, s.key_fork_mods), ev) {
+                    s.input.set_text(move "/fork".clone())
+                    let _df: Option<()> = try submit(mut s)
+                    .Redraw
+                } else if s.picker.is_empty() && !s.picker_searchable && s.key_resume_code != 0 && tui.matches_chord(tui.chord(s.key_resume_code, s.key_resume_mods), ev) {
+                    s.input.set_text(move "/resume".clone())
+                    let _dr: Option<()> = try submit(mut s)
+                    .Redraw
+                } else if s.picker.is_empty() && !s.picker_searchable && s.key_model_code != 0 && tui.matches_chord(tui.chord(s.key_model_code, s.key_model_mods), ev) {
+                    s.input.set_text(move "/model".clone())
+                    let _dm: Option<()> = try submit(mut s)
+                    .Redraw
+                } else if (s.key_cycle_code != 0 && tui.matches_chord(tui.chord(s.key_cycle_code, s.key_cycle_mods), ev)) || (s.key_cycle_back_code != 0 && tui.matches_chord(tui.chord(s.key_cycle_back_code, s.key_cycle_back_mods), ev)) {
+                    let back = s.key_cycle_back_code != 0 && tui.matches_chord(tui.chord(s.key_cycle_back_code, s.key_cycle_back_mods), ev)
+                    let pool = visible_models(s.clone())
+                    if !pool.is_empty() {
+                        let at: u64 = 0
+                        let found = false
+                        let i9: u64 = 0
+                        for m in pool { if m.id == s.model.id && m.provider == s.model.provider { at = i9; found = true }; i9 += 1 }
+                        let nxt = if !found { if back { pool.len() - 1 } else { 0 } } else if back { if at == 0 { pool.len() - 1 } else { at - 1 } } else if at + 1 < pool.len() { at + 1 } else { 0 }
+                        let prev = "${s.model.provider}/${s.model.id}"
+                        s.model = pool[nxt].clone()
+                        bloodpie.ext.emit(s.exts.clone(), "model_select", "{\"model\":\"${s.model.provider}/${s.model.id}\",\"previousModel\":\"$prev\",\"source\":\"cycle\"}", ".", .None)
+                        s.lines.push(move "model: ${s.model.provider}/${s.model.id}".clone())
+                    }
+                    .Redraw
+                } else if tui.matches_chord(tui.chord(s.key_think_code, s.key_think_mods), ev) {
+                    let levels = bloodpie.rpc.thinking_levels(s.model.clone())
+                    if levels.len() > 1 {
+                        let at2: u64 = 0
+                        let i8: u64 = 0
+                        for l in levels { if l == bloodpie.rpc.thinking_name(s.thinking) { at2 = i8 }; i8 += 1 }
+                        let nxt2 = levels.get_cloned(if at2 + 1 < levels.len() { at2 + 1 } else { 0 }) ?? "off"
+                        let prev_t = bloodpie.rpc.thinking_name(s.thinking)
+                        s.thinking = bloodpie.ai.parse_thinking(nxt2.clone()) ?? bloodpie.ai.ThinkingLevel.Off
+                        bloodpie.ext.emit(s.exts.clone(), "thinking_level_select", "{\"level\":\"$nxt2\",\"previousLevel\":\"$prev_t\"}", ".", .None)
+                        s.lines.push(move "thinking: $nxt2".clone())
+                    }
+                    .Redraw
+                } else if tui.matches_chord(tui.chord(s.key_toggle_code, s.key_toggle_mods), ev) {
+                    s.hide_thinking = !s.hide_thinking
+                    s.lines.push(move "thinking blocks: ${if s.hide_thinking { "hidden" } else { "shown" }}".clone())
+                    .Redraw
+                } else if s.picker.is_empty() && !s.picker_searchable && s.input.text().is_empty() && tui.matches_chord(tui.chord(s.key_exit_code, s.key_exit_mods), ev) {
+                    .Quit
+                } else if tui.matches_chord(tui.chord('c', terminal.MOD_CTRL), ev) || (s.quit_code != 0 && tui.matches_chord(tui.chord(s.quit_code, s.quit_mods), ev)) {
+                    .Quit
+                } else if s.busy && s.key_follow_code != 0 && tui.matches_chord(tui.chord(s.key_follow_code, s.key_follow_mods), ev) {
+                    let steer_text = s.input.text().trim().clone()
+                    if !steer_text.is_empty() && !steer_text.starts_with("/") {
+                        s.input.clear()
+                        std.sync.Shared.with_mutex<Vec<str>, ()>(steer_box, { mut v => v.push(move steer_text.clone()) })
+                        s.lines.push(move "(steering: $steer_text)".clone())
+                    }
+                    .Redraw
+                } else if tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev) {
+                    enqueue_or_submit(mut s, work_sink, cancel_box, steer_box, ui_box)
+                } else if s.picker.is_empty() && !s.picker_searchable && ev is .Key { code: kcode3, .. } && (kcode3 == terminal.KEY_DOWN || kcode3 == terminal.KEY_UP) && !ac_candidates(s.clone()).is_empty() {
+                    let n_ac = ac_candidates(s.clone()).len()
+                    if kcode3 == terminal.KEY_DOWN { if s.ac_idx + 1 < n_ac { s.ac_idx += 1 } } else if s.ac_idx > 0 { s.ac_idx -= 1 }
+                    .Redraw
+                } else if tui.matches_chord(tui.chord(terminal.KEY_TAB, 0), ev) {
+                    let cands = ac_candidates(s.clone())
+                    if !cands.is_empty() && !s.input.text().contains("@") { ac_accept(mut s, cands) } else { complete_input(mut s) }
+                    .Redraw
+                } else if tui.matches_chord(tui.chord('q', 0), ev) && s.input.is_empty() {
+                    .Quit
+                } else if ev is .Key { code, mods, kind, .. } {
+                    match s.input.handle_key(tui.KeyEvent { code, mods, kind }) {
+                        .Submit => enqueue_or_submit(mut s, work_sink, cancel_box, steer_box, ui_box),
+                        .Changed => { s.ac_idx = 0; .Redraw },
+                        .Cancel => .Redraw,
+                        .None => .None,
+                    }
+                } else { .None }
+            },
+        )
+        std.sync.Channel.close(work)
+        std.tasks.Task.join_ok(move task)
+        st
+    }
+    std.sync.Sink.release(move work_sink)
+    std.sync.Shared.release_mutex_with(move inbox_sink) { move sk => std.sync.Sink.release(move sk) }
+    std.sync.Shared.release_mutex_with(move cancel_box) { move src => std.tasks.CancelSource.close(move src) }
+    std.sync.Shared.release_mutex(move steer_box)
+    std.sync.Shared.release_mutex(move ui_box)
+    if status == 0 { 0 } else { 1 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        if bloodpie.providers.http_transport_enabled(std.sys.Env.var("HOME") ?? "") {
+            let tui_settings = bloodpie.config.load_settings(std.sys.Env.var("HOME") ?? "")
+            let tui_keys = provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } { bloodpie.providers.load_keys() }
+            let tui_ckeys = tui_keys.clone()
+            let tui_ikeys = tui_keys.clone()
+            let tui_retention = std.sys.Env.var("PI_CACHE_RETENTION") ?? ""
+            return provide { std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.PoolTasks, bloodpie.providers.Http(move tui_keys, tui_settings.retry_max, tui_settings.retry_delay_ms, tui_settings.http_timeout_ms, tui_settings.http_idle_timeout_ms, tui_retention.clone()), bloodpie.providers.HttpClassifier(move tui_ckeys), bloodpie.providers.HttpImageGen(move tui_ikeys), bloodpie.ai.NoDeltas, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+                session()
+            }
+        }
+        provide { std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.PoolTasks, bloodpie.ai.Faux, bloodpie.ai.NoDeltas, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), bloodpie.ai.FauxClassifier, bloodpie.ai.FauxImageGen } {
+            session()
+        }
+    }
+}
+
+test "tui chat draw and submit" {
+    provide { bloodpie.ai.Faux, bloodpie.ai.NoDeltas, std.sys.MemFs, std.sys.Process.Test, std.sys.Dns.Memory, std.sys.Poll.Test, std.sys.TlsRoots.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) , std.sys.SystemEnv, std.sys.SystemStdio, bloodpie.ai.FauxClassifier, bloodpie.ai.FauxImageGen } {
+        let s = State.new()
+        s.input.set_text(move "/model gpt-5-mini")
+        submit(mut s)?
+        assert s.model.id == "gpt-5-mini"
+        s.input.set_text(move "hello tui")
+        submit(mut s)?
+        assert s.lines.len() == 4
+        assert s.history.len() == 2
+        let app = tui.TestApp.new<Msg>(60, 40)
+        app.draw { mut v => draw(mut s, mut v) }
+        assert app.contains("faux(gpt-5-mini): hello tui")
+        assert app.contains("Enter sends")
+        s.lines.push(move "# Heading One")
+        s.lines.push(move "some **bold** and `code` here \u{1F600}")
+        app.draw { mut v => draw(mut s, mut v) }
+        s.input.set_text(move "/model")
+        submit(mut s)?
+        assert s.picker.len() > 0
+        s.picker.clear()
+        s.input.set_text(move "/mod")
+        complete_input(mut s)
+        assert s.input.text() == "/model"
+        s.input.set_text(move "/model gpt-5-m")
+        complete_input(mut s)
+        assert s.input.text().contains("gpt-5-mini")
+        s.mention_files = ["./notes.md", "./src/notes-app.blood", "./other.txt"]
+        s.input.set_text(move "see @notes".clone())
+        complete_input(mut s)
+        assert s.input.text().contains("@./notes.md")
+        complete_input(mut s)
+        assert s.input.text().contains("@./src/notes-app.blood")
+        assert mention_token("a @b c").1.is_empty()
+        assert mention_token("x @src/ma").0 == "x "
+        s.input.set_text(move "/settings")
+        submit(mut s)?
+        assert s.picker_kind == "settings" && s.picker.len() == 5
+        s.picker.clear()
+        s.home = "/h".clone()
+        std.sys.Fs.make_dir_all("/h/.bloodpie/agent/sessions/cwd-x")?
+        bloodpie.session.save("/h/.bloodpie/agent/sessions/cwd-x/session.jsonl", [
+            bloodpie.session.Entry.Header { id: "h", cwd: ".", timestamp: 0 },
+            bloodpie.session.Entry.Message { id: "1", parent: "h", role: "user", text: "saved hello" },
+        ])?
+        s.input.set_text(move "/resume")
+        submit(mut s)?
+        assert s.picker_kind == "resume" && s.picker.len() == 1
+        s.picker.clear()
+        s.input.set_text(move "/tree")
+        submit(mut s)?
+        assert s.picker_kind == "tree" && s.picker.len() == 1
+        assert s.picker[0].contains("saved hello")
+        s.picker.clear()
+        let chan = std.sync.Channel.new<Work>(4)
+        defer std.sync.Channel.close_drain(move chan) { move item => { std.tasks.CancelSource.close(move item.cancel); std.sync.Shared.release_mutex(move item.steer); std.sync.Shared.release_mutex(move item.ui) } }
+        let sink = chan.sink()
+        defer std.sync.Sink.release(move sink)
+        let cbox = std.sync.Shared.new_mutex(std.tasks.CancelSource.new())
+        defer std.sync.Shared.release_mutex_with(move cbox) { move src => std.tasks.CancelSource.close(move src) }
+        let sbox = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move sbox)
+        let ubox = bloodpie.codemode.ui_new("tui")
+        defer std.sync.Shared.release_mutex(move ubox)
+        s.busy = true
+        s.input.set_text(move "queued one".clone())
+        let _act = enqueue_or_submit(mut s, sink, cbox, sbox, ubox)
+        assert s.followups.len() == 1 && s.followups[0] == "queued one"
+        // Extension dialog pending: the next submission answers it, not the queue.
+        std.sync.Shared.with_mutex<bloodpie.codemode.UiState, ()>(ubox, { mut st => st.question = "Proceed? really [y/N] " })
+        s.input.set_text(move "y".clone())
+        let _act2 = enqueue_or_submit(mut s, sink, cbox, sbox, ubox)
+        assert s.followups.len() == 1
+        let answered: Vec<str> = []
+        std.sync.Shared.with_mutex<bloodpie.codemode.UiState, ()>(ubox, { st => match st.answer.clone() { .Some(a) => answered.push(move a), .None => {} } })
+        assert answered.len() == 1 && answered[0] == "y"
+
+        assert app.contains("Heading One")
+        assert app.contains("bold")
+        assert app.contains("code")
+    }
+}
+
+test "tui picker search and slash menu" {
+    provide { bloodpie.ai.Faux, bloodpie.ai.NoDeltas, std.sys.MemFs, std.sys.Process.Test, std.sys.Dns.Memory, std.sys.Poll.Test, std.sys.TlsRoots.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) , std.sys.SystemEnv, std.sys.SystemStdio, bloodpie.ai.FauxClassifier, bloodpie.ai.FauxImageGen } {
+        let s = State.new()
+        assert fuzzy_match("g5m", "openai/gpt-5-mini")
+        assert !fuzzy_match("zzz", "openai/gpt-5-mini")
+        // /model picker is uncapped and searchable.
+        open_model_picker(mut s)
+        assert s.picker_searchable
+        assert s.picker_all.len() == s.models.len()
+        s.picker_filter = "gpt-5-mini"
+        refilter_picker(mut s)
+        assert s.picker.len() == 1
+        assert (s.picker_paths.get_cloned(0) ?? "").contains("gpt-5-mini")
+        close_picker(mut s)
+        // Logged-in filtering: only the credentialed provider is listed.
+        s.filter_available = true
+        s.available = ["openai"]
+        open_model_picker(mut s)
+        assert !s.picker_all.is_empty() && s.picker_all.len() < s.models.len()
+        for p in s.picker_all_paths { assert p.starts_with("openai/") }
+        close_picker(mut s)
+        s.available = []
+        open_model_picker(mut s)
+        assert s.picker.is_empty()
+        assert std.text.join(s.lines.clone(), "\n").contains("no authenticated providers")
+        s.filter_available = false
+        // Slash menu: commands complete with descriptions; /model completes ids.
+        s.input.set_text(move "/mo")
+        let cands = ac_candidates(s.clone())
+        assert !cands.is_empty()
+        assert (cands.get_cloned(0) ?? ("", "")).0 == "/model"
+        s.input.set_text(move "/model gpt")
+        assert !ac_candidates(s.clone()).is_empty()
+        // /login opens a searchable provider picker.
+        s.input.set_text(move "/login")
+        submit(mut s)?
+        assert s.picker_kind == "login"
+        s.picker_filter = "deepseek"
+        refilter_picker(mut s)
+        assert s.picker_paths.contains("deepseek")
+        close_picker(mut s)
+    }
+}
+
+test "tui keys reach input" {
+    let s = State.new()
+    assert s.input.handle_key(tui.KeyEvent { code: 'h' }) == .Changed
+    assert s.input.handle_key(tui.KeyEvent { code: 'i' }) == .Changed
+    assert s.input.text() == "hi"
+    let app = tui.TestApp.new<Msg>(60, 40)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("hi")
+}
+

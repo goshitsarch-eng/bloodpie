@@ -1,0 +1,836 @@
+/// MCP client (Pi `packages/mcp`): JSON-RPC 2.0 over stdio subprocesses
+/// and streamable HTTP (POST + optional SSE-framed replies, session header).
+/// Blood also ships a first-party MCP *server* (`pkg/mcp`); this is the client
+/// side Pi needs: spawn servers from mcp.json, initialize, tools/list, tools/call.
+namespace bloodpie.mcp
+
+pub struct ServerConfig { name: str, command: str = "", args: Vec<str> = [], url: str = "", disabled: bool = false, env: Vec<(str, str)> = [], headers: Vec<(str, str)> = [], oauth: bool = false, oauth_client_id: str = "", oauth_client_secret: str = "", oauth_scope: str = "", cwd: str = "", exposure: str = "codemode", tool_exposure: Vec<(str, str)> = [], description: str = "", bearer_token_env_var: str = "", oauth_callback_port: u64 = 0, oauth_client_name: str = "", oauth_registration: str = "", login_timeout_s: u64 = 0 }
+
+fn str_map(v: std.json.Cursor, key: str) -> Vec<(str, str)> fails { std.json.Bad } {
+    let out: Vec<(str, str)> = []
+    if v.get_field(key)? is .Some(obj) {
+        let cur = obj
+        loop (guard: u64 = 0) {
+            if guard > 128 { break }
+            match cur.next_field()? {
+                .Some(f) => {
+                    let raw = std.text.from_utf8_slice(f.key_raw) catch { std.Malformed { .. } => "" }
+                    out.push(move (raw.trim().clone(), f.value.as_str() catch { std.json.Bad { .. } => "" }))
+                    continue(guard + 1)
+                },
+                .None => break,
+            }
+        }
+    }
+    out
+}
+
+pub fn tool_name(server: str, tool: str) -> str {
+    "mcp__${sanitize(server)}__${sanitize(tool)}"
+}
+
+pub fn sanitize(s: str) -> str {
+    s.replace("-", "_").replace(" ", "_").replace(".", "_")
+}
+
+pub fn is_mcp_tool(name: str) -> bool { name.starts_with("mcp__") }
+
+/// Codemode identifier spelling (Pi: non-identifier chars become `_`).
+pub fn codemode_name(name: str) -> str { sanitize(name) }
+
+/// Server name inside an `mcp__<server>__<tool>` name.
+pub fn server_of(tool: str) -> str {
+    let rest = tool[5..tool.len()]
+    let at = rest.find("__") ?? rest.len()
+    rest[0..at].clone()
+}
+
+/// Parse mcp.json: {"mcpServers": {"<name>": {"command": "...", "args": ["..."]}}}
+pub fn parse_config(json: str) -> Vec<ServerConfig> {
+    let out: Vec<ServerConfig> = []
+    try {
+        let root = std.json.Cursor.new(std.bytes.of_str(json.clone()).view_of())
+        let servers = root.field("mcpServers")?
+        let cur = servers
+        loop (guard: u64 = 0) {
+            if guard > 256 { break }
+            match cur.next_field()? {
+                .Some(f) => {
+                    let raw = std.text.from_utf8_slice(f.key_raw) catch { std.Malformed { .. } => "" }
+                    let name = raw.trim().clone()
+                    let cfg = ServerConfig { name, command: f.value.opt_str("command")? ?? "", url: f.value.opt_str("url")? ?? "" }
+                    if f.value.get_field("args")? is .Some(arr) {
+                        loop (i: u64 = 0) {
+                            let item = try arr.index(i)
+                            match item {
+                                .Ok(a) => { cfg.args.push(move (a.as_str() catch { std.json.Bad { .. } => "" })); continue(i + 1) },
+                                .Err(_) => break,
+                            }
+                        }
+                    }
+                    cfg.env = str_map(f.value.clone(), "env")?
+                    cfg.headers = str_map(f.value.clone(), "headers")?
+                    cfg.disabled = f.value.opt_bool("disabled")? ?? false
+                    if f.value.opt_bool("enabled")? is .Some(en) { cfg.disabled = !en }
+                    cfg.cwd = f.value.opt_str("cwd")? ?? ""
+                    cfg.exposure = f.value.opt_str("exposure")? ?? "codemode"
+                    if cfg.exposure == "codemode-deferred" { cfg.exposure = "codemode" }
+                    cfg.tool_exposure = str_map(f.value.clone(), "toolExposure")?
+                    cfg.description = f.value.opt_str("description")? ?? ""
+                    cfg.bearer_token_env_var = f.value.opt_str("bearerTokenEnvVar")? ?? ""
+                    match f.value.get_field("oauth")? {
+                        .Some(o) => {
+                            cfg.oauth = true
+                            if o.kind()? == .Object {
+                                cfg.oauth_client_id = o.opt_str("clientId")? ?? ""
+                                cfg.oauth_client_secret = o.opt_str("clientSecret")? ?? ""
+                                cfg.oauth_scope = o.opt_str("scope")? ?? ""
+                                cfg.oauth_callback_port = o.opt_u64("callbackPort")? ?? 0
+                                cfg.oauth_client_name = o.opt_str("clientName")? ?? ""
+                                cfg.oauth_registration = o.opt_str("clientRegistration")? ?? ""
+                            }
+                        },
+                        .None => {}
+                    }
+                    out.push(move cfg)
+                    continue(guard + 1)
+                },
+                .None => break,
+            }
+        }
+        out
+    } catch {
+        _ => out,
+    }
+}
+
+/// Render mcp.json from configs (inverse of parse_config).
+pub fn render_config(configs: Vec<ServerConfig>) -> str {
+    let out = "{\"mcpServers\":{"
+    let first = true
+    for c in configs {
+        if !first { out.push(",") }
+        first = false
+        if c.url.is_empty() {
+            out.push("\"${bloodpie.rpc.esc(c.name.clone())}\":{\"command\":\"${bloodpie.rpc.esc(c.command.clone())}\",\"args\":[")
+        } else {
+            out.push("\"${bloodpie.rpc.esc(c.name.clone())}\":{\"url\":\"${bloodpie.rpc.esc(c.url.clone())}\",\"args\":[")
+        }
+        let f2 = true
+        for a in c.args {
+            if !f2 { out.push(",") }
+            f2 = false
+            out.push("\"${bloodpie.rpc.esc(a.clone())}\"")
+        }
+        out.push("]")
+        if !c.cwd.is_empty() { out.push(",\"cwd\":\"${bloodpie.rpc.esc(c.cwd.clone())}\"") }
+        if c.disabled { out.push(",\"enabled\":false") }
+        if c.exposure != "codemode" { out.push(",\"exposure\":\"${bloodpie.rpc.esc(c.exposure.clone())}\"") }
+        if !c.description.is_empty() { out.push(",\"description\":\"${bloodpie.rpc.esc(c.description.clone())}\"") }
+        if !c.bearer_token_env_var.is_empty() { out.push(",\"bearerTokenEnvVar\":\"${bloodpie.rpc.esc(c.bearer_token_env_var.clone())}\"") }
+        if !c.tool_exposure.is_empty() {
+            out.push(",\"toolExposure\":{")
+            let f6 = true
+            for kv in c.tool_exposure {
+                if !f6 { out.push(",") }
+                f6 = false
+                out.push("\"${bloodpie.rpc.esc(kv.0.clone())}\":\"${bloodpie.rpc.esc(kv.1.clone())}\"")
+            }
+            out.push("}")
+        }
+        if !c.env.is_empty() {
+            out.push(",\"env\":{")
+            let f3 = true
+            for kv in c.env { if !f3 { out.push(",") }; f3 = false; out.push("\"${bloodpie.rpc.esc(kv.0.clone())}\":\"${bloodpie.rpc.esc(kv.1.clone())}\"") }
+            out.push("}")
+        }
+        if !c.headers.is_empty() {
+            out.push(",\"headers\":{")
+            let f4 = true
+            for kv in c.headers { if !f4 { out.push(",") }; f4 = false; out.push("\"${bloodpie.rpc.esc(kv.0.clone())}\":\"${bloodpie.rpc.esc(kv.1.clone())}\"") }
+            out.push("}")
+        }
+        out.push("}")
+    }
+    out.push("}}")
+    out
+}
+
+pub fn load_configs(home: str, cwd: str, trusted: bool = true) -> Vec<ServerConfig> needs { std.sys.Fs, std.sys.Env } {
+    load_configs_in(bloodpie.config.agent_root(home.clone()), cwd, trusted)
+}
+
+/// Load merged MCP configs: project entries override user entries by
+/// name (a project entry without command/url only overrides enabled,
+/// exposure, and toolExposure). Project files load only when trusted.
+pub fn load_configs_in(root: str, cwd: str, trusted: bool = true) -> Vec<ServerConfig> needs { std.sys.Fs } {
+    let out: Vec<ServerConfig> = []
+    let user_text = std.sys.Fs.read_text("$root/mcp.json") catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+    if !user_text.is_empty() {
+        for c in parse_config(user_text) { out.push(move c.clone()) }
+    }
+    if trusted {
+        let proj_text = std.sys.Fs.read_text("$cwd/.bloodpie/mcp.json") catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+        if !proj_text.is_empty() {
+            for pc in parse_config(proj_text) {
+                let at: u64 = 0
+                let found = false
+                let i2: u64 = 0
+                for c in out { if c.name == pc.name { at = i2; found = true }; i2 += 1 }
+                if found {
+                    if pc.command.is_empty() && pc.url.is_empty() {
+                        let merged = out[at].clone()
+                        merged.disabled = pc.disabled
+                        merged.exposure = pc.exposure.clone()
+                        if !pc.tool_exposure.is_empty() { merged.tool_exposure = pc.tool_exposure.clone() }
+                        out[at] = merged
+                    } else {
+                        out[at] = pc.clone()
+                    }
+                } else {
+                    out.push(move pc.clone())
+                }
+            }
+        }
+    }
+    let enabled: Vec<ServerConfig> = []
+    for c in out { if !c.disabled && (!c.command.is_empty() || !c.url.is_empty()) { enabled.push(move c.clone()) } }
+    enabled
+}
+
+@derive(std.Show)
+pub struct McpError { message: str }
+
+/// One connected MCP server (stdio JSON-RPC, newline-delimited).
+pub struct Client {
+    server: str,
+    child: std.sys.IoChild,
+    buf: std.bytes.Bytes,
+    next_id: u64 = 1,
+    tools: Vec<bloodpie.ai.ToolDecl> = [],
+    exposure: str = "codemode",
+    tool_exposure: Vec<(str, str)> = [],
+    description: str = "",
+}
+
+fn rpc_request(id: u64, method: str, params_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params_json}\n"
+}
+
+fn read_line(mut c: Client, timeout_s: u64) -> str needs { std.sys.Process } fails { McpError } {
+    let waited: u64 = 0
+    loop (round: u64 = 0) {
+        let text = c.buf.to_str() catch { std.Malformed { .. } => "" }
+        let nl = text.find("\n") ?? std.u64.MAX
+        if nl != std.u64.MAX {
+            let line = text[0..nl].clone()
+            let rest = text[nl + 1..text.len()].clone()
+            c.buf.clear()
+            c.buf.push_str(rest)
+            if line.trim().is_empty() { continue(round) }
+            break line
+        }
+        if waited >= timeout_s * 20 { fail McpError { message: "mcp ${c.server}: timeout" } }
+        let n = c.child.read_stdout_within(mut c.buf, 50_000_000) catch { std.sys.IoError { .. } => fail McpError { message: "mcp ${c.server}: read failed" } }
+        if n == 0 { waited += 1 }
+        continue(round + 1)
+    }
+}
+
+fn call(mut c: Client, method: str, params_json: str) -> str needs { std.sys.Process } fails { McpError } {
+    let id = c.next_id
+    c.next_id += 1
+    c.child.write_all(std.bytes.of_str(rpc_request(id, method, params_json)).view_of()) catch { std.sys.IoError { .. } => fail McpError { message: "mcp ${c.server}: write failed" } }
+    loop (guard: u64 = 0) {
+        if guard > 64 { fail McpError { message: "mcp ${c.server}: no response to $method" } }
+        let line = read_line(mut c, 30)?
+        // Skip notifications (no id) until our response arrives.
+        if line.contains("\"result\"") || line.contains("\"error\"") { break line }
+        continue(guard + 1)
+    }
+}
+
+fn handshake(mut c: Client) needs { std.sys.Process } fails { McpError } {
+    let init = "{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"bloodpie\",\"version\":\"0.1.0\"}}"
+    let _resp = call(mut c, "initialize", init)?
+    c.child.write_all(std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n").view_of()) catch { std.sys.IoError { .. } => fail McpError { message: "mcp ${c.server}: notify failed" } }
+    let list = call(mut c, "tools/list", "{}")?
+    c.tools = parse_tools(c.server.clone(), list)
+}
+
+pub fn Client.connect(cfg: ServerConfig) -> Client needs { std.sys.Process } fails { McpError } {
+    // Command.env replaces the whole environment; MCP `env` extends it, so
+    // route through env(1) when entries are present.
+    let cmd = if cfg.env.is_empty() {
+        let c0 = std.sys.command(cfg.command.clone())
+        c0.args = cfg.args.clone()
+        c0
+    } else {
+        let c0 = std.sys.command("env")
+        for kv in cfg.env { c0.args.push(move "${kv.0}=${kv.1}".clone()) }
+        c0.args.push(move cfg.command.clone())
+        for a in cfg.args { c0.args.push(move a.clone()) }
+        c0
+    }
+    if !cfg.cwd.is_empty() { cmd.cwd = cfg.cwd.clone() }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch { std.sys.IoError { .. } => fail McpError { message: "mcp ${cfg.name}: spawn failed: ${cfg.command}" } }
+    let c = Client { server: cfg.name.clone(), child, buf: std.bytes.Bytes.new(), exposure: cfg.exposure.clone(), tool_exposure: cfg.tool_exposure.clone(), description: cfg.description.clone() }
+    match try handshake(mut c) {
+        .Ok(_) => c,
+        .Err(e) => { let msg = e.message.clone(); Client.close(move c); fail McpError { message: msg } },
+    }
+}
+
+pub fn parse_tools(server: str, response_json: str) -> Vec<bloodpie.ai.ToolDecl> {
+    let out: Vec<bloodpie.ai.ToolDecl> = []
+    try {
+        let root = std.json.Cursor.new(std.bytes.of_str(response_json.clone()).view_of())
+        let tools = root.field("result")?.field("tools")?
+        loop (i: u64 = 0) {
+            let item = try tools.index(i)
+            match item {
+                .Ok(t) => {
+                    let name = t.opt_str("name")? ?? ""
+                    if !name.is_empty() {
+                        out.push(move bloodpie.ai.ToolDecl {
+                            name: tool_name(server.clone(), name),
+                            description: t.opt_str("description")? ?? "",
+                            parameters_json: schema_of(t.clone()),
+                        })
+                    }
+                    continue(i + 1)
+                },
+                .Err(_) => break,
+            }
+        }
+        out
+    } catch {
+        _ => out,
+    }
+}
+
+fn schema_of(t: std.json.Cursor) -> str {
+    try {
+        match t.get_field("inputSchema")? {
+            .Some(sub) => {
+                let raw = sub.raw()?
+                std.bytes.to_str(raw) catch { std.Malformed { .. } => "{\"type\":\"object\"}" }
+            },
+            .None => "{\"type\":\"object\"}",
+        }
+    } catch {
+        _ => "{\"type\":\"object\"}",
+    }
+}
+
+/// Call a tool by its bare MCP name; returns concatenated text content.
+pub fn Client.call_tool(mut c: Client, bare_name: str, args_json: str) -> bloodpie.tools.Result needs { std.sys.Process } {
+    try {
+        let resp = call(mut c, "tools/call", "{\"name\":\"$bare_name\",\"arguments\":$args_json}")?
+        bloodpie.tools.Result { text: parse_call_result(resp.clone()), is_error: resp.contains("\"isError\":true") }
+    } catch {
+        McpError { message } => bloodpie.tools.Result { text: message, is_error: true },
+    }
+}
+
+pub fn parse_call_result(response_json: str) -> str {
+    let out = ""
+    try {
+        let root = std.json.Cursor.new(std.bytes.of_str(response_json.clone()).view_of())
+        let blocks = root.field("result")?.field("content")?
+        loop (i: u64 = 0) {
+            let item = try blocks.index(i)
+            match item {
+                .Ok(b) => { out.push(b.opt_str("text")? ?? ""); continue(i + 1) },
+                .Err(_) => break,
+            }
+        }
+        out
+    } catch {
+        _ => response_json.clone(),
+    }
+}
+
+/// Generic request passthrough (resources/prompts/etc.); returns result text fields joined.
+pub fn Client.request(mut c: Client, method: str, params_json: str) -> bloodpie.tools.Result needs { std.sys.Process } {
+    try {
+        let resp = call(mut c, method, params_json)?
+        bloodpie.tools.Result { text: resp, is_error: resp.contains("\"error\"") }
+    } catch {
+        McpError { message } => bloodpie.tools.Result { text: message, is_error: true },
+    }
+}
+
+pub fn HttpClient.request(mut c: HttpClient, method: str, params_json: str) -> bloodpie.tools.Result needs { http.Client } {
+    try {
+        let resp = http_rpc(mut c, method, params_json)?
+        bloodpie.tools.Result { text: resp, is_error: resp.contains("\"error\"") }
+    } catch {
+        McpError { message } => bloodpie.tools.Result { text: message, is_error: true },
+    }
+}
+
+/// Route a raw JSON-RPC method to a named server in the pool.
+pub fn pool_request(mut pool: Pool, server: str, method: str, params_json: str) -> bloodpie.tools.Result needs { std.sys.Process, http.Client } {
+    for c in mut pool.stdio {
+        if sanitize(c.server.clone()) == sanitize(server.clone()) { return Client.request(mut c, method, params_json) }
+    }
+    for c in mut pool.web {
+        if sanitize(c.server.clone()) == sanitize(server.clone()) { return HttpClient.request(mut c, method, params_json) }
+    }
+    bloodpie.tools.Result { text: "mcp: no server $server", is_error: true }
+}
+
+/// Resource URIs+names from a resources/list response.
+pub fn parse_resources(response_json: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    try {
+        let items = std.json.Cursor.new(std.bytes.of_str(response_json.clone()).view_of()).field("result")?.field("resources")?
+        loop (i: u64 = 0) {
+            match try items.index(i) {
+                .Ok(r) => { out.push(move (r.opt_str("uri")? ?? "", r.opt_str("name")? ?? "")); continue(i + 1) },
+                .Err(_) => break,
+            }
+        }
+        out
+    } catch {
+        _ => out,
+    }
+}
+
+/// Text of a resources/read response (contents[].text joined).
+pub fn parse_resource_contents(response_json: str) -> str {
+    let out = ""
+    try {
+        let items = std.json.Cursor.new(std.bytes.of_str(response_json.clone()).view_of()).field("result")?.field("contents")?
+        loop (i: u64 = 0) {
+            match try items.index(i) {
+                .Ok(r) => { out.push(r.opt_str("text")? ?? ""); continue(i + 1) },
+                .Err(_) => break,
+            }
+        }
+        out
+    } catch {
+        _ => "",
+    }
+}
+
+pub fn Client.close(move c: Client) needs { std.sys.Process } {
+    c.child.close_stdin()
+    c.child.abort()
+}
+
+/// One connected MCP server over streamable HTTP.
+pub struct HttpClient {
+    server: str,
+    url: str,
+    headers: Vec<(str, str)> = [],
+    session: str = "",
+    next_id: u64 = 1,
+    tools: Vec<bloodpie.ai.ToolDecl> = [],
+    exposure: str = "codemode",
+    tool_exposure: Vec<(str, str)> = [],
+    description: str = "",
+}
+
+/// Unwrap an SSE-framed reply: the JSON-RPC message rides in `data:` lines.
+pub fn sse_unwrap(body: str) -> str {
+    let found = ""
+    for line in body.lines() {
+        if line.starts_with("data:") {
+            let payload = line[5..line.len()].trim().clone()
+            if payload.contains("\"result\"") || payload.contains("\"error\"") { found = payload }
+        }
+    }
+    if found.is_empty() { body.clone() } else { found }
+}
+
+fn http_rpc(mut c: HttpClient, method: str, params_json: str) -> str needs { http.Client } fails { McpError } {
+    let id = c.next_id
+    c.next_id += 1
+    let req = try {
+        let r = http.ClientRequest.post(c.url.clone()).with_json_body(rpc_request(id, method.clone(), params_json)).with_header("Accept", "application/json, text/event-stream")?
+        let r2 = if c.session.is_empty() { r } else { r.with_header("Mcp-Session-Id", c.session.clone())? }
+        let r3 = r2
+        for kv in c.headers { r3 = r3.with_header(kv.0.clone(), kv.1.clone())? }
+        r3
+    } catch {
+        _ => fail McpError { message: "mcp ${c.server}: bad request header" },
+    }
+    let resp = http.Client.execute(req) catch {
+        e => fail McpError { message: "mcp ${c.server}: http: ${http.ClientError.describe(e)}" },
+    }
+    if c.session.is_empty() {
+        c.session = resp.header("mcp-session-id") ?? ""
+    }
+    if resp.status == 401 { fail McpError { message: "mcp ${c.server}: http 401 www-authenticate=${resp.header("www-authenticate") ?? ""}" } }
+    if resp.status >= 400 { fail McpError { message: "mcp ${c.server}: http ${resp.status}" } }
+    sse_unwrap(resp.text() catch { _ => "" })
+}
+
+fn http_notify(mut c: HttpClient, method: str) needs { http.Client } {
+    let built = try {
+        let r = http.ClientRequest.post(c.url.clone()).with_json_body("{\"jsonrpc\":\"2.0\",\"method\":\"$method\"}\n").with_header("Accept", "application/json, text/event-stream")?
+        let r2 = if c.session.is_empty() { r } else { r.with_header("Mcp-Session-Id", c.session.clone())? }
+        let r3 = r2
+        for kv in c.headers { r3 = r3.with_header(kv.0.clone(), kv.1.clone())? }
+        r3
+    }
+    let req = match built { .Ok(r) => r, .Err(_) => return }
+    let _ignored = try http.Client.execute(req)
+}
+
+fn http_get_json(url: str) -> str needs { http.Client } fails { McpError } {
+    let resp = http.Client.execute(http.ClientRequest.get(url.clone())) catch {
+        e => fail McpError { message: "mcp oauth: GET $url: ${http.ClientError.describe(e)}" },
+    }
+    if resp.status >= 400 { fail McpError { message: "mcp oauth: GET $url -> ${resp.status}" } }
+    resp.text() catch { _ => fail McpError { message: "mcp oauth: bad body from $url" } }
+}
+
+fn json_first_str(json: str, field: str) -> str {
+    try {
+        let arr = std.json.Cursor.new(std.bytes.of_str(json.clone()).view_of()).field(field.clone())?
+        match try arr.index(0) {
+            .Ok(item) => item.as_str() catch { std.json.Bad { .. } => "" },
+            .Err(_) => "",
+        }
+    } catch {
+        _ => "",
+    }
+}
+
+/// RFC 9728 + RFC 8414 discovery against a 401 challenge: returns
+/// (authorization_endpoint, token_endpoint, registration_endpoint).
+pub fn oauth_discover(www_authenticate: str, server_url: str) -> (str, str, str) needs { http.Client } fails { McpError } {
+    let meta_url = {
+        let at = www_authenticate.find("resource_metadata=") ?? std.u64.MAX
+        if at == std.u64.MAX {
+            let parts = server_url.split("/")
+            let origin = "${parts.get_cloned(0) ?? ""}//${parts.get_cloned(2) ?? ""}"
+            "$origin/.well-known/oauth-protected-resource"
+        } else {
+            let rest = www_authenticate[at + 18..www_authenticate.len()]
+            let trimmed = if rest.starts_with("\"") { rest[1..rest.len()].clone() } else { rest.clone() }
+            let end = trimmed.find("\"") ?? trimmed.len()
+            trimmed[0..end].clone()
+        }
+    }
+    let resource = http_get_json(meta_url)?
+    let as_url = json_first_str(resource.clone(), "authorization_servers")
+    if as_url.is_empty() { fail McpError { message: "mcp oauth: no authorization_servers in resource metadata" } }
+    let as_base = if as_url.ends_with("/") { as_url[0..as_url.len() - 1].clone() } else { as_url.clone() }
+    let meta = http_get_json("$as_base/.well-known/oauth-authorization-server")?
+    (bloodpie.tools.json_str(meta.clone(), "authorization_endpoint"), bloodpie.tools.json_str(meta.clone(), "token_endpoint"), bloodpie.tools.json_str(meta.clone(), "registration_endpoint"))
+}
+
+fn qenc(s: str) -> str {
+    s.replace("%", "%25").replace(" ", "%20").replace("&", "%26").replace("=", "%3D").replace("?", "%3F").replace("#", "%23").replace("+", "%2B").replace("/", "%2F").replace(":", "%3A")
+}
+
+/// Full MCP OAuth: discovery, dynamic client registration (RFC 7591) when no
+/// client_id is configured, PKCE browser flow on 127.0.0.1:53693, token
+/// exchange. Returns (access, refresh); caller persists + sends Bearer.
+pub fn oauth_login(cfg: ServerConfig, www_authenticate: str) -> (str, str) needs { http.Client, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Random } fails { McpError } {
+    let eps = oauth_discover(www_authenticate, cfg.url.clone())?
+    let redirect = "http://localhost:53693/callback"
+    let client_id = if !cfg.oauth_client_id.is_empty() {
+        cfg.oauth_client_id.clone()
+    } else if !eps.2.is_empty() {
+        let reg_body = "{\"client_name\":\"bloodpie\",\"redirect_uris\":[\"$redirect\"],\"grant_types\":[\"authorization_code\",\"refresh_token\"],\"response_types\":[\"code\"],\"token_endpoint_auth_method\":\"none\"}"
+        let resp = http.Client.execute(http.ClientRequest.post(eps.2.clone()).with_json_body(reg_body)) catch {
+            e => fail McpError { message: "mcp oauth: registration: ${http.ClientError.describe(e)}" },
+        }
+        let text = resp.text() catch { _ => "" }
+        let cid = bloodpie.tools.json_str(text, "client_id")
+        if cid.is_empty() { fail McpError { message: "mcp oauth: dynamic registration returned no client_id" } }
+        cid
+    } else {
+        fail McpError { message: "mcp oauth: no clientId configured and no registration_endpoint" }
+    }
+    let verifier = bloodpie.oauth.new_verifier() catch { _ => fail McpError { message: "mcp oauth: no randomness" } }
+    let challenge = bloodpie.oauth.pkce_challenge(verifier.clone())
+    let scope_part = if cfg.oauth_scope.is_empty() { "" } else { "&scope=${qenc(cfg.oauth_scope.clone())}" }
+    let auth_url = "${eps.0}?response_type=code&client_id=${qenc(client_id.clone())}&redirect_uri=${qenc(redirect)}&code_challenge=$challenge&code_challenge_method=S256&state=${verifier[0..16]}$scope_part"
+    std.sys.Stdio.write_out("Authorize MCP server ${cfg.name}:\n$auth_url\n") catch { std.sys.IoError { .. } => {} }
+    let code = bloodpie.oauth.wait_for_code(53693, if cfg.login_timeout_s > 0 { cfg.login_timeout_s } else { 300 }) catch { bloodpie.oauth.OAuthError { message } => fail McpError { message } }
+    if code.is_empty() { fail McpError { message: "mcp oauth: no authorization code received (timeout)" } }
+    let secret_part = if cfg.oauth_client_secret.is_empty() { "" } else { "&client_secret=${qenc(cfg.oauth_client_secret.clone())}" }
+    let form = "grant_type=authorization_code&code=${qenc(code)}&redirect_uri=${qenc(redirect)}&client_id=${qenc(client_id.clone())}&code_verifier=${qenc(verifier.clone())}$secret_part"
+    let reply = bloodpie.oauth.post_form(eps.1.clone(), form) catch { bloodpie.oauth.OAuthError { message } => fail McpError { message: "mcp oauth: $message" } }
+    let set = bloodpie.oauth.parse_token_set(reply) catch { std.json.Bad { .. } => fail McpError { message: "mcp oauth: unparsable token response" } }
+    if set.access.is_empty() { fail McpError { message: "mcp oauth: token exchange returned no access_token" } }
+    (set.access.clone(), set.refresh.clone())
+}
+
+pub fn HttpClient.connect(cfg: ServerConfig) -> HttpClient needs { http.Client } fails { McpError } {
+    let c = HttpClient { server: cfg.name.clone(), url: cfg.url.clone(), headers: cfg.headers.clone(), exposure: cfg.exposure.clone(), tool_exposure: cfg.tool_exposure.clone(), description: cfg.description.clone() }
+    let init = "{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"bloodpie\",\"version\":\"0.1.0\"}}"
+    let _resp = http_rpc(mut c, "initialize", init)?
+    http_notify(mut c, "notifications/initialized")
+    let list = http_rpc(mut c, "tools/list", "{}")?
+    c.tools = parse_tools(c.server.clone(), list)
+    c
+}
+
+pub fn HttpClient.call_tool(mut c: HttpClient, bare_name: str, args_json: str) -> bloodpie.tools.Result needs { http.Client } {
+    try {
+        let resp = http_rpc(mut c, "tools/call", "{\"name\":\"$bare_name\",\"arguments\":$args_json}")?
+        bloodpie.tools.Result { text: parse_call_result(resp.clone()), is_error: resp.contains("\"isError\":true") }
+    } catch {
+        McpError { message } => bloodpie.tools.Result { text: message, is_error: true },
+    }
+}
+
+/// All connected servers across transports.
+pub struct Pool { stdio: Vec<Client> = [], web: Vec<HttpClient> = [], auto_codemode: bool = true }
+
+pub fn Pool.empty() -> Pool { Pool {} }
+
+/// Connect all configured servers; failures are reported and skipped (Pi behavior).
+pub fn connect_all(configs: Vec<ServerConfig>, home: str = "") -> Pool needs { std.sys.Process, std.sys.Stdio, http.Client, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Env } {
+    // bearerTokenEnvVar resolves here (Env is unavailable to the
+    // shareable connect_all_in path).
+    let prepared: Vec<ServerConfig> = []
+    for cfg in configs {
+        let c2 = cfg.clone()
+        if !c2.bearer_token_env_var.is_empty() {
+            let tok = std.sys.Env.var(c2.bearer_token_env_var.clone()) ?? ""
+            if !tok.is_empty() { c2.headers.push(move ("Authorization", "Bearer $tok")) }
+        }
+        prepared.push(move c2)
+    }
+    connect_all_in(prepared, if home.is_empty() { "".clone() } else { bloodpie.config.agent_root(home.clone()) })
+}
+
+pub fn connect_all_in(configs: Vec<ServerConfig>, root: str = "") -> Pool needs { std.sys.Process, std.sys.Stdio, http.Client, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let pool = Pool {}
+    for cfg in configs {
+        if !cfg.url.is_empty() {
+            // Stored MCP OAuth token (auth.json "mcp:<server>") goes out as Bearer.
+            let cfg2 = cfg.clone()
+            if cfg2.oauth {
+                let stored = if root.is_empty() { "".clone() } else { bloodpie.config.auth_key_in(root.clone(), "mcp:${cfg2.name}") }
+                if !stored.is_empty() { cfg2.headers.push(move ("Authorization", "Bearer $stored")) }
+            }
+            match try HttpClient.connect(cfg2.clone()) {
+                .Ok(client) => pool.web.push(move client),
+                .Err(e) => {
+                    if cfg2.oauth && e.message.contains("http 401") {
+                        let at = e.message.find("www-authenticate=") ?? std.u64.MAX
+                        let challenge = if at == std.u64.MAX { "" } else { e.message[at + 17..e.message.len()].clone() }
+                        match try oauth_login(cfg2.clone(), challenge) {
+                            .Ok(pair) => {
+                                bloodpie.config.save_oauth_entry_in(root.clone(), "mcp:${cfg2.name}", pair.0.clone(), pair.1.clone()) catch { std.sys.IoError { .. } => {} }
+                                let cfg3 = cfg2.clone()
+                                cfg3.headers.clear()
+                                for kv in cfg.headers { cfg3.headers.push(move kv.clone()) }
+                                cfg3.headers.push(move ("Authorization", "Bearer ${pair.0}"))
+                                match try HttpClient.connect(cfg3) {
+                                    .Ok(client) => pool.web.push(move client),
+                                    .Err(e2) => std.sys.Stdio.eprintln("bloodpie: mcp ${cfg.name}: ${e2.message}"),
+                                }
+                            },
+                            .Err(e3) => std.sys.Stdio.eprintln("bloodpie: mcp ${cfg.name}: ${e3.message}"),
+                        }
+                    } else {
+                        std.sys.Stdio.eprintln("bloodpie: mcp ${cfg.name}: ${e.message}")
+                    }
+                }
+            }
+        } else {
+            match try Client.connect(cfg.clone()) {
+                .Ok(client) => pool.stdio.push(move client),
+                .Err(e) => std.sys.Stdio.eprintln("bloodpie: mcp ${cfg.name}: ${e.message}"),
+            }
+        }
+    }
+    pool
+}
+
+pub fn Pool.close(move pool: Pool) needs { std.sys.Process } {
+    close_all(move pool.stdio)
+}
+
+pub fn close_all(move clients: Vec<Client>) needs { std.sys.Process } {
+    for c in move clients { Client.close(move c) }
+}
+
+pub fn all_declarations(pool: Pool) -> Vec<bloodpie.ai.ToolDecl> {
+    let out: Vec<bloodpie.ai.ToolDecl> = []
+    for c in pool.stdio {
+        for t in c.tools { out.push(move t.clone()) }
+    }
+    for c in pool.web {
+        for t in c.tools { out.push(move t.clone()) }
+    }
+    out
+}
+
+/// Effective exposure for one tool: exact toolExposure wins, then the
+/// first matching pattern, then the server exposure (Pi rules).
+pub fn effective_exposure(server_exposure: str, overrides: Vec<(str, str)>, tool: str) -> str {
+    for kv in overrides { if kv.0 == tool { return kv.1.clone() } }
+    for kv in overrides { if bloodpie.config.tool_glob_match(kv.0.clone(), tool.clone()) { return kv.1.clone() } }
+    if server_exposure == "codemode-deferred" { "codemode" } else { server_exposure.clone() }
+}
+
+fn tool_short_name(server: str, full: str) -> str {
+    let prefix = "mcp__${sanitize(server)}__"
+    if full.starts_with(prefix.clone()) { full[prefix.len()..full.len()].clone() } else { full.clone() }
+}
+
+/// Exposure split of a pool: (direct decls, searchable decls (codemode+
+/// deferred), any codemode tools, any deferred tools). Hidden tools are
+/// unreachable and excluded from both. Resource tools are handled by the
+/// agent assembly from `has_resources` via direct/searchable presence.
+pub fn exposure_split(pool: Pool) -> (Vec<bloodpie.ai.ToolDecl>, Vec<bloodpie.ai.ToolDecl>, bool, bool) {
+    let direct: Vec<bloodpie.ai.ToolDecl> = []
+    let searchable: Vec<bloodpie.ai.ToolDecl> = []
+    let has_codemode = false
+    let has_deferred = false
+    for c in pool.stdio {
+        for t in c.tools {
+            let e = effective_exposure(c.exposure.clone(), c.tool_exposure.clone(), tool_short_name(c.server.clone(), t.name.clone()))
+            if e == "direct" { direct.push(move t.clone()) }
+            else if e == "deferred" { searchable.push(move t.clone()); has_deferred = true }
+            else if e == "codemode" { searchable.push(move t.clone()); has_codemode = true }
+        }
+    }
+    for c in pool.web {
+        for t in c.tools {
+            let e = effective_exposure(c.exposure.clone(), c.tool_exposure.clone(), tool_short_name(c.server.clone(), t.name.clone()))
+            if e == "direct" { direct.push(move t.clone()) }
+            else if e == "deferred" { searchable.push(move t.clone()); has_deferred = true }
+            else if e == "codemode" { searchable.push(move t.clone()); has_codemode = true }
+        }
+    }
+    (direct, searchable, has_codemode, has_deferred)
+}
+
+/// True when any connected server has at least one tool (resource tools
+/// ride along; servers without resources simply return empty lists).
+pub fn pool_has_tools(pool: Pool) -> bool {
+    for c in pool.stdio { if !c.tools.is_empty() { return true } }
+    for c in pool.web { if !c.tools.is_empty() { return true } }
+    false
+}
+
+/// System-prompt `mcp_servers` section for codemode/deferred servers.
+pub fn servers_section(pool: Pool) -> str {
+    let lines: Vec<str> = []
+    for c in pool.stdio {
+        if c.exposure == "codemode" || c.exposure == "deferred" {
+            lines.push(move "- mcp__${sanitize(c.server.clone())} (${c.exposure}): ${c.description}".clone())
+        }
+    }
+    for c in pool.web {
+        if c.exposure == "codemode" || c.exposure == "deferred" {
+            lines.push(move "- mcp__${sanitize(c.server.clone())} (${c.exposure}): ${c.description}".clone())
+        }
+    }
+    if lines.is_empty() { "" } else { "\n\n<mcp_servers>\nMCP servers whose tools are reached via codemode scripts or tool_search:\n${std.text.join(lines, "\n")}\n</mcp_servers>" }
+}
+
+fn auto_enable_flag(path: str) -> Option<bool> needs { std.sys.Fs } {
+    try {
+        let text = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+        if text.is_empty() { .None } else { std.json.Cursor.new(std.bytes.of_str(text).view_of()).opt_bool("autoEnableCodemode")? }
+    } catch {
+        _ => .None,
+    }
+}
+
+/// `autoEnableCodemode` from mcp.json (beside mcpServers); a trusted
+/// project value overrides the user-level one (Pi). Default true.
+pub fn auto_enable_codemode_in(root: str, cwd: str, trusted: bool = true) -> bool needs { std.sys.Fs } {
+    if trusted {
+        if auto_enable_flag("$cwd/.bloodpie/mcp.json") is .Some(v) { return v }
+    }
+    auto_enable_flag("$root/mcp.json") ?? true
+}
+
+/// Connected server names in a pool.
+pub fn server_names(pool: Pool) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in pool.stdio { out.push(move c.server.clone()) }
+    for c in pool.web { out.push(move c.server.clone()) }
+    out
+}
+
+/// Route an `mcp__server__tool` call to its client.
+pub fn dispatch(mut pool: Pool, full_name: str, args_json: str) -> bloodpie.tools.Result needs { std.sys.Process, http.Client } {
+    let server = server_of(full_name.clone())
+    let prefix = "mcp__${server}__"
+    let bare = full_name[prefix.len()..full_name.len()].clone()
+    for c in mut pool.stdio {
+        if sanitize(c.server.clone()) == server {
+            return Client.call_tool(mut c, bare, args_json)
+        }
+    }
+    for c in mut pool.web {
+        if sanitize(c.server.clone()) == server {
+            return HttpClient.call_tool(mut c, bare, args_json)
+        }
+    }
+    bloodpie.tools.Result { text: "mcp: no server for $full_name", is_error: true }
+}
+
+test "mcp naming" {
+    assert tool_name("dev-radius", "search") == "mcp__dev_radius__search"
+    assert is_mcp_tool("mcp__x__y")
+    assert !is_mcp_tool("bash")
+    assert server_of("mcp__dev_radius__search") == "dev_radius"
+    let cfgs = parse_config("{\"mcpServers\":{\"fake\":{\"command\":\"python3\",\"args\":[\"srv.py\"]}}}")
+    assert cfgs.len() == 1 && cfgs[0].command == "python3" && cfgs[0].args.len() == 1
+    let tools = parse_tools("fake", "{\"result\":{\"tools\":[{\"name\":\"echo\",\"description\":\"echoes\"}]}}")
+    assert tools.len() == 1 && tools[0].name == "mcp__fake__echo"
+    assert parse_call_result("{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}}") == "hi"
+    let round = parse_config(render_config(cfgs.clone()))
+    assert round.len() == 1 && round[0].name == "fake" && round[0].args.len() == 1
+    let web = parse_config(render_config([ServerConfig { name: "w", url: "http://127.0.0.1:9/mcp" }]))
+    assert web.len() == 1 && web[0].url == "http://127.0.0.1:9/mcp"
+    let full = parse_config("{\"mcpServers\":{\"s\":{\"command\":\"x\",\"env\":{\"K\":\"V\"},\"headers\":{\"Authorization\":\"Bearer t\"},\"disabled\":true}}}")
+    assert full.len() == 1 && full[0].env.len() == 1 && full[0].env[0].1 == "V"
+    assert full[0].headers[0].1 == "Bearer t" && full[0].disabled
+    let rt = parse_config(render_config(full.clone()))
+    assert rt[0].env.len() == 1 && rt[0].headers.len() == 1
+}
+
+test "mcp client vs fake server" {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+        let cfg = ServerConfig { name: "fake", command: "python3", args: ["scripts/fake_mcp.py"] }
+        let c = Client.connect(cfg)?
+        assert c.tools.len() == 1
+        let r = Client.call_tool(mut c, "echo", "{\"text\":\"ping-42\"}")
+        assert !r.is_error
+        assert r.text == "echo:ping-42"
+        let pool = Pool {}
+        pool.stdio.push(move c)
+        let listed = pool_request(mut pool, "fake", "resources/list", "{}")
+        assert parse_resources(listed.text.clone()).len() == 1
+        let read = pool_request(mut pool, "fake", "resources/read", "{\"uri\":\"fixture://hello\"}")
+        assert parse_resource_contents(read.text.clone()) == "resource-body-42"
+        let prompts = pool_request(mut pool, "fake", "prompts/list", "{}")
+        assert prompts.text.contains("greet")
+        Pool.close(move pool)
+    }
+}
+
+test "mcp http client vs fake server" {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let cmd = std.sys.command("python3")
+        cmd.args = ["scripts/fake_mcp_http.py", "8919"]
+        let server = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        defer server.abort()
+        std.sys.Clock.sleep(std.time.millis(700))
+        let cfg = ServerConfig { name: "fakehttp", url: "http://127.0.0.1:8919/mcp" }
+        let c = HttpClient.connect(cfg)?
+        assert c.session == "sess-123"
+        assert c.tools.len() == 1 && c.tools[0].name == "mcp__fakehttp__echo"
+        assert c.tools[0].parameters_json.contains("\"text\"")
+        let r = HttpClient.call_tool(mut c, "echo", "{\"text\":\"via-http\"}")
+        assert !r.is_error
+        assert r.text == "echo:via-http"
+    }
+}

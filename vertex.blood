@@ -1,0 +1,116 @@
+namespace bloodpie.vertex
+
+// Google Vertex AI ADC: service-account RS256 JWT -> access token.
+// Blood (std + jwt pkg) has no RSA signing, so the signature is produced
+// by the system openssl (dgst -sha256 -sign).
+pub struct ServiceAccount {
+    client_email: str,
+    private_key: str,
+    token_uri: str,
+    project_id: str,
+}
+
+pub fn parse_service_account(json: str) -> Option<ServiceAccount> {
+    try {
+        let root = std.json.Cursor.new(std.bytes.of_str(json.clone()).view_of())
+        let email = root.opt_str("client_email")? ?? ""
+        let key = root.opt_str("private_key")? ?? ""
+        if email.is_empty() || key.is_empty() { .None } else {
+            .Some(ServiceAccount { client_email: email, private_key: key, token_uri: root.opt_str("token_uri")? ?? "https://oauth2.googleapis.com/token", project_id: root.opt_str("project_id")? ?? "" })
+        }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+pub fn b64url(bytes: Vec<u8>) -> str {
+    std.enc.base64_str(bytes.view_of(), .UrlNoPad)
+}
+
+/// `header.payload` for a Google service-account JWT (pure).
+pub fn jwt_signing_input(email: str, scope: str, aud: str, iat: i64, exp: i64) -> str {
+    let header = "{\"alg\":\"RS256\",\"typ\":\"JWT\"}"
+    let claims = "{\"iss\":\"$email\",\"scope\":\"$scope\",\"aud\":\"$aud\",\"iat\":$iat,\"exp\":$exp}"
+    "${b64url(std.bytes.of_str(header))}.${b64url(std.bytes.of_str(claims))}"
+}
+
+fn empty_bytes() -> Vec<u8> { [] }
+
+fn run_ok(program: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    let o = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { .. } => return "",
+        std.sys.IoError { .. } => return "",
+    }
+    o.stdout.clone()
+}
+
+/// RS256-sign via openssl; returns base64url signature ("" on failure).
+pub fn rs256_sign(input: str, pem: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let key_path = ".bloodpie-vertex-key.pem"
+    let in_path = ".bloodpie-vertex-input"
+    let sig_path = ".bloodpie-vertex-sig"
+    std.sys.write_text(key_path, pem)?
+    std.sys.write_text(in_path, input)?
+    let signed = !run_ok("openssl", ["dgst", "-sha256", "-sign", key_path.clone(), "-out", sig_path.clone(), in_path.clone()]).is_empty() || (try { std.sys.Fs.exists(sig_path)? } catch { std.sys.IoError { .. } => false })
+    let b64 = if signed { run_ok("openssl", ["base64", "-A", "-in", sig_path.clone()]).trim() } else { "" }
+    let _a = try std.sys.Fs.remove(key_path)
+    let _b = try std.sys.Fs.remove(in_path)
+    let _c = try std.sys.Fs.remove(sig_path)
+    b64.replace("+", "-").replace("/", "_").replace("=", "").replace("\n", "")
+}
+
+/// Full ADC exchange; returns the access token or an error message.
+pub fn adc_access_token(sa: ServiceAccount) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } fails { std.sys.IoError } {
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let input = jwt_signing_input(sa.client_email.clone(), "https://www.googleapis.com/auth/cloud-platform", sa.token_uri.clone(), now, now + 3600)
+    let sig = rs256_sign(input.clone(), sa.private_key.clone())?
+    if sig.is_empty() { return "" }
+    let assertion = "${input.clone()}.$sig"
+    let form = "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion=$assertion"
+    let reply = try { bloodpie.oauth.post_form(sa.token_uri.clone(), form)? } catch { bloodpie.oauth.OAuthError { .. } => empty_bytes() }
+    bloodpie.tools.json_str(std.bytes.to_str(reply.view_of()) catch { std.Malformed { .. } => "" }, "access_token")
+}
+
+/// ADC from $GOOGLE_APPLICATION_CREDENTIALS; composite "token|project|location".
+pub fn adc_from_env() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } fails { std.sys.IoError } {
+    let path = std.sys.Env.var("GOOGLE_APPLICATION_CREDENTIALS") ?? ""
+    if path.is_empty() { return "" }
+    let text = try { std.sys.Fs.read_text(path.clone())? } catch { _ => return "" }
+    let sa = match parse_service_account(text) { .Some(sa) => sa, .None => return "" }
+    let project = std.sys.Env.var("GOOGLE_CLOUD_PROJECT") ?? sa.project_id.clone()
+    let location = std.sys.Env.var("GOOGLE_CLOUD_LOCATION") ?? "us-central1"
+    let tok = adc_access_token(sa)?
+    if tok.is_empty() { "" } else { "$tok|$project|$location" }
+}
+
+test "vertex jwt" {
+    let input = jwt_signing_input("svc@proj.iam.gserviceaccount.com", "scope", "https://oauth2.googleapis.com/token", 1700000000, 1700003600)
+    assert input.starts_with("eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.")
+    let sa = parse_service_account("{\"client_email\":\"a@b\",\"private_key\":\"-----BEGIN\"}") ?? ServiceAccount { client_email: "?", private_key: "?", token_uri: "?", project_id: "?" }
+    assert sa.client_email == "a@b"
+    assert sa.token_uri == "https://oauth2.googleapis.com/token"
+}
+
+test "rs256 sign+verify via openssl" {
+    provide { std.sys.Host } {
+    let _gen = run_ok("openssl", ["genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", ".bloodpie-test-key.pem"])
+    let _pub = run_ok("openssl", ["pkey", "-in", ".bloodpie-test-key.pem", "-pubout", "-out", ".bloodpie-test-pub.pem"])
+    let pem = std.sys.Fs.read_text(".bloodpie-test-key.pem")?
+    let input = jwt_signing_input("svc@x", "scope", "aud", 1, 2)
+    let sig = rs256_sign(input, pem)?
+    assert sig.len() > 300
+    std.sys.write_text(".bloodpie-test-input", input)?
+    let std64 = sig.replace("-", "+").replace("_", "/")
+    while std64.len() % 4 != 0 { std64.push("=") }
+    let raw = std.enc.base64_decode_vec(std.bytes.of_str(std64).view_of(), .Standard)?
+    std.sys.Fs.write(".bloodpie-test-sig", raw)?
+    let verdict = run_ok("openssl", ["dgst", "-sha256", "-verify", ".bloodpie-test-pub.pem", "-signature", ".bloodpie-test-sig", ".bloodpie-test-input"])
+    let _a = try std.sys.Fs.remove(".bloodpie-test-key.pem")
+    let _b = try std.sys.Fs.remove(".bloodpie-test-pub.pem")
+    let _c = try std.sys.Fs.remove(".bloodpie-test-input")
+    let _d = try std.sys.Fs.remove(".bloodpie-test-sig")
+    assert verdict.contains("Verified OK")
+    }
+}

@@ -1,0 +1,583 @@
+/// OAuth logins (Pi `/login` subscription providers + `packages/ai/src/oauth.ts`).
+/// GitHub device-code flow (Copilot) implemented over `pkg/http`; PKCE browser
+/// flows (Anthropic/OpenAI/Google) share the same POST+parse scaffolding.
+namespace bloodpie.oauth
+
+@derive(std.Show, std.Json)
+pub struct DeviceCode { device_code: str = "", user_code: str = "", verification_uri: str = "", expires_in: u64 = 0, interval: u64 = 5 }
+
+@derive(std.Show)
+pub struct OAuthError { message: str }
+
+/// Public device-flow client id used by editor integrations for Copilot.
+/// Extract `code` from a callback request line or pasted redirect URL.
+pub fn code_from(text: str) -> str {
+    let at = text.find("code=") ?? std.u64.MAX
+    if at == std.u64.MAX { return "" }
+    let rest = text[at + 5..text.len()]
+    let end_amp = rest.find("&") ?? rest.len()
+    let end_sp = rest.find(" ") ?? rest.len()
+    let end = if end_amp < end_sp { end_amp } else { end_sp }
+    rest[0..end].clone()
+}
+
+/// One-shot loopback redirect listener (Pi auth callback server): waits up to
+/// `timeout_s` for `GET /callback?code=...` on 127.0.0.1:`port`, replies with a
+/// small HTML page, and returns the code ("" on timeout). Bind failure raises.
+pub fn wait_for_code(port: u16, timeout_s: u64) -> str needs { std.sys.Net, std.sys.Clock } fails { OAuthError } {
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001 }, port }
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {}) catch {
+        std.sys.IoError { .. } => fail OAuthError { message: "oauth: cannot listen on 127.0.0.1:$port" },
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true) catch { std.sys.IoError { .. } => fail OAuthError { message: "oauth: listener setup failed" } }
+    let waited: u64 = 0
+    let code = ""
+    while waited < timeout_s * 10 {
+        let conn = try std.sys.Net.accept(listener)
+        match conn {
+            .Ok(fd) => {
+                let buf = std.bytes.Bytes.new()
+                let _n = std.sys.Net.recv_upto(fd, mut buf, 8192) catch { std.sys.IoError { .. } => 0 }
+                let req = std.bytes.to_str(buf.view_of()) catch { std.Malformed { .. } => "" }
+                let page = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<html><body><h1>bloodpie: authorization received</h1><p>You can close this tab.</p></body></html>"
+                let _sent = try std.sys.Net.send(fd, std.bytes.of_str(page).view_of())
+                std.sys.Net.close_quiet(move fd)
+                let found = code_from(req)
+                if !found.is_empty() { code = found; break }
+            },
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is .WouldBlock {
+                    std.sys.Clock.sleep(std.time.millis(100))
+                    waited += 1
+                } else { break }
+            }
+        }
+    }
+    code
+}
+
+pub fn copilot_client_id() -> str { "Iv1.b507a08c87ecfe98" }
+
+pub fn parse_device_code(body: Vec<u8>) -> DeviceCode fails { std.json.Bad } {
+    let root = std.json.Cursor.new(body.view_of())
+    DeviceCode {
+        device_code: root.opt_str("device_code")? ?? "",
+        user_code: root.opt_str("user_code")? ?? "",
+        verification_uri: root.opt_str("verification_uri")? ?? "",
+        expires_in: root.opt_u64("expires_in")? ?? 0,
+        interval: root.opt_u64("interval")? ?? 5,
+    }
+}
+
+/// `.Some(token)` when granted, `.None` while `authorization_pending`.
+pub fn parse_token_poll(body: Vec<u8>) -> Option<str> fails { std.json.Bad, OAuthError } {
+    let root = std.json.Cursor.new(body.view_of())
+    let token = root.opt_str("access_token")? ?? ""
+    if !token.is_empty() { return .Some(token) }
+    let err = root.opt_str("error")? ?? ""
+    if err == "authorization_pending" || err == "slow_down" || err.is_empty() { return .None }
+    fail OAuthError { message: "oauth: $err" }
+}
+
+fn post_form(url: str, body: str) -> Vec<u8> needs { http.Client } fails { OAuthError } {
+    let req = http.ClientRequest.post(url)
+    req = req.with_text_body(body)
+    req = req.with_header("Accept", "application/json")?.with_header("Content-Type", "application/x-www-form-urlencoded") catch { _ => fail OAuthError { message: "oauth: bad header" } }
+    let resp = http.Client.execute(req) catch { e => fail OAuthError { message: "oauth http: ${http.ClientError.describe(e)}" } }
+    resp.body.clone()
+}
+
+/// Device-flow endpoints per provider (Pi oauth/*.ts): (device URL, token URL, client id, scope).
+pub fn device_config(provider: str) -> (str, str, str, str) {
+    match provider {
+        "kimi-coding" => ("https://auth.kimi.com/api/oauth/device_authorization", "https://auth.kimi.com/api/oauth/token", "17e5f671-d194-4dfb-9706-5516cb48c098", ""),
+        "meta" => ("https://auth.meta.com/oidc/device/authorization/", "https://auth.meta.com/oidc/device/token/", "1031625952748946", ""),
+        "xai" => ("https://auth.x.ai/oauth2/device/code", "https://auth.x.ai/oauth2/token", "b1a00492-073a-47ea-816f-4c329264a828", "openid profile email offline_access grok-cli:access api:access"),
+        _ => ("", "", "", ""),
+    }
+}
+
+/// RFC 8628 device login (Pi kimi-coding / meta / xai): prints the user
+/// code, waits one interval, then polls until granted, denied, or expired.
+/// Meta exchanges the identity token for a Model API key afterwards.
+pub fn device_login(provider: str) -> TokenSet needs { http.Client, std.sys.Stdio, std.tasks.Tasks, std.sys.Env } fails { OAuthError, std.sys.IoError } {
+    let cfg = device_config(provider.clone())
+    if cfg.2.is_empty() { fail OAuthError { message: "oauth: no device config for $provider" } }
+    let dev_url = cfg.0.clone()
+    let tok_url = cfg.1.clone()
+    if provider == "kimi-coding" {
+        let host = std.sys.Env.var("KIMI_CODE_OAUTH_HOST") ?? (std.sys.Env.var("KIMI_OAUTH_HOST") ?? "")
+        if !host.is_empty() {
+            let h = if host.ends_with("/") { host[0..host.len() - 1].clone() } else { host }
+            dev_url = "$h/api/oauth/device_authorization".clone()
+            tok_url = "$h/api/oauth/token".clone()
+        }
+    }
+    let form = if cfg.3.is_empty() { "client_id=${cfg.2}".clone() } else { "client_id=${cfg.2}&scope=${form_escape(cfg.3.clone())}".clone() }
+    let start = post_form(dev_url, form)?
+    let dc = parse_device_code(start) catch { std.json.Bad { .. } => fail OAuthError { message: "oauth: bad device response" } }
+    if dc.device_code.is_empty() { fail OAuthError { message: "oauth: no device code" } }
+    std.sys.Stdio.write_out("Open ${dc.verification_uri} and enter code: ${dc.user_code}\n")?
+    let interval = if dc.interval > 0 { dc.interval } else { 5 }
+    let tries = if dc.expires_in > 0 { dc.expires_in / interval } else { 180 }
+    let set = loop (n: u64 = 0) {
+        if n >= tries { fail OAuthError { message: "oauth: device code expired" } }
+        std.tasks.sleep(std.time.millis((interval * 1000).to_i64())) catch { _ => fail OAuthError { message: "oauth: cancelled" } }
+        let body = post_form(tok_url.clone(), "client_id=${cfg.2}&device_code=${dc.device_code}&grant_type=urn:ietf:params:oauth:grant-type:device_code")?
+        let parsed = parse_token_set(body.clone()) catch { std.json.Bad { .. } => fail OAuthError { message: "oauth: bad token response" } }
+        if !parsed.access.is_empty() { break parsed }
+        let err = token_error(body)
+        if err == "authorization_pending" { continue(n + 1) }
+        if err == "slow_down" { interval += 5; continue(n + 1) }
+        if err == "access_denied" { fail OAuthError { message: "oauth: login was denied" } }
+        if err == "expired_token" { fail OAuthError { message: "oauth: device authorization expired" } }
+        fail OAuthError { message: "oauth: device token failed${if err.is_empty() { "".clone() } else { " ($err)".clone() }}" }
+    }
+    if provider == "meta" {
+        // Meta: the device token is an identity token; mint a Model API key.
+        let api_key = meta_mint(set.access.clone())?
+        return TokenSet { access: api_key, refresh: set.access.clone(), expires_in: 86400 }
+    }
+    set
+}
+
+fn form_escape(v: str) -> str {
+    v.replace(" ", "%20")
+}
+
+fn token_error(body: Vec<u8>) -> str {
+    try {
+        std.json.Cursor.new(body.view_of()).opt_str("error")? ?? ""
+    } catch {
+        _ => ""
+    }
+}
+
+/// Meta: exchange an identity token for a Model API key (~1 day lifetime).
+pub fn meta_mint(identity_token: str) -> str needs { http.Client } fails { OAuthError } {
+    let req = http.ClientRequest.post("https://api.meta.ai/muse-code/key")
+    req = req.with_json_body("{}")
+    req = req.with_bearer(identity_token) catch { _ => fail OAuthError { message: "meta mint: bad token" } }
+    req = req.with_header("x-api-version", "1.0.0") catch { _ => fail OAuthError { message: "meta mint: bad header" } }
+    let resp = http.Client.execute(req) catch { e => fail OAuthError { message: "meta mint: ${http.ClientError.describe(e)}" } }
+    if resp.status == 401 || resp.status == 403 {
+        fail OAuthError { message: "Meta session expired (status ${resp.status}). Run auth login meta to sign in again" }
+    }
+    if resp.status >= 400 { fail OAuthError { message: "Meta API key mint failed with status ${resp.status}" } }
+    let key = bloodpie.tools.json_str(std.bytes.to_str(resp.body.clone()) catch { _ => "" }, "api_key")
+    if key.is_empty() { fail OAuthError { message: "Meta did not issue an API key" } }
+    key
+}
+
+/// Full GitHub device flow: prints the user code, polls until granted/expiry.
+pub fn github_device_login(client_id: str) -> str needs { http.Client, std.sys.Stdio, std.tasks.Tasks } fails { OAuthError, std.sys.IoError } {
+    let start = post_form("https://github.com/login/device/code", "client_id=$client_id&scope=read:user")?
+    let dc = parse_device_code(start) catch { std.json.Bad { .. } => fail OAuthError { message: "oauth: bad device response" } }
+    if dc.device_code.is_empty() { fail OAuthError { message: "oauth: no device code" } }
+    std.sys.Stdio.write_out("Open ${dc.verification_uri} and enter code: ${dc.user_code}\n")?
+    let tries = if dc.expires_in > 0 && dc.interval > 0 { dc.expires_in / dc.interval } else { 60 }
+    loop (n: u64 = 0) {
+        if n >= tries { fail OAuthError { message: "oauth: device code expired" } }
+        std.tasks.sleep(std.time.millis((dc.interval * 1000).to_i64())) catch { _ => fail OAuthError { message: "oauth: cancelled" } }
+        let body = post_form("https://github.com/login/oauth/access_token", "client_id=$client_id&device_code=${dc.device_code}&grant_type=urn:ietf:params:oauth:grant-type:device_code")?
+        let token = parse_token_poll(body) catch { std.json.Bad { .. } => fail OAuthError { message: "oauth: bad token response" }, e => fail e }
+        match token {
+            .Some(t) => break t,
+            .None => continue(n + 1),
+        }
+    }
+}
+
+pub fn parse_copilot_token(body: Vec<u8>) -> str fails { std.json.Bad } {
+    std.json.Cursor.new(body.view_of()).opt_str("token")? ?? ""
+}
+
+/// Exchange a GitHub OAuth token for a short-lived Copilot API token.
+pub fn copilot_token(github_token: str) -> str needs { http.Client } fails { OAuthError } {
+    let req = http.ClientRequest.get("https://api.github.com/copilot_internal/v2/token")
+    req = req.with_bearer(github_token) catch { _ => fail OAuthError { message: "oauth: bad header" } }
+    let resp = http.Client.execute(req) catch { e => fail OAuthError { message: "copilot token: ${http.ClientError.describe(e)}" } }
+    if resp.status >= 400 { fail OAuthError { message: "copilot token: HTTP ${resp.status}" } }
+    let t = parse_copilot_token(resp.body.clone()) catch { std.json.Bad { .. } => fail OAuthError { message: "copilot token: bad response" } }
+    if t.is_empty() { fail OAuthError { message: "copilot token: empty" } }
+    t
+}
+
+test "oauth parsers" {
+    let dc = parse_device_code(std.bytes.of_str("{\"device_code\":\"d1\",\"user_code\":\"ABCD-1234\",\"verification_uri\":\"https://github.com/login/device\",\"expires_in\":900,\"interval\":5}"))?
+    assert dc.user_code == "ABCD-1234"
+    assert dc.interval == 5
+    assert (parse_token_poll(std.bytes.of_str("{\"error\":\"authorization_pending\"}"))? is .None)
+    assert (parse_token_poll(std.bytes.of_str("{\"access_token\":\"gho_x\"}"))? ?? "") == "gho_x"
+    assert parse_copilot_token(std.bytes.of_str("{\"token\":\"tid=x\"}"))? == "tid=x"
+}
+
+/// PKCE S256 challenge: base64url-nopad(sha256(verifier)) (RFC 7636).
+pub fn pkce_challenge(verifier: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(verifier).view_of())
+    std.enc.base64_str(digest, .UrlNoPad)
+}
+
+pub fn new_verifier() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    std.enc.base64_str(std.sys.Random.bytes(32)?.view_of(), .UrlNoPad)
+}
+
+@derive(std.Show, std.Json)
+pub struct TokenSet { access: str = "", refresh: str = "", expires_in: u64 = 0 }
+
+pub fn parse_token_set(body: Vec<u8>) -> TokenSet fails { std.json.Bad } {
+    let root = std.json.Cursor.new(body.view_of())
+    TokenSet {
+        access: root.opt_str("access_token")? ?? "",
+        refresh: root.opt_str("refresh_token")? ?? "",
+        expires_in: root.opt_u64("expires_in")? ?? 0,
+    }
+}
+
+/// Public OAuth client registrations Pi ships for subscription logins.
+pub fn pkce_config(provider: str) -> (str, str, str) {
+    match provider {
+        "anthropic" => ("https://claude.ai/oauth/authorize", "https://platform.claude.com/v1/oauth/token", "9d1c250a-e61b-44d9-88ed-5944d1962f5e"),
+        "openai-codex" => ("https://auth.openai.com/oauth/authorize", "https://auth.openai.com/oauth/token", "app_EMoamEEZ73f0CkXaXp7hrann"),
+        _ => ("", "", ""),
+    }
+}
+
+pub fn authorize_url(provider: str, challenge: str, state: str, redirect: str) -> str {
+    let cfg = pkce_config(provider)
+    "${cfg.0}?response_type=code&client_id=${cfg.2}&redirect_uri=$redirect&code_challenge=$challenge&code_challenge_method=S256&state=$state"
+}
+
+/// Exchange an authorization code (+ PKCE verifier) for tokens.
+pub fn exchange_code(provider: str, code: str, verifier: str, redirect: str) -> TokenSet needs { http.Client } fails { OAuthError } {
+    let cfg = pkce_config(provider.clone())
+    if cfg.1.is_empty() { fail OAuthError { message: "oauth: no PKCE config for $provider" } }
+    let body = post_form(cfg.1, "grant_type=authorization_code&client_id=${cfg.2}&code=$code&redirect_uri=$redirect&code_verifier=$verifier")?
+    let set = parse_token_set(body) catch { std.json.Bad { .. } => fail OAuthError { message: "oauth: bad token response" } }
+    if set.access.is_empty() { fail OAuthError { message: "oauth: token exchange failed" } }
+    set
+}
+
+/// Refresh an access token (Pi refreshes proactively before expiry).
+pub fn refresh_tokens(provider: str, refresh: str) -> TokenSet needs { http.Client } fails { OAuthError } {
+    if provider == "meta" {
+        // Meta identity tokens are not renewable; re-mint the API key.
+        let key = meta_mint(refresh.clone())?
+        return TokenSet { access: key, refresh: refresh.clone(), expires_in: 86400 }
+    }
+    let cfg = pkce_config(provider.clone())
+    let (tok_url, client) = if cfg.1.is_empty() {
+        let dc = device_config(provider.clone())
+        (dc.1.clone(), dc.2.clone())
+    } else {
+        (cfg.1.clone(), cfg.2.clone())
+    }
+    if tok_url.is_empty() { fail OAuthError { message: "oauth: no refresh config for $provider" } }
+    let body = post_form(tok_url, "grant_type=refresh_token&client_id=$client&refresh_token=$refresh")?
+    let set = parse_token_set(body) catch { std.json.Bad { .. } => fail OAuthError { message: "oauth: bad refresh response" } }
+    if set.access.is_empty() { fail OAuthError { message: "oauth: refresh failed" } }
+    if set.refresh.is_empty() { set.refresh = refresh.clone() }
+    set
+}
+
+test "pkce rfc7636 vector" {
+    assert pkce_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk") == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+    let url = authorize_url("anthropic", "CH", "ST", "http://localhost:53692/callback")
+    assert url.contains("code_challenge=CH")
+    assert url.contains("9d1c250a")
+    let set = parse_token_set(std.bytes.of_str("{\"access_token\":\"a1\",\"refresh_token\":\"r1\",\"expires_in\":3600}"))?
+    assert set.access == "a1" && set.refresh == "r1" && set.expires_in == 3600
+}
+
+/// Packed DPoP key material: JWK x/y/d (base64url) plus the PEM for openssl.
+pub struct DpopKey { x: str = "", y: str = "", d: str = "", pem: str = "", nonce: str = "" }
+
+pub fn dpop_pack(k: DpopKey) -> str {
+    "${k.x}|${k.y}|${k.d}|${std.enc.base64_str(std.bytes.of_str(k.pem.clone()).view_of(), .Standard)}|${k.nonce}"
+}
+
+pub fn dpop_unpack(packed: str) -> DpopKey {
+    let parts = packed.split("|")
+    let pem_b64 = parts.get_cloned(3) ?? ""
+    let pem_bytes = std.enc.base64_decode_vec(std.bytes.of_str(pem_b64).view_of(), .Standard) catch { std.Malformed { .. } => std.bytes.of_str("") }
+    DpopKey { x: parts.get_cloned(0) ?? "", y: parts.get_cloned(1) ?? "", d: parts.get_cloned(2) ?? "", pem: std.bytes.to_str(pem_bytes.view_of()) catch { std.Malformed { .. } => "" }, nonce: parts.get_cloned(4) ?? "" }
+}
+
+fn hex_val(b: u8) -> u64 {
+    if b >= 48 && b <= 57 { return (b - 48).to_u64() }
+    if b >= 97 && b <= 102 { return (b - 87).to_u64() }
+    if b >= 65 && b <= 70 { return (b - 55).to_u64() }
+    0
+}
+
+fn is_hex(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 97 && b <= 102) || (b >= 65 && b <= 70)
+}
+
+fn hex_bytes(text: str) -> Vec<u8> {
+    let digits: Vec<u8> = []
+    for b in std.bytes.of_str(text) { if is_hex(b) { digits.push(move b.clone()) } }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i + 1 < digits.len() {
+        out.push(move (hex_val(digits[i]) * 16 + hex_val(digits[i + 1])).to_u8())
+        i += 2
+    }
+    out
+}
+
+fn dpop_run(args: Vec<str>) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("openssl")
+    cmd.args = args.clone()
+    let o = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { .. } => return "",
+        std.sys.IoError { .. } => return "",
+    }
+    o.stdout.clone()
+}
+
+/// Create a P-256 DPoP key pair via openssl (Blood has no EC signing;
+/// same system-openssl approach as Vertex RS256).
+pub fn dpop_create_key() -> DpopKey needs { std.sys.Fs, std.sys.Process } fails { OAuthError, std.sys.IoError } {
+    let key_path = ".bloodpie-dpop-key.pem"
+    let _gen = dpop_run(["genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", key_path.clone()])
+    let pem = std.sys.Fs.read_text(key_path.clone()) catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+    let text = dpop_run(["ec", "-in", key_path.clone(), "-text", "-noout"])
+    let _rm = try std.sys.Fs.remove(key_path)
+    if pem.is_empty() || text.is_empty() { fail OAuthError { message: "oauth: openssl DPoP key generation failed" } }
+    let priv_at = text.find("priv:") ?? 0
+    let pub_at = text.find("pub:") ?? 0
+    let asn_at = text.find("ASN1 OID:") ?? text.len()
+    let pkey = hex_bytes(text[priv_at..pub_at].clone())
+    let pub = hex_bytes(text[pub_at..asn_at].clone())
+    if pkey.len() < 32 || pub.len() < 65 { fail OAuthError { message: "oauth: could not parse DPoP key" } }
+    DpopKey {
+        x: std.enc.base64_str(pub.slice(1, 33).view_of(), .UrlNoPad),
+        y: std.enc.base64_str(pub.slice(33, 65).view_of(), .UrlNoPad),
+        d: std.enc.base64_str(pkey.slice(pkey.len() - 32, pkey.len()).view_of(), .UrlNoPad),
+        pem, nonce: "",
+    }
+}
+
+/// DER ECDSA signature -> raw R||S (64 bytes), the form Google requires.
+pub fn der_to_raw_es256(der: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if der.len() < 8 || der[0] != 0x30 { return out }
+    let i: u64 = 2
+    if der[i] != 0x02 { return out }
+    let rlen = der[i + 1].to_u64()
+    let r = der.slice(i + 2, i + 2 + rlen)
+    let j = i + 2 + rlen
+    if j + 1 >= der.len() || der[j] != 0x02 { return out }
+    let slen = der[j + 1].to_u64()
+    let sval = der.slice(j + 2, j + 2 + slen)
+    for part in [r, sval] {
+        let start: u64 = 0
+        while start < part.len() && part[start] == 0 { start += 1 }
+        let trimmed = part.slice(start, part.len())
+        let pad: u64 = if trimmed.len() < 32 { 32 - trimmed.len() } else { 0 }
+        let n: u64 = 0
+        while n < pad { out.push(move 0); n += 1 }
+        let keep = if trimmed.len() > 32 { trimmed.slice(trimmed.len() - 32, trimmed.len()) } else { trimmed }
+        for b in keep { out.push(move b.clone()) }
+    }
+    out
+}
+
+/// `header.payload` for a DPoP proof against Google's token endpoint.
+pub fn dpop_signing_input(k: DpopKey, jti: str, nonce: str, iat: u64) -> str {
+    let header = "{\"typ\":\"dpop+jwt\",\"alg\":\"ES256\",\"jwk\":{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"${k.x}\",\"y\":\"${k.y}\"}}"
+    let nonce_part = if nonce.is_empty() { "" } else { "\"nonce\":\"$nonce\"," }
+    let payload = "{$nonce_part\"jti\":\"$jti\",\"htm\":\"POST\",\"htu\":\"https://oauth2.googleapis.com/token\",\"iat\":$iat}"
+    "${std.enc.base64_str(std.bytes.of_str(header).view_of(), .UrlNoPad)}.${std.enc.base64_str(std.bytes.of_str(payload).view_of(), .UrlNoPad)}"
+}
+
+/// Signed DPoP proof JWT via openssl ES256.
+pub fn dpop_proof(k: DpopKey, jti: str, nonce: str, iat: u64) -> str needs { std.sys.Fs, std.sys.Process } fails { OAuthError, std.sys.IoError } {
+    let input = dpop_signing_input(k.clone(), jti, nonce, iat)
+    let key_path = ".bloodpie-dpop-sign.pem"
+    let in_path = ".bloodpie-dpop-input"
+    let sig_path = ".bloodpie-dpop-sig"
+    std.sys.write_text(key_path, k.pem.clone())?
+    std.sys.write_text(in_path, input.clone())?
+    let _run = dpop_run(["dgst", "-sha256", "-sign", key_path.clone(), "-out", sig_path.clone(), in_path.clone()])
+    let der = std.sys.Fs.read(sig_path.clone()) catch { std.sys.IoError { .. } => std.bytes.of_str("") }
+    let _a = try std.sys.Fs.remove(key_path)
+    let _b = try std.sys.Fs.remove(in_path)
+    let _c = try std.sys.Fs.remove(sig_path)
+    let raw = der_to_raw_es256(der)
+    if raw.len() != 64 { fail OAuthError { message: "oauth: DPoP signing failed (openssl)" } }
+    "${input.clone()}.${std.enc.base64_str(raw.view_of(), .UrlNoPad)}"
+}
+
+fn http_date_seconds(text: str) -> u64 {
+    // IMF-fixdate: "Sun, 06 Nov 1994 08:49:37 GMT"
+    let months: Vec<str> = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    let parts = text.split(" ")
+    if parts.len() < 5 { return 0 }
+    let day = std.num.parse_u64(parts[1].clone()) catch { _ => 0 }
+    let month: u64 = 0
+    let mi: u64 = 0
+    for mname in months { mi += 1; if mname == parts[2] { month = mi } }
+    let year = std.num.parse_u64(parts[3].clone()) catch { _ => 0 }
+    let tpart = parts[4].split(":")
+    if year == 0 || month == 0 || tpart.len() != 3 { return 0 }
+    let hh = std.num.parse_u64(tpart[0].clone()) catch { _ => 0 }
+    let mm = std.num.parse_u64(tpart[1].clone()) catch { _ => 0 }
+    let ss = std.num.parse_u64(tpart[2].clone()) catch { _ => 0 }
+    // Days from civil date (Howard Hinnant's algorithm, unsigned-safe form).
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = y / 400
+    let yoe = y - era * 400
+    let mp = if month > 2 { month - 3 } else { month + 9 }
+    let doy = (153 * mp + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    let days = era * 146097 + doe - 719468
+    days * 86400 + hh * 3600 + mm * 60 + ss
+}
+
+pub struct UltraTokens { access: str = "", refresh: str = "", expires_in: u64 = 0, scope: str = "", id_token: str = "", nonce: str = "" }
+
+fn ultra_post_token(client_id: str, client_secret: str, form: str, dpop: str) -> (u16, Vec<u8>, str, u64) needs { http.Client } fails { OAuthError } {
+    let req = http.ClientRequest.post("https://oauth2.googleapis.com/token")
+    req = req.with_text_body("$form&client_id=$client_id&client_secret=$client_secret")
+    req = req.with_header("Accept", "application/json")?.with_header("Content-Type", "application/x-www-form-urlencoded")?.with_header("DPoP", dpop) catch { _ => fail OAuthError { message: "oauth: bad header" } }
+    let resp = http.Client.execute(req) catch { e => fail OAuthError { message: "oauth http: ${http.ClientError.describe(e)}" } }
+    let nonce = resp.headers.get("dpop-nonce") ?? ""
+    let server_s = http_date_seconds(resp.headers.get("date") ?? "")
+    (resp.status, resp.body.clone(), nonce, server_s)
+}
+
+fn parse_ultra_tokens(body: Vec<u8>, nonce: str) -> UltraTokens {
+    try {
+        let root = std.json.Cursor.new(body.view_of())
+        UltraTokens {
+            access: root.opt_str("access_token")? ?? "",
+            refresh: root.opt_str("refresh_token")? ?? "",
+            expires_in: root.opt_u64("expires_in")? ?? 0,
+            scope: root.opt_str("scope")? ?? "",
+            id_token: root.opt_str("id_token")? ?? "",
+            nonce: nonce.clone(),
+        }
+    } catch {
+        std.json.Bad { .. } => UltraTokens { nonce: nonce.clone() },
+    }
+}
+
+fn token_error_of(body: Vec<u8>) -> (str, str) {
+    try {
+        let root = std.json.Cursor.new(body.view_of())
+        (root.opt_str("error")? ?? "", root.opt_str("error_description")? ?? "")
+    } catch {
+        std.json.Bad { .. } => ("", ""),
+    }
+}
+
+/// Validate ID-token claims (issuer/audience/expiry/nonce), signature
+/// unchecked over TLS from the token endpoint (OIDC Core 3.1.3.7, as Pi).
+pub fn check_id_token(id_token: str, nonce: str, client_id: str, now_s: u64) -> bool {
+    let parts = id_token.split(".")
+    if parts.len() < 2 { return false }
+    let raw = std.enc.base64_decode_vec(std.bytes.of_str(parts[1].clone()).view_of(), .UrlNoPad) catch { std.Malformed { .. } => return false }
+    try {
+        let root = std.json.Cursor.new(raw.view_of())
+        let iss = root.opt_str("iss")? ?? ""
+        let aud = root.opt_str("aud")? ?? ""
+        let exp = root.opt_u64("exp")? ?? 0
+        let n = root.opt_str("nonce")? ?? ""
+        (iss == "https://accounts.google.com" || iss == "accounts.google.com") && aud == client_id && n == nonce && exp + 60 > now_s
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+/// Authorization URL for Google AI Ultra sign-in (Pi google-ai-ultra).
+pub fn ultra_authorize_url(client_id: str, redirect: str, challenge: str, state: str, nonce: str) -> str {
+    let scope = "openid%20email%20profile%20https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fgenerative-language.peruserquota"
+    "https://accounts.google.com/o/oauth2/v2/auth?response_type=code&client_id=$client_id&redirect_uri=$redirect&code_challenge=$challenge&code_challenge_method=S256&state=$state&nonce=$nonce&scope=$scope&access_type=offline&prompt=consent"
+}
+
+/// Exchange the Ultra authorization code. The DPoP proof jti is the
+/// base64url SHA-256 of the code (Pi: a random jti burns the code).
+pub fn ultra_exchange(client_id: str, client_secret: str, code: str, verifier: str, redirect: str, key: DpopKey, nonce: str) -> UltraTokens needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { OAuthError, std.sys.IoError } {
+    let jti = std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(code.clone()).view_of()), .UrlNoPad)
+    let iat = (std.sys.Clock.wall().ns / 1000000000).to_u64()
+    let proof = dpop_proof(key.clone(), jti, "", iat)?
+    let res = ultra_post_token(client_id.clone(), client_secret.clone(), "grant_type=authorization_code&code=$code&code_verifier=$verifier&redirect_uri=$redirect", proof)?
+    let tokens = parse_ultra_tokens(res.1.clone(), res.2.clone())
+    if res.0 != 200 || tokens.access.is_empty() || tokens.refresh.is_empty() {
+        let e = token_error_of(res.1.clone())
+        fail OAuthError { message: "Google sign-in failed: ${res.0} ${e.0} ${e.1}".trim().clone() }
+    }
+    if !tokens.scope.contains("generative-language.peruserquota") {
+        fail OAuthError { message: "Google did not grant access to the Google AI Ultra plan. Try signing in again." }
+    }
+    if !check_id_token(tokens.id_token.clone(), nonce, client_id, iat) {
+        fail OAuthError { message: "Google sign-in returned an ID token that failed validation" }
+    }
+    tokens
+}
+
+/// Refresh Ultra tokens with DPoP, retrying once on a stale nonce and
+/// once with the server clock (Pi google-ai-ultra refresh).
+pub fn ultra_refresh(client_id: str, client_secret: str, refresh: str, key: DpopKey, saved_nonce: str) -> UltraTokens needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { OAuthError, std.sys.IoError, std.os.Errno } {
+    let nonce = saved_nonce.clone()
+    let iat_override: u64 = 0
+    loop (attempt: u64 = 0) {
+        let iat = if iat_override > 0 { iat_override } else { (std.sys.Clock.wall().ns / 1000000000).to_u64() }
+        let jti = new_verifier()?
+        let proof = dpop_proof(key.clone(), jti, nonce.clone(), iat)?
+        let res = ultra_post_token(client_id.clone(), client_secret.clone(), "grant_type=refresh_token&refresh_token=$refresh", proof)?
+        let tokens = parse_ultra_tokens(res.1.clone(), res.2.clone())
+        if res.0 == 200 && !tokens.access.is_empty() {
+            break UltraTokens { access: tokens.access.clone(), refresh: tokens.refresh.clone(), expires_in: tokens.expires_in, scope: tokens.scope.clone(), id_token: tokens.id_token.clone(), nonce: if !tokens.nonce.is_empty() { tokens.nonce.clone() } else { nonce.clone() } }
+        }
+        let e = token_error_of(res.1.clone())
+        if attempt < 2 && e.0 == "use_dpop_nonce" && !res.2.is_empty() && res.2 != nonce {
+            nonce = res.2.clone()
+            continue(attempt + 1)
+        }
+        if attempt < 2 && e.0 == "invalid_dpop_proof" && iat_override == 0 && res.3 > 0 {
+            iat_override = res.3
+            continue(attempt + 1)
+        }
+        if e.0 == "invalid_grant" || e.0 == "unauthorized_client" {
+            fail OAuthError { message: "Your Google AI Ultra plan sign-in is no longer valid. Please sign in again." }
+        }
+        fail OAuthError { message: "Google token refresh failed: ${res.0} ${e.0} ${e.1}".trim().clone() }
+    }
+}
+
+test "dpop pure parts" {
+    // DER: SEQ { INT 0x00FF (padded r), INT 0x01 (s) } -> raw r(31 zeros+FF) s(31 zeros+01)
+    let der: Vec<u8> = [0x30, 0x07, 0x02, 0x02, 0x00, 0xFF, 0x02, 0x01, 0x01]
+    let raw = der_to_raw_es256(der)
+    assert raw.len() == 64 && raw[31] == 255 && raw[63] == 1 && raw[0] == 0
+    assert http_date_seconds("Sun, 06 Nov 1994 08:49:37 GMT") == 784111777
+    let k = DpopKey { x: "X1", y: "Y2", d: "D3", pem: "PEM-BODY", nonce: "N9" }
+    let back = dpop_unpack(dpop_pack(k.clone()))
+    assert back.x == "X1" && back.y == "Y2" && back.d == "D3" && back.pem == "PEM-BODY" && back.nonce == "N9"
+    let input = dpop_signing_input(k, "jti-1", "nonce-9", 1755558400)
+    let seg = input.split(".")
+    assert seg.len() == 2
+    let payload = std.bytes.to_str((std.enc.base64_decode_vec(std.bytes.of_str(seg[1].clone()).view_of(), .UrlNoPad)?).view_of())?
+    assert payload.contains("\"htu\":\"https://oauth2.googleapis.com/token\"") && payload.contains("\"nonce\":\"nonce-9\"")
+    // ID token claims check with a locally built unsigned JWT payload.
+    let claims = "{\"iss\":\"https://accounts.google.com\",\"aud\":\"cid-1\",\"exp\":4102444800,\"nonce\":\"n-1\"}"
+    let jwt = "h.${std.enc.base64_str(std.bytes.of_str(claims).view_of(), .UrlNoPad)}.s"
+    assert check_id_token(jwt.clone(), "n-1", "cid-1", 1755558400)
+    assert !check_id_token(jwt, "other", "cid-1", 1755558400)
+}
+
+test "dpop proof via openssl" {
+    provide { std.sys.Host } {
+        let key = dpop_create_key()?
+        assert key.x.len() == 43 && key.y.len() == 43 && key.d.len() == 43
+        let proof = dpop_proof(key, "jti-test", "", 1755558400)?
+        let parts = proof.split(".")
+        assert parts.len() == 3
+        let sig = std.enc.base64_decode_vec(std.bytes.of_str(parts[2].clone()).view_of(), .UrlNoPad)?
+        assert sig.len() == 64
+    }
+}

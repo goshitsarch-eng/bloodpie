@@ -1,0 +1,1294 @@
+/// Agent runtime (Pi `packages/agent`: agent loop, tool calling, state).
+namespace bloodpie.agent
+
+/// Lifecycle events (Pi `AgentEvent` / JSON event stream names).
+@derive(Copy, std.Eq, std.Show)
+pub enum Event {
+    AgentStart, TurnStart, MessageStart, MessageEnd, ToolStart, ToolEnd, TurnEnd, AgentEnd, AgentSettled,
+}
+
+pub fn event_name(e: Event) -> str {
+    match e {
+        .AgentStart => "agent_start",
+        .TurnStart => "turn_start",
+        .MessageStart => "message_start",
+        .MessageEnd => "message_end",
+        .ToolStart => "tool_execution_start",
+        .ToolEnd => "tool_execution_end",
+        .TurnEnd => "turn_end",
+        .AgentEnd => "agent_end",
+        .AgentSettled => "agent_settled",
+    }
+}
+
+/// Agent state (Pi `AgentContext` + queue modes).
+pub struct State {
+    system: str,
+    messages: Vec<bloodpie.ai.Message>,
+    steering: Vec<str>,
+    follow_up: Vec<str>,
+    turns: u64 = 0,
+}
+
+pub fn State.new(system: str) -> State {
+    State { system: system.clone(), messages: [], steering: [], follow_up: [] }
+}
+
+enum Slot {
+    Done(bloodpie.ai.Message),
+    Par(ToolWork),
+    Seq(ToolWork),
+}
+
+struct ToolWork {
+    id: str,
+    name: str,
+    arguments: str,
+    schema_json: str,
+    shell: str = "sh",
+    cmd_prefix: str = "",
+    block_images: bool = false,
+    auto_resize: bool = true,
+    img_max_w: u64 = 0,
+    img_max_h: u64 = 0,
+    img_max_bytes: u64 = 0,
+    session_env: Vec<str> = [],
+    home: str = "",
+}
+
+/// Execute one prepared built-in/codemode call (parallel-safe: no shared state).
+fn exec_builtin(move w: ToolWork, cwd: str, move ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) -> bloodpie.tools.Result needs { bloodpie.ai.Classifier, bloodpie.ai.ImageGen, std.sys.Fs, std.sys.Process, std.sys.Stdio , std.sys.Clock, bloodpie.ai.Deltas} fails { std.sys.IoError } {
+    defer std.sync.Shared.release_mutex(move ui)
+    w.arguments = bloodpie.schema.drop_optional_nulls(w.schema_json.clone(), w.arguments.clone())
+    let invalid = bloodpie.schema.validate(w.schema_json.clone(), w.arguments.clone())
+    if !invalid.is_empty() {
+        return bloodpie.tools.Result { text: "invalid arguments for ${w.name}: $invalid", is_error: true }
+    }
+    if w.name == "codemode" {
+        bloodpie.codemode.run_script(bloodpie.tools.arg_str(w.arguments.clone(), "code"), cwd, ui.share(), .None, w.home.clone())
+    } else {
+        let r = bloodpie.tools.execute_with_shell(w.name.clone(), w.arguments.clone(), cwd, w.shell.clone(), w.cmd_prefix.clone(), w.session_env.clone())?
+        if w.block_images && !r.image_data.is_empty() {
+            bloodpie.tools.Result { text: "(image blocked by settings: images.blockImages)" }
+        } else {
+            r
+        }
+    }
+}
+
+/// Pi image auto-resize (images.autoResize, 2000x2000 / 4.5MiB encoded):
+/// normalize base64 image payloads before they enter the context.
+pub fn normalize_image(move data_b64: str, move mime: str, auto: bool, max_w: u64 = 0, max_h: u64 = 0, max_bytes: u64 = 0) -> (str, str) {
+    if !auto || data_b64.is_empty() { return (data_b64, mime) }
+    let raw = std.enc.base64_decode_vec(std.bytes.of_str(data_b64.clone()).view_of(), .Standard) catch { std.Malformed { .. } => return (data_b64, mime) }
+    let limits = image.Limits { max_width: (if max_w > 0 { max_w } else { 2000 }).to_u32(), max_height: (if max_h > 0 { max_h } else { 2000 }).to_u32(), max_base64_bytes: if max_bytes > 0 { max_bytes } else { 4718592 } }
+    match image.normalize(raw.view_of(), limits) {
+        .Content { bytes, mime: new_mime } => (std.enc.base64_str(bytes.view_of(), .Standard), new_mime.clone()),
+        _ => (data_b64, mime),
+    }
+}
+
+fn pending_json(model: bloodpie.ai.Model, ts: u64) -> str {
+    "{\"message\":{\"role\":\"assistant\",\"content\":[],\"api\":\"${bloodpie.ai.api_name(model.api)}\",\"provider\":\"${bloodpie.rpc.esc(model.provider.clone())}\",\"model\":\"${bloodpie.rpc.esc(model.id.clone())}\",\"usage\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0},\"stopReason\":\"pending\",\"timestamp\":$ts}}"
+}
+
+fn result_message_hooked(w: ToolWork, r0: bloodpie.tools.Result, exts: Vec<bloodpie.ext.Extension>, cwd: str, move ui_state: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) -> bloodpie.ai.Message needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, bloodpie.ai.Deltas, std.sys.Clock } {
+    defer std.sync.Shared.release_mutex(move ui_state)
+    let r = r0.clone()
+    if !exts.is_empty() {
+        let patched = bloodpie.ext.after_tool(exts, w.name.clone(), w.arguments.clone(), r.text.clone(), r.is_error, cwd.clone(), .Some(ui_state.share()))
+        r.text = patched.0
+        r.is_error = patched.1
+    }
+    result_message(w, r)
+}
+
+fn result_message(w: ToolWork, r: bloodpie.tools.Result) -> bloodpie.ai.Message {
+    let blocks: Vec<bloodpie.ai.Content> = [bloodpie.ai.Content.Text(r.text.clone())]
+    if !r.image_data.is_empty() {
+        let norm = normalize_image(move r.image_data.clone(), move r.image_mime.clone(), w.auto_resize, w.img_max_w, w.img_max_h, w.img_max_bytes)
+        blocks.push(move bloodpie.ai.Content.Image { data: norm.0.clone(), mime: norm.1.clone() })
+    }
+    for im in r.images {
+        let norm2 = normalize_image(move im.0.clone(), move im.1.clone(), w.auto_resize, w.img_max_w, w.img_max_h, w.img_max_bytes)
+        blocks.push(move bloodpie.ai.Content.Image { data: norm2.0.clone(), mime: norm2.1.clone() })
+    }
+    let nested_json = if r.nested_calls.is_empty() { "".clone() } else { "{\"calls\":[${std.text.join(r.nested_calls.clone(), ",")}],\"complete\":${r.nested_complete}}".clone() }
+    bloodpie.ai.Message { role: .ToolResult, content: blocks, tool_call_id: w.id.clone(), tool_name: w.name.clone(), is_error: r.is_error, nested_calls: nested_json, details: r.details.clone(), usage: r.usage.clone() }
+}
+
+/// Run tools requested by an assistant message; returns tool-result messages.
+/// Built-in + codemode calls run in parallel (Pi parallel mode); extension and
+/// MCP calls stay sequential (shared hosts/connections). Result order matches
+/// the model's call order.
+/// Codemode with tool bridge: the script runs in a forked task and its
+/// `tool_call(name, args_json)` requests are serviced here, on the stack
+/// that owns the MCP pool and extensions (Pi codemode reaches all tools).
+/// Service one bridged `models.classify` request (codemode). Returns the
+/// answers JSON; usage accumulates on the bridge for the tool result.
+fn service_classify(bridge: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.ToolBridge>>, args_json: str) -> str needs { bloodpie.ai.Classifier, std.sys.Fs, http.Client } {
+    let provider = bloodpie.tools.json_str(args_json.clone(), "provider")
+    let mid = bloodpie.tools.json_str(args_json.clone(), "model")
+    let aroot = ""
+    std.sync.Shared.with_mutex<bloodpie.codemode.ToolBridge, ()>(bridge, { mut b => aroot = b.agent_root.clone() })
+    let picked: Option<bloodpie.ai.Model> = .None
+    for m in bloodpie.catalog.all_classifiers_at(aroot.clone()) {
+        if m.provider == provider && m.id == mid { picked = .Some(m.clone()) }
+    }
+    if picked is .None && provider == "llama.cpp" {
+        for m in bloodpie.llama.router_classifiers(aroot.clone()) {
+            if m.id == mid { picked = .Some(m.clone()) }
+        }
+    }
+    let model = match picked { .Some(m2) => m2.clone(), .None => return "{\"error\":\"unknown classifier model: $provider/$mid\"}" }
+    let state_raw = try {
+        let cur = std.json.Cursor.new(std.bytes.of_str(args_json.clone()).view_of())
+        match cur.get_field("state")? { .Some(sv) => std.bytes.to_str(std.json.Cursor.raw(sv)) catch { _ => "{}" }, .None => "{}".clone() }
+    } catch { _ => "{}".clone() }
+    let q_raw = try {
+        let cur = std.json.Cursor.new(std.bytes.of_str(args_json.clone()).view_of())
+        match cur.get_field("questions")? { .Some(qv) => std.bytes.to_str(std.json.Cursor.raw(qv)) catch { _ => "{}" }, .None => "{}".clone() }
+    } catch { _ => "{}".clone() }
+    let i_raw = try {
+        let cur = std.json.Cursor.new(std.bytes.of_str(args_json.clone()).view_of())
+        match cur.get_field("images")? { .Some(iv) => std.bytes.to_str(std.json.Cursor.raw(iv)) catch { _ => "[]" }, .None => "[]".clone() }
+    } catch { _ => "[]".clone() }
+    let questions = bloodpie.codemode.parse_questions(q_raw)
+    if questions.is_empty() { return "{\"error\":\"no questions parsed\"}" }
+    let temp_v = match try {
+        let cur = std.json.Cursor.new(std.bytes.of_str(args_json.clone()).view_of())
+        cur.opt_f64("temperature")? ?? 1.0
+    } { .Ok(x) => x, .Err(_) => 1.0 }
+    let result = match try bloodpie.ai.Classifier.classify(model.clone(), state_raw, questions, "", bloodpie.codemode.parse_classifier_images(i_raw), temp_v) {
+        .Ok(r) => r,
+        .Err(e) => return "{\"error\":\"classify: ${bloodpie.rpc.esc(e.message.clone())}\"}",
+    }
+    let costed = bloodpie.ai.usage_with_cost(model.clone(), result.usage.clone())
+    std.sync.Shared.with_mutex<bloodpie.codemode.ToolBridge, ()>(bridge, { mut b =>
+        b.usage_in += costed.input; b.usage_out += costed.output; b.usage_cr += costed.cache_read; b.usage_cw += costed.cache_write
+        b.usage_cost_in += costed.cost_in_micro; b.usage_cost_out += costed.cost_out_micro
+    })
+    bloodpie.codemode.answers_json(result.clone())
+}
+
+/// Service one bridged `models.generateImages` request (codemode). Option
+/// validation matches Pi: only aspectRatio/size are accepted.
+fn service_generate_images(bridge: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.ToolBridge>>, args_json: str) -> str needs { bloodpie.ai.ImageGen, std.sys.Fs } {
+    let provider = bloodpie.tools.json_str(args_json.clone(), "provider")
+    let mid = bloodpie.tools.json_str(args_json.clone(), "model")
+    let aroot = ""
+    std.sync.Shared.with_mutex<bloodpie.codemode.ToolBridge, ()>(bridge, { mut b => aroot = b.agent_root.clone() })
+    let picked: Option<bloodpie.ai.Model> = .None
+    for m in bloodpie.catalog.all_images_at(aroot.clone()) {
+        if m.provider == provider && m.id == mid { picked = .Some(m.clone()) }
+    }
+    let model = match picked { .Some(m2) => m2.clone(), .None => return "{\"stopReason\":\"error\",\"errorMessage\":\"unknown image model: $provider/$mid\",\"output\":[]}" }
+    let input_raw = match try {
+        let cur = std.json.Cursor.new(std.bytes.of_str(args_json.clone()).view_of())
+        match cur.get_field("input")? { .Some(v) => std.bytes.to_str(std.json.Cursor.raw(v)) catch { _ => "[]" }, .None => "[]".clone() }
+    } { .Ok(x) => x, .Err(_) => "[]".clone() }
+    let options_raw = match try {
+        let cur = std.json.Cursor.new(std.bytes.of_str(args_json.clone()).view_of())
+        match cur.get_field("options")? { .Some(v) => std.bytes.to_str(std.json.Cursor.raw(v)) catch { _ => "{}" }, .None => "{}".clone() }
+    } { .Ok(x) => x, .Err(_) => "{}".clone() }
+    // Reject unknown option keys (Pi throws before calling the provider).
+    let aspect = ""
+    let size = ""
+    try {
+        let cur = std.json.Cursor.new(std.bytes.of_str(options_raw.clone()).view_of())
+        let walk = cur.clone()
+        loop (g: u64 = 0) {
+            if g > 16 { break }
+            match walk.next_field()? {
+                .Some(f) => {
+                    let k = (std.text.from_utf8_slice(f.key_raw) catch { std.Malformed { .. } => "" }).trim().clone()
+                    if k != "aspectRatio" && k != "size" { return "{\"stopReason\":\"error\",\"errorMessage\":\"unsupported image generation option: $k\",\"output\":[]}" }
+                },
+                .None => break,
+            }
+            continue(g + 1)
+        }
+        aspect = cur.opt_str("aspectRatio")? ?? ""
+        size = cur.opt_str("size")? ?? ""
+    } catch {
+        _ => return "{\"stopReason\":\"error\",\"errorMessage\":\"invalid image generation options\",\"output\":[]}",
+    }
+    let input = bloodpie.codemode.parse_image_input(input_raw)
+    let result = match try bloodpie.ai.ImageGen.generate(model.clone(), input, aspect, size, "") {
+        .Ok(r) => r,
+        .Err(e) => bloodpie.ai.ImagesResult { stop_reason: "error", error: e.message.clone() },
+    }
+    let costed = bloodpie.ai.usage_with_cost(model.clone(), result.usage.clone())
+    std.sync.Shared.with_mutex<bloodpie.codemode.ToolBridge, ()>(bridge, { mut b =>
+        b.usage_in += costed.input; b.usage_out += costed.output; b.usage_cr += costed.cache_read; b.usage_cw += costed.cache_write
+        b.usage_cost_in += costed.cost_in_micro; b.usage_cost_out += costed.cost_out_micro
+    })
+    bloodpie.codemode.images_result_json(model.clone(), result.clone())
+}
+
+fn exec_codemode_bridged(w: ToolWork, cwd: str, mut mcp_clients: bloodpie.mcp.Pool, exts: Vec<bloodpie.ext.Extension>, move ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) -> bloodpie.tools.Result needs { bloodpie.ai.Classifier, bloodpie.ai.ImageGen, std.sys.Fs, std.sys.Process, http.Client, std.tasks.Tasks, bloodpie.ai.Deltas, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    defer std.sync.Shared.release_mutex(move ui)
+    let code = bloodpie.tools.arg_str(w.arguments.clone(), "code")
+    // Always bridged: the service loop also answers models.classify, which
+    // needs the agent-side Classifier service.
+    let bridge = std.sync.Shared.new_mutex(bloodpie.codemode.ToolBridge { active: true, code, cwd: cwd.clone(), agent_root: w.home.clone() })
+    defer std.sync.Shared.release_mutex(move bridge)
+    scope {
+        let task = fork { bloodpie.codemode.run_bridged(bridge.share(), ui.share()) }
+        let iters: u64 = 0
+        let timed_out = false
+        loop {
+            let req_name = ""
+            let req_args = ""
+            let has_req = false
+            let finished = false
+            std.sync.Shared.with_mutex<bloodpie.codemode.ToolBridge, ()>(bridge, { mut b =>
+                finished = b.done
+                if b.has_request && !b.has_answer { has_req = true; req_name = b.request_name.clone(); req_args = b.request_args.clone(); b.has_request = false }
+            })
+            if has_req {
+                let t0 = std.sys.Clock.wall().ns
+                let rr = if req_name == "__classify__" {
+                    bloodpie.tools.Result { text: service_classify(bridge, req_args.clone()) }
+                } else if req_name == "__generate_images__" {
+                    bloodpie.tools.Result { text: service_generate_images(bridge, req_args.clone()) }
+                } else if bloodpie.mcp.is_mcp_tool(req_name.clone()) {
+                    bloodpie.mcp.dispatch(mut mcp_clients, req_name.clone(), req_args.clone())
+                } else if bloodpie.ext.find_extension(exts.clone(), req_name.clone()) is .Some(ext2) {
+                    bloodpie.ext.run_extension(ext2, req_name.clone(), req_args.clone(), cwd.clone(), .Some(ui.share()))
+                } else {
+                    bloodpie.tools.execute_with_shell(req_name.clone(), req_args.clone(), cwd.clone(), w.shell.clone(), w.cmd_prefix.clone(), w.session_env.clone()) catch { std.sys.IoError { .. } => bloodpie.tools.Result { text: "tool io error", is_error: true } }
+                }
+                bloodpie.codemode.record_nested(bridge, req_name.clone(), req_args.clone(), !rr.is_error, t0, std.sys.Clock.wall().ns, if rr.is_error { rr.text.clone() } else { "".clone() })
+                std.sync.Shared.with_mutex<bloodpie.codemode.ToolBridge, ()>(bridge, { mut b => b.answer = rr.text.clone(); for d in rr.appended { b.appended.push(move d.clone()) }; b.has_answer = true })
+            }
+            if finished { break }
+            iters += 1
+            if iters > 30000 { timed_out = true; break }
+            let _sl: Option<()> = try std.tasks.sleep(std.time.millis(10))
+        }
+        if timed_out {
+            std.tasks.Task.cancel(move task)
+            return bloodpie.tools.Result { text: "codemode: timed out after 300s", is_error: true }
+        }
+        std.tasks.Task.join_ok(move task)
+    }
+    let out_text = ""
+    let out_err = false
+    let out_drafts: Vec<str> = []
+    let out_nested: Vec<str> = []
+    let out_complete = true
+    let out_details = ""
+    std.sync.Shared.with_mutex<bloodpie.codemode.ToolBridge, ()>(bridge, { mut b => out_text = b.result.clone(); out_err = b.is_error; for d in b.appended { out_drafts.push(move d.clone()) }; for d in b.nested { out_nested.push(move d.clone()) }; out_complete = b.nested_complete; out_details = b.details.clone() })
+    bloodpie.tools.Result { text: out_text, is_error: out_err, appended: out_drafts, nested_calls: out_nested, nested_complete: out_complete, details: out_details, usage: bloodpie.codemode.bridge_usage(bridge), images: bloodpie.codemode.bridge_images(bridge) }
+}
+
+/// Pi shell-tool session environment (+ process markers): injected
+/// into bash-tool commands only, never user `!` commands. Model and
+/// level name the *selected* model (virtual selection, not routed).
+pub fn session_env_lines(model: bloodpie.ai.Model, thinking: bloodpie.ai.ThinkingLevel, session_id: str, session_file: str) -> Vec<str> {
+    let out: Vec<str> = ["AI_AGENT=pi", "PI_CODING_AGENT=true"]
+    if !session_id.is_empty() { out.push(move "PI_SESSION_ID=$session_id".clone()) }
+    if !session_file.is_empty() { out.push(move "PI_SESSION_FILE=$session_file".clone()) }
+    out.push(move "PI_PROVIDER=${model.provider}".clone())
+    out.push(move "PI_MODEL=${model.id}".clone())
+    let lvl = bloodpie.ai.effort_name(thinking)
+    out.push(move "PI_REASONING_LEVEL=${if lvl.is_empty() { "off".clone() } else { lvl }}".clone())
+    out
+}
+
+pub fn run_tools(msg: bloodpie.ai.Message, cwd: str, mut mcp_clients: bloodpie.mcp.Pool, exts: Vec<bloodpie.ext.Extension> = [], shell: str = "sh", only_tools: Vec<str> = [], cmd_prefix: str = "", block_images: bool = false, move ui: Option<std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>> = .None, searchable: Vec<bloodpie.ai.ToolDecl> = [], declared: Vec<str> = [], move loaded: Option<std.sync.Shared<std.sync.Mutex<Vec<bloodpie.ai.ToolDecl>>>> = .None, auto_resize: bool = true, img_max_w: u64 = 0, img_max_h: u64 = 0, img_max_bytes: u64 = 0, session_env: Vec<str> = [], home: str = "") -> (Vec<bloodpie.ai.Message>, Vec<str>) needs { bloodpie.ai.Classifier, bloodpie.ai.ImageGen, std.sys.Fs, std.sys.Process, http.Client, std.tasks.Tasks, bloodpie.ai.Deltas, std.sys.Stdio , std.sys.Clock} fails { std.sys.IoError } {
+    let drafts_all: Vec<str> = []
+    let ui_state = bloodpie.codemode.ui_take(move ui)
+    defer std.sync.Shared.release_mutex(move ui_state)
+    let loaded_state: std.sync.Shared<std.sync.Mutex<Vec<bloodpie.ai.ToolDecl>>> = match loaded {
+        .Some(b) => { let s2 = b.share(); std.sync.Shared.release_mutex(move b); s2 },
+        .None => { let ev: Vec<bloodpie.ai.ToolDecl> = []; std.sync.Shared.new_mutex(move ev) },
+    }
+    defer std.sync.Shared.release_mutex(move loaded_state)
+    let slots: Vec<Slot> = []
+    for c in msg.content {
+        match c {
+            .ToolCall { id, name, arguments } => {
+                let schema_json = {
+                    let found = "{\"type\":\"object\"}"
+                    for d in bloodpie.tools.declarations() { if d.name == name { found = d.parameters_json.clone() } }
+                    if name == "codemode" { found = bloodpie.codemode.declaration().parameters_json.clone() }
+                    for d in bloodpie.ext.ext_declarations(exts.clone()) { if d.name == name { found = d.parameters_json.clone() } }
+                    for d in bloodpie.mcp.all_declarations(mcp_clients) { if d.name == name { found = d.parameters_json.clone() } }
+                    found
+                }
+                let gated = {
+                    let is_builtin = { let f = false; for d in bloodpie.tools.declarations() { if d.name == name { f = true } }; f }
+                    let allowed = { let f = only_tools.is_empty(); for n2 in only_tools { if n2.trim() == name { f = true } }; f }
+                    (is_builtin || name == "codemode") && !allowed
+                }
+                if gated {
+                    slots.push(move Slot.Done(bloodpie.ai.Message { role: .ToolResult, content: [bloodpie.ai.Content.Text("tool not enabled: $name (see --tools)")], tool_call_id: id.clone(), tool_name: name.clone(), is_error: true }))
+                    continue
+                }
+                // Exposure gate: undeclared MCP tools must load via tool_search first.
+                if bloodpie.mcp.is_mcp_tool(name.clone()) && !searchable.is_empty() {
+                    let is_declared = false
+                    for n3 in declared { if n3 == name { is_declared = true } }
+                    if !is_declared {
+                        std.sync.Shared.with_mutex<Vec<bloodpie.ai.ToolDecl>, ()>(loaded_state, { mut v => for d in v { if d.name == name { is_declared = true } } })
+                    }
+                    if !is_declared {
+                        slots.push(move Slot.Done(bloodpie.ai.Message { role: .ToolResult, content: [bloodpie.ai.Content.Text("tool $name is not declared; load it with tool_search first")], tool_call_id: id.clone(), tool_name: name.clone(), is_error: true }))
+                        continue
+                    }
+                }
+                let hooked: Option<str> = if name == "codemode" { .Some(arguments.clone()) } else { bloodpie.ext.before_tool(exts.clone(), name.clone(), arguments.clone(), cwd.clone(), .Some(ui_state.share())) }
+                match hooked {
+                    .Some(a2) => {
+                        let w = ToolWork { id: id.clone(), name: name.clone(), arguments: a2, schema_json, shell: shell.clone(), cmd_prefix: cmd_prefix.clone(), block_images, auto_resize, img_max_w, img_max_h, img_max_bytes, session_env: session_env.clone(), home: home.clone() }
+                        let sequential = bloodpie.mcp.is_mcp_tool(name.clone()) || name == "codemode" || name == "tool_search" || name.starts_with("list_mcp_") || name == "read_mcp_resource" || bloodpie.ext.find_extension(exts.clone(), name.clone()) is .Some(_)
+                        slots.push(move if sequential { Slot.Seq(move w) } else { Slot.Par(move w) })
+                    },
+                    .None => slots.push(move Slot.Done(bloodpie.ai.Message { role: .ToolResult, content: [bloodpie.ai.Content.Text("blocked by extension")], tool_call_id: id.clone(), tool_name: name.clone(), is_error: true })),
+                }
+            },
+            _ => {}
+        }
+    }
+    // Parallel lane for independent built-ins: shared work queue, scoped forks.
+    let par_results = std.sync.Shared.new_mutex<Vec<(u64, bloodpie.tools.Result)>>([])
+    defer std.sync.Shared.release_mutex(move par_results)
+    let par_count: u64 = 0
+    for sl in slots { if sl is .Par(_) { par_count += 1 } }
+    if par_count > 1 {
+        let queue = std.sync.Shared.new_mutex<Vec<(u64, ToolWork)>>([])
+        defer std.sync.Shared.release_mutex(move queue)
+        {
+            let idx: u64 = 0
+            for sl in slots {
+                if sl is .Par(w) {
+                    std.sync.Shared.with_mutex<Vec<(u64, ToolWork)>, ()>(queue, { mut v => v.push(move (idx, w.clone())) })
+                }
+                idx += 1
+            }
+        }
+        scope {
+            let workers = if par_count < 8 { par_count } else { 8 }
+            let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+            let wi: u64 = 0
+            while wi < workers {
+                tasks.push(move fork {
+                    loop {
+                        let job: Vec<(u64, ToolWork)> = []
+                        std.sync.Shared.with_mutex<Vec<(u64, ToolWork)>, ()>(queue, { mut v =>
+                            if !v.is_empty() { let top = v[v.len() - 1].clone(); let _rm = try v.remove(v.len() - 1); job.push(move top) }
+                        })
+                        if job.is_empty() { break }
+                        let item = job[0].clone()
+                        let r = exec_builtin(move item.1.clone(), cwd.clone(), ui_state.share()) catch { std.sys.IoError { .. } => bloodpie.tools.Result { text: "tool io error", is_error: true } }
+                        std.sync.Shared.with_mutex<Vec<(u64, bloodpie.tools.Result)>, ()>(par_results, { mut v => v.push(move (item.0, r)) })
+                    }
+                })
+                wi += 1
+            }
+            for t in move tasks { std.tasks.Task.join_ok(move t) }
+        }
+    }
+    for sl in slots {
+        match sl {
+            Slot.Par(w) => { for d in bloodpie.ext.emit(exts.clone(), "tool_start", "{\"tool\":\"${bloodpie.rpc.esc(w.name.clone())}\",\"id\":\"${bloodpie.rpc.esc(w.id.clone())}\"}", cwd.clone(), .Some(ui_state.share())) { drafts_all.push(move d.clone()) }; bloodpie.ai.Deltas.event("tool_execution_start", "{\"toolCallId\":\"${bloodpie.rpc.esc(w.id.clone())}\",\"toolName\":\"${bloodpie.rpc.esc(w.name.clone())}\",\"args\":${if w.arguments.trim().starts_with("{") { w.arguments.clone() } else { "{}".clone() }}}") },
+            Slot.Seq(w) => { for d in bloodpie.ext.emit(exts.clone(), "tool_start", "{\"tool\":\"${bloodpie.rpc.esc(w.name.clone())}\",\"id\":\"${bloodpie.rpc.esc(w.id.clone())}\"}", cwd.clone(), .Some(ui_state.share())) { drafts_all.push(move d.clone()) }; bloodpie.ai.Deltas.event("tool_execution_start", "{\"toolCallId\":\"${bloodpie.rpc.esc(w.id.clone())}\",\"toolName\":\"${bloodpie.rpc.esc(w.name.clone())}\",\"args\":${if w.arguments.trim().starts_with("{") { w.arguments.clone() } else { "{}".clone() }}}") },
+            _ => {}
+        }
+    }
+    let out: Vec<bloodpie.ai.Message> = []
+    let idx: u64 = 0
+    for sl in slots {
+        match sl {
+            Slot.Done(m) => out.push(move m.clone()),
+            Slot.Par(w) => {
+                if par_count > 1 {
+                    let found: Vec<bloodpie.tools.Result> = []
+                    std.sync.Shared.with_mutex<Vec<(u64, bloodpie.tools.Result)>, ()>(par_results, { mut v => for e in v { if e.0 == idx { found.push(move e.1.clone()) } } })
+                    out.push(move result_message_hooked(w.clone(), found.get_cloned(0) ?? bloodpie.tools.Result { text: "tool lost", is_error: true }, exts.clone(), cwd.clone(), ui_state.share()))
+                } else {
+                    out.push(move result_message_hooked(w.clone(), exec_builtin(move w.clone(), cwd.clone(), ui_state.share())?, exts.clone(), cwd.clone(), ui_state.share()))
+                }
+            },
+            Slot.Seq(w0) => {
+                let w = w0.clone()
+                w.arguments = bloodpie.schema.drop_optional_nulls(w.schema_json.clone(), w.arguments.clone())
+                let invalid = bloodpie.schema.validate(w.schema_json.clone(), w.arguments.clone())
+                let r = if !invalid.is_empty() {
+                    bloodpie.tools.Result { text: "invalid arguments for ${w.name}: $invalid", is_error: true }
+                } else if w.name == "codemode" {
+                    exec_codemode_bridged(w.clone(), cwd.clone(), mut mcp_clients, exts.clone(), ui_state.share())?
+                } else if w.name == "tool_search" {
+                    let q = bloodpie.tools.json_str(w.arguments.clone(), "query")
+                    let hits: Vec<str> = []
+                    for d in searchable {
+                        if q.is_empty() || d.name.contains(q.clone()) || d.description.contains(q.clone()) || bloodpie.config.tool_glob_match(q.clone(), d.name.clone()) {
+                            hits.push(move "${d.name}: ${d.description}".clone())
+                            let dd = d.clone()
+                            std.sync.Shared.with_mutex<Vec<bloodpie.ai.ToolDecl>, ()>(loaded_state, { mut v => if !decl_named(v.clone(), dd.name.clone()) { v.push(move dd.clone()) } })
+                        }
+                    }
+                    if hits.is_empty() { bloodpie.tools.Result { text: "no tools matched: $q" } } else { bloodpie.tools.Result { text: "loaded tools:\n${std.text.join(hits, "\n")}" } }
+                } else if w.name == "list_mcp_resources" || w.name == "list_mcp_resource_templates" {
+                    let method = if w.name == "list_mcp_resources" { "resources/list" } else { "resources/templates/list" }
+                    let want = bloodpie.tools.json_str(w.arguments.clone(), "server")
+                    let cursor = bloodpie.tools.json_str(w.arguments.clone(), "cursor")
+                    let params = if cursor.is_empty() { "{}".clone() } else { "{\"cursor\":\"${bloodpie.rpc.esc(cursor)}\"}" }
+                    let parts9: Vec<str> = []
+                    for srv in bloodpie.mcp.server_names(mcp_clients) {
+                        if !want.is_empty() && srv != want { continue }
+                        let rr = bloodpie.mcp.pool_request(mut mcp_clients, srv.clone(), method, params.clone())
+                        parts9.push(move "{\"server\":\"${bloodpie.rpc.esc(srv.clone())}\",\"result\":${if rr.text.trim().starts_with("{") { rr.text.clone() } else { "\"${bloodpie.rpc.esc(rr.text.clone())}\"" }}}".clone())
+                    }
+                    bloodpie.tools.Result { text: "[${std.text.join(parts9, ",")}]" }
+                } else if w.name == "read_mcp_resource" {
+                    let srv2 = bloodpie.tools.json_str(w.arguments.clone(), "server")
+                    let uri2 = bloodpie.tools.json_str(w.arguments.clone(), "uri")
+                    if srv2.is_empty() || uri2.is_empty() {
+                        bloodpie.tools.Result { text: "read_mcp_resource needs server and uri", is_error: true }
+                    } else {
+                        bloodpie.mcp.pool_request(mut mcp_clients, srv2, "resources/read", "{\"uri\":\"${bloodpie.rpc.esc(uri2)}\"}")
+                    }
+                } else if bloodpie.ext.find_extension(exts.clone(), w.name.clone()) is .Some(ext) {
+                    bloodpie.ext.run_extension(ext, w.name.clone(), w.arguments.clone(), cwd.clone(), .Some(ui_state.share()))
+                } else {
+                    bloodpie.mcp.dispatch(mut mcp_clients, w.name.clone(), w.arguments.clone())
+                }
+                for d in r.appended { drafts_all.push(move d.clone()) }
+                out.push(move result_message_hooked(w.clone(), r, exts.clone(), cwd.clone(), ui_state.share()))
+            },
+        }
+        idx += 1
+    }
+    for m in out {
+        for d in bloodpie.ext.emit(exts.clone(), "tool_end", "{\"tool\":\"${bloodpie.rpc.esc(m.tool_name.clone())}\",\"id\":\"${bloodpie.rpc.esc(m.tool_call_id.clone())}\",\"is_error\":${m.is_error}}", cwd.clone(), .Some(ui_state.share())) { drafts_all.push(move d.clone()) }
+        bloodpie.ai.Deltas.event("tool_execution_end", "{\"toolCallId\":\"${bloodpie.rpc.esc(m.tool_call_id.clone())}\",\"toolName\":\"${bloodpie.rpc.esc(m.tool_name.clone())}\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"${bloodpie.rpc.esc(bloodpie.ai.message_text(m.clone()))}\"}]},\"isError\":${m.is_error}}")
+    }
+    (out, drafts_all)
+}
+
+/// One full prompt run: loop provider + tools until no tool calls (Pi agent loop).
+pub fn run_once(model: bloodpie.ai.Model, system: str, prompt: str, thinking: bloodpie.ai.ThinkingLevel, api_key: str = "", thinking_budgets: Option<bloodpie.ai.ThinkingBudgets> = .None) -> bloodpie.ai.Message needs { bloodpie.ai.Transport } fails { bloodpie.ai.ProviderError } {
+    let st = State.new(system.clone())
+    st.messages.push(move bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text(prompt.clone())] })
+    let tools = bloodpie.tools.declarations()
+    loop (round: u64 = 0) {
+        let reply = bloodpie.ai.Transport.complete(model.clone(), st.system.clone(), bloodpie.ai.context_messages(st.messages.clone()), tools.clone(), bloodpie.ai.Options { thinking, api_key: api_key.clone(), thinking_budgets })?
+        st.messages.push(move reply.clone())
+        st.turns += 1
+        let wants_tools = false
+        for c in reply.content { if c is .ToolCall { .. } { wants_tools = true } }
+        if !wants_tools || round >= 32 { break reply }
+        // Tool execution needs Fs/Process; the pure loop records intent and the
+        // hosted coding session (coding.blood) runs tools. Break to stay pure.
+        break reply
+    }
+}
+
+/// Pi `--tools` allowlist: empty keeps every tool.
+/// tool_search declaration (Pi): loads deferred/codemode MCP tools.
+pub fn tool_search_declaration() -> bloodpie.ai.ToolDecl {
+    bloodpie.ai.ToolDecl { name: "tool_search", description: "Search for additional tools by keyword and make matching tools available for direct calls. Returns tool names and descriptions.", parameters_json: "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"keywords, a tool name, or a glob like mcp__server__*\"}},\"required\":[\"query\"]}" }
+}
+
+/// MCP resource tool declarations (Pi/Codex/OpenCode shape).
+pub fn resource_declarations() -> Vec<bloodpie.ai.ToolDecl> {
+    [
+        bloodpie.ai.ToolDecl { name: "list_mcp_resources", description: "List resources from connected MCP servers as JSON (optional server filter).", parameters_json: "{\"type\":\"object\",\"properties\":{\"server\":{\"type\":\"string\"},\"cursor\":{\"type\":\"string\"}}}" },
+        bloodpie.ai.ToolDecl { name: "list_mcp_resource_templates", description: "List resource URI templates from connected MCP servers.", parameters_json: "{\"type\":\"object\",\"properties\":{\"server\":{\"type\":\"string\"},\"cursor\":{\"type\":\"string\"}}}" },
+        bloodpie.ai.ToolDecl { name: "read_mcp_resource", description: "Read one MCP resource by server and uri.", parameters_json: "{\"type\":\"object\",\"properties\":{\"server\":{\"type\":\"string\"},\"uri\":{\"type\":\"string\"}},\"required\":[\"server\",\"uri\"]}" },
+    ]
+}
+
+fn decl_named(tools: Vec<bloodpie.ai.ToolDecl>, name: str) -> bool {
+    for t in tools { if t.name == name { return true } }
+    false
+}
+
+/// Assemble declared tools for a run (Pi exposure): direct MCP tools are
+/// declared; codemode/deferred stay searchable; `codemode` activates when
+/// codemode-exposure tools exist; `tool_search` activates when any
+/// searchable tools exist. Returns (declared, searchable).
+pub fn assemble_tools(exts: Vec<bloodpie.ext.Extension>, pool: bloodpie.mcp.Pool, only_tools: Vec<str>) -> (Vec<bloodpie.ai.ToolDecl>, Vec<bloodpie.ai.ToolDecl>) {
+    let split = bloodpie.mcp.exposure_split(pool)
+    let all_tools = bloodpie.tools.declarations()
+    all_tools.push(move bloodpie.codemode.declaration())
+    for d in bloodpie.ext.ext_declarations(exts.clone()) { all_tools.push(move d.clone()) }
+    for d in split.0 { all_tools.push(move d.clone()) }
+    if bloodpie.mcp.pool_has_tools(pool) {
+        for d in resource_declarations() { all_tools.push(move d.clone()) }
+    }
+    if !split.1.is_empty() { all_tools.push(move tool_search_declaration()) }
+    let tools = filter_tools(move all_tools, only_tools.clone())
+    let no_all = only_tools.len() == 1 && (only_tools.get_cloned(0) ?? "") == "__none__"
+    if !no_all {
+        if split.2 && pool.auto_codemode && !decl_named(tools.clone(), "codemode") { tools.push(move bloodpie.codemode.declaration()) }
+        if !split.1.is_empty() && !decl_named(tools.clone(), "tool_search") { tools.push(move tool_search_declaration()) }
+    }
+    (tools, split.1)
+}
+
+pub fn filter_tools(move tools: Vec<bloodpie.ai.ToolDecl>, only: Vec<str>) -> Vec<bloodpie.ai.ToolDecl> {
+    if only.is_empty() { return tools }
+    let out: Vec<bloodpie.ai.ToolDecl> = []
+    for t in tools {
+        let keep = false
+        for name in only { if name.trim() == t.name { keep = true } }
+        if keep { out.push(move t.clone()) }
+    }
+    out
+}
+
+/// Declared tools for this round: base set + tool_search-loaded tools.
+fn round_tools(base: Vec<bloodpie.ai.ToolDecl>, loaded_box: std.sync.Shared<std.sync.Mutex<Vec<bloodpie.ai.ToolDecl>>>) -> Vec<bloodpie.ai.ToolDecl> {
+    let out = base.clone()
+    std.sync.Shared.with_mutex<Vec<bloodpie.ai.ToolDecl>, ()>(loaded_box, { mut v => for d in v { if !decl_named(out.clone(), d.name.clone()) { out.push(move d.clone()) } } })
+    out
+}
+
+fn decl_names(tools: Vec<bloodpie.ai.ToolDecl>) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in tools { out.push(move t.name.clone()) }
+    out
+}
+
+/// Hosted run: provider + real tool execution until the model stops calling tools
+/// (Pi agent loop; steering/follow-up queues drain between turns).
+fn release_steer(move steer: Option<std.sync.Shared<std.sync.Mutex<Vec<str>>>>) {
+    match steer {
+        .Some(box) => std.sync.Shared.release_mutex(move box),
+        .None => {}
+    }
+}
+
+/// Resolve a virtual model to its physical dispatch target for one
+/// request (Pi virtual models). Returns (physical model, level, state).
+fn route_if_virtual(move model: bloodpie.ai.Model, thinking: bloodpie.ai.ThinkingLevel, exts: Vec<bloodpie.ext.Extension>, catalog: Vec<bloodpie.ai.Model>, reason: str, prev_model: str, prev_level: str, state: str, prompt_text: str, cwd: str, ui_state: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) -> (bloodpie.ai.Model, bloodpie.ai.ThinkingLevel, str) needs { bloodpie.ai.Classifier, bloodpie.ai.ImageGen, std.sys.Fs, std.sys.Process, bloodpie.ai.Deltas, std.sys.Stdio, std.sys.Clock } fails { bloodpie.ai.ProviderError } {
+    if !model.is_virtual { return (model, thinking, state.clone()) }
+    let lvl_name = { let n = bloodpie.ai.effort_name(thinking); if n.is_empty() { "off".clone() } else { n } }
+    let routed = bloodpie.ext.route_virtual(exts, model.provider.clone(), model.id.clone(), lvl_name, reason.clone(), prev_model.clone(), prev_level.clone(), state.clone(), prompt_text.clone(), cwd.clone(), .Some(ui_state.share()))
+    if routed.0.is_empty() { fail bloodpie.ai.ProviderError { message: "virtual model ${model.provider}/${model.id}: route() returned no model" } }
+    let slash = routed.0.find("/") ?? 18446744073709551615
+    let physical: Option<bloodpie.ai.Model> = .None
+    for cand in catalog {
+        if cand.is_virtual { continue }
+        if slash < 18446744073709551615 {
+            if cand.provider == routed.0[0..slash] && cand.id == routed.0[slash + 1..routed.0.len()] { physical = .Some(cand.clone()) }
+        } else if cand.id == routed.0 {
+            physical = .Some(cand.clone())
+        }
+    }
+    let phys = match physical {
+        .Some(pm) => pm,
+        .None => fail bloodpie.ai.ProviderError { message: "virtual model routed to unknown model ${routed.0}" },
+    }
+    let lvl = if routed.1.is_empty() { thinking } else { bloodpie.ai.parse_thinking(routed.1.clone()) ?? thinking }
+    let new_state = if routed.2.is_empty() { state.clone() } else { routed.2.clone() }
+    (phys, bloodpie.ai.clamp_thinking(phys.clone(), lvl), new_state)
+}
+
+/// Tool declarations as Pi session `toolsAdded` JSON.
+fn tools_added_json(tools: Vec<bloodpie.ai.ToolDecl>) -> str {
+    let parts: Vec<str> = []
+    for t in tools {
+        let params = t.parameters_json.trim().clone()
+        let pj = if params.starts_with("{") { params } else { "{}".clone() }
+        parts.push(move "{\"name\":\"${bloodpie.rpc.esc(t.name.clone())}\",\"description\":\"${bloodpie.rpc.esc(t.description.clone())}\",\"parameters\":$pj}".clone())
+    }
+    "[${std.text.join(parts, ",")}]"
+}
+
+pub fn run_hosted_traced(model: bloodpie.ai.Model, system: str, history: Vec<bloodpie.ai.Message>, prompt: str, thinking: bloodpie.ai.ThinkingLevel, cwd: str, mut mcp_clients: bloodpie.mcp.Pool, api_key: str = "", exts: Vec<bloodpie.ext.Extension> = [], abort: Option<std.tasks.CancelToken> = .None, move steer: Option<std.sync.Shared<std.sync.Mutex<Vec<str>>>> = .None, shell: str = "sh", only_tools: Vec<str> = [], compact_on: bool = true, reserve: u64 = 16384, keep_recent: u64 = 20000, steer_mode: str = "one-at-a-time", cmd_prefix: str = "", block_images: bool = false, move ui: Option<std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>> = .None, thinking_budgets: Option<bloodpie.ai.ThinkingBudgets> = .None, auto_resize: bool = true, route_catalog: Vec<bloodpie.ai.Model> = [], virtual_state: str = "", session_id: str = "", session_file: str = "", agent_root: str = "", prompt_images: Vec<(str, str)> = [], retry_attempts: u64 = 3, retry_delay_ms: u64 = 2000, retry_max_delay_ms: u64 = 60000) -> Turn needs { bloodpie.ai.Classifier, bloodpie.ai.ImageGen, bloodpie.ai.Transport, std.sys.Fs, std.sys.Process, http.Client, std.tasks.Tasks, bloodpie.ai.Deltas, std.sys.Stdio, std.sys.Clock} fails { bloodpie.ai.ProviderError, std.sys.IoError } {
+    let ui_state = bloodpie.codemode.ui_take(move ui)
+    defer std.sync.Shared.release_mutex(move ui_state)
+    defer release_steer(move steer)
+    let st = State.new(system.clone())
+    let section = bloodpie.mcp.servers_section(mcp_clients)
+    if !section.is_empty() { st.system = "${st.system}$section".clone() }
+    for m in history { st.messages.push(move m.clone()) }
+    let prompt_content: Vec<bloodpie.ai.Content> = [bloodpie.ai.Content.Text(prompt.clone())]
+    for pim in prompt_images {
+        let normp = normalize_image(move pim.0.clone(), move pim.1.clone(), auto_resize, model.image_max_w, model.image_max_h, model.image_max_bytes)
+        prompt_content.push(move bloodpie.ai.Content.Image { data: normp.0.clone(), mime: normp.1.clone() })
+    }
+    st.messages.push(move bloodpie.ai.Message { role: .User, content: prompt_content })
+    let assembled = assemble_tools(exts.clone(), mcp_clients, only_tools.clone())
+    let tools = assembled.0.clone()
+    let searchable = assembled.1.clone()
+    let empty_loaded: Vec<bloodpie.ai.ToolDecl> = []
+    let loaded_box = std.sync.Shared.new_mutex(move empty_loaded)
+    defer std.sync.Shared.release_mutex(move loaded_box)
+    let tokens_before = bloodpie.providers.estimate_context_tokens(st.system.clone(), st.messages.clone(), tools.clone())
+    let compacted: (u64, str, u64, u64, str) = (0, "", 0, 0, "")
+    {
+        let tokens_now = bloodpie.ai.estimate_tokens(st.messages.clone())
+        let cut0 = compact_cut(st.messages.clone(), keep_recent)
+        let want_compact = compact_on && cut0 > 0 && bloodpie.session.should_compact(tokens_now, model.context_window, reserve)
+        if want_compact {
+            bloodpie.ai.Deltas.event("compaction_start", "{\"reason\":\"threshold\"}")
+            let verdict = bloodpie.ext.hook_json_first(exts.clone(), "on_session_before_compact", "{\"tokensBefore\":$tokens_now,\"cutMessages\":$cut0}", cwd.clone(), .Some(ui_state.share()))
+            let cancelled = false
+            let custom = ""
+            if !verdict.is_empty() {
+                try {
+                    let cur = std.json.Cursor.new(std.bytes.of_str(verdict.clone()).view_of())
+                    cancelled = cur.opt_bool("cancel")? ?? false
+                    custom = cur.opt_str("summary")? ?? ""
+                } catch {
+                    _ => {}
+                }
+            }
+            if cancelled {
+                bloodpie.ai.Deltas.event("compaction_end", "{\"reason\":\"threshold\",\"aborted\":true,\"willRetry\":false}")
+            }
+            if !cancelled {
+                if !custom.is_empty() {
+                    // Extension-supplied summary (Pi session_before_compact).
+                    let dropped0 = st.messages.slice(0, cut0)
+                    let kept0 = st.messages.slice(cut0, st.messages.len())
+                    let details0 = file_ops_details(dropped0.clone())
+                    st.messages.clear()
+                    st.messages.push(move bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text("(session summary) $custom")], is_compaction: true, compact_details: details0.clone(), compact_tokens_before: tokens_now })
+                    for m in kept0 { st.messages.push(move m.clone()) }
+                    compacted = (cut0, custom.clone(), 0, 0, details0)
+                } else {
+                    match try maybe_compact(model.clone(), mut st.messages, model.context_window, compact_on, reserve, keep_recent) {
+                        .Ok(cv) => compacted = cv,
+                        .Err(ce) => { bloodpie.ext.emit(exts.clone(), "session_compact_failed", "{\"error\":\"${bloodpie.rpc.esc(ce.message.clone())}\"}", cwd.clone(), .Some(ui_state.share())); bloodpie.ai.Deltas.event("compaction_end", "{\"reason\":\"threshold\",\"aborted\":false,\"willRetry\":false,\"errorMessage\":\"${bloodpie.rpc.esc(ce.message.clone())}\"}") },
+                    }
+                }
+                if compacted.0 > 0 {
+                    bloodpie.ext.emit(exts.clone(), "session_compact", "{\"summary\":\"${bloodpie.rpc.esc(compacted.1.clone())}\",\"tokensBefore\":$tokens_now,\"dropped\":${compacted.0}}", cwd.clone(), .Some(ui_state.share()))
+                    let after_est = bloodpie.ai.estimate_tokens(st.messages.clone())
+                    let det_j = if compacted.4.trim().starts_with("{") { compacted.4.clone() } else { "{}".clone() }
+                    bloodpie.ai.Deltas.event("compaction_end", "{\"reason\":\"threshold\",\"result\":{\"summary\":\"${bloodpie.rpc.esc(compacted.1.clone())}\",\"firstKeptEntryId\":\"\",\"tokensBefore\":$tokens_now,\"estimatedTokensAfter\":$after_est,\"usage\":{\"input\":${compacted.2},\"output\":${compacted.3},\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":${compacted.2 + compacted.3}},\"details\":$det_j},\"aborted\":false,\"willRetry\":false}")
+                }
+            }
+        }
+    }
+    let seeded = st.messages.len()
+    let drafts_all: Vec<str> = []
+    let last = bloodpie.ai.Message { role: .Assistant, content: [] }
+    let rounds: u64 = 0
+    let vstate = virtual_state.clone()
+    let routed_ref = ""
+    let routed_lvl = ""
+    let last_routed: Option<bloodpie.ai.Model> = .None
+    for d in bloodpie.ext.emit(exts.clone(), "agent_start", "{\"prompt\":\"${bloodpie.rpc.esc(prompt.clone())}\"}", cwd.clone(), .Some(ui_state.share())) { drafts_all.push(move d.clone()) }
+    bloodpie.ai.Deltas.event("agent_start", "")
+    { let um = "{\"message\":${bloodpie.rpc.message_json(bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text(prompt.clone())] }, "", "", bloodpie.cli.now_ms())}}"
+    bloodpie.ai.Deltas.event("message_start", um.clone())
+    bloodpie.ai.Deltas.event("message_end", um) }
+    while rounds < 32 {
+        for d in bloodpie.ext.emit(exts.clone(), "turn_start", "{\"turn\":$rounds}", cwd.clone(), .Some(ui_state.share())) { drafts_all.push(move d.clone()) }
+        bloodpie.ai.Deltas.event("turn_start", "")
+        if abort is .Some(tok) && tok.is_cancelled() {
+            last = bloodpie.ai.Message { role: .Assistant, content: [bloodpie.ai.Content.Text("(aborted)")], stop: .Aborted }
+            break
+        }
+        let prep = bloodpie.ext.prepare_turn(exts.clone(), rounds, cwd.clone(), .Some(ui_state.share()))
+        if !prep.0.is_empty() { st.system = prep.0.clone() }
+        if !prep.1.is_empty() { st.messages.push(move bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text(prep.1.clone())] }) }
+        for d in prep.2 { drafts_all.push(move d.clone()) }
+        if steer is .Some(box) {
+            let drained: Vec<str> = []
+            if steer_mode == "one" || steer_mode == "one-at-a-time" {
+                std.sync.Shared.with_mutex<Vec<str>, ()>(box, { mut v => if !v.is_empty() { drained.push(move (v.get_cloned(0) ?? "")); let rest = v.slice(1, v.len()); v.clear(); for x in rest { v.push(move x.clone()) } } })
+            } else {
+                std.sync.Shared.with_mutex<Vec<str>, ()>(box, { mut v => for m in v { drained.push(move m.clone()) }; v.clear() })
+            }
+            for m in drained { st.messages.push(move bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text(m.clone())] }) }
+            if !drained.is_empty() {
+                let remaining: Vec<str> = []
+                std.sync.Shared.with_mutex<Vec<str>, ()>(box, { mut v => for x in v { remaining.push(move "\"${bloodpie.rpc.esc(x.clone())}\"".clone()) } })
+                bloodpie.ai.Deltas.event("queue_update", "{\"steering\":[${std.text.join(remaining, ",")}],\"followUp\":[]}")
+            }
+        }
+        let routed = route_if_virtual(move model.clone(), thinking, exts.clone(), route_catalog.clone(), if rounds == 0 { "user" } else { "continuation" }, routed_ref.clone(), routed_lvl.clone(), vstate.clone(), if rounds == 0 { prompt.clone() } else { "".clone() }, cwd.clone(), ui_state)?
+        let eff_model = routed.0.clone()
+        let eff_level = routed.1
+        if model.is_virtual {
+            routed_ref = "${eff_model.provider}/${eff_model.id}".clone()
+            routed_lvl = { let n = bloodpie.ai.effort_name(eff_level); if n.is_empty() { "off".clone() } else { n } }
+            vstate = routed.2.clone()
+            last_routed = .Some(eff_model.clone())
+        }
+        bloodpie.ai.Deltas.event("message_start", pending_json(eff_model.clone(), bloodpie.cli.now_ms()))
+        for d in bloodpie.ext.emit(exts.clone(), "message_start", "{\"role\":\"assistant\"}", cwd.clone(), .Some(ui_state.share())) { drafts_all.push(move d.clone()) }
+        let reply = stream_retrying(eff_model.clone(), st.system.clone(), bloodpie.ai.context_messages(st.messages.clone()), round_tools(tools.clone(), loaded_box), bloodpie.ai.Options { thinking: eff_level, api_key: api_key.clone(), abort, thinking_budgets, session_id: session_id.clone() }, retry_attempts, retry_delay_ms, retry_max_delay_ms)?
+        reply.thinking_level = { let n2 = bloodpie.ai.effort_name(eff_level); if n2.is_empty() { "off".clone() } else { n2 } }
+        reply.api = bloodpie.ai.api_name(eff_model.api)
+        reply.usage = bloodpie.ai.usage_with_cost(eff_model.clone(), reply.usage)
+        bloodpie.ai.Deltas.event("message_end", "{\"message\":${bloodpie.rpc.message_json(reply.clone(), eff_model.provider.clone(), eff_model.id.clone(), bloodpie.cli.now_ms())}}")
+        for d in bloodpie.ext.emit(exts.clone(), "message_end", "{\"message\":${bloodpie.rpc.message_json(reply.clone(), eff_model.provider.clone(), eff_model.id.clone(), bloodpie.cli.now_ms())}}", cwd.clone(), .Some(ui_state.share())) { drafts_all.push(move d.clone()) }
+        last = reply.clone()
+        st.messages.push(move reply.clone())
+        st.turns += 1
+        let wants_tools = false
+        for c in reply.content { if c is .ToolCall { .. } { wants_tools = true } }
+        if !wants_tools {
+            for d in bloodpie.ext.emit(exts.clone(), "turn_end", "{\"turn\":$rounds}", cwd.clone(), .Some(ui_state.share())) { drafts_all.push(move d.clone()) }
+        bloodpie.ai.Deltas.event("turn_end", "{\"message\":${bloodpie.rpc.message_json(reply.clone(), eff_model.provider.clone(), eff_model.id.clone(), bloodpie.cli.now_ms())},\"toolResults\":[]}")
+            break
+        }
+        let results_pair = run_tools(reply.clone(), cwd.clone(), mut mcp_clients, exts.clone(), shell.clone(), only_tools.clone(), cmd_prefix.clone(), block_images, .Some(ui_state.share()), searchable.clone(), decl_names(tools.clone()), .Some(loaded_box.share()), auto_resize, model.image_max_w, model.image_max_h, model.image_max_bytes, session_env_lines(model.clone(), thinking, session_id.clone(), session_file.clone()), agent_root.clone())?
+        let results = results_pair.0.clone()
+        for d in results_pair.1 { drafts_all.push(move d.clone()) }
+        for r in results { st.messages.push(move r.clone()) }
+        for d in bloodpie.ext.emit(exts.clone(), "turn_end", "{\"turn\":$rounds}", cwd.clone(), .Some(ui_state.share())) { drafts_all.push(move d.clone()) }
+        { let trs: Vec<str> = []; for r2 in results { trs.push(move bloodpie.rpc.message_json(r2.clone(), "", "", bloodpie.cli.now_ms())) }
+        bloodpie.ai.Deltas.event("turn_end", "{\"message\":${bloodpie.rpc.message_json(reply.clone(), eff_model.provider.clone(), eff_model.id.clone(), bloodpie.cli.now_ms())},\"toolResults\":[${std.text.join(trs, ",")}]}") }
+        rounds += 1
+    }
+    for d in bloodpie.ext.emit(exts.clone(), "agent_end", "{\"turns\":${st.turns}}", cwd.clone(), .Some(ui_state.share())) { drafts_all.push(move d.clone()) }
+    for d in bloodpie.ext.emit(exts.clone(), "agent_before_settle", "{}", cwd.clone(), .Some(ui_state.share())) { drafts_all.push(move d.clone()) }
+    let transcript: Vec<bloodpie.ai.Message> = []
+    let ti = seeded
+    while ti < st.messages.len() { transcript.push(move st.messages[ti].clone()); ti = ti + 1 }
+    { let tms: Vec<str> = []; for tm in transcript { tms.push(move bloodpie.rpc.message_json(tm.clone(), model.provider.clone(), model.id.clone(), bloodpie.cli.now_ms())) }
+    bloodpie.ai.Deltas.event("agent_end", "{\"messages\":[${std.text.join(tms, ",")}],\"willRetry\":false}") }
+    let appended_entries: Vec<bloodpie.session.Entry> = []
+    for d in drafts_all { if bloodpie.session.entry_from_draft(d.clone()) is .Some(de) { appended_entries.push(move de) } }
+    Turn { reply: last, compacted: compacted.0, summary: compacted.1, compact_input: compacted.2, compact_output: compacted.3, compact_details: compacted.4.clone(), routed_model: if model.is_virtual { routed_ref.clone() } else { "".clone() }, virtual_state: vstate.clone(), transcript, system_final: st.system.clone(), tools_json: tools_added_json(round_tools(tools.clone(), loaded_box)), tokens_before: if compacted.0 > 0 { tokens_before } else { 0 }, appended_entries }
+}
+
+pub fn run_hosted(model: bloodpie.ai.Model, system: str, history: Vec<bloodpie.ai.Message>, prompt: str, thinking: bloodpie.ai.ThinkingLevel, cwd: str, mut mcp_clients: bloodpie.mcp.Pool, api_key: str = "", exts: Vec<bloodpie.ext.Extension> = [], abort: Option<std.tasks.CancelToken> = .None, move steer: Option<std.sync.Shared<std.sync.Mutex<Vec<str>>>> = .None, shell: str = "sh", only_tools: Vec<str> = [], compact_on: bool = true, reserve: u64 = 16384, keep_recent: u64 = 20000, cmd_prefix: str = "", block_images: bool = false, move ui: Option<std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>> = .None, thinking_budgets: Option<bloodpie.ai.ThinkingBudgets> = .None, auto_resize: bool = true, route_catalog: Vec<bloodpie.ai.Model> = [], virtual_state: str = "", session_id: str = "", session_file: str = "", agent_root: str = "") -> bloodpie.ai.Message needs { bloodpie.ai.Classifier, bloodpie.ai.ImageGen, bloodpie.ai.Transport, std.sys.Fs, std.sys.Process, http.Client, std.tasks.Tasks, bloodpie.ai.Deltas, std.sys.Stdio, std.sys.Clock} fails { bloodpie.ai.ProviderError, std.sys.IoError } {
+    run_hosted_traced(model, system, history, prompt, thinking, cwd, mut mcp_clients, api_key, exts, abort, move steer, shell, only_tools, compact_on, reserve, keep_recent, "one-at-a-time", cmd_prefix, block_images, ui, thinking_budgets, auto_resize, route_catalog, virtual_state, session_id, session_file, agent_root)?.reply
+}
+
+/// Summarize dropped history with the model (Pi compaction summary prompt shape).
+/// Pi SUMMARIZATION_SYSTEM_PROMPT (compaction/utils.ts).
+pub fn summarization_system_prompt() -> str {
+    "You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.\n\nDo NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary."
+}
+
+/// Pi SUMMARIZATION_PROMPT format (compaction.ts).
+pub fn summary_format_prompt() -> str {
+    "The messages above are a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work.\n\nUse this EXACT format:\n\n## Goal\n[What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]\n\n## Constraints & Preferences\n- [Any constraints, preferences, or requirements mentioned by user]\n- [Or \"(none)\" if none were mentioned]\n\n## Progress\n### Done\n- [x] [Completed tasks/changes]\n\n### In Progress\n- [ ] [Current work]\n\n### Blocked\n- [Issues preventing progress, if any]\n\n## Key Decisions\n- **[Decision]**: [Brief rationale]\n\n## Next Steps\n1. [Ordered list of what should happen next]\n\n## Critical Context\n- [Any data, examples, or references needed to continue]\n- [Or \"(none)\" if not applicable]"
+}
+
+/// Pi cumulative file tracking (compaction/utils.ts): extract read/write/
+/// edit paths from assistant tool calls and codemode nestedCalls.
+pub fn file_ops(messages: Vec<bloodpie.ai.Message>) -> (Vec<str>, Vec<str>) {
+    let read: Vec<str> = []
+    let modified: Vec<str> = []
+    for m in messages {
+        if m.role is .ToolResult && !m.nested_calls.is_empty() {
+            add_nested_file_ops(m.nested_calls.clone(), mut read, mut modified)
+        }
+        if m.role is .Assistant {
+            for c in m.content {
+                match c {
+                    .ToolCall { name, arguments, .. } => add_file_op(name.clone(), arguments.clone(), mut read, mut modified),
+                    _ => {}
+                }
+            }
+        }
+    }
+    finish_file_ops(read, modified)
+}
+
+fn add_file_op(tool: str, args_json: str, mut read: Vec<str>, mut modified: Vec<str>) {
+    let path = bloodpie.tools.json_str(args_json.clone(), "path")
+    if path.is_empty() { return }
+    if tool == "read" {
+        if !read.contains(path.clone()) { read.push(move path) }
+    } else if tool == "write" || tool == "edit" {
+        if !modified.contains(path.clone()) { modified.push(move path) }
+    }
+}
+
+fn add_nested_file_ops(nested_json: str, mut read: Vec<str>, mut modified: Vec<str>) {
+    try {
+        let cur = std.json.Cursor.new(std.bytes.of_str(nested_json.clone()).view_of())
+        match cur.get_field("calls")? {
+            .Some(calls) => {
+                let walk = calls.clone()
+                loop (guard: u64 = 0) {
+                    if guard > 128 { break }
+                    match walk.next_elem()? {
+                        .Some(call) => {
+                            let args = match call.get_field("arguments")? {
+                                .Some(av) => std.bytes.to_str(std.json.Cursor.raw(av)) catch { _ => "{}" },
+                                .None => "{}".clone(),
+                            }
+                            add_file_op(call.opt_str("name")? ?? "", args, mut read, mut modified)
+                        },
+                        .None => break,
+                    }
+                    continue(guard + 1)
+                }
+            },
+            .None => {}
+        }
+    } catch {
+        _ => {}
+    }
+}
+
+/// Pi computeFileLists: sorted; read list excludes anything modified.
+pub fn finish_file_ops(read: Vec<str>, modified: Vec<str>) -> (Vec<str>, Vec<str>) {
+    let mods = sort_unique(modified)
+    let reads: Vec<str> = []
+    for f in sort_unique(read) { if !mods.contains(f.clone()) { reads.push(move f.clone()) } }
+    (reads, mods)
+}
+
+fn sort_unique(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for it in items { if !out.contains(it.clone()) { out.push(move it.clone()) } }
+    // insertion sort (lists are small)
+    let i: u64 = 1
+    while i < out.len() {
+        let j = i
+        while j > 0 && out[j - 1] > out[j] {
+            let tmp = out[j].clone()
+            out[j] = out[j - 1].clone()
+            out[j - 1] = tmp
+            j -= 1
+        }
+        i += 1
+    }
+    out
+}
+
+/// Pi details JSON for compaction/branch-summary entries.
+pub fn file_ops_json(read: Vec<str>, modified: Vec<str>) -> str {
+    let rj: Vec<str> = []
+    for f in read { rj.push(move "\"${bloodpie.rpc.esc(f.clone())}\"") }
+    let mj: Vec<str> = []
+    for f in modified { mj.push(move "\"${bloodpie.rpc.esc(f.clone())}\"") }
+    "{\"readFiles\":[${std.text.join(rj, ",")}],\"modifiedFiles\":[${std.text.join(mj, ",")}]}"
+}
+
+/// Pi formatFileOperations: XML sections appended to summary text.
+pub fn file_ops_text(read: Vec<str>, modified: Vec<str>) -> str {
+    let sections: Vec<str> = []
+    if !read.is_empty() { sections.push(move "<read-files>\n${std.text.join(read.clone(), "\n")}\n</read-files>") }
+    if !modified.is_empty() { sections.push(move "<modified-files>\n${std.text.join(modified.clone(), "\n")}\n</modified-files>") }
+    if sections.is_empty() { "".clone() } else { "\n\n${std.text.join(sections, "\n\n")}".clone() }
+}
+
+/// Parse a stored details JSON back into (read, modified).
+pub fn parse_file_ops(details_json: str) -> (Vec<str>, Vec<str>) {
+    let read: Vec<str> = []
+    let modified: Vec<str> = []
+    try {
+        let cur = std.json.Cursor.new(std.bytes.of_str(details_json.clone()).view_of())
+        let pairs: Vec<(u64, str)> = [(0, "readFiles"), (1, "modifiedFiles")]
+        for pair in pairs {
+            match cur.get_field(pair.1.clone())? {
+                .Some(arr) => {
+                    let walk = arr.clone()
+                    loop (guard: u64 = 0) {
+                        if guard > 4096 { break }
+                        match walk.next_elem()? {
+                            .Some(v) => { let f = v.as_str() catch { _ => "" }; if !f.is_empty() { if pair.0 == 0 { read.push(move f.clone()) } else { modified.push(move f.clone()) } } },
+                            .None => break,
+                        }
+                        continue(guard + 1)
+                    }
+                },
+                .None => {}
+            }
+        }
+    } catch {
+        _ => {}
+    }
+    (read, modified)
+}
+
+/// Cumulative merge of two details JSONs (Pi carries file lists forward).
+pub fn merge_file_ops_json(a: str, b: str) -> str {
+    let pa = parse_file_ops(a.clone())
+    let pb = parse_file_ops(b.clone())
+    let read: Vec<str> = []
+    for f in pa.0 { read.push(move f.clone()) }
+    for f in pb.0 { read.push(move f.clone()) }
+    let modified: Vec<str> = []
+    for f in pa.1 { modified.push(move f.clone()) }
+    for f in pb.1 { modified.push(move f.clone()) }
+    let fin = finish_file_ops(read, modified)
+    if fin.0.is_empty() && fin.1.is_empty() { "".clone() } else { file_ops_json(fin.0, fin.1) }
+}
+
+/// Details JSON for a set of summarized messages ("" when no file ops).
+pub fn file_ops_details(messages: Vec<bloodpie.ai.Message>) -> str {
+    let ops = file_ops(messages)
+    if ops.0.is_empty() && ops.1.is_empty() { "".clone() } else { file_ops_json(ops.0, ops.1) }
+}
+
+fn retryable_error_text(message: str) -> bool {
+    let m = message.lower()
+    for pat in ["429", "500", "502", "503", "504", "overloaded", "rate limit", "rate_limit", "timeout", "timed out", "connection", "temporarily", "unavailable", "http:"] {
+        if m.contains(pat.clone()) { return true }
+    }
+    false
+}
+
+/// Summarization completion with Pi's agent-level retry (settings.retry
+/// defaults: 3 retries from a 2s base, doubling) and the
+/// summarization_retry_* event sequence.
+/// Agent-level turn retry (Pi auto-retry): re-run the provider round on
+/// retryable failures with exponential backoff and auto_retry_* events.
+/// The failed attempt never enters history (it failed before any reply).
+fn stream_retrying(model: bloodpie.ai.Model, system: str, messages: Vec<bloodpie.ai.Message>, tools: Vec<bloodpie.ai.ToolDecl>, opts: bloodpie.ai.Options, max_attempts: u64, base_delay_ms: u64, max_delay_ms: u64 = 60000) -> bloodpie.ai.Message needs { bloodpie.ai.Transport, bloodpie.ai.Deltas, std.sys.Clock } fails { bloodpie.ai.ProviderError } {
+    let attempt: u64 = 0
+    loop {
+        match try bloodpie.ai.Transport.stream(model.clone(), system.clone(), messages.clone(), tools.clone(), opts.clone()) {
+            .Ok(reply) => {
+                if attempt > 0 { bloodpie.ai.Deltas.event("auto_retry_end", "{\"success\":true,\"attempt\":$attempt}") }
+                return reply
+            },
+            .Err(e) => {
+                attempt += 1
+                if attempt > max_attempts || !retryable_error_text(e.message.clone()) {
+                    if attempt > 1 { bloodpie.ai.Deltas.event("auto_retry_end", "{\"success\":false,\"attempt\":${attempt - 1},\"finalError\":\"${bloodpie.rpc.esc(e.message.clone())}\"}") }
+                    fail e
+                }
+                let delay = base_delay_ms
+                let k: u64 = 1
+                while k < attempt { delay *= 2; k += 1 }
+                if delay > max_delay_ms { delay = max_delay_ms }
+                bloodpie.ai.Deltas.event("auto_retry_start", "{\"attempt\":$attempt,\"maxAttempts\":$max_attempts,\"delayMs\":$delay,\"errorMessage\":\"${bloodpie.rpc.esc(e.message.clone())}\"}")
+                std.sys.Clock.sleep(std.time.millis(delay.to_i64()))
+            },
+        }
+        continue
+    }
+}
+
+fn complete_retrying(model: bloodpie.ai.Model, system: str, messages: Vec<bloodpie.ai.Message>, tools: Vec<bloodpie.ai.ToolDecl>, opts: bloodpie.ai.Options, max_attempts: u64, base_delay_ms: u64, max_delay_ms: u64 = 60000) -> bloodpie.ai.Message needs { bloodpie.ai.Transport, bloodpie.ai.Deltas, std.sys.Clock } fails { bloodpie.ai.ProviderError } {
+    let attempt: u64 = 0
+    loop {
+        match try bloodpie.ai.Transport.complete(model.clone(), system.clone(), messages.clone(), tools.clone(), opts.clone()) {
+            .Ok(reply) => {
+                if attempt > 0 { bloodpie.ai.Deltas.event("auto_retry_end", "{\"success\":true,\"attempt\":$attempt}") }
+                return reply
+            },
+            .Err(e) => {
+                attempt += 1
+                if attempt > max_attempts || !retryable_error_text(e.message.clone()) {
+                    if attempt > 1 { bloodpie.ai.Deltas.event("auto_retry_end", "{\"success\":false,\"attempt\":${attempt - 1},\"finalError\":\"${bloodpie.rpc.esc(e.message.clone())}\"}") }
+                    fail e
+                }
+                let delay = base_delay_ms
+                let k: u64 = 1
+                while k < attempt { delay *= 2; k += 1 }
+                if delay > max_delay_ms { delay = max_delay_ms }
+                bloodpie.ai.Deltas.event("auto_retry_start", "{\"attempt\":$attempt,\"maxAttempts\":$max_attempts,\"delayMs\":$delay,\"errorMessage\":\"${bloodpie.rpc.esc(e.message.clone())}\"}")
+                std.sys.Clock.sleep(std.time.millis(delay.to_i64()))
+            },
+        }
+        continue
+    }
+}
+
+fn summarizing_complete(model: bloodpie.ai.Model, ask: Vec<bloodpie.ai.Message>, source_fields: str) -> bloodpie.ai.Message needs { bloodpie.ai.Transport, bloodpie.ai.Deltas, std.sys.Clock } fails { bloodpie.ai.ProviderError } {
+    let attempt: u64 = 0
+    loop {
+        match try bloodpie.ai.Transport.complete(model.clone(), summarization_system_prompt(), ask.clone(), [], bloodpie.ai.Options {}) {
+            .Ok(reply) => {
+                if attempt > 0 { bloodpie.ai.Deltas.event("summarization_retry_finished", "") }
+                return reply
+            },
+            .Err(e) => {
+                attempt += 1
+                if attempt > 3 || !retryable_error_text(e.message.clone()) {
+                    if attempt > 1 { bloodpie.ai.Deltas.event("summarization_retry_finished", "") }
+                    fail e
+                }
+                let delay: u64 = 2000
+                let k: u64 = 1
+                while k < attempt { delay *= 2; k += 1 }
+                if delay > 60000 { delay = 60000 }
+                bloodpie.ai.Deltas.event("summarization_retry_scheduled", "{\"attempt\":$attempt,\"maxAttempts\":3,\"delayMs\":$delay,\"errorMessage\":\"${bloodpie.rpc.esc(e.message.clone())}\"}")
+                std.sys.Clock.sleep(std.time.millis(delay.to_i64()))
+                bloodpie.ai.Deltas.event("summarization_retry_attempt_start", "{$source_fields}")
+            },
+        }
+        continue
+    }
+}
+
+pub fn summarize(model: bloodpie.ai.Model, dropped: Vec<bloodpie.ai.Message>, focus: str, reason: str = "threshold") -> str needs { bloodpie.ai.Transport, bloodpie.ai.Deltas, std.sys.Clock } fails { bloodpie.ai.ProviderError } {
+    let transcript = ""
+    for m in dropped {
+        let role = match m.role { .User => "user", .Assistant => "assistant", .System => "system", .ToolResult => "tool" }
+        transcript.push("[$role] ${bloodpie.ai.message_text(m.clone())}\n")
+    }
+    let extra = if focus.is_empty() { "" } else { " Focus: $focus" }
+    let ask: Vec<bloodpie.ai.Message> = [bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text("${summary_format_prompt()}$extra\n\n$transcript")] }]
+    let reply = summarizing_complete(model, ask, "\"source\":\"compaction\",\"reason\":\"$reason\"")?
+    let ops = file_ops(dropped.clone())
+    "${bloodpie.ai.message_text(reply)}${file_ops_text(ops.0, ops.1)}"
+}
+
+/// Summarize and also return the summary call's usage (compaction-cost notices).
+pub fn summarize_with_usage(model: bloodpie.ai.Model, dropped: Vec<bloodpie.ai.Message>, focus: str, reason: str = "threshold") -> (str, bloodpie.ai.Usage, str) needs { bloodpie.ai.Transport, bloodpie.ai.Deltas, std.sys.Clock } fails { bloodpie.ai.ProviderError } {
+    let transcript = ""
+    for m in dropped {
+        let role = match m.role { .User => "user", .Assistant => "assistant", .System => "system", .ToolResult => "tool" }
+        transcript.push("[$role] ${bloodpie.ai.message_text(m.clone())}\n")
+    }
+    let extra = if focus.is_empty() { "" } else { " Focus: $focus" }
+    let ask: Vec<bloodpie.ai.Message> = [bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text("${summary_format_prompt()}$extra\n\n$transcript")] }]
+    let reply = summarizing_complete(model, ask, "\"source\":\"compaction\",\"reason\":\"$reason\"")?
+    let ops = file_ops(dropped.clone())
+    ("${bloodpie.ai.message_text(reply.clone())}${file_ops_text(ops.0.clone(), ops.1.clone())}", reply.usage.clone(), if ops.0.is_empty() && ops.1.is_empty() { "".clone() } else { file_ops_json(ops.0, ops.1) })
+}
+
+/// Pi branch-summary prompt (branch-summarization.ts), verbatim shape.
+pub fn branch_summary_preamble() -> str {
+    "The user explored a different conversation branch before returning here.\nSummary of that exploration:\n\n"
+}
+
+/// Summarize an abandoned branch (Pi generateBranchSummary): newest-first
+/// token budget (context window - reserve), serialized conversation so the
+/// model summarizes instead of continuing it.
+pub fn summarize_branch(model: bloodpie.ai.Model, abandoned: Vec<bloodpie.ai.Message>, reserve_tokens: u64 = 16384) -> (str, bloodpie.ai.Usage, str) needs { bloodpie.ai.Transport, bloodpie.ai.Deltas, std.sys.Clock } fails { bloodpie.ai.ProviderError } {
+    let window = if model.context_window > 0 { model.context_window } else { 128000 }
+    let budget = if window > reserve_tokens { window - reserve_tokens } else { window / 2 }
+    let kept: Vec<bloodpie.ai.Message> = []
+    let used: u64 = 0
+    let idx = abandoned.len()
+    while idx > 0 {
+        idx -= 1
+        let m = abandoned[idx].clone()
+        let t = bloodpie.ai.estimate_tokens([m.clone()])
+        if used + t > budget && !kept.is_empty() { break }
+        used += t
+        kept.push(move m)
+    }
+    if kept.is_empty() { return ("No content to summarize", bloodpie.ai.Usage {}, file_ops_details(abandoned.clone())) }
+    let ordered: Vec<bloodpie.ai.Message> = []
+    let oi = kept.len()
+    while oi > 0 { oi -= 1; ordered.push(move kept[oi].clone()) }
+    let convo = ""
+    for m in ordered {
+        let role = match m.role { .User => "user", .Assistant => "assistant", .System => "system", .ToolResult => "tool" }
+        convo.push("[$role] ${bloodpie.ai.message_text(m.clone())}\n")
+    }
+    let instructions = "Create a structured summary of this conversation branch for context when returning later.\n\nUse this EXACT format:\n\n## Goal\n[What was the user trying to accomplish in this branch?]\n\n## Constraints & Preferences\n- [Any constraints, preferences, or requirements mentioned]\n- [Or \"(none)\" if none were mentioned]\n\n## Progress\n### Done\n- [x] [Completed tasks/changes]\n\n### In Progress\n- [ ] [Work that was started but not finished]\n\n### Blocked\n- [Issues preventing progress, if any]\n\n## Key Decisions\n- **[Decision]**: [Brief rationale]\n\n## Next Steps\n1. [What should happen next to continue this work]\n\nKeep each section concise. Preserve exact file paths, function names, and error messages."
+    let ask: Vec<bloodpie.ai.Message> = [bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text("<conversation>\n$convo</conversation>\n\n$instructions")] }]
+    let reply = summarizing_complete(model, ask, "\"source\":\"branchSummary\"")?
+    let ops = file_ops(abandoned.clone())
+    ("${bloodpie.ai.message_text(reply.clone())}${file_ops_text(ops.0.clone(), ops.1.clone())}", reply.usage.clone(), if ops.0.is_empty() && ops.1.is_empty() { "".clone() } else { file_ops_json(ops.0, ops.1) })
+}
+
+/// Outcome of one hosted turn, including auto-compaction for session recording.
+@derive(std.Show)
+pub struct Turn { reply: bloodpie.ai.Message, compacted: u64 = 0, summary: str = "", compact_input: u64 = 0, compact_output: u64 = 0, compact_details: str = "", routed_model: str = "", virtual_state: str = "", transcript: Vec<bloodpie.ai.Message> = [], system_final: str = "", tools_json: str = "[]", tokens_before: u64 = 0, appended_entries: Vec<bloodpie.session.Entry> = [] }
+
+/// Compact in place when over threshold; returns (dropped count, summary).
+pub fn maybe_compact(model: bloodpie.ai.Model, mut messages: Vec<bloodpie.ai.Message>, window: u64, enabled: bool = true, reserve: u64 = 16384, keep_recent: u64 = 20000) -> (u64, str, u64, u64, str) needs { bloodpie.ai.Transport, bloodpie.ai.Deltas, std.sys.Clock } fails { bloodpie.ai.ProviderError } {
+    if !enabled { return (0, "", 0, 0, "") }
+    if !bloodpie.session.should_compact(bloodpie.ai.estimate_tokens(messages.clone()), window, reserve) { return (0, "", 0, 0, "") }
+    let cut = compact_cut(messages.clone(), keep_recent)
+    if cut == 0 { return (0, "", 0, 0, "") }
+    let dropped = messages.slice(0, cut)
+    let kept = messages.slice(cut, messages.len())
+    let tokens_before_all = bloodpie.ai.estimate_tokens(messages.clone())
+    let (summary, usage, details) = summarize_with_usage(model, dropped, "")?
+    messages.clear()
+    messages.push(move bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text("(session summary) $summary")], is_compaction: true, compact_details: details.clone(), compact_tokens_before: tokens_before_all })
+    for m in kept { messages.push(move m.clone()) }
+    (cut, summary, usage.input + usage.cache_read + usage.cache_write, usage.output, details)
+}
+
+/// Buffered variant (JSON/RPC modes): same loop over `complete`, no deltas.
+pub fn run_buffered(model: bloodpie.ai.Model, system: str, history: Vec<bloodpie.ai.Message>, prompt: str, thinking: bloodpie.ai.ThinkingLevel, cwd: str, mut mcp_clients: bloodpie.mcp.Pool, api_key: str = "", exts: Vec<bloodpie.ext.Extension> = [], abort: Option<std.tasks.CancelToken> = .None, shell: str = "sh", only_tools: Vec<str> = [], compact_on: bool = true, reserve: u64 = 16384, keep_recent: u64 = 20000, cmd_prefix: str = "", block_images: bool = false, move ui: Option<std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>> = .None, thinking_budgets: Option<bloodpie.ai.ThinkingBudgets> = .None, auto_resize: bool = true, route_catalog: Vec<bloodpie.ai.Model> = [], session_id: str = "", session_file: str = "", agent_root: str = "", retry_attempts: u64 = 3, retry_delay_ms: u64 = 2000, retry_max_delay_ms: u64 = 60000) -> bloodpie.ai.Message needs { bloodpie.ai.Classifier, bloodpie.ai.ImageGen, bloodpie.ai.Transport, std.sys.Fs, std.sys.Process, http.Client, std.tasks.Tasks, bloodpie.ai.Deltas, std.sys.Stdio, std.sys.Clock} fails { bloodpie.ai.ProviderError, std.sys.IoError } {
+    let ui_state = bloodpie.codemode.ui_take(move ui)
+    defer std.sync.Shared.release_mutex(move ui_state)
+    let st = State.new(system.clone())
+    let section = bloodpie.mcp.servers_section(mcp_clients)
+    if !section.is_empty() { st.system = "${st.system}$section".clone() }
+    for m in history { st.messages.push(move m.clone()) }
+    st.messages.push(move bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text(prompt.clone())] })
+    let assembled = assemble_tools(exts.clone(), mcp_clients, only_tools.clone())
+    let tools = assembled.0.clone()
+    let searchable = assembled.1.clone()
+    let empty_loaded: Vec<bloodpie.ai.ToolDecl> = []
+    let loaded_box = std.sync.Shared.new_mutex(move empty_loaded)
+    defer std.sync.Shared.release_mutex(move loaded_box)
+    let model = if model.is_virtual {
+        route_if_virtual(move model.clone(), thinking, exts.clone(), route_catalog.clone(), "user", "", "", "", prompt.clone(), cwd.clone(), ui_state)?.0.clone()
+    } else { model.clone() }
+    let last = bloodpie.ai.Message { role: .Assistant, content: [] }
+    let rounds: u64 = 0
+    while rounds < 32 {
+        let reply = complete_retrying(model.clone(), st.system.clone(), st.messages.clone(), round_tools(tools.clone(), loaded_box), bloodpie.ai.Options { thinking, api_key: api_key.clone(), abort, thinking_budgets, session_id: session_id.clone() }, retry_attempts, retry_delay_ms, retry_max_delay_ms)?
+        reply.thinking_level = { let n2 = bloodpie.ai.effort_name(thinking); if n2.is_empty() { "off".clone() } else { n2 } }
+        reply.api = bloodpie.ai.api_name(model.api)
+        reply.usage = bloodpie.ai.usage_with_cost(model.clone(), reply.usage)
+        last = reply.clone()
+        st.messages.push(move reply.clone())
+        st.turns += 1
+        let wants_tools = false
+        for c in reply.content { if c is .ToolCall { .. } { wants_tools = true } }
+        if !wants_tools {
+            bloodpie.ext.emit(exts.clone(), "turn_end", "{\"turn\":$rounds}", cwd.clone(), .Some(ui_state.share()))
+        bloodpie.ai.Deltas.event("turn_end", "$rounds")
+            break
+        }
+        let results = run_tools(reply.clone(), cwd.clone(), mut mcp_clients, exts.clone(), shell.clone(), only_tools.clone(), cmd_prefix.clone(), block_images, .Some(ui_state.share()), searchable.clone(), decl_names(tools.clone()), .Some(loaded_box.share()), auto_resize, model.image_max_w, model.image_max_h, model.image_max_bytes, session_env_lines(model.clone(), thinking, session_id.clone(), session_file.clone()), agent_root.clone())?.0.clone()
+        for r in results { st.messages.push(move r.clone()) }
+        rounds += 1
+    }
+    last
+}
+
+/// Compaction cut point (Pi): walk backwards keeping ~keep_tokens; returns first kept index.
+pub fn compact_cut(messages: Vec<bloodpie.ai.Message>, keep_tokens: u64) -> u64 {
+    let acc: u64 = 0
+    let i = messages.len()
+    while i > 0 {
+        acc += bloodpie.ai.estimate_message(messages[i - 1].clone())
+        if acc >= keep_tokens { return i - 1 }
+        i -= 1
+    }
+    0
+}
+
+test "session env lines" {
+    let m = bloodpie.ai.Model { id: "gpt-x", name: "x", provider: "openai", api: .OpenaiCompletions }
+    let env = session_env_lines(m, bloodpie.ai.ThinkingLevel.High, "s-1", "/tmp/s.jsonl")
+    assert env.contains("AI_AGENT=pi")
+    assert env.contains("PI_CODING_AGENT=true")
+    assert env.contains("PI_SESSION_ID=s-1")
+    assert env.contains("PI_SESSION_FILE=/tmp/s.jsonl")
+    assert env.contains("PI_PROVIDER=openai")
+    assert env.contains("PI_MODEL=gpt-x")
+    assert env.contains("PI_REASONING_LEVEL=high")
+    let env2 = session_env_lines(m.clone(), bloodpie.ai.ThinkingLevel.Off, "", "")
+    assert env2.contains("PI_REASONING_LEVEL=off")
+    let has_file = false
+    for kv in env2 { if kv.starts_with("PI_SESSION_") { has_file = true } }
+    assert !has_file
+}
+
+test "cumulative file tracking" {
+    let msgs: Vec<bloodpie.ai.Message> = [
+        bloodpie.ai.Message { role: .Assistant, content: [bloodpie.ai.Content.ToolCall { id: "1", name: "read", arguments: "{\"path\":\"src/b.txt\"}" }, bloodpie.ai.Content.ToolCall { id: "2", name: "read", arguments: "{\"path\":\"src/a.txt\"}" }, bloodpie.ai.Content.ToolCall { id: "3", name: "edit", arguments: "{\"path\":\"src/a.txt\"}" }] },
+        bloodpie.ai.Message { role: .ToolResult, tool_call_id: "9", tool_name: "execute", content: [bloodpie.ai.Content.Text("ok")], nested_calls: "{\"calls\":[{\"id\":\"n1\",\"name\":\"write\",\"arguments\":{\"path\":\"out.md\"},\"status\":\"ok\"}],\"complete\":true}" },
+    ]
+    let ops = file_ops(msgs.clone())
+    // a.txt was read then edited -> modified only; lists sorted.
+    assert ops.0 == ["src/b.txt"]
+    assert ops.1 == ["out.md", "src/a.txt"]
+    let det = file_ops_details(msgs)
+    assert det == "{\"readFiles\":[\"src/b.txt\"],\"modifiedFiles\":[\"out.md\",\"src/a.txt\"]}"
+    assert file_ops_text(ops.0.clone(), ops.1.clone()) == "\n\n<read-files>\nsrc/b.txt\n</read-files>\n\n<modified-files>\nout.md\nsrc/a.txt\n</modified-files>"
+    let merged = merge_file_ops_json(det, "{\"readFiles\":[\"z.txt\"],\"modifiedFiles\":[\"src/b.txt\"]}")
+    assert merged == "{\"readFiles\":[\"z.txt\"],\"modifiedFiles\":[\"out.md\",\"src/a.txt\",\"src/b.txt\"]}"
+    assert file_ops_details([]).is_empty()
+}
+
+test "agent loop with faux" {
+    provide { bloodpie.ai.Faux, bloodpie.ai.NoDeltas, std.sys.Dns.Memory, std.sys.Poll.Test, std.sys.TlsRoots.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) , std.sys.SystemStdio, std.sys.SystemEnv, bloodpie.ai.FauxClassifier, bloodpie.ai.FauxImageGen } {
+        let model = bloodpie.ai.Model { id: "faux-1", name: "Faux", provider: "faux", api: .PiMessages }
+        let reply = run_once(model, "sys", "ping", .Off)?
+        assert bloodpie.ai.message_text(reply) == "faux(faux-1): ping"
+        assert event_name(.AgentSettled) == "agent_settled"
+        let msgs: Vec<bloodpie.ai.Message> = [
+            bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text("abcdefgh")] },
+            bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text("abcdefgh")] },
+        ]
+        assert compact_cut(msgs, 3) == 1
+        assert compact_cut(msgs, 100) == 0
+    }
+}
+
+test "hosted loop runs tools" {
+    provide { bloodpie.ai.Faux, bloodpie.ai.NoDeltas, std.sys.MemFs, std.sys.Process.Test, std.sys.Dns.Memory, std.sys.Poll.Test, std.sys.TlsRoots.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) , std.sys.SystemStdio, std.sys.SystemEnv, bloodpie.ai.FauxClassifier, bloodpie.ai.FauxImageGen } {
+        std.sys.write_text("/a.txt", "file-body-42")?
+        let model = bloodpie.ai.Model { id: "faux-1", name: "Faux", provider: "faux", api: .PiMessages }
+        let no_mcp = bloodpie.mcp.Pool.empty()
+        defer bloodpie.mcp.Pool.close(move no_mcp)
+        let reply = run_hosted(model, "sys", [], "tool:read /a.txt", .Off, ".", mut no_mcp)?
+        assert bloodpie.ai.message_text(reply) == "tool-result: file-body-42"
+    }
+}
+
+test "parallel tool calls keep order" {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), std.tasks.PoolTasks, bloodpie.ai.NoDeltas, bloodpie.ai.FauxClassifier, bloodpie.ai.FauxImageGen } {
+        let msg = bloodpie.ai.Message { role: .Assistant, content: [
+            bloodpie.ai.Content.ToolCall { id: "a", name: "bash", arguments: "{\"command\":\"sleep 0.4; echo first\"}" },
+            bloodpie.ai.Content.ToolCall { id: "b", name: "bash", arguments: "{\"command\":\"sleep 0.4; echo second\"}" },
+            bloodpie.ai.Content.ToolCall { id: "c", name: "bash", arguments: "{\"command\":\"sleep 0.4; echo third\"}" },
+        ] }
+        let pool = bloodpie.mcp.Pool.empty()
+        defer bloodpie.mcp.Pool.close(move pool)
+        let t0 = std.sys.Clock.now()
+        let results = run_tools(msg, ".", mut pool)?.0.clone()
+        let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000
+        assert results.len() == 3
+        assert results[0].tool_call_id == "a" && bloodpie.ai.message_text(results[0].clone()).contains("first")
+        assert results[1].tool_call_id == "b" && bloodpie.ai.message_text(results[1].clone()).contains("second")
+        assert results[2].tool_call_id == "c" && bloodpie.ai.message_text(results[2].clone()).contains("third")
+        // Sequential would take >=1200ms; parallel finishes in one sleep window.
+        assert elapsed_ms < 1100
+    }
+}
+
+test "aborted token stops the loop" {
+    provide { bloodpie.ai.Faux, bloodpie.ai.NoDeltas, std.sys.MemFs, std.sys.Process.Test, std.sys.Dns.Memory, std.sys.Poll.Test, std.sys.TlsRoots.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) , std.sys.SystemStdio, std.sys.SystemEnv, bloodpie.ai.FauxClassifier, bloodpie.ai.FauxImageGen } {
+        let src = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move src)
+        src.cancel()
+        let tok = src.token()
+        let model = bloodpie.ai.Model { id: "faux-1", name: "Faux", provider: "faux", api: .PiMessages }
+        let pool = bloodpie.mcp.Pool.empty()
+        defer bloodpie.mcp.Pool.close(move pool)
+        let reply = run_hosted(model, "sys", [], "hello", .Off, ".", mut pool, "", [], .Some(tok))?
+        assert reply.stop == .Aborted
+    }
+}
+
+test "steering queue drains between rounds" {
+    provide { bloodpie.ai.Faux, bloodpie.ai.NoDeltas, std.sys.MemFs, std.sys.Process.Test, std.sys.Dns.Memory, std.sys.Poll.Test, std.sys.TlsRoots.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) , std.sys.SystemStdio, std.sys.SystemEnv, bloodpie.ai.FauxClassifier, bloodpie.ai.FauxImageGen } {
+        std.sys.write_text("/a.txt", "steer-file")?
+        let steer = std.sync.Shared.new_mutex<Vec<str>>(["also mind the gap"])
+        let model = bloodpie.ai.Model { id: "faux-1", name: "Faux", provider: "faux", api: .PiMessages }
+        let pool = bloodpie.mcp.Pool.empty()
+        defer bloodpie.mcp.Pool.close(move pool)
+        let reply = run_hosted(model, "sys", [], "tool:read /a.txt", .Off, ".", mut pool, "", [], .None, move .Some(steer))?
+        assert bloodpie.ai.message_text(reply).contains("also mind the gap")
+    }
+}
+
+test "extension events fire" {
+    provide { bloodpie.ai.Faux, bloodpie.ai.NoDeltas, std.sys.MemFs, std.sys.Process.Test, std.sys.Dns.Memory, std.sys.Poll.Test, std.sys.TlsRoots.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) , std.sys.SystemStdio, std.sys.SystemEnv, bloodpie.ai.FauxClassifier, bloodpie.ai.FauxImageGen } {
+        std.sys.write_text("/a.txt", "evt-file")?
+        std.sys.Fs.make_dir_all("/ext")?
+        std.sys.write_text("/ext/spy.lua", "function on_event(name, payload)\n  store('seen', load('seen') .. name .. ';')\n  tools_write('/events.txt', load('seen'))\nend\n")?
+        let exts: Vec<bloodpie.ext.Extension> = [bloodpie.ext.Extension { name: "spy", path: "/ext/spy.lua", decls: [] }]
+        let model = bloodpie.ai.Model { id: "faux-1", name: "Faux", provider: "faux", api: .PiMessages }
+        let pool = bloodpie.mcp.Pool.empty()
+        defer bloodpie.mcp.Pool.close(move pool)
+        let _reply = run_hosted(model, "sys", [], "tool:read /a.txt", .Off, ".", mut pool, "", exts)?
+        let seen = std.sys.Fs.read_text("/events.txt")?
+        assert seen.contains("agent_start") && seen.contains("turn_start")
+        assert seen.contains("tool_start") && seen.contains("tool_end") && seen.contains("agent_end")
+    }
+}
+
+test "prepare_turn hook fires per round" {
+    provide { bloodpie.ai.Faux, bloodpie.ai.NoDeltas, std.sys.MemFs, std.sys.Process.Test, std.sys.Dns.Memory, std.sys.Poll.Test, std.sys.TlsRoots.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) , std.sys.SystemStdio, std.sys.SystemEnv, bloodpie.ai.FauxClassifier, bloodpie.ai.FauxImageGen } {
+        std.sys.write_text("/a.txt", "prep-file")?
+        std.sys.Fs.make_dir_all("/ext")?
+        std.sys.write_text("/ext/prep.lua", "function prepare_turn(turn_json)\n  store('turns', load('turns') .. turn_json .. ';')\n  if turn_json:find('0', 1, true) then return nil end\n  return '{\"append_user\":\"extra note\"}'\nend\n")?
+        let exts: Vec<bloodpie.ext.Extension> = [bloodpie.ext.Extension { name: "prep", path: "/ext/prep.lua", decls: [] }]
+        let model = bloodpie.ai.Model { id: "faux-1", name: "Faux", provider: "faux", api: .PiMessages }
+        let pool = bloodpie.mcp.Pool.empty()
+        defer bloodpie.mcp.Pool.close(move pool)
+        let reply = run_hosted(model, "sys", [], "tool:read /a.txt", .Off, ".", mut pool, "", exts)?
+        assert bloodpie.ai.message_text(reply).contains("prep-file")
+        let turns = bloodpie.codemode.load_store(".")
+        let seen = ""
+        for e in turns { if e.0 == "turns" { seen = e.1.clone() } }
+        assert seen.contains("\"turn\":0") && seen.contains("\"turn\":1")
+    }
+}

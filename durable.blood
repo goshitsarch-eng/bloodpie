@@ -1,0 +1,176 @@
+/// Durable runtime (Pi `packages/durable`): conversations (session.blood),
+/// plus durable tasks, timers, and documents persisted as JSON.
+namespace bloodpie.durable
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum TaskStatus { Queued, Running, Succeeded, Failed }
+
+@derive(std.Show, std.Json)
+pub struct Task {
+    id: str,
+    kind: str,
+    payload: str = "",
+    status: TaskStatus = TaskStatus.Queued,
+    result: str = "",
+    due_at: u64 = 0,
+    created_at: u64 = 0,
+}
+
+/// A durable signal: external input delivered to a waiting workflow by name.
+@derive(std.Show, std.Json)
+pub struct Signal {
+    id: str,
+    name: str,
+    payload: str = "",
+    delivered: bool = false,
+    created_at: u64 = 0,
+}
+
+pub struct Store { tasks: Vec<Task>, signals: Vec<Signal> = [], seq: u64 = 0 }
+
+pub fn Store.new() -> Store { Store { tasks: [] } }
+
+/// Send a signal (persisted until consumed).
+pub fn Store.signal(mut s: Store, name: str, payload: str, now: u64) -> str {
+    s.seq += 1
+    let id = "sig-${s.seq}"
+    s.signals.push(move Signal { id: id.clone(), name: name.clone(), payload: payload.clone(), created_at: now })
+    id
+}
+
+/// Undelivered signals for `name`, oldest first.
+pub fn Store.pending(s: Store, name: str) -> Vec<Signal> {
+    let out: Vec<Signal> = []
+    for sig in s.signals {
+        if sig.name == name && !sig.delivered { out.push(move sig.clone()) }
+    }
+    out
+}
+
+/// Consume the oldest pending signal for `name` (wait-one semantics).
+pub fn Store.consume(mut s: Store, name: str) -> Option<Signal> {
+    for sig in mut s.signals {
+        if sig.name == name && !sig.delivered {
+            sig.delivered = true
+            return .Some(sig.clone())
+        }
+    }
+    .None
+}
+
+@derive(std.Json)
+struct StoreFile { tasks: Vec<Task> = [], signals: Vec<Signal> = [] }
+
+pub fn Store.enqueue(mut s: Store, kind: str, payload: str, now: u64) -> str {
+    s.seq += 1
+    let id = "task-${s.seq}"
+    s.tasks.push(move Task { id: id.clone(), kind: kind.clone(), payload: payload.clone(), created_at: now })
+    id
+}
+
+/// Schedule a timer: a task that becomes due at `due_at` (Pi durable timers).
+pub fn Store.schedule(mut s: Store, kind: str, payload: str, due_at: u64, now: u64) -> str {
+    let id = Store.enqueue(mut s, kind, payload, now)
+    for t in mut s.tasks { if t.id == id { t.due_at = due_at } }
+    id
+}
+
+/// Due, still-queued tasks at `now`.
+pub fn Store.due(s: Store, now: u64) -> Vec<Task> {
+    let out: Vec<Task> = []
+    for t in s.tasks {
+        if t.status == .Queued && t.due_at <= now { out.push(move t.clone()) }
+    }
+    out
+}
+
+pub fn Store.complete(mut s: Store, id: str, result: str, ok: bool) -> bool {
+    for t in mut s.tasks {
+        if t.id == id {
+            t.status = if ok { .Succeeded } else { .Failed }
+            t.result = result.clone()
+            return true
+        }
+    }
+    false
+}
+
+pub fn Store.save(s: Store, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, std.json.encode(StoreFile { tasks: s.tasks.clone(), signals: s.signals.clone() }))?
+}
+
+pub fn Store.load(path: str) -> Store needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+    if text.is_empty() { return Store.new() }
+    // Current object shape, then the legacy bare task array.
+    match try std.json.decode<StoreFile>(text.clone()) {
+        .Ok(f) => Store { tasks: f.tasks.clone(), signals: f.signals.clone(), seq: f.tasks.len() + f.signals.len() },
+        .Err(_) => {
+            let tasks = std.json.decode<Vec<Task>>(text) catch { std.json.Bad { .. } => [] }
+            Store { tasks: tasks.clone(), seq: tasks.len() }
+        },
+    }
+}
+
+/// JSON documents with optimistic revisions (Pi durable documents, minimum).
+@derive(std.Show, std.Json)
+pub struct Document { id: str, rev: u64 = 1, body: str = "" }
+
+pub fn doc_put(docs: Vec<Document>, id: str, body: str, expect_rev: u64) -> Option<Vec<Document>> {
+    for d in docs.clone() {
+        if d.id == id {
+            if d.rev != expect_rev { return .None }
+            let out: Vec<Document> = []
+            for x in docs {
+                if x.id == id { out.push(move Document { id: id.clone(), rev: expect_rev + 1, body: body.clone() }) } else { out.push(move x.clone()) }
+            }
+            return .Some(out)
+        }
+    }
+    if expect_rev != 0 { return .None }
+    let out = docs.clone()
+    out.push(move Document { id: id.clone(), body: body.clone() })
+    .Some(out)
+}
+
+test "durable tasks and docs" {
+    let s = Store.new()
+    let a = Store.enqueue(mut s, "email", "{}", 100)
+    let b = Store.schedule(mut s, "reminder", "{}", 500, 100)
+    assert a == "task-1" && b == "task-2"
+    assert Store.due(s.clone(), 100).len() == 1
+    assert Store.due(s.clone(), 500).len() == 2
+    assert Store.complete(mut s, a, "sent", true)
+    assert Store.due(s.clone(), 500).len() == 1
+    provide { std.sys.MemFs } {
+        Store.save(s.clone(), "/tasks.json")?
+        let back = Store.load("/tasks.json")
+        assert back.tasks.len() == 2
+        assert back.tasks[0].status == .Succeeded
+    }
+    let docs = doc_put([], "d1", "v1", 0) ?? []
+    assert docs.len() == 1 && docs[0].rev == 1
+    assert doc_put(docs.clone(), "d1", "v2", 9) is .None
+    let docs2 = doc_put(docs, "d1", "v2", 1) ?? []
+    assert docs2[0].body == "v2" && docs2[0].rev == 2
+}
+
+test "durable signals" {
+    let s = Store.new()
+    let id = Store.signal(mut s, "payment", "{\"ok\":true}", 10)
+    assert id.starts_with("sig-")
+    assert Store.pending(s.clone(), "payment").len() == 1
+    assert Store.pending(s.clone(), "other").is_empty()
+    let got = Store.consume(mut s, "payment") ?? Signal { id: "?", name: "?" }
+    assert got.payload.contains("ok")
+    assert Store.pending(s.clone(), "payment").is_empty()
+    assert Store.consume(mut s, "payment") is .None
+    provide { std.sys.MemFs } {
+        let _id2 = Store.signal(mut s, "later", "x", 11)
+        Store.save(s.clone(), "/store.json")?
+        let back = Store.load("/store.json")
+        assert back.signals.len() == 2
+        assert Store.pending(back.clone(), "later").len() == 1
+        assert Store.pending(back, "payment").is_empty()
+    }
+}

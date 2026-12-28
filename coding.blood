@@ -1,0 +1,449 @@
+/// Coding-agent core (Pi `packages/coding-agent`): system prompt, slash commands, session facade.
+namespace bloodpie.coding
+
+pub fn default_system_prompt() -> str {
+    "You are bloodpie, an expert coding assistant (Pi rewritten in Blood). Use tools to inspect and modify the project. Be concise and verify changes."
+}
+
+/// Built-in slash commands (Pi docs/slash-commands.md).
+pub fn slash_commands() -> Vec<str> {
+    ["/login", "/logout", "/model", "/thinking", "/scoped-models", "/llama", "/settings", "/compact", "/tree", "/fork", "/clone", "/new", "/resume", "/name", "/session", "/share", "/copy", "/debug", "/export", "/import", "/bug", "/trust", "/mcp", "/reload", "/hotkeys", "/changelog", "/quit"]
+}
+
+pub fn is_slash(s: str) -> bool { s.starts_with("/") }
+
+/// Slash commands with one-line descriptions (Pi's type-/ command menu).
+pub fn slash_command_menu() -> Vec<(str, str)> {
+    [("/login", "Add provider authentication"), ("/logout", "Remove provider authentication"), ("/model", "Select a model"), ("/thinking", "Set the thinking level"), ("/scoped-models", "Configure models for cycling"), ("/llama", "Manage llama.cpp router models"), ("/settings", "Open settings"), ("/compact", "Compact the current context"), ("/tree", "Navigate the session tree"), ("/fork", "Fork from an earlier user message"), ("/clone", "Duplicate the current session"), ("/new", "Start a new session"), ("/resume", "Resume another session"), ("/name", "Set or show the session name"), ("/session", "Show session info and statistics"), ("/share", "Share the session as a gist link"), ("/copy", "Copy the last assistant message"), ("/debug", "Write a debug log"), ("/export", "Export the session (HTML/JSONL)"), ("/import", "Import a JSONL session"), ("/bug", "Prepare a bug report"), ("/trust", "Save a project trust decision"), ("/mcp", "Manage MCP servers"), ("/reload", "Reload keybindings, skills, themes"), ("/hotkeys", "Show keyboard shortcuts"), ("/changelog", "Show the changelog"), ("/quit", "Quit")]
+}
+
+/// Project trust + context files (Pi AGENTS.md / CLAUDE.md discovery, pure part).
+pub fn context_file_names() -> Vec<str> {
+    ["AGENTS.override.md", "AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD"]
+}
+
+/// Build the system prompt: default or SYSTEM.md, plus APPEND_SYSTEM.md, plus context files, plus skills.
+pub fn build_system_prompt(system_md: str, append_md: str, contexts: Vec<str>, skills: Vec<bloodpie.ext.Skill>) -> str {
+    let out = if system_md.is_empty() { default_system_prompt() } else { system_md.clone() }
+    if !append_md.is_empty() { out.push("\n\n"); out.push(append_md) }
+    for c in contexts { out.push("\n\n"); out.push(c) }
+    let visible: Vec<bloodpie.ext.Skill> = []
+    for sk in skills { if !sk.disable_model_invocation { visible.push(move sk.clone()) } }
+    if visible.len() > 0 {
+        out.push("\n\nThe following skills provide specialized instructions for specific tasks.")
+        out.push("\nUse the read tool to load a skill's file when the task matches its description.")
+        out.push("\nResolve relative paths against the skill's directory (parent of SKILL.md). Use absolute paths in tool calls.")
+        out.push("\n\n<available_skills>")
+        for sk in visible {
+            out.push("\n  <skill>\n    <name>${xml_esc(sk.name.clone())}</name>\n    <description>${xml_esc(sk.description.clone())}</description>\n    <location>${xml_esc(sk.path.clone())}</location>\n  </skill>")
+        }
+        out.push("\n</available_skills>")
+    }
+    out
+}
+
+pub fn xml_esc(v: str) -> str {
+    v.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&apos;")
+}
+
+fn read_or_empty(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+}
+
+/// Parent directory of an absolute path ("" at the root).
+pub fn parent_dir(path: str) -> str {
+    if path == "/" { return "" }
+    let parts = path.split("/")
+    if parts.len() <= 2 { return "/" }
+    let keep: Vec<str> = []
+    let i: u64 = 0
+    for p in parts {
+        i += 1
+        if i < parts.len() { keep.push(move p.clone()) }
+    }
+    let joined = std.text.join(keep, "/")
+    if joined.is_empty() { "/" } else { joined }
+}
+
+/// Context files from `cwd` and every ancestor, root-most first (Pi discovery).
+pub fn ancestor_contexts(cwd: str) -> Vec<str> needs { std.sys.Fs } {
+    // Ancestor walk needs an absolute base; callers pass $PWD (relative cwd
+    // keeps the single-directory behavior).
+    let abs = cwd.clone()
+    let dirs: Vec<str> = []
+    let dir = abs.clone()
+    let guard: u64 = 0
+    while !dir.is_empty() && guard < 64 {
+        dirs.push(move dir.clone())
+        if dir == "/" { break }
+        dir = parent_dir(dir.clone())
+        guard += 1
+    }
+    let out: Vec<str> = []
+    let i = dirs.len()
+    while i > 0 {
+        i -= 1
+        let ctx = first_context(dirs.get_cloned(i) ?? "")
+        if !ctx.is_empty() { out.push(move ctx) }
+    }
+    out
+}
+
+fn first_context(dir: str) -> str needs { std.sys.Fs } {
+    for name in context_file_names() {
+        let text = read_or_empty("$dir/$name")
+        if !text.is_empty() { return text }
+    }
+    ""
+}
+
+fn load_skills(dir: str, mut out: Vec<bloodpie.ext.Skill>) needs { std.sys.Fs } {
+    load_skills_deep(dir.clone(), mut out, true, 0)
+}
+
+pub fn load_skill_path(path: str, mut out: Vec<bloodpie.ext.Skill>) needs { std.sys.Fs } {
+    if path.ends_with(".md") {
+        let text = read_or_empty(path.clone())
+        if !text.is_empty() { let sk = bloodpie.ext.parse_skill(text, path.clone()); if !sk.description.trim().is_empty() { push_skill_dedup(mut out, move sk) } }
+    } else {
+        load_skills(path.clone(), mut out)
+    }
+}
+
+/// Pi skill discovery: standalone `.md` files at the root, `SKILL.md`
+/// directories found recursively; a skill loads only with a description.
+fn load_skills_deep(dir: str, mut out: Vec<bloodpie.ext.Skill>, root_level: bool, depth: u64) needs { std.sys.Fs } {
+    if depth > 6 { return }
+    let entries = std.sys.Fs.list(dir.clone()) catch { std.sys.IoError { .. } => [] }
+    for e in entries {
+        let p = "$dir/${e.name}"
+        if e.name == "SKILL.md" {
+            let text = read_or_empty(p.clone())
+            if !text.is_empty() {
+                let sk = bloodpie.ext.parse_skill(text, p.clone())
+                if !sk.description.trim().is_empty() { push_skill_dedup(mut out, move sk) }
+            }
+            continue
+        }
+        if root_level && e.name.ends_with(".md") {
+            let text = read_or_empty(p.clone())
+            if !text.is_empty() {
+                let sk = bloodpie.ext.parse_skill(text, p.clone())
+                if !sk.description.trim().is_empty() { push_skill_dedup(mut out, move sk) }
+            }
+            continue
+        }
+        // Recurse into subdirectories (a nested SKILL.md makes a skill).
+        let probe = read_or_empty("$p/SKILL.md")
+        if !probe.is_empty() {
+            let sk = bloodpie.ext.parse_skill(probe, "$p/SKILL.md")
+            if !sk.description.trim().is_empty() { push_skill_dedup(mut out, move sk) }
+        }
+        load_skills_deep(p.clone(), mut out, false, depth + 1)
+    }
+}
+
+fn push_skill_dedup(mut out: Vec<bloodpie.ext.Skill>, move sk: bloodpie.ext.Skill) {
+    for existing in out { if existing.name == sk.name { return } }
+    out.push(move sk)
+}
+
+/// Ancestor `.agents/skills` dirs from cwd up to (and including) the repo
+/// root when one exists (Pi Agent Skills discovery).
+fn agents_skill_dirs(cwd: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let dir = cwd.clone()
+    let guard: u64 = 0
+    while !dir.is_empty() && guard < 64 {
+        if !(std.sys.Fs.list("$dir/.agents/skills") catch { std.sys.IoError { .. } => [] }).is_empty() { out.push(move "$dir/.agents/skills".clone()) }
+        let is_repo = !(std.sys.Fs.list("$dir/.git") catch { std.sys.IoError { .. } => [] }).is_empty() || !read_or_empty("$dir/.git").is_empty()
+        if is_repo || dir == "/" { break }
+        dir = parent_dir(dir.clone())
+        guard += 1
+    }
+    out
+}
+
+/// All skill roots in Pi discovery order (user first, then project).
+pub fn skill_roots(home: str, cwd: str, trusted: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let agent = bloodpie.config.agent_dir("", home)
+    let roots: Vec<str> = ["$agent/skills", "$home/.agents/skills", "$home/.pi/agent/skills"]
+    if trusted {
+        roots.push(move "$cwd/.bloodpie/skills".clone())
+        roots.push(move "$cwd/.pi/skills".clone())
+        for d in agents_skill_dirs(cwd.clone()) { roots.push(move d.clone()) }
+    }
+    roots
+}
+
+/// Pi system-prompt assembly: SYSTEM.md (project beats agent), APPEND_SYSTEM.md,
+/// AGENTS/CLAUDE context files (agent dir + cwd), then the skill index.
+pub fn load_system_prompt(home: str, cwd: str, trusted: bool = true, no_skills: bool = false, no_context: bool = false, extra_skills: Vec<str> = []) -> str needs { std.sys.Fs, std.sys.Env } {
+    let agent = bloodpie.config.agent_dir("", home)
+    let system_md = {
+        let p = read_or_empty("$cwd/.bloodpie/SYSTEM.md")
+        if p.is_empty() { read_or_empty("$agent/SYSTEM.md") } else { p }
+    }
+    let append_md = {
+        let p = read_or_empty("$cwd/.bloodpie/APPEND_SYSTEM.md")
+        if p.is_empty() { read_or_empty("$agent/APPEND_SYSTEM.md") } else { p }
+    }
+    let contexts: Vec<str> = []
+    if !no_context {
+        let a_ctx = first_context(agent.clone())
+        if !a_ctx.is_empty() { contexts.push(move a_ctx) }
+        for ctx in ancestor_contexts(cwd.clone()) { contexts.push(move ctx.clone()) }
+    }
+    let skills: Vec<bloodpie.ext.Skill> = []
+    if !no_skills {
+        for root in skill_roots(home.clone(), cwd.clone(), trusted) { load_skill_path(root.clone(), mut skills) }
+        for pkg in bloodpie.packages.all_resources(bloodpie.config.agent_root(home.clone()), cwd.clone(), trusted) {
+            for sp in pkg.skills { load_skill_path(sp.clone(), mut skills) }
+        }
+        let extra = bloodpie.config.extra_resources(home.clone(), bloodpie.config.load_settings(home.clone()).skills)
+        for inc in extra.0 {
+            if inc.ends_with(".md") {
+                let text = read_or_empty(inc.clone())
+                if !text.is_empty() { let sk2 = bloodpie.ext.parse_skill(text, inc.clone()); if !sk2.description.trim().is_empty() { push_skill_dedup(mut skills, move sk2) } }
+            } else {
+                load_skills(inc.clone(), mut skills)
+            }
+        }
+        for inc in extra_skills {
+            if inc.ends_with(".md") {
+                let text = read_or_empty(inc.clone())
+                if !text.is_empty() { let sk2 = bloodpie.ext.parse_skill(text, inc.clone()); if !sk2.description.trim().is_empty() { push_skill_dedup(mut skills, move sk2) } }
+            } else {
+                load_skills(inc.clone(), mut skills)
+            }
+        }
+        let kept: Vec<bloodpie.ext.Skill> = []
+        for sk in skills { if !bloodpie.config.resource_excluded(sk.path.clone(), extra.1.clone()) { kept.push(move sk.clone()) } }
+        skills.clear()
+        for sk in kept { skills.push(move sk.clone()) }
+    }
+    build_system_prompt(system_md, append_md, contexts, skills)
+}
+
+/// Load prompt templates: ~/.bloodpie/agent/prompts/*.md + .bloodpie/prompts/*.md.
+/// Frontmatter may set `description:`; the file stem is the `/command` name.
+pub fn load_prompts(home: str, cwd: str, trusted: bool = true, extra_prompts: Vec<str> = []) -> Vec<bloodpie.ext.PromptTemplate> needs { std.sys.Fs, std.sys.Env } {
+    let agent = bloodpie.config.agent_dir("", home)
+    let out: Vec<bloodpie.ext.PromptTemplate> = []
+    let prompt_dirs: Vec<str> = ["$agent/prompts"]
+    for inc0 in extra_prompts {
+        if inc0.ends_with(".md") {
+            let text0 = read_or_empty(inc0.clone())
+            if !text0.is_empty() {
+                let base0 = inc0.clone()
+                let slash0 = base0.rfind("/") ?? 0
+                let fname0 = if slash0 + 1 < base0.len() { base0[slash0 + 1..base0.len()].clone() } else { base0.clone() }
+                out.push(move parse_template_file(text0, move fname0[0..fname0.len() - 3].clone()))
+            }
+        } else {
+            prompt_dirs.push(move inc0.clone())
+        }
+    }
+    if trusted { prompt_dirs.push(move "$cwd/.bloodpie/prompts".clone()) }
+    let extra = bloodpie.config.extra_resources(home.clone(), bloodpie.config.load_settings(home.clone()).prompts)
+    for inc in extra.0 {
+        if inc.ends_with(".md") {
+            let text = read_or_empty(inc.clone())
+            if !text.is_empty() && !bloodpie.config.resource_excluded(inc.clone(), extra.1.clone()) {
+                let base = inc.clone()
+                let slash = base.rfind("/") ?? 0
+                let fname = if slash + 1 < base.len() { base[slash + 1..base.len()].clone() } else { base.clone() }
+                out.push(move parse_template_file(text.clone(), move fname[0..fname.len() - 3].clone()))
+            }
+        } else {
+            prompt_dirs.push(move inc.clone())
+        }
+    }
+    for dir in prompt_dirs {
+        let entries = std.sys.Fs.list(dir.clone()) catch { std.sys.IoError { .. } => [] }
+        for e in entries {
+            if !e.name.ends_with(".md") { continue }
+            let text = read_or_empty("$dir/${e.name}")
+            if text.is_empty() { continue }
+            if !bloodpie.config.resource_excluded("$dir/${e.name}", extra.1.clone()) { out.push(move parse_template_file(text.clone(), move e.name[0..e.name.len() - 3].clone())) }
+        }
+    }
+    for pkg in bloodpie.packages.all_resources(bloodpie.config.agent_root(home.clone()), cwd.clone(), trusted) {
+        for pf in pkg.prompts {
+            let text = read_or_empty(pf.clone())
+            if text.is_empty() { continue }
+            let slash = pf.rfind("/") ?? 0
+            let fname = if slash + 1 < pf.len() { pf[slash + 1..pf.len()].clone() } else { pf.clone() }
+            out.push(move parse_template_file(text, move fname[0..fname.len() - 3].clone()))
+        }
+    }
+    out
+}
+
+/// One parsed template file (Pi loadTemplateFromFile).
+pub fn parse_template_file(text: str, move name: str) -> bloodpie.ext.PromptTemplate {
+    let desc = ""
+    let hint = ""
+    let body = text.clone()
+    if text.starts_with("---") {
+        let closed = false
+        let first = true
+        for line in text.lines() {
+            if first { first = false; continue }
+            if line.trim() == "---" { closed = true; break }
+        }
+        for pr in bloodpie.ext.frontmatter_fields(text.clone()) {
+            if pr.0 == "description" { desc = pr.1.clone() }
+            if pr.0 == "argument-hint" { hint = pr.1.clone() }
+        }
+        if closed { body = strip_frontmatter(text.clone()) }
+    }
+    if desc.is_empty() {
+        for line in body.lines() {
+            let t = line.trim().clone()
+            if !t.is_empty() { desc = if line.len() > 60 { "${line[0..60]}..." } else { line.clone() }; break }
+        }
+    }
+    bloodpie.ext.PromptTemplate { name, description: desc, body, argument_hint: hint }
+}
+
+/// Pi parseCommandArgs: quotes open only at an argument's start; a backslash
+/// before the same quote keeps it; an unclosed quote re-reads as literal text.
+pub fn split_template_args(args_str: str) -> Vec<str> {
+    let bytes = std.bytes.of_str(args_str.clone())
+    let n = bytes.len()
+    let out: Vec<str> = []
+    let cur: Vec<u8> = []
+    let has_token = false
+    let in_quote: u8 = 0
+    let quote_start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let ch = bytes[i]
+        if in_quote != 0 {
+            if ch == 92 && i + 1 < n && bytes[i + 1] == in_quote { cur.push(in_quote); i += 2 }
+            else if ch == in_quote { in_quote = 0; i += 1 }
+            else { cur.push(ch); i += 1 }
+        } else if (ch == 34 || ch == 39) && !has_token {
+            in_quote = ch; quote_start = i; has_token = true; i += 1
+        } else if ch == 32 || ch == 9 || ch == 10 || ch == 13 {
+            if has_token { out.push(move (std.text.from_utf8(cur.clone()) catch { std.Malformed { .. } => "" })); cur.clear(); has_token = false }
+            i += 1
+        } else {
+            cur.push(ch); has_token = true; i += 1
+        }
+        if in_quote != 0 && i >= n {
+            // Unclosed quote: quote char becomes text; rescan from there.
+            in_quote = 0
+            cur.clear()
+            cur.push(bytes[quote_start])
+            i = quote_start + 1
+        }
+    }
+    if has_token { out.push(move (std.text.from_utf8(cur.clone()) catch { std.Malformed { .. } => "" })) }
+    out
+}
+
+/// Expand a leading `/template args...` prompt (Pi prompt-template invocation).
+fn strip_frontmatter(text: str) -> str {
+    if !text.starts_with("---") { return text.clone() }
+    let rest = text[3..text.len()].clone()
+    let end = rest.find("\n---") ?? std.u64.MAX
+    if end == std.u64.MAX { return text.clone() }
+    let after = rest[end + 4..rest.len()].clone()
+    after.trim().clone()
+}
+
+/// Expand `/skill:name args` to the skill block (Pi enableSkillCommands).
+pub fn expand_skill_command(prompt: str, home: str, cwd: str, trusted: bool = true, extra_skills: Vec<str> = []) -> str needs { std.sys.Fs, std.sys.Env } {
+    if !prompt.starts_with("/skill:") { return prompt.clone() }
+    let sp = prompt.find(" ") ?? prompt.len()
+    let name = prompt[7..sp].clone()
+    let args = if sp < prompt.len() { prompt[sp + 1..prompt.len()].trim().clone() } else { "" }
+    let skills: Vec<bloodpie.ext.Skill> = []
+    for root in skill_roots(home.clone(), cwd.clone(), trusted) { load_skill_path(root.clone(), mut skills) }
+    for inc in extra_skills { load_skill_path(inc.clone(), mut skills) }
+    for pkg in bloodpie.packages.all_resources(bloodpie.config.agent_root(home.clone()), cwd.clone(), trusted) {
+        for sp in pkg.skills { load_skill_path(sp.clone(), mut skills) }
+    }
+    for sk in skills {
+        if sk.name == name {
+            let content = std.sys.Fs.read_text(sk.path.clone()) catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+            if content.is_empty() { return prompt.clone() }
+            let body = strip_frontmatter(content).trim().clone()
+            let slash = sk.path.rfind("/") ?? 0
+            let base = sk.path[0..slash].clone()
+            let block = "<skill name=\"${sk.name}\" location=\"${sk.path}\">\nReferences are relative to $base.\n\n$body\n</skill>"
+            return if args.is_empty() { block } else { "$block\n\n$args" }
+        }
+    }
+    prompt.clone()
+}
+
+pub fn expand_prompt_command(prompt: str, templates: Vec<bloodpie.ext.PromptTemplate>) -> str {
+    if !prompt.starts_with("/") { return prompt.clone() }
+    let sp = prompt.find(" ") ?? prompt.len()
+    let name = prompt[1..sp].clone()
+    let rest = if sp < prompt.len() { prompt[sp + 1..prompt.len()].clone() } else { "" }
+    for t in templates {
+        if t.name == name {
+            let args: Vec<str> = if rest.is_empty() { [] } else { split_template_args(rest.clone()) }
+            return bloodpie.ext.expand_template(t.body.clone(), args)
+        }
+    }
+    prompt.clone()
+}
+
+test "coding core" {
+    assert slash_commands().len() == 27
+    assert is_slash("/model")
+    assert !is_slash("model")
+    let p = build_system_prompt("", "extra", ["ctx"], [])
+    assert p.contains("bloodpie")
+    assert p.contains("extra")
+    let tpls: Vec<bloodpie.ext.PromptTemplate> = [bloodpie.ext.PromptTemplate { name: "fix", description: "", body: "Fix $1 please" }]
+    assert expand_prompt_command("/fix the-bug", tpls.clone()) == "Fix the-bug please"
+    let named: Vec<bloodpie.ext.PromptTemplate> = [bloodpie.ext.PromptTemplate { name: "rev", description: "", body: "Review $$file for $${focus} issues ($$1)" }]
+    assert expand_prompt_command("/rev file=main.rs focus=safety", named) == "Review main.rs for safety issues (file=main.rs)"
+    assert expand_prompt_command("plain", tpls) == "plain"
+    // Pi substitution matrix + shell-like quoting
+    let args = split_template_args("one \"two three\" doesn't 'fo ur' \"un closed")
+    assert args.len() == 6
+    assert (args.get_cloned(1) ?? "") == "two three"
+    assert (args.get_cloned(2) ?? "") == "doesn't"
+    assert (args.get_cloned(4) ?? "") == "\"un"
+    assert (args.get_cloned(5) ?? "") == "closed"
+    let sub_body = "A=$1 B=$"
+    sub_body.push("{2:-dflt} C=$")
+    sub_body.push("{@:2} D=$")
+    sub_body.push("{@:1:2} E=$@ F=$")
+    sub_body.push("{@:-none}")
+    let sub: Vec<bloodpie.ext.PromptTemplate> = [bloodpie.ext.PromptTemplate { name: "s", description: "", body: sub_body }]
+    assert expand_prompt_command("/s x", sub.clone()) == "A=x B=dflt C= D=x E=x F=x"
+    assert expand_prompt_command("/s a b c", sub) == "A=a B=b C=b c D=a b E=a b c F=a b c"
+    let many: Vec<bloodpie.ext.PromptTemplate> = [bloodpie.ext.PromptTemplate { name: "m", description: "", body: "$10-$1" }]
+    assert expand_prompt_command("/m a b c d e f g h i j", many) == "j-a"
+    let named2 = parse_template_file("---\ndescription: Do it\nargument-hint: \"[x]\"\n---\nBody $1", move "doit")
+    assert named2.description == "Do it" && named2.argument_hint == "[x]" && named2.body.starts_with("Body")
+    let nofm = parse_template_file("First line here\nrest", move "x1")
+    assert nofm.description == "First line here"
+}
+
+test "loads system prompt from disk" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("/w/.bloodpie/skills/demo")?
+        std.sys.Fs.make_dir_all("/h/.bloodpie/agent")?
+        std.sys.write_text("/h/.bloodpie/agent/SYSTEM.md", "SYS-CUSTOM")?
+        std.sys.write_text("/w/AGENTS.md", "CTX-MARKER")?
+        std.sys.write_text("/w/.bloodpie/skills/demo/SKILL.md", "---\nname: demo\ndescription: demo skill\n---\nbody")?
+        std.sys.write_text("/AGENTS.md", "ROOT-CTX")?
+        let p = load_system_prompt("/h", "/w")
+        assert p.contains("SYS-CUSTOM")
+        assert p.contains("CTX-MARKER")
+        assert p.contains("ROOT-CTX")
+        assert parent_dir("/a/b/c") == "/a/b"
+        assert parent_dir("/a") == "/" 
+        assert parent_dir("/") == ""
+        assert p.contains("demo skill")
+}
+}

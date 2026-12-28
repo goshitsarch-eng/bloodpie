@@ -1,0 +1,236 @@
+/// RPC + JSON event stream (Pi docs/rpc.md, json.md): JSONL on stdin/stdout.
+namespace bloodpie.rpc
+
+/// Escape a string for embedding in JSON (minimal; std.Json covers typed values).
+pub fn esc(s: str) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        match b {
+            92 => for c in std.bytes.of_str("\\\\") { out.push(move c) },
+            34 => for c in std.bytes.of_str("\\\"") { out.push(move c) },
+            10 => for c in std.bytes.of_str("\\n") { out.push(move c) },
+            13 => for c in std.bytes.of_str("\\r") { out.push(move c) },
+            9 => for c in std.bytes.of_str("\\t") { out.push(move c) },
+            _ => if b < 32 { for c in std.bytes.of_str("\\u${hex4(b.to_u64())}") { out.push(move c) } } else { out.push(move b) }
+        }
+        i += 1
+    }
+    std.bytes.to_str(out.view_of()) catch { std.Malformed { .. } => s.replace("\\", "\\\\").replace("\"", "\\\"") }
+}
+
+fn hex4(n: u64) -> str {
+    let digits = "0123456789abcdef"
+    "000${digits[(n / 16)..((n / 16) + 1)]}${digits[(n % 16)..((n % 16) + 1)]}"
+}
+
+pub fn event_json(kind: str, text: str) -> str {
+    // Pi event shapes: bare {"type":...}, a JSON object payload spliced in,
+    // or (legacy kinds) a text field.
+    if text.is_empty() { return "{\"type\":\"${esc(kind)}\"}" }
+    if text.starts_with("{") && text.ends_with("}") && text.len() > 2 {
+        return "{\"type\":\"${esc(kind)}\",${text[1..text.len() - 1]}}"
+    }
+    "{\"type\":\"${esc(kind)}\",\"text\":\"${esc(text)}\"}"
+}
+
+/// Pi AgentMessage JSON (message-types.md) for JSON/RPC event streams.
+pub fn message_json(m: bloodpie.ai.Message, provider: str, model_id: str, ts: u64) -> str {
+    if m.role is .User && m.is_compaction {
+        let txt = bloodpie.ai.message_text(m.clone())
+        let summary = if txt.starts_with("(session summary) ") { txt[18..txt.len()].clone() } else { txt }
+        return "{\"role\":\"compactionSummary\",\"summary\":\"${esc(summary)}\",\"tokensBefore\":${m.compact_tokens_before},\"timestamp\":$ts}"
+    }
+    if m.role is .User && !m.bash_command.is_empty() {
+        let fop = if m.bash_full_path.is_empty() { "".clone() } else { ",\"fullOutputPath\":\"${esc(m.bash_full_path.clone())}\"".clone() }
+        let exc = if m.bash_excluded { ",\"excludeFromContext\":true".clone() } else { "".clone() }
+        return "{\"role\":\"bashExecution\",\"command\":\"${esc(m.bash_command.clone())}\",\"output\":\"${esc(m.bash_output.clone())}\",\"exitCode\":${m.bash_exit},\"cancelled\":${m.bash_cancelled},\"truncated\":${m.bash_truncated}$fop$exc,\"timestamp\":$ts}"
+    }
+    if m.role is .User {
+        let has_image = false
+        for c in m.content { if c is .Image { .. } { has_image = true } }
+        if has_image {
+            return "{\"role\":\"user\",\"content\":${bloodpie.session.content_json(m.content.clone())},\"timestamp\":$ts}"
+        }
+        return "{\"role\":\"user\",\"content\":\"${esc(bloodpie.ai.message_text(m.clone()))}\",\"timestamp\":$ts}"
+    }
+    if m.role is .ToolResult {
+        let nc = if m.nested_calls.is_empty() { "".clone() } else { ",\"nestedCalls\":${m.nested_calls}".clone() }
+        return "{\"role\":\"toolResult\",\"toolCallId\":\"${esc(m.tool_call_id.clone())}\",\"toolName\":\"${esc(m.tool_name.clone())}\",\"content\":${bloodpie.session.content_json(m.content.clone())},\"isError\":${m.is_error}$nc,\"timestamp\":$ts}"
+    }
+    let u = m.usage
+    let sub = ""
+    if u.cache_write_1h > 0 { sub.push(",\"cacheWrite1h\":${u.cache_write_1h}") }
+    if u.reasoning > 0 { sub.push(",\"reasoning\":${u.reasoning}") }
+    let tc = u.cost_in_micro + u.cost_out_micro + u.cost_cr_micro + u.cost_cw_micro
+    if tc > 0 { sub.push(",\"cost\":{\"input\":${bloodpie.session.dollars_str(u.cost_in_micro)},\"output\":${bloodpie.session.dollars_str(u.cost_out_micro)},\"cacheRead\":${bloodpie.session.dollars_str(u.cost_cr_micro)},\"cacheWrite\":${bloodpie.session.dollars_str(u.cost_cw_micro)},\"total\":${bloodpie.session.dollars_str(tc)}}") }
+    let rm = if m.response_model.is_empty() { "".clone() } else { ",\"responseModel\":\"${esc(m.response_model.clone())}\"".clone() }
+    let ri = if m.response_id.is_empty() { "".clone() } else { ",\"responseId\":\"${esc(m.response_id.clone())}\"".clone() }
+    let total_tok = if u.total > 0 { u.total } else { u.input + u.output + u.cache_read + u.cache_write }
+    let tl = if m.thinking_level.is_empty() { "".clone() } else { ",\"thinkingLevel\":\"${esc(m.thinking_level.clone())}\"".clone() }
+    let em = if m.error_message.is_empty() { "".clone() } else { ",\"errorMessage\":\"${esc(m.error_message.clone())}\"".clone() }
+    "{\"role\":\"assistant\",\"content\":${bloodpie.session.content_json(m.content.clone())},\"api\":\"${esc(m.api.clone())}\",\"provider\":\"${esc(provider)}\",\"model\":\"${esc(model_id)}\"$rm$ri$tl$em,\"usage\":{\"input\":${u.input},\"output\":${u.output},\"cacheRead\":${u.cache_read},\"cacheWrite\":${u.cache_write},\"totalTokens\":$total_tok$sub},\"stopReason\":\"${bloodpie.ai.stop_name(m.stop)}\",\"timestamp\":$ts}"
+}
+
+/// Pi RPC response envelope: {"type":"response","command":...,"success":...}.
+pub fn response_json(id: str, command: str, ok: bool, text: str) -> str {
+    if ok {
+        "{\"type\":\"response\",\"command\":\"${esc(command)}\",\"id\":\"${esc(id)}\",\"success\":true}"
+    } else {
+        "{\"type\":\"response\",\"command\":\"${esc(command)}\",\"id\":\"${esc(id)}\",\"success\":false,\"error\":\"${esc(text)}\"}"
+    }
+}
+
+/// Success response with a raw JSON `data` payload (Pi rpc-types).
+pub fn response_data(id: str, command: str, data: str) -> str {
+    "{\"type\":\"response\",\"command\":\"${esc(command)}\",\"id\":\"${esc(id)}\",\"success\":true,\"data\":$data}"
+}
+
+/// Pi Model object shape (subset) for RPC model responses.
+pub fn model_json(m: bloodpie.ai.Model) -> str {
+    let input = if m.input_images { "[\"text\",\"image\"]".clone() } else { "[\"text\"]".clone() }
+    let lbl = if m.label.is_empty() { "".clone() } else { ",\"label\":\"${esc(m.label.clone())}\"".clone() }
+    "{\"id\":\"${esc(m.id.clone())}\",\"name\":\"${esc(m.name.clone())}\",\"provider\":\"${esc(m.provider.clone())}\",\"api\":\"${esc(api_name(m.api))}\",\"baseUrl\":\"${esc(m.base_url.clone())}\",\"reasoning\":${m.reasoning},\"input\":$input,\"contextWindow\":${m.context_window},\"maxTokens\":${m.max_tokens},\"cost\":{\"input\":${bloodpie.session.dollars_str(m.cost.input_micro)},\"output\":${bloodpie.session.dollars_str(m.cost.output_micro)},\"cacheRead\":${bloodpie.session.dollars_str(m.cost.cache_read_micro)},\"cacheWrite\":${bloodpie.session.dollars_str(m.cost.cache_write_micro)}}$lbl}"
+}
+
+pub fn api_name(api: bloodpie.ai.Api) -> str {
+    match api {
+        .OpenaiCompletions => "openai-completions",
+        .OpenaiResponses => "openai-responses",
+        .AzureOpenaiResponses => "azure-openai-responses",
+        .OpenaiCodexResponses => "openai-codex-responses",
+        .AnthropicMessages => "anthropic-messages",
+        .BedrockConverseStream => "bedrock-converse-stream",
+        .GoogleGenerativeAi => "google-generative-ai",
+        .GoogleVertex => "google-vertex",
+        .GoogleInteractions => "google-interactions",
+        .MistralConversations => "mistral-conversations",
+        .PiMessages => "pi-messages",
+        .OpenaiDecisions => "openai-decisions",
+        .CloudflareSystemOne => "cloudflare-workers-ai-system-one",
+        .TypesafeSystemOne => "typesafe-system-one",
+        .PiDecision => "pi-decision",
+        .LlamaCppClassify => "llama-cpp-classify",
+        .OpenrouterImages => "openrouter-images",
+        .OpenrouterChatImages => "openrouter-chat-images",
+        .PiImage => "pi-image",
+    }
+}
+
+/// Thinking levels a model offers (Pi get_available_thinking_levels).
+pub fn thinking_levels(model: bloodpie.ai.Model) -> Vec<str> {
+    if model.is_virtual {
+        if model.virtual_levels.is_empty() { return ["off"] }
+        let with_off: Vec<str> = ["off"]
+        for l in model.virtual_levels { if l != "off" { with_off.push(move l.clone()) } }
+        return with_off
+    }
+    if !model.reasoning { return ["off"] }
+    let has_map = !model.thinking_map_keys.is_empty() || !model.thinking_hidden.is_empty()
+    let out: Vec<str> = []
+    for lvl in ["off", "minimal", "low", "medium", "high"] {
+        if !model.thinking_hidden.contains(lvl.clone()) { out.push(move lvl.clone()) }
+    }
+    // xhigh/max: with a thinkingLevelMap they are opt-in via a string
+    // entry (Pi); without a map the family flags decide.
+    let xhigh_ok = if has_map { model.thinking_map_keys.contains("xhigh".clone()) } else { model.effort_xhigh }
+    let max_ok = if has_map { model.thinking_map_keys.contains("max".clone()) } else { model.effort_max }
+    if xhigh_ok && !model.thinking_hidden.contains("xhigh".clone()) { out.push(move "xhigh".clone()) }
+    if max_ok && !model.thinking_hidden.contains("max".clone()) { out.push(move "max".clone()) }
+    if out.is_empty() { out.push(move "off".clone()) }
+    out
+}
+
+pub fn thinking_name(level: bloodpie.ai.ThinkingLevel) -> str {
+    let n = bloodpie.ai.effort_name(level)
+    if n.is_empty() { "off" } else { n }
+}
+
+/// Nested SessionTreeNode[] JSON for get_tree (Pi session-manager getTree).
+pub fn tree_json(entries: Vec<bloodpie.session.Entry>) -> str {
+    let labels = bloodpie.session.labels_of(entries.clone())
+    tree_children(entries, "", labels, true)
+}
+
+fn tree_children(entries: Vec<bloodpie.session.Entry>, parent: str, labels: Vec<(str, str)>, roots: bool) -> str {
+    let parts: Vec<str> = []
+    for e in entries {
+        let (eid, eparent) = match e.clone() {
+            .Header { .. } => ("", ""),
+            .Message { id, parent: p, .. } => (id.clone(), p.clone()),
+            .ModelChange { id, parent: p, .. } => (id.clone(), p.clone()),
+            .ThinkingChange { id, parent: p, .. } => (id.clone(), p.clone()),
+            .Compaction { id, parent: p, .. } => (id.clone(), p.clone()),
+            .BranchSummary { id, parent: p, .. } => (id.clone(), p.clone()),
+            .Custom { id, parent: p, .. } => (id.clone(), p.clone()),
+            .Label { id, parent: p, .. } => (id.clone(), p.clone()),
+            .Usage { id, parent: p, .. } => (id.clone(), p.clone()),
+            .ContextEdit { id, parent: p, .. } => (id.clone(), p.clone()),
+            .CustomMessage { id, parent: p, .. } => (id.clone(), p.clone()),
+            .BashExecution { id, parent: p, .. } => (id.clone(), p.clone()),
+        }
+        if eid.is_empty() { continue }
+        let mine = if roots { eparent.is_empty() || eparent == "h" || !has_entry(entries.clone(), eparent.clone()) || parent_is_header(entries.clone(), eparent.clone()) } else { eparent == parent }
+        if !mine { continue }
+        let label = ""
+        for kv in labels { if kv.0 == eid { label = kv.1.clone() } }
+        let label_json = if label.is_empty() { "" } else { ",\"label\":\"${esc(label)}\"" }
+        parts.push(move "{\"entry\":${bloodpie.session.entry_to_pi_json(e.clone())},\"children\":${tree_children(entries.clone(), eid.clone(), labels.clone(), false)}$label_json}".clone())
+    }
+    "[${std.text.join(parts, ",")}]"
+}
+
+fn parent_is_header(entries: Vec<bloodpie.session.Entry>, want: str) -> bool {
+    for e in entries { if e is .Header { id, .. } && id == want { return true } }
+    false
+}
+
+fn has_entry(entries: Vec<bloodpie.session.Entry>, want: str) -> bool {
+    for e in entries { if bloodpie.session.entry_id(e.clone()) == want { return true } }
+    false
+}
+
+/// RPC command names (Pi rpc-commands.md subset; full list in README).
+pub fn commands() -> Vec<str> {
+    ["prompt", "steer", "follow_up", "abort", "new_session", "switch_session", "fork", "clone", "set_model", "cycle_model", "get_available_models", "set_thinking_level", "compact", "get_state", "get_messages", "bash", "abort_bash", "get_session_stats", "export_html", "get_commands"]
+}
+
+pub fn command_of(line: str) -> str {
+    bloodpie.tools.json_str(line, "type")
+}
+
+/// Pure RPC dispatch for state-free commands (hosted loop owns prompt/steer/abort).
+pub fn dispatch(line: str, model_id: str, message_count: u64) -> str {
+    let cmd = command_of(line.clone())
+    let id = bloodpie.tools.json_str(line.clone(), "id")
+    match cmd {
+        "get_state" => "{\"type\":\"response\",\"id\":\"${esc(id)}\",\"success\":true,\"data\":{\"model\":\"${esc(model_id)}\",\"messages\":$message_count}}",
+        "get_commands" => "{\"type\":\"response\",\"id\":\"${esc(id)}\",\"success\":true,\"data\":{\"commands\":${commands().len()}}}",
+        "get_available_models" => "{\"type\":\"response\",\"id\":\"${esc(id)}\",\"success\":true,\"data\":{\"models\":[]}}",
+        _ => response_json(id, cmd.clone(), false, "handled by hosted loop: $cmd"),
+    }
+}
+
+test "pi event and message shapes" {
+    assert event_json("agent_start", "") == "{\"type\":\"agent_start\"}"
+    assert event_json("turn_end", "{\"message\":1}") == "{\"type\":\"turn_end\",\"message\":1}"
+    assert event_json("llama_progress", "loading") == "{\"type\":\"llama_progress\",\"text\":\"loading\"}"
+    let u = message_json(bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text("hi there")] }, "", "", 42)
+    assert u == "{\"role\":\"user\",\"content\":\"hi there\",\"timestamp\":42}"
+    let a = message_json(bloodpie.ai.Message { role: .Assistant, content: [bloodpie.ai.Content.Text("yo")], api: "openai-completions", stop: .Stop, usage: bloodpie.ai.Usage { input: 3, output: 2, total: 5 } }, "openai", "gpt-x", 7)
+    assert a.contains("\"content\":[{\"type\":\"text\",\"text\":\"yo\"}]")
+    assert a.contains("\"provider\":\"openai\"")
+    assert a.contains("\"stopReason\":\"stop\"")
+    let msgs: Vec<bloodpie.ai.Message> = [bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text("keep")] }, bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text("drop")], bash_excluded: true }]
+    let ctx = bloodpie.ai.context_messages(msgs)
+    assert ctx.len() == 1
+    assert bloodpie.ai.message_text(ctx[0].clone()) == "keep"
+}
+
+test "rpc json" {
+    assert event_json("agent_settled", "hi") == "{\"type\":\"agent_settled\",\"text\":\"hi\"}"
+    assert command_of("{\"type\":\"prompt\",\"message\":\"x\"}") == "prompt"
+    assert commands().len() == 20
+    assert dispatch("{\"id\":\"1\",\"type\":\"get_state\"}", "faux-1", 3).contains("\"model\":\"faux-1\"")
+}

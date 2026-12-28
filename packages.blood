@@ -1,0 +1,699 @@
+/// Pi packages (packages.md): installable units of extensions, skills,
+/// prompt templates, and themes from npm, git, URLs, or local paths.
+/// Bloodpie packages carry Lua extensions; skills/prompts/themes are data
+/// and load unchanged.
+namespace bloodpie.packages
+
+@derive(std.Show, std.Eq)
+pub enum SourceKind { Npm, Git, Local }
+
+/// One `packages` declaration (string or object form).
+pub struct PkgDecl {
+    source: str,
+    kind: SourceKind = .Local,
+    name: str = "",
+    spec: str = "",
+    git_url: str = "",
+    git_ref: str = "",
+    local_path: str = "",
+    base_dir: str = "",
+    project: bool = false,
+    autoload: bool = true,
+    has_f_extensions: bool = false,
+    has_f_skills: bool = false,
+    has_f_prompts: bool = false,
+    has_f_themes: bool = false,
+    f_extensions: Vec<str> = [],
+    f_skills: Vec<str> = [],
+    f_prompts: Vec<str> = [],
+    f_themes: Vec<str> = [],
+}
+
+/// Resource files/roots one installed package contributes.
+pub struct PkgResources {
+    dir: str = "",
+    version: str = "",
+    extensions: Vec<str> = [],
+    skills: Vec<str> = [],
+    prompts: Vec<str> = [],
+    themes: Vec<str> = [],
+    warnings: Vec<str> = [],
+}
+
+pub fn is_source_form(s: str) -> bool {
+    s.starts_with("npm:") || s.starts_with("git:") || s.starts_with("https://") || s.starts_with("http://")
+}
+
+/// npm package name from a spec (`@scope/name@1.2` -> `@scope/name`).
+pub fn npm_name(spec: str) -> str {
+    let body = if spec.starts_with("npm:") { spec[4..spec.len()].clone() } else { spec.clone() }
+    if body.starts_with("@") {
+        // scope/name[@version]: version @ follows the first /
+        let slash = body.find("/") ?? std.u64.MAX
+        if slash == std.u64.MAX { return body }
+        let rest = body[slash..body.len()].clone()
+        let at = rest.find("@") ?? std.u64.MAX
+        if at == std.u64.MAX { return body }
+        return body[0..slash + at].clone()
+    }
+    let at = body.find("@") ?? std.u64.MAX
+    if at == std.u64.MAX { body } else { body[0..at].clone() }
+}
+
+/// True when an npm spec is pinned to an exact x.y.z version.
+pub fn npm_exact_pin(spec: str) -> bool {
+    let body = if spec.starts_with("npm:") { spec[4..spec.len()].clone() } else { spec.clone() }
+    let name = npm_name(body.clone())
+    if body.len() <= name.len() + 1 { return false }
+    let v = body[name.len() + 1..body.len()].clone()
+    let parts = v.split(".")
+    if parts.len() != 3 { return false }
+    for p in parts { if p.is_empty() { return false }; for ch in std.bytes.of_str(p.clone()) { if ch < 48 || ch > 57 { return false } } }
+    true
+}
+
+pub fn parse_source(source: str, base_dir: str) -> PkgDecl {
+    let d = PkgDecl { source: source.clone(), base_dir: base_dir.clone() }
+    if source.starts_with("npm:") {
+        d.kind = .Npm
+        d.spec = source[4..source.len()].clone()
+        d.name = npm_name(d.spec.clone())
+        return d
+    }
+    let git_body = if source.starts_with("git:") { source[4..source.len()].clone() } else if source.starts_with("https://") || source.starts_with("http://") { source.clone() } else { "".clone() }
+    if !git_body.is_empty() {
+        d.kind = .Git
+        // ref = trailing @ref after the host/path (last @ not part of scheme)
+        let at = git_body.rfind("@") ?? std.u64.MAX
+        let url_part = git_body.clone()
+        if at != std.u64.MAX && at > 0 {
+            let cand = git_body[at + 1..git_body.len()].clone()
+            if !cand.contains("/") && !cand.contains(":") { d.git_ref = cand; url_part = git_body[0..at].clone() }
+        }
+        d.git_url = if url_part.starts_with("http") || url_part.starts_with("file://") || url_part.starts_with("git@") || url_part.starts_with("/") { url_part } else { "https://$url_part" }
+        d.name = d.git_url.clone()
+        return d
+    }
+    d.kind = .Local
+    d.local_path = source.clone()
+    d.name = resolve_local(base_dir.clone(), source.clone())
+    d
+}
+
+/// Resolve a local package path against the settings file's directory.
+pub fn resolve_local(base_dir: str, path: str) -> str {
+    if path.starts_with("/") { return normalize_path(path.clone()) }
+    if path.starts_with("~/") { return path.clone() }
+    normalize_path("$base_dir/$path")
+}
+
+/// Collapse `.`/`..` segments (no symlink resolution).
+pub fn normalize_path(path: str) -> str {
+    let abs = path.starts_with("/")
+    let keep: Vec<str> = []
+    for seg in path.split("/") {
+        if seg.is_empty() || seg == "." { continue }
+        if seg == ".." { if !keep.is_empty() { let _rm = try keep.remove(keep.len() - 1) }; continue }
+        keep.push(move seg.clone())
+    }
+    "${if abs { "/" } else { "" }}${std.text.join(keep, "/")}"
+}
+
+/// Identity used for dedup (Pi: npm by name, git by URL sans ref, local by path).
+pub fn identity(d: PkgDecl) -> str {
+    match d.kind { .Npm => "npm:${d.name}", .Git => "git:${d.git_url}", .Local => "local:${d.name}" }
+}
+
+fn str_list(cur: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    let walk = cur.clone()
+    loop (g: u64 = 0) {
+        if g > 256 { break }
+        match walk.next_elem()? {
+            .Some(e) => { let v = e.as_str() catch { _ => "" }; if !v.is_empty() { out.push(move v) } },
+            .None => break,
+        }
+        continue(g + 1)
+    }
+    out
+}
+
+/// Declarations from raw settings `packages` entries.
+pub fn decls_from_raw(raws: Vec<str>, base_dir: str, project: bool) -> Vec<PkgDecl> {
+    let out: Vec<PkgDecl> = []
+    for e in raws {
+        let src = bloodpie.config.package_source_of(e.clone())
+        if src.is_empty() { continue }
+        let d = parse_source(src.clone(), base_dir.clone())
+        d.project = project
+        let t = e.trim().clone()
+        if t.starts_with("{") {
+            try {
+                let cur = std.json.Cursor.new(std.bytes.of_str(t.clone()).view_of())
+                d.autoload = cur.opt_bool("autoload")? ?? true
+                match cur.get_field("extensions")? { .Some(x) => { d.has_f_extensions = true; d.f_extensions = str_list(x)? }, .None => {} }
+                match cur.get_field("skills")? { .Some(x) => { d.has_f_skills = true; d.f_skills = str_list(x)? }, .None => {} }
+                match cur.get_field("prompts")? { .Some(x) => { d.has_f_prompts = true; d.f_prompts = str_list(x)? }, .None => {} }
+                match cur.get_field("themes")? { .Some(x) => { d.has_f_themes = true; d.f_themes = str_list(x)? }, .None => {} }
+            } catch {
+                _ => {}
+            }
+        }
+        out.push(move d)
+    }
+    out
+}
+
+fn decls_from_settings_file(dir: str, project: bool) -> Vec<PkgDecl> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text("$dir/settings.json") catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+    if raw.is_empty() { return [] }
+    decls_from_raw(bloodpie.config.packages_raw_of(raw), dir.clone(), project)
+}
+
+/// Merged declarations: project replaces personal by identity, except an
+/// `autoload: false` project entry, which filters the personal package.
+pub fn all_decls(home: str, cwd: str, trusted: bool) -> Vec<PkgDecl> needs { std.sys.Fs, std.sys.Env } {
+    all_decls_in(bloodpie.config.agent_root(home.clone()), cwd.clone(), trusted)
+}
+
+pub fn all_decls_in(agent_root: str, cwd: str, trusted: bool) -> Vec<PkgDecl> needs { std.sys.Fs } {
+    let personal = decls_from_settings_file(agent_root.clone(), false)
+    if !trusted { return personal }
+    let proj: Vec<PkgDecl> = []
+    for d in decls_from_settings_file("$cwd/.bloodpie", true) { proj.push(move d.clone()) }
+    for d in decls_from_settings_file("$cwd/.pi", true) { proj.push(move d.clone()) }
+    let out: Vec<PkgDecl> = []
+    for p in personal {
+        let pid = identity(p.clone())
+        let replacement: Option<PkgDecl> = .None
+        for q in proj { if identity(q.clone()) == pid { replacement = .Some(q.clone()) } }
+        match replacement {
+            .None => out.push(move p.clone()),
+            .Some(q) => {
+                if q.autoload {
+                    out.push(move q.clone())
+                } else {
+                    // Filtering delta over the personal declaration.
+                    let merged = p.clone()
+                    if q.has_f_extensions { merged.has_f_extensions = true; merged.f_extensions = q.f_extensions.clone() }
+                    if q.has_f_skills { merged.has_f_skills = true; merged.f_skills = q.f_skills.clone() }
+                    if q.has_f_prompts { merged.has_f_prompts = true; merged.f_prompts = q.f_prompts.clone() }
+                    if q.has_f_themes { merged.has_f_themes = true; merged.f_themes = q.f_themes.clone() }
+                    out.push(move merged)
+                }
+            }
+        }
+    }
+    for q in proj {
+        let qid = identity(q.clone())
+        let seen = false
+        for p in out { if identity(p.clone()) == qid { seen = true } }
+        if !seen { out.push(move q.clone()) }
+    }
+    out
+}
+
+/// Glob match: `*` (no slash), `**` (any), `?` (single non-slash).
+pub fn glob_match(pattern: str, path: str) -> bool {
+    glob_rec(std.bytes.of_str(pattern), std.bytes.of_str(path), 0, 0)
+}
+
+fn glob_rec(p: Vec<u8>, s: Vec<u8>, pi: u64, si: u64) -> bool {
+    if pi >= p.len() { return si >= s.len() }
+    let c = p[pi]
+    if c == 42 {
+        if pi + 1 < p.len() && p[pi + 1] == 42 {
+            // ** (optional trailing slash): match any run incl. slashes
+            let next = pi + 2
+            let after = if next < p.len() && p[next] == 47 { next + 1 } else { next }
+            let k = si
+            while k <= s.len() {
+                if glob_rec(p.clone(), s.clone(), after, k) { return true }
+                k += 1
+            }
+            return false
+        }
+        let k = si
+        loop {
+            if glob_rec(p.clone(), s.clone(), pi + 1, k) { return true }
+            if k >= s.len() || s[k] == 47 { return false }
+            k += 1
+        }
+    }
+    if si >= s.len() { return false }
+    if c == 63 { return s[si] != 47 && glob_rec(p, s, pi + 1, si + 1) }
+    c == s[si] && glob_rec(p, s, pi + 1, si + 1)
+}
+
+test "package sources and glob" {
+    assert npm_name("npm:@example/pi-tools@1.0.0") == "@example/pi-tools"
+    assert npm_name("foo@2") == "foo"
+    assert npm_exact_pin("npm:foo@1.2.3")
+    assert !npm_exact_pin("npm:foo@^1.2.3")
+    let g = parse_source("git:github.com/example/pi-tools@v1", "/cfg")
+    assert g.git_url == "https://github.com/example/pi-tools" && g.git_ref == "v1"
+    assert parse_source("./local/x", "/cfg").name == "/cfg/local/x"
+    assert glob_match("extensions/*.lua", "extensions/a.lua")
+    assert !glob_match("extensions/*.lua", "extensions/sub/a.lua")
+    assert glob_match("**/*.md", "a/b/c.md")
+    assert glob_match("prompts/**", "prompts/x/y.md")
+    assert glob_match("a?c", "abc") && !glob_match("a?c", "a/c")
+}
+
+/// Directory a declaration installs into (local: the path itself).
+pub fn install_dir(agent_root: str, d: PkgDecl) -> str {
+    match d.kind {
+        .Local => resolve_local(d.base_dir.clone(), d.local_path.clone()),
+        .Npm => "$agent_root/npm/node_modules/${d.name}",
+        .Git => "$agent_root/git/${sanitize_git_path(d.git_url.clone())}",
+    }
+}
+
+pub fn sanitize_git_path(url: str) -> str {
+    let s0 = url.replace("https://", "").replace("http://", "")
+    let s1 = if s0.ends_with(".git") { s0[0..s0.len() - 4].clone() } else { s0 }
+    s1.replace(":", "/").replace("@", "_")
+}
+
+fn dir_exists(dir: str) -> bool needs { std.sys.Fs } {
+    // A package dir is usable when it lists or has a package.json.
+    if !read_text_or_empty("$dir/package.json").is_empty() { return true }
+    !(std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => [] }).is_empty()
+}
+
+fn read_text_or_empty(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+}
+
+fn run_ok(program: str, args: Vec<str>, cwd: str) -> (bool, str) needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    if !cwd.is_empty() { cmd.cwd = cwd.clone() }
+    try {
+        let out = std.sys.Process.run(cmd) catch { std.sys.Nonzero { output } => return (false, "${output.stdout}${output.stderr}".trim().clone()), _ => ? }
+        (true, out.stdout.trim().clone())
+    } catch {
+        std.sys.IoError { .. } => (false, "$program failed to run"),
+    }
+}
+
+/// Ensure a declaration is installed. Modes: "install" (fetch when missing),
+/// "update" (reconcile refs/specs), "check" (-e freshness: pinned specs and
+/// checked-out commit hashes skip). Offline keeps any cached copy.
+pub fn ensure(agent_root: str, d: PkgDecl, mode: str, offline: bool, npm_command: str, dir_override: str = "") -> (str, bool, str) needs { std.sys.Fs, std.sys.Process } {
+    let dir = if dir_override.is_empty() { install_dir(agent_root.clone(), d.clone()) } else { dir_override.clone() }
+    match d.kind {
+        .Local => {
+            if dir_exists(dir.clone()) { (dir, true, "") } else { (dir, false, "local package not found: ${d.local_path}") }
+        },
+        .Git => {
+            let has = dir_exists("$dir/.git")
+            if !has {
+                if offline { return (dir, false, "offline and not cached: ${d.source}") }
+                let parent = bloodpie.coding.parent_dir(dir.clone())
+                let _md = std.sys.Fs.make_dir_all(parent) catch { std.sys.IoError { .. } => () }
+                let r = run_ok("git", ["clone", d.git_url.clone(), dir.clone()], "")
+                if !r.0 { return (dir, false, "git clone failed for ${d.source}: ${r.1}") }
+                if !d.git_ref.is_empty() { let c2 = run_ok("git", ["-C", dir.clone(), "checkout", "--force", d.git_ref.clone()], ""); if !c2.0 { return (dir, false, "git checkout ${d.git_ref} failed: ${c2.1}") } }
+                return (dir, true, "")
+            }
+            if mode == "install" { return (dir, true, "") }
+            // update/check: fetch + reset unless the ref is a checked-out commit.
+            if !d.git_ref.is_empty() && is_commit_hash(d.git_ref.clone()) {
+                let head = run_ok("git", ["-C", dir.clone(), "rev-parse", "HEAD"], "")
+                if head.0 && head.1.starts_with(d.git_ref.clone()) { return (dir, true, "") }
+            }
+            if offline { return (dir, true, "") }
+            let f = run_ok("git", ["-C", dir.clone(), "fetch", "--all", "--tags"], "")
+            if !f.0 { return if mode == "check" { (dir, true, "") } else { (dir, false, "git fetch failed for ${d.source}: ${f.1}") } }
+            let target = if d.git_ref.is_empty() { "origin/HEAD" } else { d.git_ref.clone() }
+            let rs = run_ok("git", ["-C", dir.clone(), "checkout", "--force", target.clone()], "")
+            if !rs.0 { return (dir, false, "git checkout $target failed: ${rs.1}") }
+            let rs2 = run_ok("git", ["-C", dir.clone(), "reset", "--hard", target], "")
+            if !rs2.0 { return (dir, false, "git reset failed: ${rs2.1}") }
+            (dir, true, "")
+        },
+        .Npm => {
+            let has = dir_exists(dir.clone())
+            if has && mode == "install" { return (dir, true, "") }
+            if has && mode == "check" && npm_exact_pin(d.spec.clone()) { return (dir, true, "") }
+            if offline { return if has { (dir, true, "") } else { (dir, false, "offline and not cached: ${d.source}") } }
+            let npm_root = if dir_override.is_empty() { "$agent_root/npm" } else { bloodpie.coding.parent_dir(bloodpie.coding.parent_dir(dir.clone())) }
+            let _md = std.sys.Fs.make_dir_all(npm_root.clone()) catch { std.sys.IoError { .. } => () }
+            if read_text_or_empty("$npm_root/package.json").is_empty() { let _w = std.sys.write_text("$npm_root/package.json", "{\"name\":\"bloodpie-packages\",\"private\":true}") catch { std.sys.IoError { .. } => () } }
+            let prog = if npm_command.trim().is_empty() { "npm" } else { npm_command.trim().clone() }
+            let r = run_ok(prog.clone(), ["install", "--prefix", npm_root.clone(), d.spec.clone(), "--ignore-scripts=false", "--legacy-peer-deps"], "")
+            if !r.0 { return if has && mode == "check" { (dir, true, "") } else { (dir, false, "npm install failed for ${d.source}: ${r.1}") } }
+            (dir, true, "")
+        },
+    }
+}
+
+pub fn is_commit_hash(s: str) -> bool {
+    if s.len() < 7 || s.len() > 64 { return false }
+    for b in std.bytes.of_str(s) { if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) { return false } }
+    true
+}
+
+/// Startup reconciliation: install missing packages; failures warn and the
+/// package is skipped (retried next start), per Pi.
+pub fn reconcile_at_startup(home: str, cwd: str, trusted: bool, offline: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let root = bloodpie.config.agent_root(home.clone())
+    let decls = all_decls_in(root.clone(), cwd.clone(), trusted)
+    if decls.is_empty() { return }
+    let npm_cmd = bloodpie.config.load_settings(home.clone()).npm_command.clone()
+    for d in decls {
+        let r = ensure(root.clone(), d.clone(), "install", offline, npm_cmd.clone())
+        if !r.1 { std.sys.Stdio.eprintln("bloodpie: package ${d.source} unavailable (${r.2}); skipping its resources") }
+    }
+}
+
+/// All files under a directory as relative paths (bounded; skips VCS/deps).
+fn walk_files(dir: str, prefix: str, mut out: Vec<str>, depth: u64) needs { std.sys.Fs } {
+    if depth > 8 || out.len() >= 4096 { return }
+    let entries = std.sys.Fs.list(dir.clone()) catch { std.sys.IoError { .. } => return }
+    for e in entries {
+        if e.name == ".git" || e.name == "node_modules" { continue }
+        let rel = if prefix.is_empty() { e.name.clone() } else { "$prefix/${e.name}" }
+        match e.kind {
+            .Dir => walk_files("$dir/${e.name}", rel.clone(), mut out, depth + 1),
+            .File => out.push(move rel.clone()),
+            _ => {}
+        }
+    }
+}
+
+fn filter_matches(pat: str, p: str) -> bool {
+    if pat.starts_with("+") || pat.starts_with("-") { p == pat[1..pat.len()].clone() }
+    else if pat.starts_with("!") { glob_match(pat[1..pat.len()].clone(), p) }
+    else { glob_match(pat, p) }
+}
+
+/// Apply one resource-type filter list to candidate package-relative paths.
+pub fn apply_filter(candidates: Vec<str>, present: bool, filters: Vec<str>) -> Vec<str> {
+    if !present { return candidates.clone() }
+    if filters.is_empty() { return [] }
+    let positives: Vec<str> = []
+    let negatives: Vec<str> = []
+    for f in filters {
+        if f.starts_with("!") || f.starts_with("-") { negatives.push(move f.clone()) } else { positives.push(move f.clone()) }
+    }
+    let out: Vec<str> = []
+    for cand in candidates {
+        let included = positives.is_empty()
+        for pat in positives { if filter_matches(pat.clone(), cand.clone()) { included = true } }
+        if !included { continue }
+        let excluded = false
+        for pat in negatives { if filter_matches(pat.clone(), cand.clone()) { excluded = true } }
+        if !excluded { out.push(move cand.clone()) }
+    }
+    out
+}
+
+/// Discover one installed package's resources (manifest `pi` key wins over
+/// conventional directories); declaration filters narrow the result.
+pub fn resources_of(dir: str, d: PkgDecl) -> PkgResources needs { std.sys.Fs } {
+    let res = PkgResources { dir: dir.clone() }
+    let manifest = read_text_or_empty("$dir/package.json")
+    let all: Vec<str> = []
+    walk_files(dir.clone(), "", mut all, 0)
+    let pi_lists: Vec<Vec<str>> = [[], [], [], []]
+    let has_pi = { let f = false; f }
+    if !manifest.is_empty() {
+        try {
+            let cur = std.json.Cursor.new(std.bytes.of_str(manifest.clone()).view_of())
+            res.version = cur.opt_str("version")? ?? ""
+            // Host-provided packages must not be bundled as dependencies.
+            match cur.get_field("dependencies")? {
+                .Some(deps) => {
+                    let dw = deps.clone()
+                    loop (g: u64 = 0) {
+                        if g > 128 { break }
+                        match dw.next_field()? {
+                            .Some(f2) => {
+                                let kname = (std.text.from_utf8_slice(f2.key_raw) catch { std.Malformed { .. } => "" }).trim().clone()
+                                if kname.starts_with("@earendil-works/") || kname == "typebox" { res.warnings.push(move "package ${d.source}: host-provided $kname listed in dependencies (declare it in peerDependencies instead)".clone()) }
+                            },
+                            .None => break,
+                        }
+                        continue(g + 1)
+                    }
+                },
+                .None => {}
+            }
+            match cur.get_field("pi")? {
+                .Some(pi) => {
+                    has_pi = true
+                    let keys = ["extensions", "skills", "prompts", "themes"]
+                    let ki: u64 = 0
+                    for key in keys {
+                        match pi.get_field(key.clone())? { .Some(x) => pi_lists[ki] = str_list(x)?, .None => {} }
+                        ki += 1
+                    }
+                },
+                .None => {}
+            }
+        } catch {
+            _ => {}
+        }
+    }
+    // Candidate relative paths per type.
+    let cand: Vec<Vec<str>> = [[], [], [], []]
+    if has_pi {
+        let ki: u64 = 0
+        for pats in pi_lists {
+            for pat in pats {
+                if pat.starts_with("!") { continue }
+                let p2 = if pat.starts_with("./") { pat[2..pat.len()].clone() } else { pat.clone() }
+                if p2.contains("*") || p2.contains("?") {
+                    for f in all { if glob_match(p2.clone(), f.clone()) { cand[ki].push(move f.clone()) } }
+                } else if all.contains(p2.clone()) {
+                    cand[ki].push(move p2.clone())
+                } else {
+                    // Directory entry: everything useful under it.
+                    for f in all { if f.starts_with("${p2}/") { cand[ki].push(move f.clone()) } }
+                }
+            }
+            // manifest `!` exclusions
+            let kept: Vec<str> = []
+            for f in cand[ki] {
+                let ex = false
+                for pat in pats { if pat.starts_with("!") && glob_match(pat[1..pat.len()].clone(), f.clone()) { ex = true } }
+                if !ex { kept.push(move f.clone()) }
+            }
+            cand[ki] = kept
+            ki += 1
+        }
+    } else {
+        for f in all {
+            if f.starts_with("extensions/") && f.ends_with(".lua") && !f[11..f.len()].contains("/") { cand[0].push(move f.clone()) }
+            if f.starts_with("prompts/") && f.ends_with(".md") && !f[8..f.len()].contains("/") { cand[2].push(move f.clone()) }
+            if f.starts_with("themes/") && f.ends_with(".json") && !f[7..f.len()].contains("/") { cand[3].push(move f.clone()) }
+        }
+        cand[1].push(move "skills".clone())
+    }
+    // Skills are roots (dirs or .md files), not walked files: normalize
+    // SKILL.md paths to their roots via the loader's own recursion.
+    let exts = apply_filter(cand[0].clone(), d.has_f_extensions, d.f_extensions.clone())
+    for f in exts { res.extensions.push(move "$dir/$f".clone()) }
+    let sk = apply_filter(normalize_skill_candidates(cand[1].clone(), dir.clone(), has_pi), d.has_f_skills, d.f_skills.clone())
+    for f in sk { res.skills.push(move "$dir/$f".clone()) }
+    let pr = apply_filter(cand[2].clone(), d.has_f_prompts, d.f_prompts.clone())
+    for f in pr { res.prompts.push(move "$dir/$f".clone()) }
+    let th = apply_filter(cand[3].clone(), d.has_f_themes, d.f_themes.clone())
+    for f in th { res.themes.push(move "$dir/$f".clone()) }
+    res
+}
+
+/// Skill candidates as package-relative roots: `skills/<dir>` per SKILL.md
+/// plus standalone `skills/*.md` (or manifest-declared dirs/files).
+fn normalize_skill_candidates(cand: Vec<str>, dir: str, has_pi: bool) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for c in cand {
+        if c.ends_with("/SKILL.md") {
+            let root = c[0..c.len() - 8].clone()
+            if !out.contains(root.clone()) { out.push(move root) }
+        } else if c.ends_with(".md") {
+            if !out.contains(c.clone()) { out.push(move c.clone()) }
+        } else {
+            // Directory root (conventional `skills` or a manifest dir): expand
+            // to each contained skill root so filters can address them.
+            let files: Vec<str> = []
+            walk_files("$dir/$c", c.clone(), mut files, 0)
+            let any_skill = { let f = false; f }
+            for f in files {
+                if f.ends_with("/SKILL.md") { any_skill = true; let root = f[0..f.len() - 8].clone(); if !out.contains(root.clone()) { out.push(move root) } }
+                else if f.ends_with(".md") && !f[c.len() + 1..f.len()].contains("/") { if !out.contains(f.clone()) { out.push(move f.clone()) } }
+            }
+            if !any_skill && out.is_empty() { }
+        }
+    }
+    out
+}
+
+/// Aggregated package resources for the resource loaders (installed dirs
+/// only; startup reconciliation performs installs and warnings).
+pub fn all_resources(agent_root: str, cwd: str, trusted: bool) -> Vec<PkgResources> needs { std.sys.Fs } {
+    let out: Vec<PkgResources> = []
+    for d in all_decls_in(agent_root.clone(), cwd.clone(), trusted) {
+        let dir = install_dir(agent_root.clone(), d.clone())
+        if dir_exists(dir.clone()) { out.push(move resources_of(dir.clone(), d.clone())) }
+    }
+    out
+}
+
+/// Path of a package-provided theme file by theme name ("" when absent).
+pub fn theme_path(agent_root: str, cwd: str, trusted: bool, name: str) -> str needs { std.sys.Fs } {
+    for pkg in all_resources(agent_root.clone(), cwd.clone(), trusted) {
+        for t in pkg.themes { if t.ends_with("/$name.json") { return t.clone() } }
+    }
+    ""
+}
+
+fn changelog_rel(dir: str) -> str needs { std.sys.Fs } {
+    try {
+        let text = read_text_or_empty("$dir/package.json")
+        if text.is_empty() { return "CHANGELOG.md" }
+        let cur = std.json.Cursor.new(std.bytes.of_str(text).view_of())
+        match cur.get_field("pi")? {
+            .Some(pi) => pi.opt_str("changelogPath")? ?? "CHANGELOG.md",
+            .None => "CHANGELOG.md".clone(),
+        }
+    } catch {
+        _ => "CHANGELOG.md".clone(),
+    }
+}
+
+fn pkg_display_name(dir: str, d: PkgDecl) -> str needs { std.sys.Fs } {
+    try {
+        let text = read_text_or_empty("$dir/package.json")
+        if text.is_empty() { return d.name.clone() }
+        let cur = std.json.Cursor.new(std.bytes.of_str(text).view_of())
+        let n = cur.opt_str("name")? ?? ""
+        if n.is_empty() { d.name.clone() } else { n }
+    } catch {
+        _ => d.name.clone(),
+    }
+}
+
+/// "Extension Updates" lines for freshly updated packages (Pi: first sight
+/// records silently; only packages loading an extension participate).
+/// Persists seen versions in package-versions.json under the agent root.
+pub fn extension_update_lines(home: str, cwd: str, trusted: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let root = bloodpie.config.agent_root(home.clone())
+    let state_path = "$root/package-versions.json"
+    let seen: Vec<(str, str)> = []
+    try {
+        let text = read_text_or_empty(state_path.clone())
+        if !text.is_empty() {
+            let cur = std.json.Cursor.new(std.bytes.of_str(text).view_of())
+            let walk = cur.clone()
+            loop (g: u64 = 0) {
+                if g > 256 { break }
+                match walk.next_field()? {
+                    .Some(f) => seen.push(move ((std.text.from_utf8_slice(f.key_raw) catch { std.Malformed { .. } => "" }).trim().clone(), f.value.as_str() catch { _ => "" })),
+                    .None => break,
+                }
+                continue(g + 1)
+            }
+        }
+    } catch {
+        _ => {}
+    }
+    let collapse = bloodpie.config.load_settings(home.clone()).collapse_changelog
+    let lines: Vec<str> = []
+    let changed = false
+    for d in all_decls_in(root.clone(), cwd.clone(), trusted) {
+        let dir = install_dir(root.clone(), d.clone())
+        if !dir_exists(dir.clone()) { continue }
+        let res = resources_of(dir.clone(), d.clone())
+        if res.extensions.is_empty() || res.version.is_empty() { continue }
+        let id = identity(d.clone())
+        let prev = ""
+        for kv in seen { if kv.0 == id { prev = kv.1.clone() } }
+        // record/update seen
+        let replaced = false
+        { let i2: u64 = 0; for kv in seen.clone() { if kv.0 == id { seen[i2] = (id.clone(), res.version.clone()); replaced = true }; i2 += 1 } }
+        if !replaced { seen.push(move (id.clone(), res.version.clone())) }
+        if prev.is_empty() || prev == res.version { changed = changed || !replaced; continue }
+        changed = true
+        let disp = pkg_display_name(dir.clone(), d.clone())
+        if collapse {
+            lines.push(move "Updated $disp to v${res.version}.".clone())
+            continue
+        }
+        let rel = changelog_rel(dir.clone())
+        if rel.trim().is_empty() { lines.push(move "Updated $disp to v${res.version}.".clone()); continue }
+        let log = read_text_or_empty("$dir/${rel.replace("./", "")}")
+        if log.is_empty() { lines.push(move "Updated $disp to v${res.version}.".clone()); continue }
+        // Sections with seen < v <= current.
+        let section_ver = ""
+        let keep = false
+        let head_done = false
+        for line in log.lines() {
+            if line.starts_with("## ") {
+                let tok = line[3..line.len()].trim().trim_matches("[").clone()
+                let vtok = (tok.split(" ").get_cloned(0) ?? "").trim_matches("]").clone()
+                section_ver = vtok.clone()
+                keep = bloodpie.catalog.version_newer(vtok.clone(), prev.clone()) && !bloodpie.catalog.version_newer(vtok.clone(), res.version.clone())
+                if keep && !head_done { lines.push(move "$disp v${res.version}:".clone()); head_done = true }
+            }
+            if keep && !line.trim().is_empty() { lines.push(move line.clone()) }
+        }
+        if !head_done { lines.push(move "Updated $disp to v${res.version}.".clone()) }
+    }
+    if changed || !seen.is_empty() {
+        let parts: Vec<str> = []
+        for kv in seen { parts.push(move "\"${kv.0.replace("\\", "\\\\").replace("\"", "\\\"")}\": \"${kv.1}\"".clone()) }
+        let _w = std.sys.write_text(state_path.clone(), "{${std.text.join(parts, ", ")}}") catch { std.sys.IoError { .. } => () }
+    }
+    lines
+}
+
+/// Cache dir for an ephemeral `-e` package source.
+pub fn ephemeral_dir(agent_root: str, d: PkgDecl) -> str {
+    match d.kind {
+        .Local => resolve_local(d.base_dir.clone(), d.local_path.clone()),
+        .Npm => "$agent_root/tmp/extensions/npm/${sanitize_git_path(d.name.clone())}/node_modules/${d.name}",
+        .Git => "$agent_root/tmp/extensions/git/${sanitize_git_path(d.git_url.clone())}",
+    }
+}
+
+/// Ensure an ephemeral (-e) package: freshness-checked cache per Pi
+/// (exact npm pins + checked-out commit hashes skip; offline uses cache).
+pub fn ensure_ephemeral(agent_root: str, source: str, cwd: str, offline: bool, npm_command: str) -> (str, bool, str) needs { std.sys.Fs, std.sys.Process } {
+    let d = parse_source(source.clone(), cwd.clone())
+    let dir = ephemeral_dir(agent_root.clone(), d.clone())
+    ensure(agent_root, d, "check", offline, npm_command, dir)
+}
+
+/// Add/remove a source in a project settings.json (`.bloodpie/settings.json`).
+pub fn project_set_package(cwd: str, source: str, add: bool) -> bool needs { std.sys.Fs } {
+    let dir = "$cwd/.bloodpie"
+    let _md = std.sys.Fs.make_dir_all(dir.clone()) catch { std.sys.IoError { .. } => () }
+    let path = "$dir/settings.json"
+    let raw0 = read_text_or_empty(path.clone())
+    let raw = if raw0.trim().is_empty() { "{}".clone() } else { raw0 }
+    let raws = bloodpie.config.packages_raw_of(raw.clone())
+    let kept: Vec<str> = []
+    let found = false
+    for e in raws {
+        if bloodpie.config.package_source_of(e.clone()) == source { found = true; if add { kept.push(move e.clone()) } } else { kept.push(move e.clone()) }
+    }
+    if add && !found { kept.push(move "\"${source.replace("\\", "\\\\").replace("\"", "\\\"")}\"".clone()) }
+    let arr = "[${std.text.join(kept, ",")}]"
+    let out = raw.clone()
+    let at = out.find("\"packages\"") ?? std.u64.MAX
+    if at != std.u64.MAX {
+        let rest = out[at..out.len()].clone()
+        let open_rel = rest.find("[") ?? std.u64.MAX
+        if open_rel != std.u64.MAX {
+            let span = bloodpie.config.json_array_span(out.clone(), at + open_rel)
+            if span.0 != std.u64.MAX { out = "${out[0..span.0]}$arr${out[span.1..out.len()]}" }
+        }
+    } else {
+        let trimmed = out.trim().clone()
+        out = if trimmed == "{}" { "{\"packages\": $arr}" } else { "${trimmed[0..trimmed.len() - 1]}, \"packages\": $arr}" }
+    }
+    match try std.sys.write_text(path.clone(), out) { .Ok(_) => true, .Err(_) => false }
+}

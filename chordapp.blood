@@ -1,0 +1,309 @@
+/// Chord host (Pi `packages/chord` HTTP surface, core slice): serves the
+/// contract/document store over HTTP. Run: `blood run bloodpie.chordapp.main`
+/// then `curl localhost:8734/health`, `PUT /docs/<id>`, `GET /docs/<id>`.
+namespace bloodpie.chordapp
+
+
+
+const ROAM_HTML: str = r##"<!doctype html>
+<html><head><meta charset=utf-8><title>bloodpie roam</title>
+<style>body{font:15px/1.5 system-ui;margin:0;background:#111418;color:#e8eaef;display:grid;grid-template-columns:280px 1fr;height:100vh}
+aside{border-right:1px solid #333;padding:1rem;overflow:auto} main{padding:1rem;overflow:auto}
+a{color:#7cc4ff} .item{padding:.4rem .6rem;border-radius:6px;cursor:pointer} .item:hover{background:#1d232c} .item.sel{background:#243044}
+textarea{width:100%;height:50vh;background:#0b0e12;color:#e8eaef;border:1px solid #333;border-radius:8px;padding:.8rem;font:13px/1.5 ui-monospace,monospace}
+button{background:#243044;color:#e8eaef;border:1px solid #3a4a63;border-radius:6px;padding:.4rem .8rem;cursor:pointer} button:hover{background:#2e405c}
+input{background:#0b0e12;color:#e8eaef;border:1px solid #333;border-radius:6px;padding:.35rem .6rem}
+#msg{min-height:1.4em;color:#9fd08a} #msg.err{color:#f08a8a} small{color:#8a94a6}</style>
+</head><body>
+<aside><h2>bloodpie roam</h2><div id=list>loading…</div>
+<h3>New document</h3><input id=newid placeholder="id"> <input id=newcontract placeholder="contract" value="note"><br><br>
+<button id=create>Create</button></aside>
+<main><h2 id=title>Select a document</h2><div id=msg></div>
+<textarea id=body disabled></textarea><br><br>
+<button id=save disabled>Save (revision-checked)</button> <small id=meta></small></main>
+<script>
+let cur=null;
+const $=id=>document.getElementById(id);
+const say=(t,err)=>{const m=$('msg');m.textContent=t;m.className=err?'err':''};
+async function refresh(){
+  const ids=await (await fetch('/docs')).json();
+  const list=$('list'); list.textContent='';
+  if(!ids.length){list.textContent='(no documents yet)';}
+  for(const id of ids){
+    const el=document.createElement('div'); el.className='item'+(cur&&cur.id===id?' sel':'');
+    el.textContent=id; el.onclick=()=>open(id); list.appendChild(el);
+  }
+}
+async function open(id){
+  const d=await (await fetch('/docs/'+encodeURIComponent(id))).json();
+  cur=d; $('title').textContent=id; $('body').value=d.body; $('body').disabled=false; $('save').disabled=false;
+  $('meta').textContent='contract '+d.contract+' · rev '+d.rev; say(''); refresh();
+}
+$('save').onclick=async()=>{
+  const r=await fetch('/docs/'+encodeURIComponent(cur.id),{method:'PUT',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({contract:cur.contract,body:$('body').value,expect_rev:cur.rev})});
+  if(r.ok){const j=await r.json(); cur.rev=j.rev; cur.body=$('body').value; $('meta').textContent='contract '+cur.contract+' · rev '+cur.rev; say('saved rev '+j.rev);}
+  else{const j=await r.json().catch(()=>({})); say('save failed: '+(j.message||r.status)+' — reload the doc',true);}
+};
+$('create').onclick=async()=>{
+  const id=$('newid').value.trim(), c=$('newcontract').value.trim()||'note';
+  if(!id){say('id required',true);return;}
+  const r=await fetch('/docs/'+encodeURIComponent(id),{method:'PUT',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({contract:c,body:'{}',expect_rev:0})});
+  if(r.ok){say('created '+id); refresh(); open(id);} else {const j=await r.json().catch(()=>({})); say('create failed: '+(j.message||r.status),true);}
+};
+refresh().catch(e=>say('error: '+e,true));
+</script></body></html>"##
+
+@derive(std.Json)
+struct RevReply { rev: u64 }
+
+@derive(std.Json)
+struct PutBody { contract: str = "doc", body: str = "{}", expect_rev: u64 = 0 }
+
+fn param_str(req: http.Request) -> str {
+    match req.param(0) {
+        .Some(v) => std.bytes.to_str(v) ?? "",
+        .None => "",
+    }
+}
+
+fn persist(state: std.sync.Shared<std.sync.Mutex<bloodpie.chord.Store>>, file: str) needs { std.sys.Fs } {
+    let snapshot = std.sync.Shared.with_mutex<bloodpie.chord.Store, bloodpie.chord.Store>(state, { mut s => s.clone() })
+    let _w = try std.sys.write_text(file.clone(), std.json.encode(snapshot))
+}
+
+fn param_at(req: http.Request, at: u64) -> str {
+    match req.param(at) {
+        .Some(v) => std.bytes.to_str(v) ?? "",
+        .None => "",
+    }
+}
+
+/// Contract plugins: chord-plugins/*.lua with `contract = "<name>"` and
+/// `methods = { m = function(doc_json, args_json) return result_json end }`.
+fn call_plugin(mut req: http.Request) -> http.Response needs { std.sys.Fs } {
+    let contract = param_at(req.clone(), 0)
+    let method = param_at(req.clone(), 1)
+    let body = std.bytes.to_str(req.body_bytes()) ?? "{}"
+    let entries = std.sys.Fs.list("chord-plugins") catch { std.sys.IoError { .. } => [] }
+    for e in entries {
+        if !e.name.ends_with(".lua") { continue }
+        let src = std.sys.Fs.read_text("chord-plugins/${e.name}") catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+        if src.is_empty() { continue }
+        let vm = lua.Vm.with_limits(lua.Limits { max_steps: 500_000 }) catch { _ => continue }
+        let loaded = try vm.eval(src.clone())
+        if loaded is .Err(_) { continue }
+        let cname = (vm.get_global("contract") catch { _ => lua.Value.from_str("") }).to_str() ?? ""
+        if cname != contract { continue }
+        let call_src = "ARGS = [====[$body]====]\nM = [====[$method]====]\nlocal d = ''\nreturn methods[M](d, ARGS)"
+        match try vm.eval(call_src) {
+            .Ok(v) => return http.Response.text(200, bloodpie.codemode.stringify(v)),
+            .Err(err) => return http.Response.error_json(500, "plugin_error", err.message.clone()),
+        }
+    }
+    http.Response.error_json(404, "no_plugin", "no plugin for contract $contract")
+}
+
+@derive(std.Json)
+struct FederateBody { peer: str = "" }
+
+/// Federation: pull a peer's store, rev-merge, push the merged store back.
+fn federate(state: std.sync.Shared<std.sync.Mutex<bloodpie.chord.Store>>, file: str, peer: str) -> http.Response needs { std.sys.Fs, http.Client } {
+    let base = if peer.ends_with("/") { peer[0..peer.len() - 1].clone() } else { peer.clone() }
+    let got = http.Client.execute(http.ClientRequest.get("$base/sync")) catch {
+        e => return http.Response.error_json(502, "peer_error", http.ClientError.describe(e)),
+    }
+    if got.status >= 400 { return http.Response.error_json(502, "peer_error", "peer returned ${got.status}") }
+    let incoming = std.json.decode<bloodpie.chord.Store>(got.text() catch { _ => "{}" }) catch { std.json.Bad { .. } => return http.Response.error_json(502, "peer_error", "peer store unparsable") }
+    let changed: Vec<u64> = []
+    std.sync.Shared.with_mutex<bloodpie.chord.Store, ()>(state, { mut s => changed.push(move bloodpie.chord.Store.merge(mut s, incoming.clone())) })
+    persist(state, file.clone())
+    let snap = std.sync.Shared.with_mutex<bloodpie.chord.Store, bloodpie.chord.Store>(state, { mut s => s.clone() })
+    let push = http.ClientRequest.post("$base/sync").with_json_body(std.json.encode(snap))
+    let _pushed = try http.Client.execute(push)
+    http.Response.json(200, RevReply { rev: changed.get_cloned(0) ?? 0 })
+}
+
+fn dispatch(state: std.sync.Shared<std.sync.Mutex<bloodpie.chord.Store>>, file: str, mut req: http.Request) -> http.Response needs { std.sys.Fs, http.Client } {
+    match req.route_id() {
+        0 => http.Response.text(200, "ok"),
+        1 => {
+            let ids: Vec<str> = []
+            std.sync.Shared.with_mutex<bloodpie.chord.Store, ()>(state, { mut s => for d in s.docs { ids.push(move d.id.clone()) } })
+            http.Response.json(200, ids)
+        },
+        2 => {
+            let id = param_str(req.clone())
+            let found: Vec<bloodpie.chord.Doc> = []
+            std.sync.Shared.with_mutex<bloodpie.chord.Store, ()>(state, { mut s =>
+                match bloodpie.chord.Store.get(s.clone(), id.clone()) {
+                    .Some(d) => found.push(move d),
+                    .None => {}
+                }
+            })
+            if found.is_empty() { http.Response.error_json(404, "not_found", "no such doc") } else { http.Response.json(200, found[0].clone()) }
+        },
+        3 => {
+            let id = param_str(req.clone())
+            let raw = std.bytes.to_str(req.body_bytes()) ?? "{}"
+            let put = std.json.decode<PutBody>(raw) catch { std.json.Bad { .. } => PutBody {} }
+            let result: Vec<u64> = []
+            let failed: Vec<str> = []
+            std.sync.Shared.with_mutex<bloodpie.chord.Store, ()>(state, { mut s =>
+                match try bloodpie.chord.Store.put(mut s, id.clone(), put.contract.clone(), put.body.clone(), put.expect_rev) {
+                    .Ok(rev) => result.push(move rev),
+                    .Err(c) => failed.push(move "conflict at rev ${c.rev}"),
+                }
+            })
+            if failed.is_empty() { persist(state, file.clone()); http.Response.json(200, RevReply { rev: result[0] }) } else { http.Response.error_json(409, "conflict", failed[0].clone()) }
+        },
+        4 => {
+            let names: Vec<str> = []
+            std.sync.Shared.with_mutex<bloodpie.chord.Store, ()>(state, { mut s => for c in s.contracts { names.push(move c.name.clone()) } })
+            http.Response.json(200, names)
+        },
+        5 => {
+            let name = param_str(req.clone())
+            let raw = std.bytes.to_str(req.body_bytes()) ?? "{}"
+            let contract = std.json.decode<bloodpie.chord.Contract>(raw) catch { std.json.Bad { .. } => bloodpie.chord.Contract { name: name.clone() } }
+            std.sync.Shared.with_mutex<bloodpie.chord.Store, ()>(state, { mut s => bloodpie.chord.Store.define(mut s, contract.clone()) })
+            persist(state, file.clone())
+            http.Response.json(200, RevReply { rev: contract.version })
+        },
+        6 => {
+            let from = param_str(req.clone())
+            let links: Vec<bloodpie.chord.Link> = []
+            std.sync.Shared.with_mutex<bloodpie.chord.Store, ()>(state, { mut s =>
+                for l in bloodpie.chord.Store.links_from(s.clone(), from.clone()) { links.push(move l.clone()) }
+            })
+            http.Response.json(200, links)
+        },
+        8 => http.Response.html(200, html.Html.raw_trusted(ROAM_HTML.clone())),
+        9 => {
+            let snap = std.sync.Shared.with_mutex<bloodpie.chord.Store, bloodpie.chord.Store>(state, { mut s => s.clone() })
+            http.Response.json(200, snap)
+        },
+        10 => {
+            let raw = std.bytes.to_str(req.body_bytes()) ?? "{}"
+            let incoming = std.json.decode<bloodpie.chord.Store>(raw) catch { std.json.Bad { .. } => bloodpie.chord.Store.new() }
+            let changed: Vec<u64> = []
+            std.sync.Shared.with_mutex<bloodpie.chord.Store, ()>(state, { mut s => changed.push(move bloodpie.chord.Store.merge(mut s, incoming.clone())) })
+            persist(state, file.clone())
+            http.Response.json(200, RevReply { rev: changed.get_cloned(0) ?? 0 })
+        },
+        11 => call_plugin(mut req.clone()),
+        12 => {
+            let raw = std.bytes.to_str(req.body_bytes()) ?? "{}"
+            let body = std.json.decode<FederateBody>(raw) catch { std.json.Bad { .. } => FederateBody {} }
+            if body.peer.is_empty() { http.Response.error_json(400, "bad_peer", "peer url required") } else { federate(state, file.clone(), body.peer.clone()) }
+        },
+        7 => {
+            let raw = std.bytes.to_str(req.body_bytes()) ?? "{}"
+            let link = std.json.decode<bloodpie.chord.Link>(raw) catch { std.json.Bad { .. } => bloodpie.chord.Link { from: "", to: "", kind: "" } }
+            if link.from.is_empty() {
+                http.Response.error_json(400, "bad_link", "from/to/kind required")
+            } else {
+                std.sync.Shared.with_mutex<bloodpie.chord.Store, ()>(state, { mut s => bloodpie.chord.Store.link(mut s, link.from.clone(), link.to.clone(), link.kind.clone()) })
+                persist(state, file.clone())
+                http.Response.json(200, link)
+            }
+        },
+        _ => http.Response.error_json(404, "not_found", "route not found"),
+    }
+}
+
+pub layer ChordService(state: std.sync.Shared<std.sync.Mutex<bloodpie.chord.Store>>, file: str): http.App needs { std.sys.Fs, http.Client } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let rts: Vec<http.Endpoint> = [
+            http.get_route("/health"),
+            http.get_route("/docs"),
+            http.get_route("/docs/{id}"),
+            http.put_route("/docs/{id}"),
+            http.get_route("/contracts"),
+            http.put_route("/contracts/{name}"),
+            http.get_route("/links/{from}"),
+            http.post_route("/links"),
+            http.get_route("/"),
+            http.get_route("/sync"),
+            http.post_route("/sync"),
+            http.post_route("/call/{contract}/{method}"),
+            http.post_route("/federate"),
+        ]
+        for i in 0..rts.len() {
+            b.add_endpoint(rts[i], i.to_u32())?
+        }
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(res) {
+            return res
+        }
+        dispatch(state, file, mut req)
+    }
+}
+
+/// Terminal surface: list/get/put/search over the store file (no server).
+fn cli_cmd(argv: Vec<str>, file: str, move store: bloodpie.chord.Store) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let cmd = argv[0].clone()
+    if (cmd == "get" || cmd == "search") && argv.len() < 2 { std.sys.Stdio.eprintln("usage: bloodpie-chord $cmd <arg>"); return 1 }
+    if cmd == "put" && argv.len() < 3 { std.sys.Stdio.eprintln("usage: bloodpie-chord put <id> <body>"); return 1 }
+    match cmd {
+        "list" => {
+            let out: Vec<str> = []
+            for d in store.docs { out.push(move "${d.id} (${d.contract} r${d.rev})".clone()) }
+            std.sys.Stdio.write_out("${std.text.join(out, "\n")}\n")?
+            0
+        },
+        "get" => {
+            match bloodpie.chord.Store.get(store, argv[1].clone()) {
+                .Some(d) => { std.sys.Stdio.write_out("${d.body}\n")?; 0 },
+                .None => { std.sys.Stdio.eprintln("chord: no doc ${argv[1]}"); 1 },
+            }
+        },
+        "put" => {
+            let rev = bloodpie.chord.Store.put(mut store, argv[1].clone(), "doc", argv[2].clone(), 0) catch { bloodpie.chord.Conflict { .. } => 0 }
+            if rev == 0 { std.sys.Stdio.eprintln("chord: conflict on ${argv[1]} (exists; use the HTTP API for revisioned writes)"); return 1 }
+            std.sys.write_text(file, std.json.encode(store))?
+            std.sys.Stdio.write_out("ok r$rev\n")?
+            0
+        },
+        "search" => {
+            let q = argv[1].clone()
+            let out: Vec<str> = []
+            for d in store.docs { if d.id.contains(q.clone()) || d.body.contains(q.clone()) { out.push(move d.id.clone()) } }
+            std.sys.Stdio.write_out("${std.text.join(out, "\n")}\n")?
+            0
+        },
+        _ => {
+            std.sys.Stdio.eprintln("usage: bloodpie-chord [list|get <id>|put <id> <body>|search <q>]  (no args: serve)")
+            1
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let file = std.sys.Env.var("CHORD_STORE") ?? "chord-store.json"
+        let text = std.sys.Fs.read_text(file) catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+        let initial = if text.is_empty() { bloodpie.chord.Store.new() } else { std.json.decode<bloodpie.chord.Store>(text) catch { std.json.Bad { .. } => bloodpie.chord.Store.new() } }
+        let args = std.os.args()
+        if args.len() > 0 {
+            return cli_cmd(args.clone(), file.clone(), move initial) catch { std.sys.IoError { .. } => 1, std.Malformed { .. } => 1 }
+        }
+        let state = std.sync.Shared.new_mutex(initial)
+        defer std.sync.Shared.release_mutex(move state)
+        let port = std.num.parse_u64((std.sys.Env.var("CHORD_PORT") ?? "8734").trim()) catch { _ => 8734 }
+        std.sys.Stdio.eprintln("chord host on http://127.0.0.1:$port (store: $file)")
+        let code: u8 = try {
+            provide { ChordService(state, file.clone()), http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+                http.serve(port.to_u16())?
+                0u8
+            }
+        } catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("chord host error: io"); 1u8 },
+            err => { std.sys.Stdio.eprintln("chord host error: ${std.text.show(err)}"); 1u8 },
+        }
+        code
+    }
+}
