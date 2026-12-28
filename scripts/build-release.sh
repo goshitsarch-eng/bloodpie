@@ -5,6 +5,7 @@ out=dist/release-build
 rm -rf "$out"
 mkdir -p "$out"
 export BLOOD_CC=clang-19
+blood pkg fetch
 blood check
 blood test
 blood build bloodpie.main -o "$out/bloodpie"
