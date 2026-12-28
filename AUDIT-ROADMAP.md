@@ -34,6 +34,12 @@ P2-02 and P2-06 stay open: session snapshots are still full rewrites. Removing c
 - `run-p2076707-i2094812.scope`: default build with one job/thread/worker and a 64 MiB query cache succeeded in 80 s (5 GiB memory peak, 1.2 GiB swap peak). Build mode and settings changed together; no single compiler cause or leak established. **7/7** `scripts/test-session-contracts.py /tmp/bp-now` passed on the fresh working-tree binary. This is not the full native suite.
 - For future builds use `scripts/blood-limited.sh build bloodpie.main -o /tmp/bp-now`. It serializes wrapped jobs and caps the scope at 5 GiB memory and **2 GiB** swap. `check` passed, `lint` returned 1 with 1,435 warnings. Native build `run-p2083082-i2081245.scope` passed in 127s under this tighter cap (5 GiB memory, 1.1 GiB swap peak). Do not retry automatically or raise limits on failure.
 
+### Goal OOM containment — Dec 28, 13:21:18
+
+- Kernel and user-manager logs for `bloodpie-goal-8dd0e726400743f2906c1c9b982ef6ad.service` show a cgroup OOM killing `blood` at 3 GiB RAM and 512 MiB swap. This does not establish host OOM. Four receipts and the previous verification log predate the kill. The restarted worker recorded an interrupted **agent** at step 5 (P2-06); `bloodpie`, `bash` and `blood` were in the cgroup. `blood test` was configured as verifier, but the killed compiler's arguments were not captured. Do not attribute the kill to that verifier.
+- The deployed supervisor limits agent tools, checks pressure/headroom, serializes guarded compilers, and refuses native verification in a goal. OOM evidence blocks replay and requires explicit review. No change to existing goal state, receipts, charges or limits. Previous compiler figures above are historical, not authorization to build.
+- Offline gate: `scripts/test-goal-memory.py` uses simulated readings and fixture checkpoints. No intentional OOM. Native build, native suite, provider runs and real crash/OOM testing are not part of this repair. See [recovery guidance](GUIDE.md#goal-memory-safety-and-recovery). All 19 offline memory checks passed. Installed CLI status confirmed the blocked agent-phase OOM without changing the saved checkpoint or receipts.
+
 ### P0 — Session isolation and recovery
 
 - [x] **P0-01** Prevent cross-workspace continuation, including legacy sessions and path aliases. `test_continue_is_scoped_to_workspace` — Collision, legacy directory, legacy filename and symlink-isolation tests passed.

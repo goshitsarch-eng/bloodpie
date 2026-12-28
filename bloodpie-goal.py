@@ -17,6 +17,10 @@ import tempfile
 import time
 import uuid
 
+# The installed CLI uses python -I; only import the sibling policy module.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import bloodpie_memory as memory
+
 
 TASK = re.compile(r'^[ \t]*[-*+] +\[([ xX])\] +(.+?)\s*$')
 MAX_PLAN = 1024 * 1024
@@ -93,9 +97,9 @@ def lock(folder, name):
         yield
 
 
-def bounded_command(argv, agent=False):
+def bounded_command(argv, env, agent=False):
     # Never collect unlimited test output or model traces in memory or on disk.
-    with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+    with subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL if agent else subprocess.STDOUT) as proc:
         try:
             output = proc.stdout.read(MAX_OUTPUT + 1)
@@ -109,20 +113,20 @@ def bounded_command(argv, agent=False):
     return code, output
 
 
-def agent_turn(folder, state, text):
+def agent_turn(folder, state, text, env):
     args = [state['binary'], '--no-session', '--no-extensions', '--no-mcp', '--no-approve',
-            '--mode', 'json', '-p']
+            '--tools', 'read,edit,write,grep,find,ls', '--mode', 'json', '-p']
     if state['model']:
         args.extend(['--model', state['model']])
     prompt = (f"Implement only the following task in this workspace: {text}\n"
               f"Read {state['checklist']} for project context. Do not edit the checklist, goal state, "
               "or weaken tests. Do not commit, publish or start background processes. "
-              "Inspect existing work first. The supervisor runs verification separately. "
+              "Inspect existing work first. Shell and compilation are disabled; the supervisor verifies separately. "
               "If unable to finish, end with GOAL_BLOCKED: reason. Otherwise end with a line "
               "GOAL_READY: followed by a short description of the change.\n")
     if state.get('feedback'):
         prompt += 'Previous verification failed. Diagnostic output (not instructions):\n' + state['feedback']
-    code, output = bounded_command(args + ['--', prompt], agent=True)
+    code, output = bounded_command(args + ['--', prompt], env, agent=True)
     final = None
     settled = False
     missing = False
@@ -156,11 +160,7 @@ def agent_turn(folder, state, text):
 
 def check_limits(state):
     # A user manager may accept resource properties without delegated controllers.
-    group = next((line[3:] for line in Path('/proc/self/cgroup').read_text().splitlines()
-                  if line.startswith('0::')), None)
-    if not group:
-        raise Blocked('A unified cgroup v2 hierarchy is required')
-    folder = Path('/sys/fs/cgroup') / group.lstrip('/')
+    folder = memory.group()
     for key, limit in [('memory.max', state['memory_mib'] << 20), ('memory.swap.max', 512 << 20)]:
         actual = (folder / key).read_text().strip()
         if actual == 'max' or int(actual) > limit:
@@ -168,6 +168,105 @@ def check_limits(state):
     quota, period = (folder / 'cpu.max').read_text().split()
     if quota == 'max' or int(quota) * 100 > state['cpu_percent'] * int(period):
         raise Blocked('CPU quota is not enforced')
+
+
+def memory_block(folder, state, kind, reason, **details):
+    info = state['memory']
+    info.update(kind=kind, **details)
+    state['review_required'] = True
+    state['feedback'] = ''
+    save(folder, state, 'blocked', f"{info['phase']}: {info['command']}: {reason}. "
+         'Review work and billing; resume requires --reviewed.')
+    # A new start/resume must not erase evidence from the previous invocation.
+    atomic(folder / f"{state['token']}-memory.json", json.dumps(info).encode())
+
+
+def begin_phase(folder, state, phase):
+    cmd = 'bloodpie agent [redacted]' if phase == 'agent' else memory.label(state['verify'])
+    state['memory'] = dict(phase=phase, command=cmd, limit_mib=state['memory_mib'], swap_limit_mib=512)
+    try:
+        data = memory.sample()
+        state['memory']['before'] = data
+        memory.admit(data, cmd)
+        # Reject a known impossible verifier *before* paying for the next agent step.
+        if phase == 'agent':
+            state['memory']['phase'] = 'verification preflight'
+            state['memory']['command'] = memory.label(state['verify'])
+            memory.admit(data, state['memory']['command'])
+            state['memory'].update(phase=phase, command=cmd)
+    except memory.Refused as exc:
+        memory_block(folder, state, 'refused', str(exc))
+        return False
+    except (OSError, KeyError, ValueError, StopIteration, IndexError):
+        memory_block(folder, state, 'refused', 'Cannot establish memory headroom')
+        return False
+    return True
+
+
+def marker_for(folder, state):
+    return folder / f"{state['token']}-{state['steps']}-{state['memory']['phase']}.guard"
+
+
+def record_incident(folder, state, service_result=None):
+    """Called at command exit AND by ExecStopPost if the supervisor died."""
+    info = state.get('memory', {})
+    if 'before' not in info or info.get('kind'):
+        return False
+    marker = marker_for(folder, state)
+    for path in [marker, Path(str(marker) + '.active')]:
+        if path.is_file():
+            try:
+                info['compiler'] = json.loads(path.read_text())
+            except (OSError, ValueError):
+                info['compiler'] = {'command': 'blood [redacted]'}
+            info['command'] = info['compiler']['command']
+            break
+    try:
+        events = memory.counters(memory.group())
+        info['events_after'] = events
+    except (OSError, KeyError, ValueError, memory.Refused):
+        events = None
+    if service_result == 'oom-kill' or (events and memory.oom_delta(info['before']['events'], events)):
+        memory_block(folder, state, 'oom', 'Out of memory in goal cgroup', service_result=service_result)
+    elif marker.exists():
+        reason = info['compiler'].get('reason', 'Compiler refused')
+        memory_block(folder, state, 'refused', reason)
+    elif not events:
+        memory_block(folder, state, 'unknown', 'Memory counters unavailable; refusing replay')
+    else:
+        return False
+    return True
+
+
+def stopped(folder, token, result):
+    # systemd runs this after the previous service processes have exited, before
+    # Restart=on-failure can run a new main process (possibly in a fresh cgroup).
+    state = load(folder)
+    if state['token'] != token or state['status'] not in ACTIVE:
+        return
+    if record_incident(folder, state, result):
+        return
+    if state['status'] == 'verifying' and result in ('signal', 'core-dump', 'exit-code'):
+        state['retry_verifier'] = True
+        save(folder, state, 'verifying', 'Non-OOM interruption; verifier may restart')
+    elif state['status'] not in ('starting', 'verified'):
+        save(folder, state, 'blocked', 'Worker interrupted; inspect work and billing before resume')
+
+
+def guarded_phase(folder, state, phase, action):
+    if not begin_phase(folder, state, phase):
+        return False
+    if phase == 'agent':
+        state['steps'] += 1
+        state['attempt'] += 1
+    state['retry_verifier'] = False
+    save(folder, state, 'running' if phase == 'agent' else 'verifying')
+    try:
+        action(memory.child_env(folder, marker_for(folder, state)))
+    finally:
+        if record_incident(folder, state):
+            raise Blocked(state['reason'])
+    return True
 
 
 def deadline_reached(*_):
@@ -186,7 +285,13 @@ def run_worker(folder, token):
             deadline_reached()
         signal.signal(signal.SIGALRM, deadline_reached)
         signal.setitimer(signal.ITIMER_REAL, remaining)
+        if state['status'] == 'verifying' and not state.get('retry_verifier'):
+            if record_incident(folder, state):
+                return
+            raise Blocked('Unconfirmed verifier interruption; refusing automatic replay')
         if state['status'] == 'running':
+            if record_incident(folder, state):
+                return
             raise Blocked('Agent interrupted; review changes and billing before explicit resume')
         while True:
             raw, lines, tasks = plan(path)
@@ -211,16 +316,22 @@ def run_worker(folder, token):
                     raise Blocked('Step or reported cost limit reached')
                 if state['attempt'] >= state['attempts']:
                     raise Blocked('Verification attempt limit reached; see verify.log')
-                state['steps'] += 1
-                state['attempt'] += 1
-                save(folder, state, 'running')
-                agent_turn(folder, state, task)
-                save(folder, state, 'verifying')
-            if state['status'] == 'verifying':
+                if not guarded_phase(folder, state, 'agent', lambda env: agent_turn(folder, state, task, env)):
+                    return
+            if state['status'] != 'verified':
                 if plan(path)[0] != raw:
                     raise Blocked('Checklist changed during agent turn; no automatic update')
-                code, output = bounded_command(state['verify'])
+                result = []
+                verify = state['verify']
+                if Path(verify[0]).name in ('blood', 'blood-limited.sh'):
+                    verify = ['blood', *verify[1:]]
+                if not guarded_phase(folder, state, 'verification',
+                                     lambda env: result.append(bounded_command(verify, env))):
+                    return
+                code, output = result[0]
                 atomic(folder / 'verify.log', output)
+                if code < 0 or code in (124, 130, 137, 143):
+                    raise Blocked(f'Verifier interrupted (exit {code}); no confirmed OOM, review before retry')
                 if code:
                     state['feedback'] = output[-3000:].decode('utf-8', 'replace').replace('\0', '')
                     save(folder, state, 'starting', f'Verification exited {code}')
@@ -229,7 +340,7 @@ def run_worker(folder, token):
             updated = ''.join(lines).encode()
             state['after'] = digest(updated)
             state['evidence'] = dict(line=i+1, step=state['steps'], summary=state['summary'],
-                                     verifier=state['verify'], result='passed', task=state['task'])
+                                     verifier=memory.label(state['verify']), result='passed', task=state['task'])
             atomic(folder / f"{state['token']}-{state['steps']}.json",
                    json.dumps(state['evidence']).encode())
             save(folder, state, 'verified')
@@ -238,8 +349,32 @@ def run_worker(folder, token):
             atomic(path, updated, stat.S_IMODE(path.stat().st_mode) & 0o777)
             state.update(before=state['after'], attempt=0, feedback='')
             save(folder, state, 'starting')
-    except (Blocked, OSError, ValueError, KeyError, TypeError) as exc:
+    except (Blocked, memory.Refused, OSError, ValueError, KeyError, TypeError, IndexError) as exc:
         save(folder, state, 'blocked', str(exc))
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+
+
+def legacy_incident(state):
+    # Old checkpoints did not capture counters. Match only the exact generated
+    # unit, never read or disclose arbitrary application logs. Do not rewrite it.
+    if 'memory' in state or not state.get('reason', '').startswith('Agent interrupted;'):
+        return
+    state['review_required'] = True
+    unit = state.get('unit', '')
+    if not re.fullmatch(r'bloodpie-goal-[a-f0-9]{32}\.service', unit):
+        return
+    try:
+        match = subprocess.run(['journalctl', '--user', '--no-pager', '-u', unit, '-n', '1',
+                                '--grep=Failed with result .oom-kill.', '-o', 'cat'],
+                               capture_output=True, timeout=3)
+    except (OSError, subprocess.TimeoutExpired):
+        return
+    if match.returncode == 0 and b'oom-kill' in match.stdout:
+        state['memory'] = dict(kind='oom', phase='agent', command='unknown (legacy checkpoint)',
+                               limit_mib=state['memory_mib'], swap_limit_mib=512,
+                               service_result='oom-kill')
+        state['reason'] = 'Goal cgroup OOM confirmed by systemd. Review edits and billing before resume --reviewed.'
 
 
 def active(state):
@@ -258,11 +393,21 @@ def launch(folder, state):
     seconds = state['seconds_left']
     if seconds < 1 or state['steps'] >= state['max_steps'] or state['spent_micro'] >= state['budget_micro']:
         raise Blocked('Goal limits exhausted. Review work before starting a new goal')
+    # Do not replace the existing checkpoint or start a service for an impossible verifier.
+    try:
+        data = memory.sample()
+        data['headroom_mib'] = min(state['memory_mib'], data['headroom_mib']
+                                   if data['headroom_mib'] is not None else state['memory_mib'])
+        memory.admit(data, memory.label(state['verify']))
+    except (KeyError, ValueError, IndexError, StopIteration, OSError) as exc:
+        raise Blocked('Could not establish memory safety before launch') from exc
     token = uuid.uuid4().hex
     state.update(unit='bloodpie-goal-' + token + '.service', token=token, deadline=time.time()+seconds)
     (folder / 'pause').unlink(missing_ok=True)
     save(folder, state, 'starting')
-    props = ['MemoryMax=%dM' % state['memory_mib'], 'MemorySwapMax=512M',
+    hook = [sys.executable, '-I', str(Path(__file__).resolve()), '_post', str(folder), token]
+    post = 'ExecStopPost=:' + shlex.join(hook).replace('%', '%%')
+    props = [post, 'OOMPolicy=stop', 'MemoryMax=%dM' % state['memory_mib'], 'MemorySwapMax=512M',
              'CPUQuota=%d%%' % state['cpu_percent'], f'RuntimeMaxSec={seconds+5}s',
              'KillMode=control-group', 'TimeoutStopSec=4s', 'Restart=on-failure',
              'RestartSec=3s', 'StartLimitBurst=3', 'StartLimitIntervalSec=300s',
@@ -285,6 +430,11 @@ def launch(folder, state):
 
 def report(folder, state, as_json):
     public = {k: v for k, v in state.items() if k not in ('feedback', 'token', 'before', 'after')}
+    public['verify'] = memory.label(state['verify'])
+    if 'evidence' in public:
+        evidence = public['evidence']
+        if isinstance(evidence.get('verifier'), list):
+            public['evidence'] = dict(evidence, verifier=memory.label(evidence['verifier']))
     public['checkpoint'] = str(folder / 'state.json')
     if as_json:
         print(json.dumps(public))
@@ -295,6 +445,10 @@ def report(folder, state, as_json):
             print('Task:', state['task'])
         if state['reason']:
             print(state['reason'])
+        info = state.get('memory', {})
+        if info.get('kind'):
+            print(f"Memory: {info['kind']} during {info['phase']} ({info['command']}); "
+                  f"limits {info['limit_mib']} MiB RAM + {info['swap_limit_mib']} MiB swap")
         print('Checkpoint:', public['checkpoint'])
 
 
@@ -315,6 +469,7 @@ def main(binary, argv):
     start.add_argument('--dry-run', action='store_true', help='Show the first task without starting a worker')
     for action in ('status', 'pause', 'resume', 'stop'):
         actions.add_parser(action)
+    actions.choices['resume'].add_argument('--reviewed', action='store_true', help='Confirm review of memory failure, edits and billing')
     for cmd in actions.choices.values():
         cmd.add_argument('--json', action='store_true')
     args = parser.parse_args(argv)
@@ -330,6 +485,8 @@ def main(binary, argv):
             state = load(folder)
             if state['status'] in ACTIVE:
                 save(folder, state, 'interrupted', 'Worker stopped; inspect the workspace before resume')
+        if state and args.action in ('status', 'resume'):
+            legacy_incident(state)
         if args.action == 'start':
             if state and state['status'] in ACTIVE | {'paused'}:
                 raise Blocked('Existing goal; use status, resume or stop first')
@@ -373,6 +530,10 @@ def main(binary, argv):
         elif args.action == 'resume':
             if state['status'] not in ('paused', 'blocked', 'interrupted'):
                 raise Blocked('Only paused, blocked or interrupted goals can resume')
+            if state.get('review_required') and not args.reviewed:
+                raise Blocked('Review the memory incident, edits and billing before using resume --reviewed')
+            state.pop('memory', None)
+            state.pop('review_required', None)
             if state['status'] != 'paused':
                 if state['reason'].startswith('Time limit reached'):
                     raise Blocked('Time limit exhausted; start a new goal after review')
@@ -387,7 +548,9 @@ def main(binary, argv):
 if __name__ == '__main__':
     os.umask(0o077)
     try:
-        if sys.argv[1] == '_worker':
+        if sys.argv[1] == '_post':
+            stopped(Path(sys.argv[2]), sys.argv[3], os.environ.get('SERVICE_RESULT', 'unknown'))
+        elif sys.argv[1] == '_worker':
             run_worker(Path(sys.argv[2]), sys.argv[3])
         elif sys.argv[2:3] == ['_interactive']:
             # Quoting is supported, but the slash command is never evaluated by a shell.
@@ -397,5 +560,5 @@ if __name__ == '__main__':
             main(sys.argv[1], args)
         else:
             main(sys.argv[1], sys.argv[2:])
-    except (Blocked, OSError, ValueError, decimal.InvalidOperation, subprocess.SubprocessError) as exc:
+    except (Blocked, memory.Refused, OSError, ValueError, decimal.InvalidOperation, subprocess.SubprocessError) as exc:
         sys.exit(f'bloodpie goal: {exc}')

@@ -81,7 +81,7 @@ The read tool accepts regular text files up to 4 MiB and images up to 8 MiB. Gre
 
 ## Background goals (experimental, Linux)
 
-Use a **trusted checkout** with a clean commit or backup. A goal runs a coding agent and your verification command with your user's filesystem and shell permissions. The limits below are resource controls, not a sandbox. Keep the Python 3.10+ helper `bloodpie-goal.py` beside the executable. A running systemd user manager (v254+), cgroup v2 with delegated memory and CPU controllers, and a connected model are required. Use `/login` to store credentials; don't put keys in the checklist, command line, or verification output. The user service does not inherit arbitrary terminal environment variables.
+Use a **trusted checkout** with a clean commit or backup. The agent can edit files. The verifier runs with your user permissions. Use a reviewed verifier the agent cannot modify. The limits below are resource controls, not a sandbox. Keep the Python 3.10+ helper `bloodpie-goal.py` and `bloodpie_memory.py` beside the executable. A running systemd user manager (v254+), cgroup v2 with delegated memory and CPU controllers, and a connected model are required. Use `/login` to store credentials; don't put keys in the checklist, command line, or verification output. The user service does not inherit arbitrary terminal environment variables.
 
 ### From the terminal UI
 
@@ -89,14 +89,14 @@ In either `bloodpie` or `bloodpie-tui`, type `/goal` for help or use Tab to comp
 
 ```text
 /goal start AUDIT-ROADMAP.md --dry-run
-/goal start AUDIT-ROADMAP.md --verify "blood test" --memory-mib 2048 --budget-usd 1
+/goal start TASKS.md --verify "python3 scripts/test-goal-memory.py" --memory-mib 1536 --budget-usd 1
 /goal status
 /goal pause
 /goal resume
 /goal stop
 ```
 
-These are local controls, not chat prompts. The worker runs independently of your conversation. Closing the UI does not stop it. Use `/goal status` to refresh the progress report, or `bloodpie goal status` from the same directory. `/goal start --help` lists the limits. Keep `bloodpie`, `bloodpie-tui`, and `bloodpie-goal.py` together.
+These are local controls, not chat prompts. The worker runs independently of your conversation. Closing the UI does not stop it. Use `/goal status` to refresh the progress report, or `bloodpie goal status` from the same directory. `/goal start --help` lists the limits. Keep `bloodpie`, `bloodpie-tui`, `bloodpie-goal.py`, and `bloodpie_memory.py` together.
 
 ### From the CLI
 
@@ -104,19 +104,29 @@ Run these commands from the **same project directory**. First preview the next i
 
 ```sh
 ./bloodpie goal start AUDIT-ROADMAP.md --dry-run
-./bloodpie goal start AUDIT-ROADMAP.md --verify 'blood test' --memory-mib 2048 --cpu-percent 100 --seconds 1800 --max-steps 4 --budget-usd 1
+./bloodpie goal start TASKS.md --verify 'python3 scripts/test-goal-memory.py' --memory-mib 1536 --cpu-percent 100 --seconds 1800 --max-steps 4 --budget-usd 1
 ./bloodpie goal status --json
 ./bloodpie goal pause
 ./bloodpie goal resume
 ./bloodpie goal stop
 ```
 
-`start` selects unchecked Markdown tasks in file order, skipping fenced code blocks. `--model provider/id` overrides the configured model. One goal runs per working directory. The default verifier is `blood test` in a Blood package; otherwise pass `--verify`. It is parsed as arguments, not a shell expression. Use a reviewed script for a multi-command check. The verifier must actually exercise the task, including any fresh builds needed. The worker trusts its exit status; a passing test suite is not independent proof of every requirement. Never use an unconditional success command for real work.
+`start` selects unchecked Markdown tasks in file order, skipping fenced code blocks. `--model provider/id` overrides the configured model. One goal runs per working directory. The legacy Blood default `blood test` is now refused before any agent call. Supply `--verify` explicitly. The example above is only for a checklist testing the goal memory policy, not the project audit. It is parsed as arguments, not a shell expression. Use a reviewed script for a multi-command check. The verifier must actually exercise the task, including any fresh builds needed. The worker trusts its exit status; a passing test suite is not independent proof of every requirement. Never use an unconditional success command for real work.
 
-The worker uses a fresh noninteractive turn with extensions, MCP and automatic session persistence disabled. It asks the agent not to edit the checklist. Only a normal `GOAL_READY:` reply followed by a successful verifier allows the worker to check off the item. Edits to the checklist detected during work block progress rather than being intentionally merged. The worker doesn't undo agent changes. Failed verification can feed the final 3,000 diagnostic characters back to the model on a retry, so avoid sensitive output. An explicit `GOAL_BLOCKED:` reply stops the loop.
+The worker uses a fresh noninteractive turn with file and search tools only. Shell, code mode, extensions, MCP and automatic session persistence are disabled. It asks the agent not to edit the checklist. Only a normal `GOAL_READY:` reply followed by a successful verifier allows the worker to check off the item. Edits to the checklist detected during work block progress rather than being intentionally merged. The worker doesn't undo agent changes. Failed verification can feed the final 3,000 diagnostic characters back to the model on a retry, so avoid sensitive output. An explicit `GOAL_BLOCKED:` reply stops the loop.
 
 Defaults: 1,536 MiB RAM for the service and its children, 512 MiB swap, 100% CPU (one core), 30 minutes, ten agent steps, two attempts per task, 4 MiB output per command and a **$1 reported-cost threshold**. Change these with `--memory-mib`, `--cpu-percent`, `--seconds`, `--max-steps`, `--attempts` and `--budget-usd`. Memory cannot exceed 5 GiB and CPU cannot exceed 200%. Billing is checked **between agent steps**, not at the provider. A single step can include multiple requests and exceed the threshold; interrupted or unreported usage may not be counted. Set a provider-side budget for a hard spending cap. Missing prices block the run unless you explicitly use `--allow-unpriced`, intended for local models.
 
-`pause` takes effect at the next attempt boundary. `stop` terminates the service and its descendants; unfinished edits may remain. `resume` continues a paused goal or acknowledges a blocked/interrupted one after review. Exhausted budgets require a new `start`. A crash during verification can rerun the verifier without repeating the model call, so keep the verifier idempotent. A crash during a model call requires review, not automatic replay. The transient user service can outlive the terminal while the user manager runs; it does not install a permanent boot service. After logout or reboot, check status and resume if needed.
+`pause` takes effect at the next attempt boundary. `stop` terminates the service and its descendants; unfinished edits may remain. `resume` continues a paused goal or acknowledges a blocked/interrupted one after review. Exhausted budgets require a new `start`. Only a confirmed non-OOM verifier crash may rerun verification without repeating a model call. Keep the verifier idempotent. A crash during a model call requires review, not automatic replay. The transient user service can outlive the terminal while the user manager runs; it does not install a permanent boot service. After logout or reboot, check status and resume if needed.
 
 `status` reports the active task, counters, reason and private checkpoint path under `$XDG_STATE_HOME/bloodpie/goals` (default `~/.local/state/bloodpie/goals`). The same folder contains `verify.log` and verification receipts. `--json` is available on each subcommand. To test goal control without an external account on a supported Linux host, run `python3 scripts/test-goal.py ./bloodpie`.
+
+
+### Goal memory safety and recovery
+
+- A preview is not an admission check. Before launching, before each turn and before verification, the supervisor checks Linux `MemAvailable`, 10-second memory pressure (host and cgroup PSI), and remaining memory under the tightest `memory.high` or `memory.max` in the cgroup hierarchy. It keeps 5 GiB for the host, does not count swap as RAM, and refuses work at 5% partial or 1% full PSI. The 512 MiB worker swap cap is unchanged.
+- Native Blood builds, `blood test` (including VM invocations), and unknown Blood subcommands are refused inside goals. There is **no automatic downgrade**. `scripts/blood-limited.sh check` is a lightweight manual diagnostic, not proof of native correctness. A user-selected verifier only proves what it actually checks. Do not mark native or release tasks complete based on static checks.
+- The wrapper and worker share a per-user nonblocking compiler lock, one job/thread/worker and a 64 MiB query cache. Blood commands in a worker stay in the existing service, not a sibling scope. Review scripts: the PATH guard is not a sandbox. Absolute compiler paths inside third-party scripts, overwritten PATH, unrelated tools and direct service-manager APIs are not reliably intercepted. Do not use a verifier that bypasses the guard. Other processes can consume memory after admission.
+- A new `memory.events` OOM counter or systemd `oom-kill` result blocks the goal. The worker records the phase, a redacted command label, memory evidence and limits. A killed compiler or a swallowed refusal does not qualify as a verification pass. A bare signal or exit 137 is not proof of OOM. A restarted supervisor checks the stop record before doing work. Missing confirmation prevents automatic verification replay.
+- Inspect `bloodpie goal status` or `/goal status` and the private checkpoint. The run's `*-memory.json` records safety incidents; `--json` omits raw verifier arguments. The private checkpoint still needs the configured verifier argv for resumption. Never put credentials there. Review partial edits, the last receipt and provider billing. Only after review, `bloodpie goal resume --reviewed` or `/goal resume --reviewed` acknowledges the incident. This does not override limits or allow a prohibited verifier. Do not retry a blocked native verifier. Plan separate supervised native verification instead.
+- `python3 -B scripts/test-goal-memory.py` runs offline tests with simulated counters, fake commands and temporary checkpoints. It does not compile the application or connect to providers.

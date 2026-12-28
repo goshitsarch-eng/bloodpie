@@ -43,7 +43,7 @@
             '';
             installPhase = ''
               mkdir -p $out/bin $out/share/bloodpie
-              cp bloodpie bloodpie-goal.py bloodpie-tui bloodpie-chord $out/bin/
+              cp bloodpie bloodpie-goal.py bloodpie_memory.py bloodpie-tui bloodpie-chord $out/bin/
               cp catalog.json $out/share/bloodpie/
             '';
           };
