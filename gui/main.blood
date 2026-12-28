@@ -1,0 +1,213 @@
+/// Bloodpie Desktop: a native window over the same agent core as the terminal UI.
+/// The core runs on a worker task. A second task blocks on the worker's messages,
+/// hands them to the window and pokes a socket the window watches, so an idle
+/// window sleeps in the event loop and uses no CPU.
+namespace desktop
+
+/// The one libc call the standard library does not expose.
+extern service DesktopSys {
+    @target(os: "linux", os: "macos")
+    fn chdir(@ptr path: [u8]) -> i32 = "chdir";
+}
+
+pub struct Options {
+    pub project: str = "",
+    /// Text to leave in the composer without sending it.
+    pub draft: str = "",
+    pub screenshot: str = "",
+    pub prompt: str = "",
+    pub width: f32 = 1180.0,
+    pub height: f32 = 760.0,
+}
+
+priv const USAGE: str = "usage: bloodpie-desktop [--project DIR] [--prompt TEXT | --draft TEXT] [--size WxH] [--screenshot FILE.png]"
+
+pub fn parse_args(argv: Vec<str>) -> Option<desktop.Options> {
+    let options = desktop.Options {}
+    let i: u64 = 0
+    while i < argv.len() {
+        let flag = argv[i].clone()
+        if i + 1 >= argv.len() { return .None }
+        let value = argv[i + 1].clone()
+        if flag == "--screenshot" { options.screenshot = value }
+        else if flag == "--project" { options.project = value }
+        else if flag == "--draft" { options.draft = value }
+        else if flag == "--prompt" { options.prompt = value }
+        else if flag == "--size" {
+            let parts = value.split("x")
+            if parts.len() != 2 { return .None }
+            let w = std.num.parse_u64(parts[0]) ?? 0u64
+            let h = std.num.parse_u64(parts[1]) ?? 0u64
+            if w < 320 || h < 240 || w > 8000 || h > 8000 { return .None }
+            options.width = w.to_f32()
+            options.height = h.to_f32()
+        } else { return .None }
+        i += 2
+    }
+    .Some(options)
+}
+
+/// Makes `directory` the project: the agent's tools work in the process
+/// directory, and sessions are filed under `PWD`.
+priv fn enter_project(directory: str) -> Option<std.sys.EnvPatch> needs { DesktopSys, std.sys.Env } {
+    let full = if directory.starts_with("/") { "${directory}" } else { "${std.sys.Env.var("PWD") ?? "."}/${directory}" }
+    let path: Vec<u8> = []
+    for i in 0..full.len() { path.push(full.byte(i)) }
+    path.push(0u8)
+    if DesktopSys.chdir(path[0..path.len()]) != 0 { return .None }
+    let patch = std.sys.EnvPatch.new().set("PWD", full) catch { std.Malformed { .. } => return .None }
+    .Some(patch)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.PoolTasks, ui.WindowHost, DesktopSys } {
+        let .Some(options) = desktop.parse_args(std.os.args()) else {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+        let patch = std.sys.EnvPatch.new()
+        if !options.project.is_empty() {
+            let .Some(entered) = enter_project(options.project) else {
+                std.sys.Stdio.eprintln("bloodpie-desktop: cannot open ${options.project}")
+                return 1
+            }
+            patch = entered
+        }
+        provide { std.sys.Env.Overlay(move patch) } {
+            let wake = terminal.WakeChannel.open()
+            defer terminal.WakeChannel.close(move wake)
+            let waker = wake.waker()
+            let inbox = std.sync.Channel.new<bloodpie.tuiapp.Msg>(64)
+            defer std.sync.Channel.release(inbox)
+            let inbox_sink = std.sync.Shared.new_mutex(inbox.sink())
+            let result = provide { bloodpie.tuiapp.ChannelDeltas(inbox_sink, waker) } {
+                serve(options, wake, inbox, inbox_sink)
+            }
+            std.sync.Shared.release_mutex_with(move inbox_sink) { move sk => std.sync.Sink.release(move sk) }
+            result
+        }
+    }
+}
+
+/// Provides the model transport. Keep in step with `bloodpie.tuiapp.run_session`.
+priv fn serve(options: desktop.Options, wake: terminal.WakeChannel, inbox: std.sync.Channel<bloodpie.tuiapp.Msg>, inbox_sink: std.sync.Shared<std.sync.Mutex<std.sync.Sink<bloodpie.tuiapp.Msg>>>) -> u8 needs { ui.WindowHost, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Random, bloodpie.ai.Deltas, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let root = bloodpie.config.agent_root(home)
+    let offline = (std.sys.Env.var("BLOODPIE_HTTP") ?? "") == "0"
+    let settings = bloodpie.config.load_settings(home)
+    let keys: Vec<(str, str)> = []
+    if !offline {
+        keys = provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } { bloodpie.providers.load_keys(false) }
+    }
+    let classifier_keys = keys.clone()
+    let image_keys = keys.clone()
+    let retention = std.sys.Env.var("PI_CACHE_RETENTION") ?? ""
+    provide { bloodpie.providers.Http(move keys, settings.retry_max, settings.retry_delay_ms, settings.http_timeout_ms, settings.http_idle_timeout_ms, retention.clone(), root.clone(), offline), bloodpie.providers.HttpClassifier(move classifier_keys, root.clone(), offline), bloodpie.providers.HttpImageGen(move image_keys, root.clone(), offline), http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
+        session(options, wake, inbox, inbox_sink)
+    }
+}
+
+priv fn session(options: desktop.Options, wake: terminal.WakeChannel, inbox: std.sync.Channel<bloodpie.tuiapp.Msg>, inbox_sink: std.sync.Shared<std.sync.Mutex<std.sync.Sink<bloodpie.tuiapp.Msg>>>) -> u8 needs { ui.WindowHost, bloodpie.ai.Classifier, bloodpie.ai.ImageGen, bloodpie.ai.Transport, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Fs, std.sys.Process, http.Client, std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Random, bloodpie.ai.Deltas, std.sys.Stdio } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let settings = bloodpie.config.load_settings(home)
+    let pair = try std.os.unix_pair_nonblocking()
+    let .Ok((reader, writer)) = move pair else {
+        std.sys.Stdio.eprintln("bloodpie-desktop: cannot create the wake socket")
+        return 1
+    }
+    let writer_raw = std.os.into_raw(move writer)
+    // The worker wakes this channel; nothing waits on it here.
+    let worker_waker = wake.waker()
+    let mailbox = std.sync.Channel.new<bloodpie.tuiapp.Msg>(64)
+    defer std.sync.Channel.release(mailbox)
+    let post = mailbox.sink()
+    let work = std.sync.Channel.new<bloodpie.tuiapp.Work>(4)
+    defer std.sync.Channel.close_drain(move work) { move item => { std.tasks.CancelSource.close(move item.cancel); std.sync.Shared.release_mutex(move item.steer); std.sync.Shared.release_mutex(move item.ui) } }
+    let cancel_box = std.sync.Shared.new_mutex(std.tasks.CancelSource.new())
+    let steer_box = std.sync.Shared.new_mutex<Vec<str>>([])
+    let ui_box = bloodpie.codemode.ui_new("tui")
+    let core = bloodpie.tuiapp.boot_state(settings, "", [], "", bloodpie.config.agent_root(home))
+    let app = desktop.App { core: move core, opening_prompt: options.prompt.clone() }
+    if !options.draft.is_empty() {
+        app.composer = desktop.Buffer.of(options.draft)
+        desktop.push_input(mut app)
+    }
+    desktop.refresh_sessions(mut app)
+    let work_sink = work.sink()
+    let status = scope {
+        let task = fork { bloodpie.tuiapp.worker(work, inbox_sink, worker_waker) }
+        let bridge = fork {
+            loop {
+                let .Ok(msg) = try std.sync.Channel.recv(inbox) else { break }
+                if post.send(move msg) is .Err(_) { break }
+                let _sent = try std.os.write_raw_all(writer_raw, [1u8])
+            }
+        }
+        let code = window(options, mut app, reader, mailbox, work_sink, cancel_box, steer_box, ui_box)
+        // Release a sender waiting for space before joining the worker.
+        std.sync.Channel.close(inbox)
+        std.sync.Channel.close(mailbox)
+        std.sync.Shared.with_mutex<std.tasks.CancelSource, ()>(cancel_box, { mut src => src.cancel() })
+        std.sync.Channel.close(work)
+        std.tasks.Task.join_ok(move task)
+        std.tasks.Task.join_ok(move bridge)
+        code
+    }
+    std.sync.Sink.release(move work_sink)
+    std.sync.Sink.release(move post)
+    std.sync.Shared.release_mutex_with(move cancel_box) { move src => std.tasks.CancelSource.close(move src) }
+    std.sync.Shared.release_mutex(move steer_box)
+    std.sync.Shared.release_mutex(move ui_box)
+    let _a = try std.os.close(move reader)
+    let _b = try std.os.close(move std.os.from_raw(writer_raw))
+    status
+}
+
+priv fn window(options: desktop.Options, mut app: desktop.App, reader: std.os.Fd, mailbox: std.sync.Channel<bloodpie.tuiapp.Msg>, work_sink: std.sync.Sink<bloodpie.tuiapp.Work>, cancel_box: std.sync.Shared<std.sync.Mutex<std.tasks.CancelSource>>, steer_box: std.sync.Shared<std.sync.Mutex<Vec<str>>>, ui_box: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) -> u8 needs { ui.WindowHost, bloodpie.ai.Classifier, bloodpie.ai.ImageGen, bloodpie.ai.Transport, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, http.Client, std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Random, bloodpie.ai.Deltas, std.sys.Stdio } {
+    let shooting = !options.screenshot.is_empty()
+    let r = if shooting { ui.app.Runner.open_headless<ui.app.Main, desktop.Act>() } else { ui.app.Runner.open<ui.app.Main, desktop.Act>() }
+    defer r.close()
+    r.font(desktop.FACE_TEXT, "IBM Plex Sans")
+    r.font(desktop.FACE_STRONG, "IBM Plex Sans", 2u8)
+    r.font(desktop.FACE_CODE, "IBM Plex Mono")
+    if shooting { r.set_idle_wait_ms(40) }
+    let reader_raw = reader.borrow().raw_fd()
+    let quiet: u64 = 0
+    let turns: u64 = 0
+    while r.next(mut app,
+        |_app, mut sh| {
+            sh.window(ui.app.MAIN, "Bloodpie", options.width, options.height)
+            sh.fd(reader_raw, desktop.Act.Wake)
+        },
+        |_window, view, mut v| desktop.draw(view, mut v),
+        |mut state, move act, mut cmds| desktop.apply(mut state, move act, mut cmds, reader, mailbox, work_sink, cancel_box, steer_box, ui_box),
+    ) {
+        if !app.started {
+            app.started = true
+            let _sent = r.send(mut app, ui.app.MAIN, desktop.Act.Start, |mut state, move act, mut cmds| desktop.apply(mut state, move act, mut cmds, reader, mailbox, work_sink, cancel_box, steer_box, ui_box))
+        }
+        if !app.copy_out.is_empty() {
+            let text = app.copy_out.clone()
+            app.copy_out = ""
+            let _found = r.with_window(ui.app.MAIN, |mut w| { let _ok = w.clipboard_write(text) })
+        }
+        if app.paste_wanted {
+            app.paste_wanted = false
+            let pasted = ""
+            let _found = r.with_window(ui.app.MAIN, |mut w| { if w.clipboard_read() is .Some(text) { pasted = text.clone() } })
+            desktop.paste(mut app, pasted)
+            r.invalidate_all()
+        }
+        if shooting {
+            // Capture once the window has been still for a few turns.
+            turns += 1
+            quiet = if app.core.busy { 0 } else { quiet + 1 }
+            if quiet >= 8 || turns >= 2000 {
+                let saved = false
+                let _found = r.with_window(ui.app.MAIN, |mut w| { saved = w.screenshot(options.screenshot) })
+                return if saved { 0 } else { 3 }
+            }
+        }
+    }
+    0
+}

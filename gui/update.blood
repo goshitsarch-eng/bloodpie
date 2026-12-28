@@ -1,0 +1,403 @@
+/// What the window does with input. The agent's behaviour lives in
+/// `bloodpie.tuiapp`; this turns clicks and keys into the terminal events it
+/// already handles, and keeps the composer in step with its input line.
+namespace desktop
+
+pub enum Act {
+    Start,
+    Wake,
+    Key { key: ui.KeyIn, mods: ui.Mods },
+    Typed { text: str },
+    /// Pointer in the composer: visual line, column and the wrap width used.
+    Point { line: u64, column: u64, width: u64, extend: bool, clicks: u32 },
+    Release,
+    Send,
+    Stop,
+    Pick { index: u64 },
+    Dismiss,
+    Run { command: str },
+    Suggest { index: u64 },
+    Open { path: str },
+    Scroll { rows: i64 },
+    CopyLink,
+    Sidebar,
+}
+
+pub struct Session { pub path: str, pub label: str, pub detail: str }
+
+pub struct App {
+    pub core: bloodpie.tuiapp.State,
+    pub composer: desktop.Buffer = desktop.Buffer {},
+    /// Transcript entries scrolled back from the newest.
+    pub back: u64 = 0,
+    pub sessions: Vec<desktop.Session> = [],
+    pub sidebar: bool = true,
+    pub dragging: bool = false,
+    /// Set by `update` and performed by the window loop, which owns the clipboard.
+    pub copy_out: str = "",
+    pub paste_wanted: bool = false,
+    pub started: bool = false,
+    /// A prompt to submit as soon as the window is up.
+    pub opening_prompt: str = "",
+}
+
+priv const SESSION_LIMIT: u64 = 40
+
+pub fn composer_id() -> ui.Id {
+    ui.key("root").child("body").child("main").child("dock").child("composer")
+}
+
+/// The most recent sessions for this project, newest first.
+pub fn refresh_sessions(mut app: desktop.App) needs { std.sys.Fs, std.sys.Env } {
+    let root = bloodpie.config.session_root(app.core.home)
+    let project = bloodpie.session.session_dir_name(std.sys.Env.var("PWD") ?? ".")
+    // Newest first.
+    let files = bloodpie.session.session_files_in("$root/$project")
+    let found: Vec<desktop.Session> = []
+    for file in files {
+        if found.len() >= SESSION_LIMIT { break }
+        let path = file.clone()
+        // A damaged or unreadable session is simply not listed.
+        let loaded: Option<Vec<bloodpie.session.Entry>> = try bloodpie.session.load_for_update(path, false)
+        let .Some(entries) = move loaded else { continue }
+        let label = bloodpie.session.session_name(entries)
+        if label.is_empty() {
+            for e in entries {
+                if e is .Message { role: "user", text, .. } { label = text.replace("\n", " "); break }
+            }
+        }
+        if label.is_empty() { continue }
+        let count = bloodpie.session.message_count(entries)
+        found.push(desktop.Session { path: move path, label: move label, detail: "$count messages" })
+    }
+    app.sessions = found
+}
+
+/// Loads the composer into the core's input line.
+pub fn push_input(mut app: desktop.App) {
+    app.core.input.set_text(app.composer.text.clone())
+}
+
+/// Takes back whatever the core did to its input line (completion, recall, fork).
+pub fn pull_input(mut app: desktop.App) {
+    let text = app.core.input.text().clone()
+    if text != app.composer.text { app.composer = desktop.Buffer.of(text) }
+}
+
+pub fn picking(app: desktop.App) -> bool {
+    !app.core.picker.is_empty() || app.core.picker_searchable
+}
+
+/// True while keys belong to a picker or a sign-in prompt, not the composer.
+pub fn modal(app: desktop.App) -> bool {
+    desktop.picking(app) || !app.core.pending_login.is_empty() || app.core.signing_in
+}
+
+pub fn terminal_key(key: ui.KeyIn, mods: ui.Mods) -> Option<terminal.Event> {
+    let code: u32 = match key {
+        .Tab => terminal.KEY_TAB,
+        .Enter => terminal.KEY_ENTER,
+        .Escape => terminal.KEY_ESCAPE,
+        .Backspace => terminal.KEY_BACKSPACE,
+        .Delete => terminal.KEY_DELETE,
+        .Insert => terminal.KEY_INSERT,
+        .Space => 32u32,
+        .Home => terminal.KEY_HOME,
+        .End => terminal.KEY_END,
+        .PageUp => terminal.KEY_PAGE_UP,
+        .PageDown => terminal.KEY_PAGE_DOWN,
+        .Left => terminal.KEY_LEFT,
+        .Right => terminal.KEY_RIGHT,
+        .Up => terminal.KEY_UP,
+        .Down => terminal.KEY_DOWN,
+        .Char { ch } => ch,
+        _ => return .None,
+    }
+    let bits: u8 = 0
+    if mods.shift { bits = bits | terminal.MOD_SHIFT }
+    if mods.opt { bits = bits | terminal.MOD_ALT }
+    // The toolkit reports the primary shortcut modifier (Ctrl on Linux and
+    // Windows, Command on macOS) as `cmd`; the core's shortcuts use Ctrl.
+    if mods.ctrl || mods.cmd { bits = bits | terminal.MOD_CTRL }
+    .Some(terminal.Event.Key { code, mods: bits, kind: terminal.KEY_PRESS })
+}
+
+/// Soft-wraps the composer into byte ranges of at most `width` characters,
+/// preferring to break after a space.
+pub fn wrap(text: str, width: u64) -> Vec<(u64, u64)> {
+    let limit = if width < 8 { 8u64 } else { width }
+    let out: Vec<(u64, u64)> = []
+    let start: u64 = 0
+    let at: u64 = 0
+    let column: u64 = 0
+    let space: u64 = 0
+    let since_space: u64 = 0
+    while at < text.len() {
+        if text.byte(at) == 10 {
+            out.push((start, at))
+            at += 1
+            start = at; column = 0; space = 0; since_space = 0
+            continue
+        }
+        if column == limit {
+            if space > start {
+                out.push((start, space))
+                start = space
+                column = since_space
+            } else {
+                out.push((start, at))
+                start = at
+                column = 0
+            }
+            space = 0; since_space = 0
+            continue
+        }
+        let next = at + 1
+        while next < text.len() && !text.is_char_boundary(next) { next += 1 }
+        column += 1
+        since_space += 1
+        if text.byte(at) == 32 { space = next; since_space = 0 }
+        at = next
+    }
+    out.push((start, text.len()))
+    out
+}
+
+/// The byte offset `column` characters into visual line `line`.
+pub fn offset_at(text: str, width: u64, line: u64, column: u64) -> u64 {
+    let rows = desktop.wrap(text, width)
+    let row = if line < rows.len() { line } else { rows.len() - 1 }
+    let (start, end) = rows[row]
+    let at = start
+    for _ in 0..column {
+        if at >= end { break }
+        at += 1
+        while at < end && !text.is_char_boundary(at) { at += 1 }
+    }
+    at
+}
+
+test "composer wraps at spaces and maps clicks back to bytes" {
+    let rows = desktop.wrap("alpha beta gamma\nxy", 10)
+    assert rows.len() == 3
+    assert rows[0] == (0, 6)
+    assert rows[1] == (6, 16)
+    assert rows[2] == (17, 19)
+    assert desktop.offset_at("alpha beta gamma\nxy", 10, 1, 2) == 8
+    assert desktop.offset_at("alpha beta gamma\nxy", 10, 9, 99) == 19
+    assert desktop.wrap("", 10).len() == 1
+    assert desktop.wrap("abcdefghijkl", 8).len() == 2
+}
+
+/// Feeds one key to the core exactly as the terminal would deliver it.
+priv fn core_key(mut app: desktop.App, mut cmds: ui.Cmds<desktop.Act>, key: ui.KeyIn, mods: ui.Mods, work_sink: std.sync.Sink<bloodpie.tuiapp.Work>, cancel_box: std.sync.Shared<std.sync.Mutex<std.tasks.CancelSource>>, steer_box: std.sync.Shared<std.sync.Mutex<Vec<str>>>, ui_box: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) needs { bloodpie.ai.Classifier, bloodpie.ai.ImageGen, bloodpie.ai.Transport, std.sys.Fs, std.sys.Process, http.Client, std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Env, bloodpie.ai.Deltas, std.sys.Stdio } {
+    let .Some(event) = desktop.terminal_key(key, mods) else { return }
+    desktop.push_input(mut app)
+    let action = bloodpie.tuiapp.handle_event(mut app.core, event, [], work_sink, cancel_box, steer_box, ui_box)
+    desktop.pull_input(mut app)
+    if action is .Quit { cmds.quit() }
+}
+
+/// Keeps completion and recall state in step after the composer text changes.
+priv fn edited(mut app: desktop.App) {
+    app.core.recall = 0
+    app.core.ac_idx = 0
+    desktop.push_input(mut app)
+}
+
+priv fn scroll(mut app: desktop.App, rows: i64) {
+    if rows == 0 { app.back = 0 }
+    else if rows < 0 {
+        let down = (0 - rows).to_u64()
+        app.back = if app.back > down { app.back - down } else { 0 }
+    } else {
+        let limit = if app.core.lines.len() > 1 { app.core.lines.len() - 1 } else { 0 }
+        let next = app.back + rows.to_u64()
+        app.back = if next > limit { limit } else { next }
+    }
+}
+
+priv fn suggesting(mut app: desktop.App) -> bool {
+    desktop.push_input(mut app)
+    !bloodpie.tuiapp.ac_candidates(app.core).is_empty()
+}
+
+/// Pasted text goes to whichever field has the keyboard.
+pub fn paste(mut app: desktop.App, pasted: str) {
+    let text = pasted.replace("\r\n", "\n")
+    if text.is_empty() { return }
+    if !app.core.pending_login.is_empty() {
+        bloodpie.tuiapp.paste_key(mut app.core, text)
+    } else if !desktop.modal(app) {
+        app.composer.insert(text)
+        edited(mut app)
+    }
+}
+
+pub fn apply(mut app: desktop.App, move act: desktop.Act, mut cmds: ui.Cmds<desktop.Act>, reader: std.os.Fd, mailbox: std.sync.Channel<bloodpie.tuiapp.Msg>, work_sink: std.sync.Sink<bloodpie.tuiapp.Work>, cancel_box: std.sync.Shared<std.sync.Mutex<std.tasks.CancelSource>>, steer_box: std.sync.Shared<std.sync.Mutex<Vec<str>>>, ui_box: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) needs { bloodpie.ai.Classifier, bloodpie.ai.ImageGen, bloodpie.ai.Transport, std.os.Libc, std.sys.Fs, std.sys.Process, http.Client, std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Env, bloodpie.ai.Deltas, std.sys.Stdio } {
+    let none = ui.Mods {}
+    match move act {
+        .Start => {
+            cmds.focus(desktop.composer_id())
+            if !app.opening_prompt.is_empty() {
+                app.composer = desktop.Buffer.of(app.opening_prompt)
+                app.opening_prompt = ""
+                core_key(mut app, mut cmds, .Enter, none, work_sink, cancel_box, steer_box, ui_box)
+            }
+        },
+        .Wake => {
+            let scratch = [0u8; 64]
+            loop {
+                let got = try std.os.read(reader, mut scratch)
+                let .Ok(n) = move got else { break }
+                if n == 0 { break }
+            }
+            let finished = false
+            loop {
+                let .Ok(msg) = std.sync.Channel.try_recv(mailbox) else { break }
+                if msg is .Done { .. } || msg is .Saved { .. } { finished = true }
+                desktop.push_input(mut app)
+                let action = bloodpie.tuiapp.step(mut app.core, move msg, work_sink, cancel_box, steer_box, ui_box)
+                desktop.pull_input(mut app)
+                if action is .Quit { cmds.quit() }
+            }
+            if finished { desktop.refresh_sessions(mut app) }
+        },
+        .Typed { text } => {
+            if desktop.modal(app) {
+                for ch in text.chars() {
+                    core_key(mut app, mut cmds, .Char { ch: ch.to_u64().to_u32() }, none, work_sink, cancel_box, steer_box, ui_box)
+                }
+            } else {
+                app.composer.insert(text)
+                edited(mut app)
+            }
+        },
+        .Key { key, mods } => {
+            if desktop.modal(app) {
+                if key is .Char { ch } && ch == 'v' && (mods.ctrl || mods.cmd) { app.paste_wanted = true }
+                else { core_key(mut app, mut cmds, key, mods, work_sink, cancel_box, steer_box, ui_box) }
+                return
+            }
+            let word = mods.ctrl || mods.cmd || mods.opt
+            match key {
+                .Enter => {
+                    if mods.shift || mods.opt { app.composer.insert("\n"); edited(mut app) }
+                    else if !app.composer.text.trim().is_empty() {
+                        app.back = 0
+                        core_key(mut app, mut cmds, .Enter, none, work_sink, cancel_box, steer_box, ui_box)
+                    }
+                },
+                .Space => { if !mods.ctrl && !mods.cmd { app.composer.insert(" "); edited(mut app) } },
+                .Backspace => {
+                    if word && app.composer.anchor == app.composer.caret { app.composer.go(.WordLeft, true) }
+                    app.composer.backspace()
+                    edited(mut app)
+                },
+                .Delete => {
+                    if word && app.composer.anchor == app.composer.caret { app.composer.go(.WordRight, true) }
+                    app.composer.delete_forward()
+                    edited(mut app)
+                },
+                .Left => app.composer.go(if word { .WordLeft } else { .Left }, mods.shift),
+                .Right => app.composer.go(if word { .WordRight } else { .Right }, mods.shift),
+                .Home => app.composer.go(if mods.ctrl || mods.cmd { .Start } else { .LineStart }, mods.shift),
+                .End => app.composer.go(if mods.ctrl || mods.cmd { .End } else { .LineEnd }, mods.shift),
+                .Up => {
+                    let recall = !mods.shift && (app.composer.line_count() <= 1 || app.core.recall > 0)
+                    if suggesting(mut app) || recall { core_key(mut app, mut cmds, key, mods, work_sink, cancel_box, steer_box, ui_box) }
+                    else { app.composer.go(.Up, mods.shift) }
+                },
+                .Down => {
+                    let recall = !mods.shift && (app.composer.line_count() <= 1 || app.core.recall > 0)
+                    if suggesting(mut app) || recall { core_key(mut app, mut cmds, key, mods, work_sink, cancel_box, steer_box, ui_box) }
+                    else { app.composer.go(.Down, mods.shift) }
+                },
+                .PageUp => scroll(mut app, 5),
+                .PageDown => scroll(mut app, -5),
+                .Char { ch } => {
+                    let command = mods.ctrl || mods.cmd
+                    if command && ch == 'a' { app.composer.select_all() }
+                    else if command && ch == 'v' { app.paste_wanted = true }
+                    else if command && (ch == 'c' || ch == 'x') {
+                        let chosen = app.composer.selected()
+                        if !chosen.is_empty() {
+                            app.copy_out = chosen
+                            if ch == 'x' { app.composer.insert(""); edited(mut app) }
+                        } else if ch == 'c' && app.core.busy {
+                            core_key(mut app, mut cmds, .Escape, none, work_sink, cancel_box, steer_box, ui_box)
+                        }
+                    } else if command || mods.opt {
+                        core_key(mut app, mut cmds, key, mods, work_sink, cancel_box, steer_box, ui_box)
+                    }
+                },
+                _ => core_key(mut app, mut cmds, key, mods, work_sink, cancel_box, steer_box, ui_box),
+            }
+        },
+        .Point { line, column, width, extend, clicks } => {
+            let at = desktop.offset_at(app.composer.text, width, line, column)
+            app.composer.caret = at
+            if !extend { app.composer.anchor = at }
+            if clicks == 2 {
+                app.composer.go(.WordLeft, false)
+                app.composer.go(.WordRight, true)
+            } else if clicks >= 3 {
+                app.composer.select_all()
+            }
+            if clicks > 0 { app.dragging = true }
+            cmds.focus(desktop.composer_id())
+        },
+        .Release => app.dragging = false,
+        .Send => core_key(mut app, mut cmds, .Enter, none, work_sink, cancel_box, steer_box, ui_box),
+        .Stop => core_key(mut app, mut cmds, .Escape, none, work_sink, cancel_box, steer_box, ui_box),
+        .Pick { index } => {
+            if index < app.core.picker.len() {
+                app.core.picker_idx = index
+                core_key(mut app, mut cmds, .Enter, none, work_sink, cancel_box, steer_box, ui_box)
+            }
+            cmds.focus(desktop.composer_id())
+        },
+        .Dismiss => {
+            core_key(mut app, mut cmds, .Escape, none, work_sink, cancel_box, steer_box, ui_box)
+            cmds.focus(desktop.composer_id())
+        },
+        .Run { command } => {
+            let draft = app.composer.text.clone()
+            app.composer = desktop.Buffer.of(command)
+            app.back = 0
+            core_key(mut app, mut cmds, .Enter, none, work_sink, cancel_box, steer_box, ui_box)
+            if app.composer.text.is_empty() { app.composer = desktop.Buffer.of(draft) }
+            desktop.push_input(mut app)
+            cmds.focus(desktop.composer_id())
+        },
+        .Suggest { index } => {
+            desktop.push_input(mut app)
+            app.core.ac_idx = index
+            core_key(mut app, mut cmds, .Tab, none, work_sink, cancel_box, steer_box, ui_box)
+            cmds.focus(desktop.composer_id())
+        },
+        .Open { path } => {
+            let draft = app.composer.text.clone()
+            app.composer = desktop.Buffer.of("/resume")
+            app.back = 0
+            core_key(mut app, mut cmds, .Enter, none, work_sink, cancel_box, steer_box, ui_box)
+            if app.core.picker_kind == "resume" {
+                let i: u64 = 0
+                for candidate in app.core.picker_paths {
+                    if candidate == path { break }
+                    i += 1
+                }
+                if i < app.core.picker_paths.len() {
+                    app.core.picker_idx = i
+                    core_key(mut app, mut cmds, .Enter, none, work_sink, cancel_box, steer_box, ui_box)
+                }
+            }
+            app.composer = desktop.Buffer.of(draft)
+            desktop.push_input(mut app)
+            cmds.focus(desktop.composer_id())
+        },
+        .Scroll { rows } => scroll(mut app, rows),
+        .CopyLink => app.copy_out = app.core.login_url.clone(),
+        .Sidebar => app.sidebar = !app.sidebar,
+    }
+}

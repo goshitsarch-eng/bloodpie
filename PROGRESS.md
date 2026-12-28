@@ -26,13 +26,30 @@ Branch: `claude/mission` (separate from `main`, which another agent is also edit
 
 Type check 14 s / 1.6 GiB. Tests 114/114 before and after. End-to-end (before and after): session contracts, 24 offline scenarios, model picker, login, 1,003-turn terminal session: all pass.
 
+Compiler memory can be capped further: `BLOOD_JOBS=1 BLOOD_THREADS=1 BLOOD_WORKERS=1` builds `bloodpie` in 226 s with a 5.8 GiB peak (default settings: 96 s, 10.7 GiB). What is left is inherent size: 26k functions, with only `agent.run_tools` and `agent.run_hosted_traced` still compiled twice.
+
+### Runtime (offline provider, full model catalog), before → after
+
+| Measure | Result |
+|---|---|
+| `--version` | 0.5 ms |
+| One print-mode turn | 13.5 → 13.2 ms |
+| RPC idle memory | 17.4 → 17.0 MiB; 0 ms CPU over 10 s; `get_state` median 0.03 ms |
+| RPC after 500 turns | 19.3 → 18.0 MiB |
+| TUI idle | 17.5 → 17.4 MiB, no CPU, nothing written |
+
+## Desktop app (`gui/`)
+
+A native window over the same core as the terminal UI. Clicks and keys become terminal events handled by `tuiapp.handle_event`, and worker messages go through `tuiapp.step`, so commands, pickers, steering and sign-in are not written twice. Build with `python3 scripts/build-gui.py` (assembles a workspace under `dist/`; the root package stays standalone).
+
+`tuiapp.blood` changed only by moving code into `boot_state`, `step` and `handle_event`. It was reindented, so merge with `git merge -Xignore-space-change`.
+
 ## Next
 
-1. Find what else makes `bloodpie` need 10 GiB.
-2. Runtime baseline: idle memory, CPU, startup, latency.
-3. Desktop app (`ui` library): it does not exist yet. New build.
-4. Release builds against an older glibc (current output needs glibc 2.42).
-5. TUI, CLI and RPC improvements; packaging; docs.
+1. Screenshot review and polish of the desktop app.
+2. Release builds against an older glibc (current output needs glibc 2.42).
+3. ARM64 cross-build of this branch.
+4. TUI, CLI and RPC improvements; packaging; docs.
 
 ## Platform status
 
