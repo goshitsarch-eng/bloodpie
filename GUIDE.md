@@ -41,6 +41,12 @@ If the footer shows `faux/faux-1`, the offline test provider is active. Check th
 
 **Enter** sends a message or queues your next message. **Esc** interrupts a running turn. **Up** and **Down** recall prompts, **Tab** completes commands and **Page Up** and **Page Down** scroll the transcript.
 
+**Slash shortcuts:** Type `/mode` or `/mo` and press **Enter** to open the model picker. Enter runs the highlighted suggestion, including the first one. Use **↑/↓** to change the selection or **Tab** to fill the command without running it.
+
+**Copy part of a reply:** drag across visible text, then use your terminal's Copy shortcut (**Ctrl+Shift+C** on most Linux terminals, **Cmd+C** on macOS) or its right-click menu. Use `/copy` to copy the entire last reply when a clipboard tool is available. Plain **Ctrl+C** is a Bloodpie shortcut, not Copy.
+
+Mouse tracking is off by default so the terminal can highlight text. For mouse-wheel scrolling within Bloodpie, launch `BLOODPIE_MOUSE=1 bloodpie` or `BLOODPIE_MOUSE=1 bloodpie-tui`. With tracking on, many terminals let you select by holding **Shift** while dragging.
+
 Use `/compact` to summarize older context in a long chat. Use `/new` to start another session and `/resume` to return to a saved one. Sessions live in `~/.bloodpie/agent/sessions` by default. Type `/quit` to exit.
 
 ## Use the shell
@@ -122,9 +128,22 @@ Defaults: 1,536 MiB RAM for the service and its children, 512 MiB swap, 100% CPU
 `status` reports the active task, counters, reason and private checkpoint path under `$XDG_STATE_HOME/bloodpie/goals` (default `~/.local/state/bloodpie/goals`). The same folder contains `verify.log` and verification receipts. `--json` is available on each subcommand. To test goal control without an external account on a supported Linux host, run `python3 scripts/test-goal.py ./bloodpie`.
 
 
+### Changing verification on resume
+
+Use `resume --verify` to replace the command for all remaining tasks in a paused, blocked or interrupted goal. The CLI and TUI use the same checkpoint. Quoted arguments are supported; no shell is invoked automatically. The executable must be on PATH or be an executable file. For example, preview a lightweight static check:
+
+```text
+./bloodpie goal resume --dry-run --verify "blood check"
+/goal resume --dry-run --verify "blood check"
+```
+
+A resume preview checks the remaining budget, time, executable and current memory policy. It does **not** run the verifier, start the worker, or save the proposed change. The normal `start --dry-run` still only previews the checklist. To actually resume, repeat the command without `--dry-run` and include `--reviewed` when the worker requires incident review. For example, after inspecting the edits, billing and verification requirements, use `./bloodpie goal resume --reviewed --verify "python3 path/to/reviewed_tests.py"` with a real, reviewed test script. In the TUI use `/goal resume` with the same flags.
+
+The new command takes effect only on a real resume. The model, cumulative steps, spending, remaining time, limits and historical receipts carry over. Omitting `--verify` retains the saved command. A replacement cannot override a memory refusal, reset exhausted budgets, or authorize a stopped goal. Choose a verifier covering every remaining item: a successful verifier can mark a task done. `blood check` alone is **not** adequate for runtime performance, native correctness or release verification.
+
 ### Goal memory safety and recovery
 
-- A preview is not an admission check. Before launching, before each turn and before verification, the supervisor checks Linux `MemAvailable`, 10-second memory pressure (host and cgroup PSI), and remaining memory under the tightest `memory.high` or `memory.max` in the cgroup hierarchy. It keeps 5 GiB for the host, does not count swap as RAM, and refuses work at 5% partial or 1% full PSI. The 512 MiB worker swap cap is unchanged.
+- A start preview is not an admission check; a resume preview checks current conditions but does not reserve resources. Before launching, before each turn and before verification, the supervisor checks Linux `MemAvailable`, 10-second memory pressure (host and cgroup PSI), and remaining memory under the tightest `memory.high` or `memory.max` in the cgroup hierarchy. It keeps 5 GiB for the host, does not count swap as RAM, and refuses work at 5% partial or 1% full PSI. The 512 MiB worker swap cap is unchanged.
 - Native Blood builds, `blood test` (including VM invocations), and unknown Blood subcommands are refused inside goals. There is **no automatic downgrade**. `scripts/blood-limited.sh check` is a lightweight manual diagnostic, not proof of native correctness. A user-selected verifier only proves what it actually checks. Do not mark native or release tasks complete based on static checks.
 - The wrapper and worker share a per-user nonblocking compiler lock, one job/thread/worker and a 64 MiB query cache. Blood commands in a worker stay in the existing service, not a sibling scope. Review scripts: the PATH guard is not a sandbox. Absolute compiler paths inside third-party scripts, overwritten PATH, unrelated tools and direct service-manager APIs are not reliably intercepted. Do not use a verifier that bypasses the guard. Other processes can consume memory after admission.
 - A new `memory.events` OOM counter or systemd `oom-kill` result blocks the goal. The worker records the phase, a redacted command label, memory evidence and limits. A killed compiler or a swallowed refusal does not qualify as a verification pass. A bare signal or exit 137 is not proof of OOM. A restarted supervisor checks the stop record before doing work. Missing confirmation prevents automatic verification replay.

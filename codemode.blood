@@ -120,7 +120,7 @@ pub fn load_store(cwd: str) -> Vec<(str, str)> needs { std.sys.Fs } {
     }
 }
 
-pub fn save_store(cwd: str, entries: Vec<(str, str)>) needs { std.sys.Fs } {
+pub fn save_store(cwd: str, entries: Vec<(str, str)>) needs { std.sys.Fs, std.sys.Stdio } {
     let out = "{"
     let first = true
     for e in entries {
@@ -129,8 +129,8 @@ pub fn save_store(cwd: str, entries: Vec<(str, str)>) needs { std.sys.Fs } {
         out.push("\"${bloodpie.rpc.esc(e.0.clone())}\":\"${bloodpie.rpc.esc(e.1.clone())}\"")
     }
     out.push("}")
-    let _d = try std.sys.Fs.make_dir_all("$cwd/.bloodpie")
-    let _w = try std.sys.write_text("$cwd/.bloodpie/codemode-store.json", out)
+    let _d = std.sys.Fs.make_dir_all("$cwd/.bloodpie") catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("could not create codemode store directory"); return } }
+    let _w = std.sys.write_text("$cwd/.bloodpie/codemode-store.json", out) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("could not save codemode store") }
 }
 
 /// Shared stdin line source for extension UI dialogs (Pi extension UI over
@@ -141,6 +141,15 @@ pub struct UiState {
     mode: str = "",
     reader: std.io.StdinLineReader = std.io.StdinLineReader.new(.{}),
     backlog: Vec<str> = [],
+    rpc_bytes: Vec<u8> = [],
+    rpc_eof: bool = false,
+    rpc_done: bool = true,
+    rpc_steering: Vec<str> = [],
+    rpc_follow: Vec<str> = [],
+    rpc_follow_all: bool = false,
+    rpc_compacting: bool = false,
+    rpc_ack: str = "",
+    rpc_answers: Vec<str> = [],
     seq: u64 = 0,
     question: str = "",
     answer: Option<str> = .None,
@@ -157,6 +166,40 @@ pub fn ui_prompt_text(method: str, title: str, message: str, options: Vec<str>) 
     } else {
         "$title > "
     }
+}
+
+fn queued_json(items: Vec<str>) -> str {
+    let quoted: Vec<str> = []
+    for item in items { quoted.push(move "\"${bloodpie.rpc.esc(item)}\"".clone()) }
+    "[${std.text.join(quoted, ",")}]"
+}
+
+pub fn rpc_queues(st: UiState) -> str {
+    "{\"steering\":${queued_json(st.rpc_steering)},\"followUp\":${queued_json(st.rpc_follow)}}"
+}
+
+pub fn rpc_clear(mut st: UiState) -> str {
+    let removed = rpc_queues(st)
+    st.rpc_steering.clear()
+    st.rpc_follow.clear()
+    removed
+}
+
+/// Called under the intake lock. Closing intake and observing an empty
+/// final queue must be atomic, or a late accepted message could be lost.
+pub fn rpc_batch(mut st: UiState, tools: bool, steer_all: bool) -> Vec<str> {
+    if !st.rpc_steering.is_empty() {
+        let n = if steer_all { st.rpc_steering.len() } else { 1 }
+        let batch = st.rpc_steering.slice(0, n)
+        st.rpc_steering = st.rpc_steering.slice(n, st.rpc_steering.len())
+        return batch
+    }
+    if tools { return [] }
+    if st.rpc_follow.is_empty() { st.rpc_done = true; return [] }
+    let n = if st.rpc_follow_all { st.rpc_follow.len() } else { 1 }
+    let batch = st.rpc_follow.slice(0, n)
+    st.rpc_follow = st.rpc_follow.slice(n, st.rpc_follow.len())
+    batch
 }
 
 /// Current dialog mode ("" inert | "rpc" | "term" | "tui").
@@ -248,11 +291,48 @@ pub fn ui_new(mode: str) -> std.sync.Shared<std.sync.Mutex<UiState>> {
     std.sync.Shared.new_mutex(UiState { mode: mode.clone() })
 }
 
+/// RPC shares one input buffer across dispatch, extension dialogs and the
+/// active operation's control reader. Never wait for a partial line in poll mode.
+pub fn rpc_read(mut st: UiState, wait: bool) -> Option<str> needs { std.sys.Stdio } {
+    loop {
+        for i in 0..st.rpc_bytes.len() {
+            if st.rpc_bytes[i] == 10 {
+                let line = st.rpc_bytes.slice(0, i)
+                st.rpc_bytes = st.rpc_bytes.slice(i + 1, st.rpc_bytes.len())
+                return try std.text.from_utf8(line)
+            }
+        }
+        if st.rpc_eof {
+            if st.rpc_bytes.is_empty() { return .None }
+            let tail = st.rpc_bytes.clone()
+            st.rpc_bytes.clear()
+            return try std.text.from_utf8(tail)
+        }
+        if !wait { return .None }
+        rpc_fill(mut st)
+        continue
+    }
+}
+
+pub fn rpc_fill(mut st: UiState) needs { std.sys.Stdio } {
+        let bytes = std.bytes.Bytes.new()
+        let n = std.sys.Stdio.read_in(mut bytes) catch { _ => 0 }
+        if n == 0 { st.rpc_eof = true }
+        for b in bytes.view_of() { st.rpc_bytes.push(move b) }
+        if st.rpc_bytes.len() > std.io.DEFAULT_MAX_LINE_BYTES && !st.rpc_bytes.contains(10) {
+            st.rpc_eof = true
+            st.rpc_bytes.clear()
+        }
+}
+
 /// Next main-loop line: backlog first, then stdin.
 pub fn ui_next_line(ui: std.sync.Shared<std.sync.Mutex<UiState>>) -> Option<str> needs { std.sys.Stdio } {
     let queued: Vec<str> = []
     std.sync.Shared.with_mutex<UiState, ()>(ui, { mut st => if !st.backlog.is_empty() { queued.push(move st.backlog[0].clone()); let rest = st.backlog.slice(1, st.backlog.len()); st.backlog.clear(); for x in rest { st.backlog.push(move x.clone()) } } })
     if !queued.is_empty() { return .Some(queued[0].clone()) }
+    if std.sync.Shared.with_mutex<UiState, bool>(ui, { mut st => st.mode == "rpc" }) {
+        return std.sync.Shared.with_mutex<UiState, Option<str>>(ui, { mut st => rpc_read(mut st, true) })
+    }
     let got: Vec<str> = []
     std.sync.Shared.with_mutex<UiState, ()>(ui, { mut st =>
         let line: Option<Option<str>> = try st.reader.next_line()
@@ -298,7 +378,22 @@ pub fn ui_dialog(ui: std.sync.Shared<std.sync.Mutex<UiState>>, method: str, titl
         let _sent: Option<()> = try std.sys.Stdio.write_out("{\"type\":\"extension_ui_request\",\"id\":\"ui-$id\",\"method\":\"$method\",\"title\":\"${bloodpie.rpc.esc(title.clone())}\"$extra}\n")
         loop (guard: u64 = 0) {
             if guard > 64 { return "" }
-            let line = ui_read_raw(ui)
+            // During an operation only the watcher may read stdin. Never hold
+            // the mutex while waiting for a response or cancellation.
+            let waiting = false
+            let line = std.sync.Shared.with_mutex<UiState, str>(ui, { mut st =>
+                if st.rpc_answers.is_empty() {
+                    if st.rpc_done { rpc_read(mut st, true) ?? "" } else {
+                        waiting = !st.rpc_eof && st.rpc_ack.is_empty() && st.backlog.len() < 256
+                        ""
+                    }
+                } else {
+                    let first = st.rpc_answers[0].clone()
+                    st.rpc_answers = st.rpc_answers.slice(1, st.rpc_answers.len())
+                    first
+                }
+            })
+            if waiting { std.sys.Clock.sleep(std.time.millis(5)); continue(guard) }
             if line.is_empty() { return "" }
             if line.contains("\"extension_ui_response\"") && line.contains("\"ui-$id\"") {
                 if line.contains("\"cancelled\":true") { return "" }
@@ -551,10 +646,10 @@ pub layer ToolsHost(out: std.sync.Shared<std.sync.Mutex<Vec<str>>>, cwd: str, st
             std.sync.Shared.with_mutex<ToolBridge, ()>(bridge, { mut b => b.images_out.push(move (data.clone(), mime.clone())); seq = b.images_out.len() })
             let ext = if mime == "image/jpeg" { "jpg" } else if mime == "image/webp" { "webp" } else { "png" }
             let dir = "$cwd/.bloodpie-tmp-images"
-            let _md = std.sys.Fs.make_dir_all(dir.clone()) catch { std.sys.IoError { .. } => () }
+            let _md = std.sys.Fs.make_dir_all(dir.clone()) catch { std.sys.IoError { .. } => fail lua.Error.host("could not save image") }
             let path = "$dir/image-$seq.$ext"
             let bytes = std.enc.base64_decode_vec(std.bytes.of_str(data.clone()).view_of(), .Standard) catch { std.Malformed { .. } => std.bytes.of_str("") }
-            let _w = std.sys.Fs.write(path.clone(), bytes) catch { std.sys.IoError { .. } => () }
+            let _w = std.sys.Fs.write(path.clone(), bytes) catch { std.sys.IoError { .. } => fail lua.Error.host("could not save image") }
             std.sync.Shared.with_mutex<Vec<str>, ()>(out, { mut v => v.push(move path.clone()) })
             return []
         }

@@ -10,7 +10,7 @@ Keep each item unchecked until its fix passes verification. When closing it, cha
 
 `bloodpie goal start`, `status`, `pause`, `resume` and `stop` are implemented. Linux systemd user-service integration tests passed **12/12** with an isolated loopback model and PTY coverage of `/goal` start, status, pause, resume and stop in both terminal binaries, including crash recovery during verification and budget enforcement. The native suite passed 112/112, and 24/24 session contracts passed. No live provider was used and no repair worker was started on this checkout. Preview task order with `./bloodpie goal start AUDIT-ROADMAP.md --dry-run`. For unattended work use a verifier covering the selected task, not merely a compilation check. See [the goal guide](GUIDE.md#background-goals-experimental-linux).
 
-### Working-tree verification — 18/28 closed
+### Working-tree verification — 22/28 checked (four later worker receipts retained)
 
 Native `/tmp/bp-typed` (SHA-256 `833b7f15960fa531e6d2767b8b473a6dc6c4366b8180ce8ff465cc1851a5046d`, uncommitted changes over `a238659`). Native tests 112/112 without refusals, 24/24 offline scenarios, login fixture, model selection, 1,003-turn PTY plus failure recovery and `blood check` passed. Session contracts: 24/24 passed. `blood lint` exits 1 with 1,396 warnings. The release script now checks silent catches in guarded persistence functions separately. Full release not run.
 
@@ -26,7 +26,7 @@ search 64 MiB sparse, ms 0.59 output bytes 52 peak child KiB so far 18032
 1000 turns: median ms 17.9 max ms 25.38 snapshot bytes 589688 peak child KiB so far 21008
 ```
 
-P2-02 and P2-06 stay open: session snapshots are still full rewrites. Removing copies in the retry and serialization loops reduced lint debt but has not established a repeatable latency win. P2-05 has a focused regression gate, not a complete review of all legacy catches.
+Baseline before the four later worker receipts (P2-02 and P2-05 now checked; P2-06 still open): session snapshots are still full rewrites. Removing copies in the retry and serialization loops reduced lint debt but has not established a repeatable latency win. P2-05 has a focused regression gate, not a complete review of all legacy catches.
 
 ### Compiler memory incident — 2026-12-28
 
@@ -39,6 +39,10 @@ P2-02 and P2-06 stay open: session snapshots are still full rewrites. Removing c
 - Kernel and user-manager logs for `bloodpie-goal-8dd0e726400743f2906c1c9b982ef6ad.service` show a cgroup OOM killing `blood` at 3 GiB RAM and 512 MiB swap. This does not establish host OOM. Four receipts and the previous verification log predate the kill. The restarted worker recorded an interrupted **agent** at step 5 (P2-06); `bloodpie`, `bash` and `blood` were in the cgroup. `blood test` was configured as verifier, but the killed compiler's arguments were not captured. Do not attribute the kill to that verifier.
 - The deployed supervisor limits agent tools, checks pressure/headroom, serializes guarded compilers, and refuses native verification in a goal. OOM evidence blocks replay and requires explicit review. No change to existing goal state, receipts, charges or limits. Previous compiler figures above are historical, not authorization to build.
 - Offline gate: `scripts/test-goal-memory.py` uses simulated readings and fixture checkpoints. No intentional OOM. Native build, native suite, provider runs and real crash/OOM testing are not part of this repair. See [recovery guidance](GUIDE.md#goal-memory-safety-and-recovery). All 19 offline memory checks passed. Installed CLI status confirmed the blocked agent-phase OOM without changing the saved checkpoint or receipts.
+
+### Resume verifier override — working tree
+
+`goal resume --verify COMMAND` and `/goal resume --verify COMMAND` can replace a blocked verifier without creating a new goal or resetting lifetime spending, steps or resource limits. `--dry-run` checks admission without launching. All 24 offline supervisor tests passed. CLI and TUI-helper previews of `blood check` left the interrupted checkpoint and receipts byte-identical. No paid run or native verification was performed. P2-06 remains open; a static check alone does not validate runtime improvements.
 
 ### P0 — Session isolation and recovery
 
@@ -54,8 +58,8 @@ P2-02 and P2-06 stay open: session snapshots are still full rewrites. Removing c
 - [x] **P1-01c** Keep unsaved TUI work recoverable after navigation failures. — Forced a branch write failure in the 28-turn PTY test; the original stayed byte-identical and `/clone` retained the latest reply.
 - [x] **P1-02** Reset RPC identity, name and conversation state on new sessions. `test_new_session_resets_identity` — Verified fresh ID, cleared name, history and file after switch.
 - [x] **P1-03** Parse startup options once and respect literal prompt boundaries. `test_literal_mode_text` — Literal `--mode json` and `--agent-dir` tests passed.
-- [ ] **P1-04a** Implement cancellation for active turns, shell commands and retries; verify one terminal event.
-- [ ] **P1-04b** Implement steering, follow-up and queue clearing; report actual pending and busy state.
+- [x] **P1-04a** Implement cancellation for active turns, shell commands and retries; verify one terminal event.
+- [x] **P1-04b** Implement steering, follow-up and queue clearing; report actual pending and busy state.
 - [x] **P1-05** Honor startup options across interfaces, including disabled MCP, extensions and key overrides.
 - [x] **P1-06a** Detect stale session writers without losing committed history. — Two-process REPL/print test confirmed the stale writer reports failure without replacing the winning turn.
 - [x] **P1-06b** Preserve independent authentication updates under concurrent writes. — Two fixture logins blocked on the same lock; both provider updates survived.
@@ -63,11 +67,12 @@ P2-02 and P2-06 stay open: session snapshots are still full rewrites. Removing c
 ### P2 — Performance and maintainability
 
 - [x] **P2-01** Benchmark large files and bound read, image and search memory use. — 64 MiB text, image and grep fixtures, plus a high-context overlapping search passed. See `scripts/benchmark-offline.py`.
-- [ ] **P2-02** Measure long-session save latency and bytes rewritten; address measured bottlenecks.
+- [x] **P2-02** Measure long-session save latency and bytes rewritten; address measured bottlenecks.
 - [x] **P2-03** Share a typed turn request and one settings snapshot across interfaces. — All four interfaces use `turn.Request` and one settings value for execution policy, including retry, compaction and image limits.
 - [x] **P2-04** Separate RPC dispatch from shared session and agent orchestration. — `rpc_dispatch.blood` now owns the RPC loop; `turn.blood` coordinates generation. Native and offline interface suites passed.
-- [ ] **P2-05** Review swallowed errors and prevent new silent persistence failures in lint checks.
+- [x] **P2-05** Review swallowed errors and prevent new silent persistence failures in lint checks.
 - [ ] **P2-06** Profile and eliminate costly loop copies; compare before and after.
+  - Local progress: borrow agent inputs, scan contiguous provider ranges without cloning model groups, and sort session filenames once rather than copying each prefix. `blood check` passed; `clone_in_loop` warnings fell from 363 to 342 (hosted turn loop: 30 to 10). Static evidence only: the new rank-order regression test and before/after runtime measurements still need separately approved verification. The saved worker verifier (`blood test`) failed admission before any new agent call.
 
 ### Core verification and release preparation
 

@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import signal
 import stat
 import subprocess
@@ -385,7 +386,7 @@ def active(state):
     return result.stdout.strip() not in ('failed', 'inactive', 'unknown')
 
 
-def launch(folder, state):
+def preflight(state):
     if not os.access(state['binary'], os.X_OK):
         raise Blocked('Install the bloodpie CLI next to bloodpie-tui before starting a goal')
     if state['model'] and state['model'].startswith('faux/'):
@@ -401,8 +402,16 @@ def launch(folder, state):
         memory.admit(data, memory.label(state['verify']))
     except (KeyError, ValueError, IndexError, StopIteration, OSError) as exc:
         raise Blocked('Could not establish memory safety before launch') from exc
+
+
+def launch(folder, state):
+    preflight(state)
+    seconds = state['seconds_left']
     token = uuid.uuid4().hex
     state.update(unit='bloodpie-goal-' + token + '.service', token=token, deadline=time.time()+seconds)
+    checkpoint = folder / 'state.json'
+    previous = checkpoint.read_bytes() if checkpoint.exists() else None
+    paused = (folder / 'pause').exists()
     (folder / 'pause').unlink(missing_ok=True)
     save(folder, state, 'starting')
     hook = [sys.executable, '-I', str(Path(__file__).resolve()), '_post', str(folder), token]
@@ -423,8 +432,18 @@ def launch(folder, state):
     command.extend([sys.executable, '-I', str(Path(__file__).resolve()), '_worker', str(folder), token])
     try:
         subprocess.run(command, check=True, timeout=15)
+    except subprocess.TimeoutExpired as exc:
+        # The service may have started. Never replace a potentially live checkpoint.
+        raise Blocked('Launch outcome unknown; inspect goal status before retrying') from exc
     except (OSError, subprocess.SubprocessError) as exc:
-        save(folder, state, 'blocked', 'Could not start systemd service')
+        current = load(folder)
+        if current == state:
+            if previous is not None:
+                atomic(checkpoint, previous)
+                if paused:
+                    (folder / 'pause').touch()
+            else:
+                save(folder, state, 'blocked', 'Could not start systemd service')
         raise Blocked('Cannot start limited systemd user service; no unrestricted fallback') from exc
 
 
@@ -441,6 +460,7 @@ def report(folder, state, as_json):
     else:
         print(f"{state['status']}: {state['remaining']}/{state['total']} remaining; "
               f"{state['steps']}/{state['max_steps']} steps; reported ${state['spent_micro']/1e6:.6f}")
+        print('Verifier:', public['verify'])
         if state['task']:
             print('Task:', state['task'])
         if state['reason']:
@@ -450,6 +470,47 @@ def report(folder, state, as_json):
             print(f"Memory: {info['kind']} during {info['phase']} ({info['command']}); "
                   f"limits {info['limit_mib']} MiB RAM + {info['swap_limit_mib']} MiB swap")
         print('Checkpoint:', public['checkpoint'])
+
+
+def resume_goal(folder, state, args, binary):
+    if state['status'] not in ('paused', 'blocked', 'interrupted'):
+        raise Blocked('Only paused, blocked or interrupted goals can resume')
+    if state.get('review_required') and not (args.reviewed or args.dry_run):
+        raise Blocked('Review the memory incident, edits and billing before using resume --reviewed')
+    candidate = state.copy()
+    if args.verify is not None:
+        try:
+            verify = shlex.split(args.verify)
+        except ValueError as exc:
+            raise Blocked('Invalid quoting in --verify') from exc
+        if not verify or not verify[0] or any('\0' in arg for arg in verify):
+            raise Blocked('Provide a non-empty verifier command')
+        if not shutil.which(verify[0]):
+            raise Blocked('Replacement verifier executable not found or not executable')
+        candidate['verify'] = verify
+    if state['status'] != 'paused':
+        if state['reason'].startswith('Time limit reached'):
+            raise Blocked('Time limit exhausted; start a new goal after review')
+        candidate['seconds_left'] = max(0, int(state['deadline'] - state['updated']))
+    raw, _, tasks = plan(Path(state['checklist']))
+    pending = [item for _, unchecked, item in tasks if unchecked]
+    candidate.update(before=digest(raw), total=len(tasks), remaining=len(pending),
+                     task=pending[0][:500] if pending else '', binary=binary)
+    if args.dry_run:
+        preflight(candidate)
+        note = 'Preflight passed; no commands executed or checkpoint changes made.'
+        if state.get('review_required'):
+            note += ' Review required before resuming with --reviewed.'
+        candidate.update(status='preview', reason=note)
+        return candidate
+    candidate.pop('memory', None)
+    candidate.pop('review_required', None)
+    # Keep the lifetime budget, charged steps, receipts and last evidence. Only
+    # a failed task's retry context belongs to the previous verification run.
+    if state['status'] != 'paused' or candidate['verify'] != state['verify']:
+        candidate.update(attempt=0, feedback='')
+    launch(folder, candidate)
+    return candidate
 
 
 def main(binary, argv):
@@ -469,6 +530,10 @@ def main(binary, argv):
     start.add_argument('--dry-run', action='store_true', help='Show the first task without starting a worker')
     for action in ('status', 'pause', 'resume', 'stop'):
         actions.add_parser(action)
+    actions.choices['resume'].add_argument('--verify', metavar='COMMAND',
+                                          help='Replace verifier for remaining tasks, without resetting budgets')
+    actions.choices['resume'].add_argument('--dry-run', action='store_true',
+                                          help='Preview resume and check memory policy without running any command')
     actions.choices['resume'].add_argument('--reviewed', action='store_true', help='Confirm review of memory failure, edits and billing')
     for cmd in actions.choices.values():
         cmd.add_argument('--json', action='store_true')
@@ -484,7 +549,10 @@ def main(binary, argv):
         if state and state['status'] in ACTIVE and not active(state):
             state = load(folder)
             if state['status'] in ACTIVE:
-                save(folder, state, 'interrupted', 'Worker stopped; inspect the workspace before resume')
+                if getattr(args, 'dry_run', False):
+                    state.update(status='interrupted', updated=int(time.time()))
+                else:
+                    save(folder, state, 'interrupted', 'Worker stopped; inspect the workspace before resume')
         if state and args.action in ('status', 'resume'):
             legacy_incident(state)
         if args.action == 'start':
@@ -528,18 +596,7 @@ def main(binary, argv):
             (folder / 'pause').touch()
             state.update(status='pausing', reason='Will pause after current attempt')
         elif args.action == 'resume':
-            if state['status'] not in ('paused', 'blocked', 'interrupted'):
-                raise Blocked('Only paused, blocked or interrupted goals can resume')
-            if state.get('review_required') and not args.reviewed:
-                raise Blocked('Review the memory incident, edits and billing before using resume --reviewed')
-            state.pop('memory', None)
-            state.pop('review_required', None)
-            if state['status'] != 'paused':
-                if state['reason'].startswith('Time limit reached'):
-                    raise Blocked('Time limit exhausted; start a new goal after review')
-                state['seconds_left'] = max(0, int(state['deadline'] - state['updated']))
-            state.update(before=digest(plan(Path(state['checklist']))[0]), attempt=0, feedback='', binary=binary)
-            launch(folder, state)
+            state = resume_goal(folder, state, args, binary)
         elif state['status'] in ACTIVE and (folder / 'pause').exists():
             state['status'] = 'pausing'
         report(folder, state, args.json)

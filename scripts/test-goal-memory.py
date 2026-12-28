@@ -257,6 +257,66 @@ class Fixture(unittest.TestCase):
         self.assertEqual(self.worker()['status'], 'blocked')
         self.assertEqual(self.calls, [])
 
+    def resume_fixture(self):
+        self.state.update(status='blocked', review_required=True, verify=['blood', 'test'],
+                          seconds_left=90, evidence={'step': 4, 'result': 'passed'})
+        self.store()
+        return (self.folder / 'state.json').read_bytes()
+
+    def test_resume_preview_preserves_checkpoint_and_does_not_execute(self):
+        old = self.resume_fixture()
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            goal.main('/bin/false', ['resume', '--dry-run', '--verify', '/bin/false "private argument"', '--json'])
+        preview = json.loads(out.getvalue())
+        self.assertEqual(preview['status'], 'preview')
+        self.assertTrue(preview['review_required'])
+        self.assertNotIn('private argument', out.getvalue())
+        self.assertEqual((self.folder / 'state.json').read_bytes(), old)
+        self.launch.assert_not_called()
+        self.commands.assert_not_called()
+
+    def test_replacement_preserves_limits_billing_and_receipts(self):
+        self.resume_fixture()
+        with self.assertRaises(goal.Blocked):
+            goal.main('/bin/false', ['resume', '--verify', '/bin/false'])
+        with patch.object(goal, 'launch', self.actual_launch), patch.object(subprocess, 'run') as service:
+            with contextlib.redirect_stdout(io.StringIO()):
+                goal.main('/bin/false', ['resume', '--reviewed', '--verify', '/bin/false "two words"'])
+            service.assert_called_once()
+        state = goal.load(self.folder)
+        self.assertEqual(state['verify'], ['/bin/false', 'two words'])
+        self.assertEqual(state['status'], 'starting')
+        for key in ('steps', 'spent_micro', 'budget_micro', 'max_steps', 'memory_mib', 'cpu_percent',
+                    'evidence', 'checklist', 'model', 'attempts'):
+            self.assertEqual(state[key], self.state[key])
+        self.assertLessEqual(state['seconds_left'], 90)
+        self.assertEqual((self.folder / 'prior-receipt').read_text(), 'retained')
+        self.assertEqual(self.plan.read_bytes(), self.original)
+
+    def test_verifier_override_never_bypasses_admission(self):
+        old = self.resume_fixture()
+        fake = self.base / 'blood'
+        fake.touch(mode=0o700)
+        for candidate in (' ', '"broken', 'does-not-exist', 'blood test', 'blood build'):
+            with self.subTest(candidate=candidate), self.assertRaises((goal.Blocked, mem.Refused)):
+                goal.main('/bin/false', ['resume', '--dry-run', '--verify', candidate])
+        self.launch.assert_not_called()
+        self.assertEqual((self.folder / 'state.json').read_bytes(), old)
+
+    def test_resume_verifier_cannot_reset_spending_limit(self):
+        self.state['spent_micro'] = self.state['budget_micro']
+        old = self.resume_fixture()
+        with self.assertRaisesRegex(goal.Blocked, 'limits exhausted'):
+            goal.main('/bin/false', ['resume', '--dry-run', '--verify', '/bin/false'])
+        self.assertEqual((self.folder / 'state.json').read_bytes(), old)
+
+    def test_launch_failure_restores_original_verifier_and_review_gate(self):
+        old = self.resume_fixture()
+        with patch.object(goal, 'launch', self.actual_launch), patch.object(subprocess, 'run', side_effect=OSError()):
+            with self.assertRaisesRegex(goal.Blocked, 'Cannot start'):
+                goal.main('/bin/false', ['resume', '--reviewed', '--verify', '/bin/false'])
+        self.assertEqual((self.folder / 'state.json').read_bytes(), old)
+
     def test_nested_refusal_cannot_be_swallowed(self):
         def refuse(phase):
             if phase == 'verification':

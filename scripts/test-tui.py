@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import pty
+import re
 import select
 import struct
 import subprocess
@@ -24,6 +25,19 @@ def wait_for(fd, marker, timeout=15):
     return output
 
 
+def mouse_tracking_enabled(data):
+    # DECSET can enable several modes in one escape sequence. 1006 alone
+    # selects the reporting format, not whether the terminal intercepts clicks.
+    modes = set()
+    for params, op in re.findall(rb'\x1b\[\?([0-9;]+)([hl])', data):
+        for mode in params.split(b';'):
+            if op == b'h':
+                modes.add(mode)
+            else:
+                modes.discard(mode)
+    return bool(modes & {b'9', b'1000', b'1002', b'1003'})
+
+
 def wait_for_reply(fd, sessions, suffix):
     # A terminal diff can paint one reply in several disjoint writes.
     # Wait for the persisted turn while continuing to drain the PTY.
@@ -39,7 +53,7 @@ def wait_for_reply(fd, sessions, suffix):
     raise AssertionError(f"Missing saved response ending in {suffix!r}")
 
 
-def run(binary, home, count):
+def run(binary, home, count, track_mouse=False):
     settings = Path(home, ".bloodpie/agent/settings.json")
     settings.parent.mkdir(parents=True)
     settings.write_text(json.dumps({"compaction": {"keepRecentTokens": 40}}))
@@ -47,12 +61,19 @@ def run(binary, home, count):
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 16, 72, 0, 0))
     env = dict(HOME=home, PWD=home, PATH=os.environ["PATH"], TERM="xterm-256color",
                BLOODPIE_HTTP="0", PI_OFFLINE="1")
+    if track_mouse:
+        env['BLOODPIE_MOUSE'] = '1'
     proc = subprocess.Popen([binary], cwd=home, env=env, stdin=slave, stdout=slave,
                             stderr=slave, start_new_session=True)
     os.close(slave)
     try:
         sessions = settings.parent / "sessions"
-        wait_for(master, b"Enter sends")
+        startup = wait_for(master, b"Enter sends")
+        assert mouse_tracking_enabled(startup) == track_mouse, 'unexpected terminal mouse capture'
+        if track_mouse:
+            os.write(master, b"\x04")
+            assert proc.wait(timeout=5) == 0
+            return
         # Exceed the 64-message inbox in one turn, then submit another prompt.
         os.write(master, b"\x1b[200~" + b"word " * 500 + b"end-of-stream\x1b[201~\r")
         wait_for_reply(master, sessions, b'end-of-stream"')
@@ -116,4 +137,6 @@ if __name__ == "__main__":
     binary = Path(sys.argv[1] if len(sys.argv) > 1 else "./bloodpie").resolve()
     with tempfile.TemporaryDirectory() as home:
         run(binary, home, count)
+    with tempfile.TemporaryDirectory() as home:
+        run(binary, home, count, track_mouse=True)
     print(f"Passed {count + 3} offline turns, paging, compaction, exit and session persistence")

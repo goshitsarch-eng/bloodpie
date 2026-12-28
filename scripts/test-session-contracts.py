@@ -378,6 +378,111 @@ handlers = { probe = function(args) return "fixture-ran" end }
                 self.assertIn('fixture-ok', r.stdout)
                 self.assertEqual(auth.read_text(), stored)
 
+    def test_rpc_live_queues(self):
+        # Delay the tool round so intake can run before the next model call.
+        start = 'tool:bash sleep 0.5; echo ready'
+        replies = self.rpc(
+            dict(type='set_follow_up_mode', mode='all'),
+            dict(type='prompt', message=start),
+            dict(type='follow_up', message='discard later'),
+            dict(type='steer', message='discard now'),
+            dict(type='get_state'), dict(type='clear_queue'), dict(type='get_state'),
+            dict(type='follow_up', message='later A'),
+            dict(type='follow_up', message='later B'),
+            dict(type='steer', message='first'), dict(type='steer', message='second'),
+            dict(type='get_messages'), dict(type='get_state'), flags=('--no-session',))
+        for i in (2, 3, 7, 8, 9, 10):
+            self.assertEqual(replies[i]['data']['disposition'], 'queued')
+        for i, busy, count in [(4, True, 2), (6, True, 0), (12, False, 0)]:
+            state = replies[i]['data']
+            self.assertEqual(state['isStreaming'], busy)
+            self.assertEqual(state['pendingMessageCount'], count)
+        self.assertEqual(replies[5]['data'], {'steering': ['discard now'],
+                                              'followUp': ['discard later']})
+        messages = replies[11]['data']['messages']
+        self.assertEqual([m['content'][0]['text'] for m in messages if m['role'] == 'user'],
+                         [start, 'first', 'second', 'later A', 'later B'])
+        self.assertEqual([m['role'] for m in messages],
+                         ['user', 'assistant', 'toolResult', 'user', 'assistant',
+                          'user', 'assistant', 'user', 'user', 'assistant'])
+
+    def cancel_active(self, operation, abort, ready, *args):
+        import time
+        with subprocess.Popen(
+                [BINARY, '--mode', 'rpc', '--no-session', *args], cwd=self.home,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                env=dict(HOME=str(self.home), PWD=str(self.home), PATH='/usr/bin:/bin',
+                         PI_OFFLINE='1', BLOODPIE_HTTP='1' if args else '0')) as proc:
+            try:
+                proc.stdin.write(json.dumps(dict(operation, id='work')) + '\n')
+                proc.stdin.flush()
+                deadline = time.monotonic() + 5
+                while not ready():
+                    self.assertLess(time.monotonic(), deadline, 'operation never started')
+                    time.sleep(.01)
+                out, err = proc.communicate(json.dumps(dict(type=abort, id='stop')) + '\n'
+                                            '{"type":"get_messages","id":"after"}\n', timeout=3)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+            self.assertEqual(proc.returncode, 0, err)
+        events = [json.loads(line) for line in out.splitlines()]
+        ack, = [e for e in events if e.get('id') == 'stop']
+        self.assertTrue(ack['success'])
+        self.assertEqual(ack['command'], abort)
+        self.assertEqual(events[-1].get('id'), 'after')
+        self.assertEqual(events[-1]['data']['messages'], [])
+        if operation['type'] == 'bash':
+            terminal, = [e for e in events if e.get('command') == 'bash']
+            self.assertTrue(terminal['data']['cancelled'])
+        else:
+            terminal, = [e for e in events if e['type'] == 'agent_settled']
+            self.assertTrue(terminal['aborted'])
+        self.assertEqual(events[events.index(ack) + 1:-1], [terminal])
+
+    def test_rpc_cancel_shell_and_active_turn(self):
+        marker = self.home / 'started'
+        command = 'echo $$ > started; exec sleep 10'
+        for op, abort in [(dict(type='bash', command=command), 'abort_bash'),
+                          (dict(type='prompt', message='tool:bash ' + command), 'abort')]:
+            with self.subTest(abort=abort):
+                marker.unlink(missing_ok=True)
+                self.cancel_active(op, abort, marker.exists)
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(int(marker.read_text()), 0)
+
+    def test_rpc_cancel_retry(self):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from threading import Thread
+        import time
+        requests = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers['Content-Length']))
+                self.send_response(503)
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+                requests.append(time.monotonic())
+
+        server = HTTPServer(('127.0.0.1', 0), Handler)
+        self.addCleanup(server.server_close)
+        Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        root = self.home / '.bloodpie/agent'
+        root.mkdir(parents=True)
+        model = dict(id='retry', name='Retry', provider='fixture', api='anthropic-messages',
+                     base_url=f'http://127.0.0.1:{server.server_port}')
+        (root / 'catalog.json').write_text(json.dumps(dict(models=[model])))
+        (root / 'settings.json').write_text(json.dumps(dict(retry=dict(baseDelayMs=10000))))
+        self.cancel_active(dict(type='prompt', message='hello'), 'abort_retry',
+                           lambda: requests and time.monotonic() - requests[0] > .2,
+                           '--model', 'fixture/retry', '--api-key', 'fixture-key')
+        self.assertEqual(len(requests), 1)
+
     def test_literal_mode_text(self):
         result = self.invoke('--no-session', '-p', '--', 'explain --mode json')
         self.assertIn('explain --mode json', result.stdout)

@@ -31,9 +31,10 @@ def picker(binary, home, env):
 
     try:
         wait(b"Enter sends")
-        for key in [b"openai/gpt-5.4", b"cloudflare-ai-gateway/openai/gpt-5.4",
-                    b"openrouter/openai/gpt-5.4"]:
-            os.write(master, b"/model\r")
+        for command, key in [(b"/mode", b"openai/gpt-5.4"),
+                             (b"/mo", b"cloudflare-ai-gateway/openai/gpt-5.4"),
+                             (b"/model", b"openrouter/openai/gpt-5.4")]:
+            os.write(master, command + b"\r")
             wait(b"Select model")
             os.write(master, b"\x1b[200~" + key + b"\x1b[201~\r")
             wait(b"model: " + key)
