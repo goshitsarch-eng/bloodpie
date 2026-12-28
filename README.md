@@ -1,11 +1,17 @@
 # Bloodpie
 
-[Pi](https://github.com/earendil-works/pi) rewritten in [Blood](https://github.com/anomalyco/blood).
+Bloodpie is a terminal coding agent based on [Pi](https://github.com/earendil-works/pi), rewritten in [Blood](https://github.com/anomalyco/blood). It can explore a codebase, edit files, run commands and pick up a saved conversation. You can switch models without leaving the chat. The included Roam web editor lets you write and search local documents.
 
 **Bloodpie and Blood are experimental. Use at your own risk.**
 
-Get a [build](https://github.com/goshitsarch-eng/bloodpie/releases) or run `./scripts/install.sh` with Blood and Clang 16 or newer.
+## Get started
 
-Start `bloodpie`. Use `/login` to connect a provider and `/model` to choose a model.
+Download the [Linux ARM64 archive](https://github.com/goshitsarch-eng/bloodpie/releases), extract it and run `./bloodpie` from the extracted folder. To build from source, run `./scripts/install.sh` with Blood and Clang 16 or newer.
 
-Start the Chord server to use [Roam](http://127.0.0.1:8734/).
+Use `/login` to connect a provider and `/model` to choose a model. Try asking *Where does this project start, and how do I run its tests?*
+
+Use `/new` to start fresh, `/resume` to reopen a chat and `/help` to see more commands.
+
+## Learn more
+
+The [user guide](GUIDE.md) covers installation, provider setup, terminal shortcuts, scripting and Roam.
