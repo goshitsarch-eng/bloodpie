@@ -1983,33 +1983,8 @@ fn apply_keybindings(mut s: State, home: str) needs { std.sys.Fs, std.sys.Env } 
     }
 }
 
-fn session(wake: terminal.WakeChannel, inbox: std.sync.Channel<Msg>, inbox_sink: std.sync.Shared<std.sync.Mutex<std.sync.Sink<Msg>>>) -> u8 needs { bloodpie.ai.Classifier, bloodpie.ai.ImageGen, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, bloodpie.ai.Transport , http.Client, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Random, bloodpie.ai.Deltas} {
-    let home0 = std.sys.Env.var("HOME") ?? ""
-    let settings = bloodpie.config.load_settings(home0)
-    let theme_setting = {
-        let raw = settings.theme.trim().clone()
-        if raw.contains("/") {
-            let parts = std.text.split(raw.clone(), "/")
-            let fg_bg = std.sys.Env.var("COLORFGBG") ?? ""
-            let bg = { let segs = std.text.split(fg_bg, ";"); if segs.len() > 1 { segs[segs.len() - 1].clone() } else { "".clone() } }
-            let lightish = bg == "7" || bg == "9" || bg == "15"
-            if lightish { parts.get_cloned(0) ?? "dark" } else { parts.get_cloned(1) ?? parts.get_cloned(0) ?? "dark" }
-        } else { raw }
-    }
-    let root_for_theme = bloodpie.config.agent_root(home0.clone())
-    let empty_colors: Vec<(str, u32)> = []
-    let custom_theme = if theme_setting.is_empty() || theme_setting == "dark" || theme_setting == "light" || theme_setting == "system" { ("".clone(), empty_colors, "".clone()) } else { bloodpie.tui.load_theme_path_checked("$root_for_theme/themes/${theme_setting}.json") }
-    let theme = if theme_setting == "light" || custom_theme.0 == "light" { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
-    // Leave drag selection to the terminal unless the user opts into wheel events.
-    let track_mouse = (std.sys.Env.var("BLOODPIE_MOUSE") ?? "") == "1"
-    let config = tui.RunConfig { title: "bloodpie", mouse: track_mouse }
-    let rt = tui.Runtime.new<Msg>(80, 24, theme, terminal.caps_from_env(), config)
-    let waker = wake.waker()
-    let work = std.sync.Channel.new<Work>(4)
-    defer std.sync.Channel.close_drain(move work) { move item => { std.tasks.CancelSource.close(move item.cancel); std.sync.Shared.release_mutex(move item.steer); std.sync.Shared.release_mutex(move item.ui) } }
-    let cancel_box = std.sync.Shared.new_mutex(std.tasks.CancelSource.new())
-    let steer_box = std.sync.Shared.new_mutex<Vec<str>>([])
-    let ui_box = bloodpie.codemode.ui_new("tui")
+/// Builds the starting state shared by the terminal and desktop front ends.
+fn boot_state(settings: bloodpie.config.Settings, theme_setting: str, theme_colors: Vec<(str, u32)>, theme_problem: str, root_for_theme: str) -> State needs { bloodpie.ai.Classifier, bloodpie.ai.ImageGen, bloodpie.ai.Transport, std.sys.Fs, std.sys.Process, http.Client, std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Env, bloodpie.ai.Deltas, std.sys.Stdio, std.os.Libc } {
     let state = State.new()
     let home = std.sys.Env.var("HOME") ?? ""
     state.models = bloodpie.catalog.resolve_model_headers(bloodpie.catalog.load_models_json(bloodpie.catalog.merge(bloodpie.ai.builtin_models(), bloodpie.catalog.load_catalog(home.clone())), "${bloodpie.config.agent_dir("", home.clone())}/models.json"))
@@ -2058,8 +2033,8 @@ fn session(wake: terminal.WakeChannel, inbox: std.sync.Channel<Msg>, inbox_sink:
     state.theme_name = settings.theme.clone()
     state.llama_url = std.sys.Env.var("LLAMA_BASE_URL") ?? ""
     state.hf_token = bloodpie.llama.find_hf_token(home.clone())
-    state.theme_colors = custom_theme.1.clone()
-    if !custom_theme.2.is_empty() { state.lines.push(move "(theme $theme_setting invalid: ${custom_theme.2})".clone()) }
+    state.theme_colors = theme_colors.clone()
+    if !theme_problem.is_empty() { state.lines.push(move "(theme $theme_setting invalid: $theme_problem)".clone()) }
     if state.theme_colors.is_empty() && !theme_setting.is_empty() && theme_setting != "dark" && theme_setting != "light" && theme_setting != "system" {
         // Project themes (after trust), settings `themes` entries, packages.
         let candidates: Vec<str> = []
@@ -2090,42 +2065,76 @@ fn session(wake: terminal.WakeChannel, inbox: std.sync.Channel<Msg>, inbox_sink:
     state.output_pad = settings.output_pad
     state.editor_pad = settings.editor_padding_x
     apply_keybindings(mut state, home.clone())
+    state
+}
+
+/// Applies one message from the worker or the composer. Shared by both front ends.
+fn step(mut s: State, move msg: Msg, work_sink: std.sync.Sink<Work>, cancel_box: std.sync.Shared<std.sync.Mutex<std.tasks.CancelSource>>, steer_box: std.sync.Shared<std.sync.Mutex<Vec<str>>>, ui_box: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) -> tui.Action needs { bloodpie.ai.Classifier, bloodpie.ai.ImageGen, bloodpie.ai.Transport, std.sys.Fs, std.sys.Process, http.Client, std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Env, bloodpie.ai.Deltas, std.sys.Stdio } {
+    if msg is .Send {
+        enqueue_or_submit(mut s, work_sink, cancel_box, steer_box, ui_box)
+    } else {
+        let success = if msg is .LoginFinished { problem } { problem.is_empty() } else { false }
+        if msg is .LoginLink { url } {
+            let cmd = std.sys.command(if std.os.target() is .MacOs { "open" } else { "xdg-open" })
+            cmd.args = [url.clone()]
+            cmd.timeout_ns = 3000000000
+            let _opened: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+        }
+        let act = on(mut s, move msg)
+        if success { signed_in(mut s, "openai-codex") }
+        if s.pending_followup {
+            s.pending_followup = false
+            let next = s.followups.get_cloned(0) ?? ""
+            if !next.is_empty() {
+                let rest: Vec<str> = []
+                let fi: u64 = 0
+                for f in s.followups { if fi > 0 { rest.push(move f.clone()) }; fi += 1 }
+                s.followups = rest
+                let draft = s.input.text().clone()
+                s.input.set_text(move next)
+                let action = enqueue_or_submit(mut s, work_sink, cancel_box, steer_box, ui_box)
+                s.input.set_text(move draft)
+                action
+            } else { act }
+        } else { act }
+    }
+}
+
+fn session(wake: terminal.WakeChannel, inbox: std.sync.Channel<Msg>, inbox_sink: std.sync.Shared<std.sync.Mutex<std.sync.Sink<Msg>>>) -> u8 needs { bloodpie.ai.Classifier, bloodpie.ai.ImageGen, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, bloodpie.ai.Transport , http.Client, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Random, bloodpie.ai.Deltas} {
+    let home0 = std.sys.Env.var("HOME") ?? ""
+    let settings = bloodpie.config.load_settings(home0)
+    let theme_setting = {
+        let raw = settings.theme.trim().clone()
+        if raw.contains("/") {
+            let parts = std.text.split(raw.clone(), "/")
+            let fg_bg = std.sys.Env.var("COLORFGBG") ?? ""
+            let bg = { let segs = std.text.split(fg_bg, ";"); if segs.len() > 1 { segs[segs.len() - 1].clone() } else { "".clone() } }
+            let lightish = bg == "7" || bg == "9" || bg == "15"
+            if lightish { parts.get_cloned(0) ?? "dark" } else { parts.get_cloned(1) ?? parts.get_cloned(0) ?? "dark" }
+        } else { raw }
+    }
+    let root_for_theme = bloodpie.config.agent_root(home0.clone())
+    let empty_colors: Vec<(str, u32)> = []
+    let custom_theme = if theme_setting.is_empty() || theme_setting == "dark" || theme_setting == "light" || theme_setting == "system" { ("".clone(), empty_colors, "".clone()) } else { bloodpie.tui.load_theme_path_checked("$root_for_theme/themes/${theme_setting}.json") }
+    let theme = if theme_setting == "light" || custom_theme.0 == "light" { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
+    // Leave drag selection to the terminal unless the user opts into wheel events.
+    let track_mouse = (std.sys.Env.var("BLOODPIE_MOUSE") ?? "") == "1"
+    let config = tui.RunConfig { title: "bloodpie", mouse: track_mouse }
+    let rt = tui.Runtime.new<Msg>(80, 24, theme, terminal.caps_from_env(), config)
+    let waker = wake.waker()
+    let work = std.sync.Channel.new<Work>(4)
+    defer std.sync.Channel.close_drain(move work) { move item => { std.tasks.CancelSource.close(move item.cancel); std.sync.Shared.release_mutex(move item.steer); std.sync.Shared.release_mutex(move item.ui) } }
+    let cancel_box = std.sync.Shared.new_mutex(std.tasks.CancelSource.new())
+    let steer_box = std.sync.Shared.new_mutex<Vec<str>>([])
+    let ui_box = bloodpie.codemode.ui_new("tui")
+    let state = boot_state(settings, theme_setting.clone(), custom_theme.1.clone(), custom_theme.2.clone(), root_for_theme.clone())
     let work_sink = work.sink()
     let status = scope {
         let task = fork { worker(work, inbox_sink, waker) }
         let st = tui.run(
             mut rt, mut state, config, wake, inbox,
             { mut s, mut v => draw(mut s, mut v) },
-            { mut s, move msg =>
-                if msg is .Send {
-                    enqueue_or_submit(mut s, work_sink, cancel_box, steer_box, ui_box)
-                } else {
-                    let success = if msg is .LoginFinished { problem } { problem.is_empty() } else { false }
-                    if msg is .LoginLink { url } {
-                        let cmd = std.sys.command(if std.os.target() is .MacOs { "open" } else { "xdg-open" })
-                        cmd.args = [url.clone()]
-                        cmd.timeout_ns = 3000000000
-                        let _opened: Option<std.sys.Output> = try std.sys.Process.run(cmd)
-                    }
-                    let act = on(mut s, move msg)
-                    if success { signed_in(mut s, "openai-codex") }
-                    if s.pending_followup {
-                        s.pending_followup = false
-                        let next = s.followups.get_cloned(0) ?? ""
-                        if !next.is_empty() {
-                            let rest: Vec<str> = []
-                            let fi: u64 = 0
-                            for f in s.followups { if fi > 0 { rest.push(move f.clone()) }; fi += 1 }
-                            s.followups = rest
-                            let draft = s.input.text().clone()
-                            s.input.set_text(move next)
-                            let action = enqueue_or_submit(mut s, work_sink, cancel_box, steer_box, ui_box)
-                            s.input.set_text(move draft)
-                            action
-                        } else { act }
-                    } else { act }
-                }
-            },
+            { mut s, move msg => step(mut s, move msg, work_sink, cancel_box, steer_box, ui_box) },
             { mut s, ev, rx =>
                 if ev is .Key { kind: release, .. } && release == terminal.KEY_RELEASE {
                     .None
