@@ -8,6 +8,7 @@ work="$(mktemp -d "$PWD/dist/.candidate.XXXXXXXX")"
 trap 'rm -rf "$work"' EXIT
 trap 'exit 1' INT TERM
 blood check
+python3 scripts/check-persistence-lint.py
 blood test
 blood build bloodpie.main -o "$work/bloodpie"
 blood build bloodpie.tuiapp.main -o "$work/bloodpie-tui"
@@ -21,7 +22,7 @@ name="bloodpie-$version-rc-$(uname -s | tr '[:upper:]' '[:lower:]')-$(uname -m)"
 stage="$work/$name"
 mkdir "$stage"
 mv "$work/bloodpie" "$work/bloodpie-tui" "$work/bloodpie-chord" "$stage/"
-cp catalog.json README.md GUIDE.md PARITY.md RELEASE-AUDIT.md LICENSE "$stage/"
+cp catalog.json bloodpie-goal.py README.md GUIDE.md PARITY.md RELEASE-AUDIT.md LICENSE "$stage/"
 cat >"$stage/INSTALL" <<'EOF'
 Bloodpie preview build
 Read RELEASE-AUDIT.md before connecting accounts. Use a compatible native
@@ -29,11 +30,13 @@ runtime. On Linux the binaries require glibc. No Blood compiler is needed.
 
 Run locally with BLOODPIE_HTTP=0 ./bloodpie or install from this directory
     mkdir -p "$HOME/.local/bin" "$HOME/.bloodpie/agent"
-    cp bloodpie bloodpie-tui bloodpie-chord "$HOME/.local/bin/"
+    cp bloodpie bloodpie-tui bloodpie-chord bloodpie-goal.py "$HOME/.local/bin/"
     test -e "$HOME/.bloodpie/agent/catalog.json" || cp catalog.json "$HOME/.bloodpie/agent/"
 Add ~/.local/bin to PATH. If an older catalog exists, review before replacing.
 EOF
 
+python3 scripts/test-session-contracts.py "$stage/bloodpie"
+if [ "${BLOODPIE_TEST_GOALS:-0}" = 1 ]; then python3 scripts/test-goal.py "$stage/bloodpie"; fi
 sh scripts/eval.sh "$stage/bloodpie"
 python3 scripts/test-models.py "$stage/bloodpie"
 python3 scripts/test-login.py "$stage/bloodpie"

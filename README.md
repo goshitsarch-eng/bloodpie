@@ -12,6 +12,10 @@ Use `/login` to connect a provider and `/model` to choose a model. Try asking *W
 
 Use `/new` to start fresh, `/resume` to reopen a chat and `/help` to see more commands.
 
+## Background goals
+
+On Linux with systemd, preview a Markdown checklist with `./bloodpie goal start TODO.md --dry-run`. See [background goals](GUIDE.md#background-goals-experimental-linux) for verification, resource and billing limits before running an unattended worker.
+
 ## Learn more
 
 The [user guide](GUIDE.md) covers installation, provider setup, terminal shortcuts, scripting and Roam.

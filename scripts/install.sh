@@ -9,7 +9,7 @@ mkdir -p "$PREFIX"
 blood build bloodpie.main -o "$PREFIX/bloodpie"
 blood build bloodpie.tuiapp.main -o "$PREFIX/bloodpie-tui"
 blood build bloodpie.chordapp.main -o "$PREFIX/bloodpie-chord"
-cp catalog.json "$PREFIX/catalog.json"
+cp catalog.json bloodpie-goal.py "$PREFIX/"
 # Catalog fallback next to the agent dir, so bloodpie finds its full model
 # catalog from any working directory (./catalog.json still wins when present).
 mkdir -p "$HOME/.bloodpie/agent"

@@ -69,8 +69,6 @@ def run(binary, home, count):
         wait_for(master, b"(compacted ")
         os.write(master, b"after checkpoint\r")
         wait_for_reply(master, sessions, b'faux(faux-1): after checkpoint"')
-        os.write(master, b"\x04")
-        assert proc.wait(timeout=5) == 0
         path, = Path(home, ".bloodpie/agent/sessions").glob("*/*.jsonl")
         assert path.stat().st_mode & 0o777 == 0o600
         entries = [json.loads(line) for line in path.read_text().splitlines()]
@@ -81,6 +79,29 @@ def run(binary, home, count):
         assert [r["content"][0]["text"] for r in replies[2:-1]] == [
             f"faux(faux-1): question {i}" for i in range(count)]
         assert replies[-1]["content"][0]["text"].endswith("after checkpoint")
+        # Force branch creation to fail even under root. Restore the original
+        # directory before asking the UI to recover the full chat into a clone.
+        original = path.read_bytes()
+        os.write(master, b"/tree\r")
+        wait_for(master, b"#1 ")
+        os.write(master, b"\r")
+        wait_for(master, b"Summarize abandoned")
+        hidden = sessions.with_name("paused-sessions")
+        sessions.rename(hidden)
+        try:
+            sessions.touch()
+            os.write(master, b"\r")
+            wait_for(master, b"Branch could not be saved")
+        finally:
+            sessions.unlink(missing_ok=True)
+            hidden.rename(sessions)
+        os.write(master, b"/clone\r")
+        wait_for(master, b"cloned session:")
+        assert path.read_bytes() == original
+        copy, = (p for p in sessions.glob("*/*.jsonl") if p != path)
+        assert 'faux(faux-1): after checkpoint' in copy.read_text()
+        os.write(master, b"\x04")
+        assert proc.wait(timeout=5) == 0
     finally:
         os.close(master)
         if proc.poll() is None:

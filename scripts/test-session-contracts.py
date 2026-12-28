@@ -1,0 +1,388 @@
+"""Offline acceptance checks. Run with python3 scripts/test-session-contracts.py [binary]."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+BINARY = Path(sys.argv[1] if len(sys.argv) > 1 else './bloodpie').resolve()
+
+
+class Contracts(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name).resolve()
+
+    def invoke(self, *args, cwd=None, stdin='', check=True):
+        cwd = cwd or self.home
+        return subprocess.run(
+            [BINARY, '--offline', *args], cwd=cwd, input=stdin,
+            env={'HOME': str(self.home), 'PWD': str(cwd), 'PATH': '/usr/bin:/bin',
+                 'PI_OFFLINE': '1', 'BLOODPIE_HTTP': '0'},
+            timeout=15, capture_output=True, text=True, check=check)
+
+    def rpc(self, *commands, flags=()):
+        stdin = ''.join(json.dumps(cmd) + '\n' for cmd in commands)
+        result = self.invoke('--mode', 'rpc', *flags, stdin=stdin)
+        responses = [json.loads(line) for line in result.stdout.splitlines()]
+        replies = [r for r in responses if r['type'] == 'response']
+        self.assertEqual([r['command'] for r in replies], [c['type'] for c in commands])
+        return replies
+
+    def test_continue_is_scoped_to_workspace(self):
+        first, second = self.home / 'a-b', self.home / 'a/b'
+        first.mkdir()
+        second.mkdir(parents=True)
+        self.invoke('-p', 'first-workspace', cwd=first)
+        original, = self.home.rglob('*.jsonl')
+        snapshot = original.read_bytes()
+        self.invoke('--continue', '-p', 'second-workspace', cwd=second)
+        self.assertTrue(original.read_bytes() == snapshot, 'first session modified')
+        self.assertEqual(len(list(self.home.rglob('*.jsonl'))), 2)
+
+    def test_continue_filters_legacy_collisions(self):
+        first, second = self.home / 'a-b', self.home / 'a/b'
+        first.mkdir()
+        second.mkdir(parents=True)
+        self.invoke('-p', 'first', cwd=first)
+        original, = self.home.rglob('*.jsonl')
+        legacy = original.with_name('session.jsonl')
+        original.rename(legacy)
+        snapshot = legacy.read_bytes()
+        self.invoke('--continue', '-p', 'other-workspace-marker', cwd=second)
+        self.assertEqual(legacy.read_bytes(), snapshot)
+        self.invoke('--resume', '-p', 'back-again', cwd=first)
+        self.assertIn('back-again', legacy.read_text())
+        self.assertNotIn('other-workspace-marker', legacy.read_text())
+
+    def test_legacy_directory_checks_header_before_resume(self):
+        # Old Bloodpie directories are keyed by the FNV hash of the workspace.
+        key = 1469598103934665603
+        for char in str(self.home):
+            key = ((key ^ ord(char)) * 1099511628211) % (1 << 64)
+        root = self.home / 'sessions'
+        legacy = root / f'cwd-{key}' / 'session.jsonl'
+        legacy.parent.mkdir(parents=True)
+        self.invoke('--session', legacy, '-p', 'legacy-start')
+        self.invoke('--session-dir', root, '--continue', '-p', 'legacy-resumed')
+        self.assertIn('legacy-resumed', legacy.read_text())
+        lines = legacy.read_text().splitlines()
+        header = json.loads(lines[0])
+        header['cwd'] = str(root)
+        lines[0] = json.dumps(header)
+        legacy.write_text('\n'.join(lines) + '\n')
+        snapshot = legacy.read_bytes()
+        self.invoke('--session-dir', root, '--continue', '-p', 'wrong-header')
+        self.assertEqual(snapshot, legacy.read_bytes())
+
+    def test_alias_cannot_resume_unrelated_workspace(self):
+        first, second = self.home / 'a-b', self.home / 'other'
+        first.mkdir()
+        second.mkdir()
+        alias = self.home / 'a/b'
+        alias.parent.mkdir()
+        alias.symlink_to(second, target_is_directory=True)
+        self.invoke('-p', 'first', cwd=first)
+        original, = self.home.rglob('*.jsonl')
+        snapshot = original.read_bytes()
+        self.invoke('--continue', '-p', 'via-alias', cwd=alias)
+        self.assertEqual(original.read_bytes(), snapshot)
+
+    def test_ephemeral_repl_ignores_existing_history(self):
+        self.invoke('-p', 'saved')
+        original, = self.home.rglob('*.jsonl')
+        snapshot = original.read_bytes()
+        control = self.invoke('--repl', stdin='/quit\n')
+        self.assertIn('(resumed ', control.stdout)
+        result = self.invoke('--repl', '--no-session', stdin='private\n/new\nmore\n/quit\n')
+        self.assertNotIn('(resumed ', result.stdout)
+        self.assertIn('more', result.stdout)
+        self.assertEqual(list(self.home.rglob('*.jsonl')), [original])
+        self.assertEqual(original.read_bytes(), snapshot)
+
+    def test_repl_no_session(self):
+        result = self.invoke('--repl', '--no-session', stdin='hello\n/quit\n')
+        self.assertIn('hello', result.stdout)
+        self.assertFalse(list(self.home.rglob('*.jsonl')))
+
+    def test_rpc_clone_no_session(self):
+        reply, = self.rpc({'type': 'clone'}, flags=('--no-session',))
+        self.assertFalse(reply['success'])
+        self.assertFalse(list(self.home.rglob('*.jsonl')))
+
+    def test_clone_creates_distinct_snapshots(self):
+        root = self.home / 'copies'
+        replies = self.rpc({'type': 'prompt', 'message': 'before'},
+                           {'type': 'clone'}, {'type': 'get_state'},
+                           {'type': 'prompt', 'message': 'after-clone'},
+                           {'type': 'clone'}, {'type': 'get_state'}, flags=('--session-dir', root))
+        self.assertTrue(all(r['success'] for r in replies))
+        first, second = replies[2]['data'], replies[5]['data']
+        self.assertNotEqual(first['sessionId'], second['sessionId'])
+        self.assertNotEqual(first['sessionFile'], second['sessionFile'])
+        for state in (first, second):
+            path = Path(state['sessionFile'])
+            self.assertIn(root, path.parents)
+            header = json.loads(path.read_text().splitlines()[0])
+            self.assertEqual(header['id'], state['sessionId'])
+            self.assertEqual(header['cwd'], str(self.home))
+        self.assertEqual(header['parentSession'], first['sessionFile'])
+        self.assertNotIn('after-clone', Path(first['sessionFile']).read_text())
+        self.assertIn('after-clone', Path(second['sessionFile']).read_text())
+
+    def test_failed_clone_keeps_active_session(self):
+        blocked = self.home / 'regular-file'
+        blocked.touch()
+        before, clone, after = self.rpc({'type': 'get_state'}, {'type': 'clone'},
+                                        {'type': 'get_state'}, flags=('--session-dir', blocked))
+        self.assertFalse(clone['success'])
+        self.assertIn('save', clone['error'])
+        self.assertEqual(before['data'], after['data'])
+        self.assertFalse(list(self.home.rglob('*.jsonl')))
+
+    def test_new_session_resets_identity(self):
+        replies = self.rpc({'type': 'set_session_name', 'name': 'first'},
+                           {'type': 'get_state'}, {'type': 'new_session'}, {'type': 'get_state'})
+        self.assertTrue(all(r['success'] for r in replies))
+        before, after = replies[1]['data'], replies[3]['data']
+        self.assertEqual(before['sessionName'], 'first')
+        self.assertFalse(after.get('sessionName'))
+        self.assertNotEqual(before['sessionId'], after['sessionId'])
+
+    def test_new_session_detaches_loaded_history(self):
+        path = self.home / 'saved.jsonl'
+        self.invoke('--session', path, '-p', 'previous')
+        original = path.read_bytes()
+        replies = self.rpc({'type': 'switch_session', 'sessionPath': str(path)},
+                           {'type': 'get_state'}, {'type': 'new_session'}, {'type': 'get_state'})
+        self.assertTrue(all(r['success'] for r in replies))
+        old, new = replies[1]['data'], replies[3]['data']
+        self.assertEqual(old['sessionFile'], str(path))
+        self.assertGreater(old['messageCount'], 0)
+        self.assertFalse(new.get('sessionFile'))
+        self.assertEqual(new['messageCount'], 0)
+        self.assertNotEqual(old['sessionId'], new['sessionId'])
+        self.assertEqual(path.read_bytes(), original)
+
+    def test_damaged_session_not_rewritten(self):
+        path = self.home / 'chat.jsonl'
+        self.invoke('--session', path, '-p', 'before')
+        valid = path.read_bytes()
+        header, rest = valid.split(b'\n', 1)
+        for case, original in {
+            'empty': b'',
+            'truncated': valid + b'{bad\n',
+            'middle': header + b'\n{bad\n' + rest,
+            'unknown': valid + b'{"type":"unknown_future_record"}\n',
+            'invalid_utf8': valid + b'\xff\n',
+            'duplicate_header': valid + header + b'\n',
+        }.items():
+            with self.subTest(case=case):
+                path.write_bytes(original)
+                result = self.invoke('--session', path, '-p', 'after', check=False)
+                self.assertEqual(path.read_bytes(), original)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn('faux(faux-1)', result.stdout)
+
+    def test_save_failure_exit_status(self):
+        parent = self.home / 'regular-file'
+        parent.touch()
+        result = self.invoke('--session', parent / 'chat.jsonl', '-p', 'hi', check=False)
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+
+    @unittest.skipIf(os.geteuid() == 0, 'root bypasses directory write permissions')
+    def test_json_save_failure_after_turn(self):
+        directory = self.home / 'locked'
+        directory.mkdir(mode=0o500)
+        self.addCleanup(directory.chmod, 0o700)
+        result = self.invoke('--mode', 'json', '--session', directory / 'chat.jsonl',
+                             '-p', 'finish-turn', check=False)
+        self.assertNotEqual(result.returncode, 0)
+        events = [json.loads(line) for line in result.stdout.splitlines()]
+        settled = [e for e in events if e['type'] == 'agent_settled']
+        self.assertEqual(len(settled), 1)
+        self.assertEqual(settled[0]['error'], 'session_save_failed')
+        self.assertFalse(list(directory.iterdir()))
+
+    def test_literal_agent_dir_is_prompt_text(self):
+        override = self.home / 'not-an-option'
+        self.invoke('-p', '--', 'explain', '--agent-dir', override)
+        self.assertFalse(override.exists())
+        session, = self.home.rglob('*.jsonl')
+        self.assertIn('--agent-dir', session.read_text())
+
+    def test_recover_only_to_new_file(self):
+        path = self.home / 'source.jsonl'
+        dest = self.home / 'saved.jsonl'
+        self.invoke('--session', path, '-p', 'intact-chat')
+        original = path.read_bytes() + b'\xff\n{"type":"future"}\n'
+        path.write_bytes(original)
+        for target, expected in [(path, 1), (dest, 0), (dest, 1)]:
+            r = subprocess.run([BINARY, 'recover-session', path, target], cwd=self.home,
+                               capture_output=True, timeout=8, env={'HOME': str(self.home)})
+            self.assertEqual(r.returncode, expected, r.stderr)
+            self.assertEqual(path.read_bytes(), original)
+        self.assertIn('intact-chat', dest.read_text())
+        self.assertEqual(dest.stat().st_mode & 0o777, 0o600)
+        self.invoke('--session', dest, '-p', 'next-turn')
+
+    def test_repl_stale_writer_preserves_other_turn(self):
+        self.invoke('-p', 'original')
+        path, = self.home.rglob('*.jsonl')
+        env = dict(HOME=str(self.home), PWD=str(self.home), PI_OFFLINE='1', BLOODPIE_HTTP='0')
+        with subprocess.Popen([BINARY, '--offline', '--repl'], cwd=self.home, env=env,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True) as repl:
+            try:
+                import select
+                self.assertTrue(select.select([repl.stdout], [], [], 8)[0])
+                self.assertIn('resumed', repl.stdout.readline())
+                self.invoke('--session', path, '-p', 'winner')
+                snapshot = path.read_bytes()
+                self.assertIn(b'winner', snapshot)
+                _, stderr = repl.communicate('stale\n/quit\n', timeout=10)
+                self.assertIn('could not save', stderr)
+                self.assertEqual(path.read_bytes(), snapshot)
+            finally:
+                if repl.poll() is None:
+                    repl.kill()
+
+    def test_concurrent_auth_updates(self):
+        import fcntl
+        root = self.home / '.bloodpie/agent'
+        root.mkdir(parents=True)
+        writers = []
+        with (root / 'auth.json.lock').open('w') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                for provider in ('anthropic', 'openai'):
+                    env = dict(HOME=str(self.home), PWD=str(self.home), BLOODPIE_HTTP='0',
+                               PI_OFFLINE='1', BLOODPIE_API_KEY='fixture-' + provider)
+                    writers.append(subprocess.Popen([BINARY, 'auth', 'login', provider, '--api-key'],
+                                                    cwd=self.home, env=env, stdout=subprocess.DEVNULL,
+                                                    stdin=subprocess.DEVNULL))
+                for proc in writers:
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        proc.wait(timeout=0.15)
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                for proc in writers:
+                    self.assertEqual(proc.wait(timeout=8), 0)
+            finally:
+                for proc in writers:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait()
+        saved = json.loads((root / 'auth.json').read_text())
+        for provider in ('anthropic', 'openai'):
+            self.assertEqual(saved[provider]['key'], 'fixture-' + provider)
+
+    def test_read_large_sparse_file_is_bounded(self):
+        with (self.home / 'huge.txt').open('wb') as f:
+            f.truncate(64 * 1024 * 1024)
+        r = self.invoke('--no-session', '-p', 'tool:read huge.txt')
+        self.assertIn('4 MiB', r.stdout)
+
+    def test_large_image_and_grep_limits(self):
+        for name in ('large.png', 'large.txt'):
+            with (self.home / name).open('wb') as f:
+                f.truncate(64 << 20)
+        image = self.invoke('--no-session', '-p', 'tool:read large.png')
+        self.assertIn('8 MiB', image.stdout)
+        args = dict(pattern='needle', path='large.txt')
+        result = self.invoke('--no-session', '--tools', '+grep', '-p', 'tool:call grep ' + json.dumps(args))
+        self.assertIn('skipped 1', result.stdout)
+        (self.home / 'large.txt').write_text(('needle' + 'z' * 2048 + '\n') * 150)
+        args['context'] = 100000
+        result = self.invoke('--no-session', '--tools', '+grep', '-p', 'tool:call grep ' + json.dumps(args))
+        self.assertIn('grep truncated', result.stdout)
+        self.assertLess(len(result.stdout), 270000)
+
+    def test_no_mcp_prevents_server_startup(self):
+        root = self.home / '.bloodpie/agent'
+        root.mkdir(parents=True)
+        marker = self.home / 'started'
+        fixture = Path(__file__).with_name('fake_mcp.py').resolve()
+        script = self.home / 'fixture.py'
+        script.write_text(f'from pathlib import Path\nPath({str(marker)!r}).touch()\n' + fixture.read_text())
+        config = {'mcpServers': {'fixture': {'command': sys.executable, 'args': [str(script)]}}}
+        (root / 'mcp.json').write_text(json.dumps(config))
+        for args, stdin in [(('-p', 'hello'), ''), (('--repl',), '/quit\n'),
+                            (('--mode', 'rpc'), '{"type":"get_state"}\n')]:
+            with self.subTest(args=args):
+                self.invoke('--no-session', *args, stdin=stdin)
+                self.assertTrue(marker.exists(), 'control did not start MCP')
+                marker.unlink()
+                self.invoke('--no-session', '--no-mcp', *args, stdin=stdin)
+                self.assertFalse(marker.exists())
+
+    def test_no_extensions_blocks_discovered_tools(self):
+        root = self.home / '.bloodpie/agent/extensions'
+        root.mkdir(parents=True)
+        (root / 'fixture.lua').write_text('''decls_json = '[{"name":"probe","description":"test","params":"{}"}]'
+handlers = { probe = function(args) return "fixture-ran" end }
+''')
+        prompt = 'tool:call probe {}'
+        for args, stdin in [(('-p', prompt), ''), (('--repl',), prompt + '\n/quit\n'),
+                            (('--mode', 'rpc'), json.dumps({'type': 'prompt', 'message': prompt}) + '\n')]:
+            with self.subTest(args=args):
+                control = self.invoke('--no-session', *args, stdin=stdin)
+                self.assertIn('fixture-ran', control.stdout)
+                disabled = self.invoke('--no-session', '--no-extensions', *args, stdin=stdin)
+                self.assertNotIn('fixture-ran', disabled.stdout)
+
+    def test_command_line_key_overrides_store_in_every_mode(self):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from threading import Thread
+        received = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers['Content-Length']))
+                received.append(self.headers.get('x-api-key'))
+                body = (b'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"fixture-ok"}}\n\n'
+                        b'data: {"type":"message_stop"}\n\n')
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/event-stream')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = HTTPServer(('127.0.0.1', 0), Handler)
+        self.addCleanup(server.server_close)
+        Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        root = self.home / '.bloodpie/agent'
+        root.mkdir(parents=True)
+        auth = root / 'auth.json'
+        stored = json.dumps({'fixture': {'type': 'api_key', 'key': 'stored-key'}})
+        auth.write_text(stored)
+        catalog = {'models': [{'id': 'local-test', 'name': 'Local', 'provider': 'fixture',
+                               'api': 'anthropic-messages', 'base_url': f'http://127.0.0.1:{server.server_port}'}]}
+        (root / 'catalog.json').write_text(json.dumps(catalog))
+        for args, stdin in [(('-p', 'hello'), ''), (('--repl',), 'hello\n/quit\n'),
+                            (('--mode', 'rpc'), '{"type":"prompt","message":"hello"}\n')]:
+            with self.subTest(args=args):
+                received.clear()
+                r = subprocess.run([BINARY, '--model', 'fixture/local-test', '--api-key', 'override-key',
+                                    '--no-session', *args], cwd=self.home, input=stdin, timeout=10,
+                                   env=dict(HOME=str(self.home), PWD=str(self.home), PATH='/usr/bin:/bin',
+                                            BLOODPIE_HTTP='1', PI_OFFLINE='1'), capture_output=True, text=True)
+                self.assertEqual(received, ['override-key'], r.stderr)
+                self.assertIn('fixture-ok', r.stdout)
+                self.assertEqual(auth.read_text(), stored)
+
+    def test_literal_mode_text(self):
+        result = self.invoke('--no-session', '-p', '--', 'explain --mode json')
+        self.assertIn('explain --mode json', result.stdout)
+        self.assertNotIn('"type":"agent_start"', result.stdout)
+
+
+if __name__ == '__main__':
+    unittest.main(argv=sys.argv[:1])
