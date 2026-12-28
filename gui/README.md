@@ -1,0 +1,79 @@
+# Bloodpie Desktop
+
+A native window over the same agent core as the terminal UI. Sessions, settings,
+credentials, extensions and slash commands are shared with `bloodpie`: the window
+reads and writes `~/.bloodpie/agent`.
+
+![A reply with headings, lists, code and a table](screenshots/reply.jpg)
+
+![Slash commands](screenshots/commands.jpg)
+
+![Model picker](screenshots/models.jpg)
+
+The screenshots use the offline provider, which echoes the prompt.
+
+## Run
+
+    bloodpie-desktop [--project DIR] [--prompt TEXT | --draft TEXT] [--size WxH] [--screenshot FILE.png]
+
+- `--project DIR` is the directory the agent works in. Without it, the current
+  directory is used; a menu launcher usually starts in your home folder.
+- `--prompt` sends a message on start. `--draft` only fills the composer.
+- `--screenshot` renders one frame to a PNG without opening a window, then exits.
+- `BLOODPIE_HTTP=0` runs offline, as for the terminal program.
+
+## Keys
+
+| Key | Action |
+|---|---|
+| Enter | Send. While a reply is running, queue a follow-up |
+| Shift+Enter | New line |
+| Alt+Enter | Steer the running reply (new line when idle) |
+| Esc | Stop the reply, close a picker, or (twice) open the session tree |
+| Up, Down | Recall earlier prompts; move in a multi-line draft |
+| Tab | Complete a command or `@file` |
+| Ctrl+A, C, X, V | Select all, copy, cut, paste in the composer |
+| Ctrl+L | Choose a model |
+| Ctrl+P, Ctrl+Shift+P | Cycle models |
+| Shift+Tab | Cycle the thinking level |
+| Ctrl+T | Show or hide thinking |
+| PageUp, PageDown | Scroll the transcript |
+
+Shortcuts follow your `keybindings.json`, as in the terminal UI.
+
+## Build
+
+The desktop app needs native libraries that the command-line programs do not.
+
+Linux (tested on Ubuntu 26.04 x86-64):
+
+- Blood 0.0.25 and Clang 19 or newer
+- `libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev
+  libxcb-randr0-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev`, and a
+  Vulkan driver
+- [wgpu-native v29](https://github.com/gfx-rs/wgpu-native/releases): headers in
+  `/usr/local/include/webgpu/`, `libwgpu_native.so` in `/usr/local/lib`, then
+  `sudo ldconfig`. Blood rejects headers outside the package for a fetched
+  dependency, so a directory under `/opt` does not work.
+- IBM Plex fonts (optional; the system font is used without them)
+
+```sh
+printf '#!/bin/sh\nexec clang -DUI_LINUX_HAS_WGPU=1 "$@"\n' > wgpu-cc && chmod +x wgpu-cc
+BLOOD_CC="$PWD/wgpu-cc" python3 scripts/build-gui.py --test
+```
+
+The binary is written to `dist/bloodpie-desktop`. The script assembles a Blood
+workspace under `dist/` from copies of the core and `gui/`; the repository root
+stays a standalone package, so CLI builds and tests need none of the above.
+
+macOS and Windows builds have not been tried. Blood's `ui` library supports
+macOS; its Windows support is experimental.
+
+## Limits
+
+These come from Blood 0.0.25's `ui` library on Linux: no screen-reader support,
+no input method under Wayland, no horizontal scrolling and no file dialogs.
+
+In this app: transcript text cannot be selected with the mouse (use the Copy
+button under a reply), and opening another project means starting another window
+with `--project`.
