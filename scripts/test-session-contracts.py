@@ -582,6 +582,47 @@ handlers = { probe = function(args) return "fixture-ran" end }
         self.assertIn('forked-turn', text)
         self.assertNotIn('dropped-turn', text)
 
+    def test_rpc_opens_the_requested_session(self):
+        self.invoke('-p', 'first-turn')
+        original, = self.session_files()
+        self.rpc(dict(type='prompt', message='continued-turn'), flags=('--continue',))
+        self.assertEqual(self.session_files(), {original})
+        self.assertIn('continued-turn', original.read_text())
+        messages, = self.rpc(dict(type='get_messages'), flags=('--session', original))
+        self.assertIn('first-turn', json.dumps(messages['data']))
+        before = original.read_bytes()
+        self.rpc(dict(type='prompt', message='forked-turn'), flags=('--fork', original, '--name', 'side-branch'))
+        self.assertEqual(original.read_bytes(), before)
+        forked, = self.session_files() - {original}
+        for expected in ('first-turn', 'forked-turn', 'side-branch'):
+            self.assertIn(expected, forked.read_text())
+
+    def test_rpc_resume_keeps_commands_and_tool_calls(self):
+        bodies, common = self.capture_provider()
+        common = tuple(flag for flag in common if flag != '--no-session')
+        project = self.home / 'project'
+        project.mkdir()
+        session = self.home / 'saved.jsonl'
+        records = [
+            dict(type='session', version=3, id='saved', timestamp='2026-01-01T00:00:00.000Z', cwd=str(project)),
+            dict(type='message', id='1', parentId='saved', message=dict(role='user', content='look')),
+            dict(type='message', id='2', parentId='1', message=dict(role='assistant', content=[
+                dict(type='toolCall', id='call-7', name='read', arguments=dict(path='x'))])),
+            dict(type='message', id='3', parentId='2', message=dict(role='toolResult', toolCallId='call-7',
+                 toolName='read', content=[dict(type='text', text='TOOL-OUTPUT')], isError=False)),
+        ]
+        session.write_text(''.join(json.dumps(r) + '\n' for r in records))
+
+        def send(*commands):
+            self.project_run(project, (*common, '--session', str(session), '--mode', 'rpc'),
+                             ''.join(json.dumps(c) + '\n' for c in commands))
+
+        send(dict(type='bash', command='echo BASH-MARKER'))
+        send(dict(type='prompt', message='hello'))
+        self.assertTrue(bodies, 'no request reached the provider')
+        for expected in ('BASH-MARKER', 'TOOL-OUTPUT', '"tool_use"', '"tool_result"'):
+            self.assertIn(expected, bodies[0])
+
     def test_rpc_no_session_writes_nothing(self):
         self.rpc(dict(type='prompt', message='unsaved-turn'), dict(type='set_session_name', name='unsaved-name'),
                  flags=('--no-session',))
