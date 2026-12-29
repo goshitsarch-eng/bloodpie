@@ -89,7 +89,9 @@ Every earlier test used the offline echo provider, so the real wire formats had 
 - The terminal and desktop apps rewrote a session's header as id `h`, folder `.`, so `-c` and `--session-id` could never find what they had written. They now keep it.
 - Any argument made `bloodpie` open the plain line mode, and `bloodpie-tui` ignored its arguments. The terminal app now opens for `-c`, `-r`, `--session`, `--session-id`, `--fork`, `--name`, `--model`, `--provider` and `--thinking`; other flags keep line mode.
 
-Still open: the terminal and desktop apps save by rewriting the file from the messages in memory. Resuming a session that has branches, labels or usage records and then sending a message flattens or drops them.
+- The terminal and desktop apps saved by rewriting the file from the messages in memory, which dropped labels and usage records and rewrote every id and time. They now add to an existing file with the same records line mode writes.
+
+A session is still written whole, without those records, when `/fork` or `/tree` starts a new file and on the first save after a failed one.
 
 Not exercised against the real services, and Bedrock's and Google Interactions' framing have unit tests only.
 
