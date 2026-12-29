@@ -18,7 +18,7 @@ def compare(root, binaries, name, args, validate, *, status=0):
     expected = None
     for pair in range(21):
         for side in ((1, 0) if pair % 2 else (0, 1)):
-            cmd = [binaries[side], '--offline', *args]
+            cmd = [binaries[side], '--echo', *args]
             start = time.perf_counter_ns()
             result = subprocess.run(cmd, cwd=root, env=env, timeout=20,
                                     capture_output=True, stdin=subprocess.DEVNULL)
@@ -41,11 +41,12 @@ def compare(root, binaries, name, args, validate, *, status=0):
 
 def main(root, binaries):
     catalog = compare(root, binaries, 'ranked catalog', ['--list-models'],
-                      lambda out: b'ctx=' in out)
+                      lambda out: out.startswith(b'provider'))
     # Exercise all three substring checks per row without timing terminal I/O.
     query = 'absent-model-' + 'x' * 128
     compare(root, binaries, f'filter {len(catalog.splitlines())} rows',
-            ['--list-models', query], lambda out: not out)
+            ['--list-models', query],
+            lambda out: out == f'No models matching "{query}"\n'.encode())
     # Unlike --list-models, a missing RPC model traverses all resolution
     # tiers, then exits before session startup. For N rows the old miss
     # performed N splits, N final-component copies and 4N pattern clones;

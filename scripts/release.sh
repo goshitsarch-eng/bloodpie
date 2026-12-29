@@ -57,7 +57,7 @@ tar -czf "$work/$name.tar.gz" -C "$work" "$name"
     fi
     cd home
     tar -xzf "../$name.tar.gz"
-    env -i HOME="$PWD" PATH="$PATH" BLOODPIE_HTTP=0 "./$name/bloodpie" --offline -p "release smoke" | grep -F "release smoke"
+    env -i HOME="$PWD" PATH="$PATH" BLOODPIE_HTTP=0 "./$name/bloodpie" --echo -p "release smoke" | grep -F "release smoke"
 )
 mv "$work/$name.tar.gz" "$work/$name.tar.gz.sha256" dist/
 echo "dist/$name.tar.gz"

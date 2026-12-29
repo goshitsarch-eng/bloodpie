@@ -70,11 +70,13 @@ Use `/compact` to summarize older context in a long chat. Use `/new` to start an
 
 ## Use the shell
 
-Try the offline test provider without an account. It echoes the prompt so you can check the installation.
+Try the built-in echo provider without an account. It echoes the prompt so you can check the installation.
 
 ```sh
-bloodpie --offline --no-session -p "hello"
+bloodpie --echo --no-session -p "hello"
 ```
+
+`--offline` is a different switch: as in Pi, it turns off the automatic network activity at startup (the same as `PI_OFFLINE=1`) and still uses your real models.
 
 After connecting a provider, list available models or run a single prompt. JSON mode emits one event per line.
 

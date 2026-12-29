@@ -44,6 +44,8 @@ pub struct Work { unsaved: bool = false, workspace: str = ".", shell: str = "sh"
     thinking: bloodpie.ai.ThinkingLevel = bloodpie.ai.ThinkingLevel.Off,
     cancel: std.tasks.CancelSource,
     steer: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    /// Images sent with the prompt: the `@image` arguments of the command line.
+    images: Vec<(str, str)> = [],
 }
 
 /// Deltas -> TUI inbox channel + waker (provided around the worker's agent run).
@@ -233,6 +235,17 @@ pub struct State {
     header_text: str = "",
     footer_text: str = "",
     custom_title: str = "",
+    /// What the command line fixed for the whole run: tools, extensions,
+    /// system prompt, API key and the rest.
+    launch: bloodpie.cli.Args = bloodpie.cli.Args {},
+    /// Images that go with the next prompt sent: the `@image` arguments.
+    pending_images: Vec<(str, str)> = [],
+    /// What the command line asked for that cannot be done; the program
+    /// reports these as Pi does and leaves before it draws anything.
+    start_errors: Vec<str> = [],
+    /// What the environment asks of the terminal (PI_HYPERLINKS, PI_TRUE_COLOR,
+    /// PI_TUI_ESC_TIMEOUT and the rest), read once at start.
+    term_env: bloodpie.env.TerminalEnv = bloodpie.env.TerminalEnv {},
     /// The skills and prompt templates that load here, for completion and for sending.
     catalog: bloodpie.resources.Catalog = bloodpie.resources.Catalog {},
 }
@@ -876,25 +889,62 @@ fn open_resume_picker(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Clo
     open_picker(mut s, "resume", labels, paths, true)
 }
 
-/// Applies the session and model flags. Answers why when one cannot be honoured.
-fn apply_start(mut s: State, options: bloodpie.cli.Args) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
-    if options.cont || !options.session.is_empty() || !options.session_id.is_empty() || !options.fork_from.is_empty() {
-        let target = bloodpie.cli.resolve_session_target(options, s.home.clone())
-        if target.0.is_empty() { return "no session matches ${options.fork_from}${options.session}" }
-        let source = if target.2.is_empty() { target.0.clone() } else { target.2.clone() }
-        let read: Option<str> = try bloodpie.session.snapshot(source.clone(), target.2.is_empty())
+/// Applies the command line to the starting state: the session flags, the
+/// model and thinking level, the name, then the first message with its
+/// files. Answers why when a flag cannot be honoured, or `bloodpie.cli.QUIT`
+/// when the user declined and the program should leave with success.
+fn apply_start(mut s: State, options: bloodpie.cli.Args) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    for warning in options.warnings { s.lines.push(move "(Warning: $warning)") }
+    // With --no-session nothing is opened: the run keeps to its own throwaway session (Pi).
+    if !options.no_session && (options.cont || !options.session.is_empty() || options.session_id_set || !options.fork_from.is_empty()) {
+        // --resume opens the picker below, not a list on the plain terminal.
+        let asked = options.clone()
+        asked.resume = false
+        let picked: Option<bloodpie.cli.SessionChoice> = try bloodpie.cli.open_session(asked, s.home.clone())
+        let .Some(target) = move picked else { return "cannot read the answer from the terminal" }
+        if target.quit { return bloodpie.cli.QUIT }
+        if !target.error.is_empty() { return target.error.clone() }
+        if !target.warning.is_empty() { s.lines.push(move "(Warning: ${target.warning})") }
+        let file = target.path.clone()
+        let forked = target.fork_of.clone()
+        let source = if forked.is_empty() { file.clone() } else { forked.clone() }
+        let read: Option<str> = try bloodpie.session.snapshot(source.clone(), forked.is_empty())
         let .Some(written) = read else { return "cannot read $source" }
         if !written.is_empty() {
             let parsed: Option<Vec<bloodpie.session.Entry>> = try bloodpie.session.decode_for_update(written.clone(), source.clone())
             let .Some(entries) = move parsed else { return "cannot safely load $source; it was left untouched" }
+            // A session whose folder is gone runs here once, or is forked here (Pi).
+            let recorded = bloodpie.session.header_cwd(entries.clone())
+            let here = bloodpie.config.work_dir()
+            let gone = !recorded.is_empty() && recorded != "." && recorded != here && !(std.sys.Fs.exists(recorded.clone()) catch { std.sys.IoError { .. } => false })
+            if gone && forked.is_empty() {
+                let choice = bloodpie.cli.ask_missing_cwd(recorded, here.clone())
+                if choice == 0 { return bloodpie.cli.QUIT }
+                if choice == 2 {
+                    forked = file.clone()
+                    file = bloodpie.session.new_session_file(bloodpie.config.session_root(s.home.clone()), here, bloodpie.cli.fresh_session_id() catch { std.os.Errno { .. } => "s-fork" }, bloodpie.cli.now_ms())
+                }
+            }
             // Loading clears the screen; what was noticed at startup stays.
             let noticed = s.lines.clone()
             apply_entries(mut s, entries, 0)
             s.lines.push(move "(resumed ${s.history.len()} messages from $source)")
             for line in noticed { s.lines.push(move line.clone()) }
         }
-        s.session_file = target.0.clone()
-        s.revision = if target.2.is_empty() { written } else { "" }
+        s.session_file = file
+        s.revision = if forked.is_empty() { written } else { "" }
+    }
+    // No --model: the saved default when the --models scope holds it, else
+    // the scope's first model, with the level its pattern pinned.
+    let scope = bloodpie.cli.scope_models(s.models.clone(), options.scoped_models.clone())
+    for warning in scope.warnings { s.lines.push(move "(Warning: $warning)") }
+    if options.model == "faux-1" && !scope.models.is_empty() && s.history.is_empty() {
+        let inside = false
+        for m in scope.models { if m.provider == s.model.provider && m.id == s.model.id { inside = true } }
+        if !inside { s.model = scope.models[0].clone() }
+        if !options.thinking_set {
+            if bloodpie.cli.scope_level(scope.clone(), "${s.model.provider}/${s.model.id}") is .Some(level) { s.thinking = level }
+        }
     }
     if options.model != "faux-1" || !options.provider.is_empty() {
         let candidates: Vec<bloodpie.ai.Model> = []
@@ -908,6 +958,16 @@ fn apply_start(mut s: State, options: bloodpie.cli.Args) -> str needs { std.sys.
     if options.thinking_set { s.thinking = options.thinking }
     if !options.name.is_empty() { s.session_name = options.name.clone() }
     if options.resume { open_resume_picker(mut s) }
+    // The first message carries the files; the others wait their turn (Pi).
+    if !options.files.is_empty() || !options.messages.is_empty() {
+        let settings = bloodpie.config.load_settings(s.home.clone())
+        let input = bloodpie.cli.read_file_args(options.files.clone(), bloodpie.config.work_dir(), s.home.clone(), settings.image_auto_resize)
+        if !input.error.is_empty() { return input.error.clone() }
+        s.input.set_text(move "${input.text}${options.messages.get_cloned(0) ?? ""}")
+        s.pending_images = input.images.clone()
+        let at: u64 = 1
+        while at < options.messages.len() { s.followups.push(move options.messages[at].clone()); at += 1 }
+    }
     ""
 }
 
@@ -1471,7 +1531,7 @@ pub fn submit(mut s: State) needs { bloodpie.ai.Classifier, bloodpie.ai.ImageGen
         for m in s.history { if m.role is .Assistant { last_text = bloodpie.ai.words_said(m.clone()) } }
         if last_text.is_empty() {
             s.lines.push(move "(nothing to copy)".clone())
-        } else if bloodpie.tools.copy_to_clipboard(last_text.clone(), ".") {
+        } else if bloodpie.env.copy_text(last_text.clone(), ".") {
             s.lines.push(move "copied last reply to clipboard".clone())
         } else {
             s.lines.push(move "(no clipboard tool found)".clone())
@@ -1589,8 +1649,8 @@ pub fn submit(mut s: State) needs { bloodpie.ai.Classifier, bloodpie.ai.ImageGen
     }
     if text == "/reload" {
         let found = bloodpie.ext.resources_discover(s.exts.clone(), ".", "reload")
-        s.system = bloodpie.coding.load_system_prompt(s.home.clone(), bloodpie.config.work_dir(), s.trusted, false, false, found.0.clone())
-        s.catalog = bloodpie.resources.load_catalog(bloodpie.resources.Query { home: s.home.clone(), cwd: bloodpie.config.work_dir(), trusted: s.trusted, extension_skills: found.0.clone(), extension_prompts: found.1.clone() })
+        s.system = bloodpie.cli.run_system_prompt(s.launch.clone(), s.home.clone(), bloodpie.config.work_dir(), s.trusted, found.0.clone())
+        s.catalog = bloodpie.resources.load_catalog(bloodpie.cli.resource_query(s.launch, s.home, bloodpie.config.work_dir(), s.trusted, found.0, found.1))
         apply_keybindings(mut s, s.home.clone())
         s.lines.push(move "(reloaded system prompt, skills, prompts, keybindings; extensions reload each turn)".clone())
         for line in bloodpie.resources.listing_lines(s.catalog, s.home) { s.lines.push(move line.clone()) }
@@ -1974,7 +2034,7 @@ fn beat(jobs: std.sync.Channel<bool>, inbox: std.sync.Shared<std.sync.Mutex<std.
     }
 }
 
-fn worker(work: std.sync.Channel<Work>, inbox: std.sync.Shared<std.sync.Mutex<std.sync.Sink<Msg>>>, waker: terminal.Waker, every_ms: u64) needs { bloodpie.ai.Classifier, bloodpie.ai.ImageGen, bloodpie.ai.Transport, std.sys.Fs, std.sys.Process, terminal.TermWakeSys, http.Client, std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Stdio , bloodpie.ai.Deltas} {
+fn worker(work: std.sync.Channel<Work>, inbox: std.sync.Shared<std.sync.Mutex<std.sync.Sink<Msg>>>, waker: terminal.Waker, every_ms: u64, launch: bloodpie.cli.Args = bloodpie.cli.Args {}) needs { bloodpie.ai.Classifier, bloodpie.ai.ImageGen, bloodpie.ai.Transport, std.sys.Fs, std.sys.Process, terminal.TermWakeSys, http.Client, std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Stdio , bloodpie.ai.Deltas} {
     let warm_state = bloodpie.warming.new_state()
     defer std.sync.Shared.release_mutex(move warm_state)
     let jobs = std.sync.Channel.new<bool>(8)
@@ -1990,7 +2050,7 @@ fn worker(work: std.sync.Channel<Work>, inbox: std.sync.Shared<std.sync.Mutex<st
             .Err(_) => break,
             .Ok(item) => {
                 let _busy = std.sync.Channel.send(jobs, true)
-                let Work { unsaved, workspace, shell, compact_on, home, agent_root, session_name, trusted, budgets, retention, kind, nav_entries, nav_upto, branch_reserve, session_file, revision, route_catalog, virtual_state, system_extra, ui, prompt, model, system, history, archive, thinking, cancel, steer } = item
+                let Work { unsaved, workspace, shell, compact_on, home, agent_root, session_name, trusted, budgets, retention, kind, nav_entries, nav_upto, branch_reserve, session_file, revision, route_catalog, virtual_state, system_extra, ui, prompt, model, system, history, archive, thinking, cancel, steer, images } = item
                 if kind == "goal" {
                     let result = bloodpie.goal.interactive(prompt, model)
                     std.sync.Shared.release_mutex(move ui)
@@ -2003,7 +2063,7 @@ fn worker(work: std.sync.Channel<Work>, inbox: std.sync.Shared<std.sync.Mutex<st
                 if kind == "bash" {
                     std.sync.Shared.release_mutex(move ui)
                     std.sync.Shared.release_mutex(move steer)
-                    let exts = bloodpie.ext.load_extensions_in(agent_root.clone(), home.clone(), ".", trusted)
+                    let exts = bloodpie.cli.launch_exts(launch, agent_root.clone(), home.clone(), ".", trusted)
                     let prefix = bloodpie.config.load_settings_in(agent_root.clone()).shell_command_prefix
                     let ran: Option<(str, bloodpie.ai.Message)> = .None
                     // Esc cancels `cancel`; the shell tool stops with its task scope.
@@ -2139,7 +2199,7 @@ fn worker(work: std.sync.Channel<Work>, inbox: std.sync.Shared<std.sync.Mutex<st
                     continue(guard + 1)
                 }
                 if kind == "navigate" {
-                    if bloodpie.ext.hook_cancelled(bloodpie.ext.load_extensions_in(agent_root.clone(), home.clone(), ".", trusted), "on_session_before_tree", "{\"upto\":$nav_upto}", ".", .Some(ui.share())) {
+                    if bloodpie.ext.hook_cancelled(bloodpie.cli.launch_exts(launch, agent_root.clone(), home.clone(), ".", trusted), "on_session_before_tree", "{\"upto\":$nav_upto}", ".", .Some(ui.share())) {
                         std.sync.Shared.release_mutex(move ui)
                         std.tasks.CancelSource.close(move cancel)
                         std.sync.Shared.release_mutex(move steer)
@@ -2186,7 +2246,7 @@ fn worker(work: std.sync.Channel<Work>, inbox: std.sync.Shared<std.sync.Mutex<st
                         let _retry = waker.wake()
                         continue(guard + 1)
                     }
-                    bloodpie.ext.emit(bloodpie.ext.load_extensions_in(agent_root.clone(), home.clone(), ".", trusted), "session_tree", "{\"targetId\":\"${bloodpie.rpc.esc(target_id.clone())}\"}", ".", .Some(ui.share()))
+                    bloodpie.ext.emit(bloodpie.cli.launch_exts(launch, agent_root.clone(), home.clone(), ".", trusted), "session_tree", "{\"targetId\":\"${bloodpie.rpc.esc(target_id.clone())}\"}", ".", .Some(ui.share()))
                     std.sync.Shared.release_mutex(move ui)
                     std.tasks.CancelSource.close(move cancel)
                     std.sync.Shared.release_mutex(move steer)
@@ -2197,12 +2257,12 @@ fn worker(work: std.sync.Channel<Work>, inbox: std.sync.Shared<std.sync.Mutex<st
                 warm_tasks = bloodpie.warming.stop_all(warm_state, move warm_tasks)
                 let warm_ctx = history.clone()
                 warm_ctx.push(move bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text(prompt.clone())] })
-                let worker_settings = bloodpie.config.load_settings_in(agent_root.clone())
-                let no_mcp = if bloodpie.config.disabled_builtins(worker_settings.clone()).contains("mcp") { bloodpie.mcp.Pool.empty() } else { bloodpie.mcp.connect_all_in(bloodpie.mcp.load_configs_in(agent_root.clone(), ".", trusted), agent_root.clone()) }
+                let worker_settings = bloodpie.cli.launch_settings(bloodpie.config.load_settings_in(agent_root.clone()), launch)
+                let no_mcp = if launch.no_mcp || bloodpie.config.disabled_builtins(worker_settings.clone()).contains("mcp") { bloodpie.mcp.Pool.empty() } else { bloodpie.mcp.connect_all_in(bloodpie.mcp.load_configs_in(agent_root.clone(), ".", trusted), agent_root.clone()) }
                 defer bloodpie.mcp.Pool.close(move no_mcp)
                 no_mcp.auto_codemode = bloodpie.mcp.auto_enable_codemode_in(agent_root.clone(), ".", trusted)
-                let exts = bloodpie.ext.load_extensions_in(agent_root.clone(), home.clone(), ".", trusted)
-                let worker_tools = bloodpie.config.select_tools(bloodpie.cli.tool_names_of(exts.clone(), no_mcp), worker_settings.clone(), [], [], false, false)
+                let exts = bloodpie.cli.launch_exts(launch, agent_root.clone(), home.clone(), ".", trusted)
+                let worker_tools = bloodpie.config.select_tools(bloodpie.cli.tool_names_of(exts.clone(), no_mcp), worker_settings.clone(), launch.only_tools, launch.exclude_tools, launch.no_builtin_tools, launch.no_tools_flag)
                 if bloodpie.warming.plan_midrun(warm_state, worker_settings.cache_warming.clone(), model.clone(), system.clone(), warm_ctx.clone(), bloodpie.warming.snapshot_tools(exts.clone(), no_mcp, worker_tools.clone()), thinking, "", budgets, exts.clone(), ".", retention.clone()) {
                     warm_tasks.push(move fork { bloodpie.warming.run_popped(warm_state.share()) })
                 }
@@ -2213,13 +2273,13 @@ fn worker(work: std.sync.Channel<Work>, inbox: std.sync.Shared<std.sync.Mutex<st
                         let request = bloodpie.turn.Request {
                             prompt: prompt.clone(), thinking: thinking, cwd: ".",
                             agent_root: agent_root.clone(), shell: shell, prefix: "",
-                            api_key: "", virtual_state: virtual_state.clone(),
+                            api_key: launch.api_key.clone(), virtual_state: virtual_state.clone(),
                             session_id: bloodpie.session.session_id_of_file(session_file.clone()), session_file: session_file.clone(),
                             compact: compact_on, steering: worker_settings.steering_mode.clone(),
                             keep_aborted: true,
                         }
                         .Some(bloodpie.turn.run(request, worker_settings, model, system, history,
-                            mut no_mcp, exts, worker_tools, route_catalog, [], .Some(ui.share()), .Some(tok), move .Some(steer))?)
+                            mut no_mcp, exts, worker_tools, route_catalog, images, .Some(ui.share()), .Some(tok), move .Some(steer))?)
                     } catch {
                         bloodpie.ai.ProviderError { message } => { problem = message.clone(); .None },
                         std.sys.IoError { .. } => { problem = "I/O error during generation"; .None },
@@ -2621,7 +2681,9 @@ fn enqueue_or_submit(mut s: State, sink: std.sync.Sink<Work>, cancel_box: std.sy
     s.live = ""
     let sys = bloodpie.resources.with_model(if s.system.is_empty() { bloodpie.coding.default_system_prompt() } else { s.system.clone() }, s.model.id, s.model.name, s.model.provider)
     let shared_cancel = reset_cancel(cancel_box)
-    match sink.try_send(move Work { unsaved: s.unsaved, workspace: bloodpie.config.work_dir(), prompt: text, model: s.model.clone(), system: sys, history: s.history.clone(), archive: s.archive.clone(), thinking: s.thinking, cancel: shared_cancel, steer: steer_box.share(), shell: bloodpie.tools.shell_for_bash(), compact_on: s.compact_on, home: s.home.clone(), agent_root: s.agent_root.clone(), session_file: s.session_file.clone(), revision: s.revision.clone(), session_name: s.session_name.clone(), trusted: s.trusted, budgets: bloodpie.config.thinking_budgets(bloodpie.config.load_settings(s.home.clone())), retention: std.sys.Env.var("PI_CACHE_RETENTION") ?? "", route_catalog: if s.model.is_virtual { s.models.clone() } else { [] }, virtual_state: s.virtual_state.clone(), system_extra: s.system_extra.clone(), ui: ui_box.share() }) {
+    let with_images = s.pending_images.clone()
+    s.pending_images.clear()
+    match sink.try_send(move Work { images: with_images, unsaved: s.unsaved, workspace: bloodpie.config.work_dir(), prompt: text, model: s.model.clone(), system: sys, history: s.history.clone(), archive: s.archive.clone(), thinking: s.thinking, cancel: shared_cancel, steer: steer_box.share(), shell: bloodpie.tools.shell_for_bash(), compact_on: s.compact_on, home: s.home.clone(), agent_root: s.agent_root.clone(), session_file: s.session_file.clone(), revision: s.revision.clone(), session_name: s.session_name.clone(), trusted: s.trusted, budgets: bloodpie.config.thinking_budgets(bloodpie.config.load_settings(s.home.clone())), retention: std.sys.Env.var("PI_CACHE_RETENTION") ?? "", route_catalog: if s.model.is_virtual { s.models.clone() } else { [] }, virtual_state: s.virtual_state.clone(), system_extra: s.system_extra.clone(), ui: ui_box.share() }) {
         .Ok(_) => {},
         .Err(.Full { item }) => { let Work { cancel: c1, steer: st1, ui: u1, .. } = item; std.tasks.CancelSource.close(move c1); std.sync.Shared.release_mutex(move st1); std.sync.Shared.release_mutex(move u1); s.busy = false; s.lines.push(move "error: Worker unavailable. Retry your request.") },
         .Err(.Closed { item }) => { let Work { cancel: c2, steer: st2, ui: u2, .. } = item; std.tasks.CancelSource.close(move c2); std.sync.Shared.release_mutex(move st2); std.sync.Shared.release_mutex(move u2); s.busy = false; s.lines.push(move "error: Worker unavailable. Retry your request.") },
@@ -2770,22 +2832,38 @@ fn apply_keybindings(mut s: State, home: str) needs { std.sys.Fs, std.sys.Env } 
 }
 
 /// Builds the starting state shared by the terminal and desktop front ends.
-fn boot_state(settings: bloodpie.config.Settings, theme_setting: str, theme_colors: Vec<(str, u32)>, theme_problem: str, root_for_theme: str, ask_trust: bool = true) -> State needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Env, bloodpie.ai.Deltas, std.sys.Stdio, std.os.Libc } {
+fn boot_state(settings: bloodpie.config.Settings, theme_setting: str, theme_colors: Vec<(str, u32)>, theme_problem: str, root_for_theme: str, ask_trust: bool = true, options: bloodpie.cli.Args = bloodpie.cli.Args {}) -> State needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Env, bloodpie.ai.Deltas, std.sys.Stdio, std.os.Libc } {
     let state = State.new()
+    // quietStartup hides the opening hints; --verbose shows them anyway (Pi).
+    if bloodpie.cli.quiet_start(settings.clone(), options.clone()) { state.lines.clear() }
     let home = std.sys.Env.var("HOME") ?? ""
+    let offline = bloodpie.cli.truthy(std.sys.Env.var("PI_OFFLINE") ?? "")
     state.models = bloodpie.catalog.resolve_model_headers(bloodpie.catalog.load_models_json(bloodpie.catalog.merge(bloodpie.ai.builtin_models(), bloodpie.catalog.load_catalog(home.clone())), "${bloodpie.config.agent_dir("", home.clone())}/models.json"))
     let mention_files: Vec<str> = []
     project_files(".", "", 6, mut mention_files)
     state.mention_files = mention_files
-    let trusted = bloodpie.cli.resolve_trust(home.clone(), ask_trust) catch { std.sys.IoError { .. } => false }
+    // --approve and --no-approve decide without asking.
+    let trusted = if options.approve == 1 { true } else if options.approve == 2 { false } else { bloodpie.cli.resolve_trust(home.clone(), ask_trust) catch { std.sys.IoError { .. } => false } }
     state.trusted = trusted
-    bloodpie.packages.reconcile_at_startup(home.clone(), ".", trusted, (std.sys.Env.var("PI_OFFLINE") ?? "") == "1")
+    if !options.no_extensions { bloodpie.packages.reconcile_at_startup(home.clone(), ".", trusted, offline) }
     let upd_lines = bloodpie.packages.extension_update_lines(home.clone(), ".", trusted)
     if !upd_lines.is_empty() {
         state.lines.push(move "Extension Updates".clone())
         for ul in upd_lines { state.lines.push(move ul.clone()) }
     }
-    let startup_exts = bloodpie.ext.load_extensions(home.clone(), ".", trusted)
+    // The -e paths are resolved here, once: the worker has no environment to do it with.
+    let launch = options.clone()
+    if !launch.extension_files_ready {
+        let named = bloodpie.cli.extension_files(options.clone(), home.clone(), ".")
+        for problem in named.1 { state.start_errors.push(move problem.clone()) }
+        launch.extension_files = named.0.clone()
+        launch.extension_files_ready = true
+    }
+    state.launch = launch.clone()
+    state.term_env = bloodpie.env.terminal_env()
+    let startup_exts = bloodpie.cli.launch_exts(launch.clone(), bloodpie.config.agent_root(home.clone()), home.clone(), ".", trusted)
+    let unclaimed = bloodpie.cli.unknown_flags_error(options.unknown_flags.clone(), [])
+    if !unclaimed.is_empty() { state.start_errors.push(move unclaimed) }
     state.exts = startup_exts.clone()
     let startup_regs = bloodpie.ext.all_provider_regs(startup_exts.clone())
     if !startup_regs.is_empty() { state.models = bloodpie.catalog.apply_provider_regs(state.models.clone(), startup_regs) }
@@ -2812,8 +2890,8 @@ fn boot_state(settings: bloodpie.config.Settings, theme_setting: str, theme_colo
         }
     }
     let tui_discovered = bloodpie.ext.resources_discover(startup_exts.clone(), ".", "startup")
-    state.system = bloodpie.coding.load_system_prompt(home.clone(), bloodpie.config.work_dir(), trusted, false, false, tui_discovered.0.clone())
-    state.catalog = bloodpie.resources.load_catalog(bloodpie.resources.Query { home: home.clone(), cwd: bloodpie.config.work_dir(), trusted, extension_skills: tui_discovered.0.clone(), extension_prompts: tui_discovered.1.clone() })
+    state.system = bloodpie.cli.run_system_prompt(launch.clone(), home.clone(), bloodpie.config.work_dir(), trusted, tui_discovered.0.clone())
+    state.catalog = bloodpie.resources.load_catalog(bloodpie.cli.resource_query(launch, home, bloodpie.config.work_dir(), trusted, tui_discovered.0, tui_discovered.1))
     state.home = home.clone()
     state.agent_root = bloodpie.config.agent_root(home.clone())
     state.session_root = bloodpie.config.session_root(home.clone())
@@ -2904,7 +2982,7 @@ fn handle_event(mut s: State, ev: terminal.Event, rx: [u8], work_sink: std.sync.
         if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) || tui.matches_chord(tui.chord('c', terminal.MOD_CTRL), ev) {
             std.sync.Shared.with_mutex<std.tasks.CancelSource, ()>(cancel_box, { mut src => src.cancel() })
         } else if tui.matches_chord(tui.chord('y', terminal.MOD_CTRL), ev) && !s.login_url.is_empty() {
-            let copied = bloodpie.tools.copy_to_clipboard(s.login_url, ".")
+            let copied = bloodpie.env.copy_text(s.login_url, ".")
             s.login_note = if copied { "Link copied" } else { "Clipboard unavailable" }
         }
         .Redraw
@@ -3366,9 +3444,11 @@ fn handle_event(mut s: State, ev: terminal.Event, rx: [u8], work_sink: std.sync.
 
 fn session(wake: terminal.WakeChannel, inbox: std.sync.Channel<Msg>, inbox_sink: std.sync.Shared<std.sync.Mutex<std.sync.Sink<Msg>>>, options: bloodpie.cli.Args) -> u8 needs { bloodpie.ai.Classifier, bloodpie.ai.ImageGen, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, bloodpie.ai.Transport , http.Client, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Random, bloodpie.ai.Deltas} {
     let home0 = std.sys.Env.var("HOME") ?? ""
-    let settings = bloodpie.config.load_settings(home0)
+    let clock = bloodpie.env.timings(bloodpie.env.timing(), bloodpie.cli.now_ms())
+    let settings = bloodpie.cli.launch_settings(bloodpie.config.load_settings(home0), options.clone())
     let theme_setting = {
-        let raw = settings.theme.trim().clone()
+        // --use-theme names the theme for this run; the setting is left alone.
+        let raw = if options.use_theme.is_empty() { settings.theme.trim().clone() } else { options.use_theme.trim().clone() }
         if raw.contains("/") {
             let parts = std.text.split(raw.clone(), "/")
             let fg_bg = std.sys.Env.var("COLORFGBG") ?? ""
@@ -3379,13 +3459,32 @@ fn session(wake: terminal.WakeChannel, inbox: std.sync.Channel<Msg>, inbox_sink:
     }
     let root_for_theme = bloodpie.config.agent_root(home0.clone())
     let empty_colors: Vec<(str, u32)> = []
-    let custom_theme = if theme_setting.is_empty() || theme_setting == "dark" || theme_setting == "light" || theme_setting == "system" { ("".clone(), empty_colors, "".clone()) } else { bloodpie.tui.load_theme_path_checked("$root_for_theme/themes/${theme_setting}.json") }
+    let builtin_theme = theme_setting.is_empty() || theme_setting == "dark" || theme_setting == "light" || theme_setting == "system"
+    // A --theme file or folder holding the theme comes first; --no-themes
+    // stops looking anywhere else (Pi: explicit paths still load).
+    let named_theme = if builtin_theme { "" } else { bloodpie.cli.theme_file(options.themes.clone(), theme_setting.clone()) }
+    let custom_theme = if builtin_theme { ("".clone(), empty_colors, "".clone()) } else if !named_theme.is_empty() { bloodpie.tui.load_theme_path_checked(named_theme) } else if options.no_themes { ("", empty_colors, "") } else { bloodpie.tui.load_theme_path_checked("$root_for_theme/themes/${theme_setting}.json") }
     let theme = if theme_setting == "light" || custom_theme.0 == "light" { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
-    let state = boot_state(settings, theme_setting.clone(), custom_theme.1.clone(), custom_theme.2.clone(), root_for_theme.clone())
-    let refused = apply_start(mut state, options)
-    if !refused.is_empty() {
-        std.sys.Stdio.eprintln("bloodpie: $refused")
+    let state = boot_state(settings, if options.no_themes && named_theme.is_empty() && !builtin_theme { "" } else { theme_setting.clone() }, custom_theme.1.clone(), custom_theme.2.clone(), root_for_theme.clone(), true, options.clone())
+    if !state.start_errors.is_empty() {
+        for problem in state.start_errors { std.sys.Stdio.eprintln("Error: $problem") }
+        for problem in state.start_errors { if problem.starts_with("Failed to load extension") { std.sys.Stdio.eprintln("Hint: Start without extensions using \"bloodpie -ne\"."); break } }
         return 1
+    }
+    clock.mark("boot", bloodpie.cli.now_ms())
+    let refused = apply_start(mut state, options.clone())
+    if refused == bloodpie.cli.QUIT { return 0 }
+    if !refused.is_empty() {
+        std.sys.Stdio.eprintln("Error: $refused")
+        return 1
+    }
+    clock.mark("session", bloodpie.cli.now_ms())
+    let _timed: Option<()> = try std.sys.Stdio.write_err_bytes(std.bytes.of_str(clock.text()).view_of())
+    // PI_STARTUP_BENCHMARK: everything the start does, then out before the first frame.
+    if bloodpie.env.startup_benchmark() { return 0 }
+    // A message given on the command line is sent as soon as the app is up.
+    if !state.input.text().is_empty() {
+        std.sync.Shared.with_mutex<std.sync.Sink<Msg>, ()>(inbox_sink, { mut sk => { let _sent = sk.send(move Msg.Send) } })
     }
     // Leave drag selection to the terminal unless the user opts into wheel events.
     let track_mouse = (std.sys.Env.var("BLOODPIE_MOUSE") ?? "") == "1"
@@ -3412,8 +3511,9 @@ fn session(wake: terminal.WakeChannel, inbox: std.sync.Channel<Msg>, inbox_sink:
     // The tab is renamed while the app runs; keep the old name to give back.
     let _kept: Option<()> = try std.sys.Stdio.write_out("\x1b[22;0t")
     let work_sink = work.sink()
+    let launch = state.launch.clone()
     let status = scope {
-        let task = fork { worker(work, inbox_sink, waker, 100) }
+        let task = fork { worker(work, inbox_sink, waker, 100, launch.clone()) }
         let st = tui.run(
             mut rt, mut state, config, wake, inbox,
             { mut s, mut v => draw(mut s, mut v) },
@@ -3439,10 +3539,15 @@ fn session(wake: terminal.WakeChannel, inbox: std.sync.Channel<Msg>, inbox_sink:
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.PoolTasks } {
-        let argv = std.os.args()
-        if !bloodpie.cli.terminal_app_takes(argv) {
-            std.sys.Stdio.eprintln("bloodpie-tui takes only session and model flags; use bloodpie for the rest")
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.PoolTasks } {
+        let taken = bloodpie.cli.take_agent_dir(std.os.args())
+        if taken.2 { std.sys.Stdio.eprintln("Error: --agent-dir requires a directory"); return 1 }
+        let argv = taken.0.clone()
+        let options = bloodpie.cli.parse_args(argv.clone())
+        if bloodpie.cli.report_diagnostics(options.clone()) { return 1 }
+        // The terminal app takes the whole command line except what only a one-shot run can do.
+        if options.print_ || options.repl || options.help || options.version || options.list_models || !options.export.is_empty() || options.mode == .Json || options.mode == .Rpc || (argv.len() > 0 && bloodpie.cli.subcommands().contains(argv[0].clone())) {
+            std.sys.Stdio.eprintln("bloodpie-tui is the terminal app only; use bloodpie for commands, --print, --mode, --export and --list-models")
             return 2
         }
         // Without a terminal the app can neither draw nor read keys.
@@ -3450,7 +3555,14 @@ pub fn main() -> u8 {
             std.sys.Stdio.eprintln("bloodpie-tui needs a terminal for its input and output. For a script or a pipe, use: bloodpie -p \"your prompt\"")
             return 2
         }
-        bloodpie.tuiapp.start(bloodpie.cli.parse_args(argv))
+        let home = std.sys.Env.var("HOME") ?? ""
+        options.agent_dir = if taken.1.is_empty() { "" } else { bloodpie.cli.absolute_path(taken.1.clone(), bloodpie.config.work_dir(), home) }
+        let wanted = bloodpie.env.process_env(options.offline || bloodpie.cli.truthy(std.sys.Env.var("PI_OFFLINE") ?? ""), options.agent_dir.clone())
+        bloodpie.env.restart_with(wanted.clone(), std.os.args())
+        let marks = bloodpie.env.patch_of(wanted)
+        provide { std.sys.Env.Overlay(move marks) } {
+            bloodpie.tuiapp.start(options)
+        }
     }
 }
 
@@ -3462,11 +3574,18 @@ pub fn start(options: bloodpie.cli.Args) -> u8 needs { terminal.HostSys, termina
     let inbox = std.sync.Channel.new<Msg>(64)
     defer std.sync.Channel.release(inbox)
     let inbox_sink = std.sync.Shared.new_mutex(inbox.sink())
+    // --session-dir names where sessions are kept; --no-session keeps them in a
+    // folder of their own that is removed when the app closes.
+    let kept = bloodpie.cli.session_folder(options.clone())
+    let where_kept = bloodpie.cli.session_patch(kept.0.clone())
     // Bind the delta sink before constructing the transport. Its service
     // dependencies are resolved when the layer is provided.
-    let result = provide { ChannelDeltas(inbox_sink, waker) } {
-        run_session(wake, inbox, inbox_sink, options)
+    let result = provide { std.sys.Env.Overlay(move where_kept) } {
+        provide { ChannelDeltas(inbox_sink, waker) } {
+            run_session(wake, inbox, inbox_sink, options)
+        }
     }
+    if kept.1 { let _gone: Option<()> = try std.sys.Fs.remove_tree(kept.0.clone()) }
     std.sync.Shared.release_mutex_with(move inbox_sink) { move sk => std.sync.Sink.release(move sk) }
     result
 }
@@ -3474,7 +3593,8 @@ pub fn start(options: bloodpie.cli.Args) -> u8 needs { terminal.HostSys, termina
 
 fn run_session(wake: terminal.WakeChannel, inbox: std.sync.Channel<Msg>, inbox_sink: std.sync.Shared<std.sync.Mutex<std.sync.Sink<Msg>>>, options: bloodpie.cli.Args) -> u8 needs { terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Random, bloodpie.ai.Deltas, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns } {
     let root = bloodpie.config.agent_root(std.sys.Env.var("HOME") ?? "")
-    let offline = (std.sys.Env.var("BLOODPIE_HTTP") ?? "") == "0"
+    // --echo, like BLOODPIE_HTTP=0, answers with the built-in echo provider.
+    let offline = options.echo || (std.sys.Env.var("BLOODPIE_HTTP") ?? "") == "0"
     let tui_settings = bloodpie.config.load_settings(std.sys.Env.var("HOME") ?? "")
     let tui_keys: Vec<(str, str)> = []
     if !offline {
