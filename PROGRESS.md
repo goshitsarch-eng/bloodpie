@@ -45,7 +45,7 @@ Still read from a project without trust, judged low risk: `AGENTS.md`/`CLAUDE.md
 | `bloodpie-tui` | 2.53 → 2.03 GiB | 12 → 9 s | 9.15 → 8.85 MB |
 | `bloodpie-chord` | 0.74 → 0.73 GiB | 4 → 4 s | 2.58 → 2.58 MB |
 
-Type check 14 s / 1.6 GiB. Unit tests: 114 at the baseline, 149 now, plus 18 for the desktop app. Session contracts, provider scenarios, 24 offline scenarios, model picker, login and a 1,003-turn terminal session all pass.
+Type check 14 s / 1.6 GiB. Unit tests: 114 at the baseline, 155 now, plus 19 for the desktop app. Session contracts, provider scenarios, 24 offline scenarios, model picker, login and a 1,003-turn terminal session all pass.
 
 `BLOOD_JOBS=1 BLOOD_THREADS=1 BLOOD_WORKERS=1` builds `bloodpie` with a 5.8 GiB peak, at more than twice the time. What is left is inherent size: 26k functions, with only `agent.run_tools` and `agent.run_hosted_traced` still compiled twice.
 
@@ -66,6 +66,8 @@ A native window over the same core as the terminal UI. Clicks and keys become te
 The release packages carry IBM Plex in `fonts/` beside the program. Without it, a system without Plex drew the tool marks and list arrows as empty boxes. The window has no colour fonts, so emoji are shown as plain marks; copying gives the original.
 
 The sidebar shows how long ago each session was used and lists other projects; clicking one, or `/open DIR`, opens it in a new window with its own trust decision.
+
+The conversation sits in a column at most 880 wide. In a narrow window the header drops the name, then the folder, and the status bar drops the key hints. With no usable graphics adapter the app exits with a reason instead of retrying forever.
 
 `tuiapp.blood` changed only by moving code into `boot_state`, `step` and `handle_event`. It was reindented, so merge with `git merge -Xignore-space-change`.
 
@@ -135,6 +137,10 @@ The stdio client treated its own 50 ms read timeout as a broken connection, so a
 
 `!command` and `!!command` **never ran** in the terminal or desktop apps: the text went to the model as a prompt. Only the line-mode REPL ran them, and the tests called the handler directly, past the check that skipped it. They now run in the background, Esc stops them and the programs they started, prompts typed meanwhile wait their turn, and the result is saved. `scripts/test-tui.py` types them into a real terminal.
 
+## Terminal and shared polish
+
+The composer wraps and keeps pasted line breaks. `/help`, `/hotkeys` and `/session` are labelled tables, `/resume` can be searched, one retry line says what failed and which attempt is running, a server that cannot be reached is named in a sentence, the tab is named for the folder, and `bloodpie-tui` without a terminal says so.
+
 ## Window decorations on Linux
 
 pkg/ui draws no title bar. GNOME's compositor (checked on Mutter 50.1, headless) offers none to Wayland apps, so under GNOME the desktop app opens through XWayland; `BLOODPIE_WAYLAND=1` opts out. It runs as a native Wayland client elsewhere (checked on Weston). No run on a physical GNOME or KDE desktop.
@@ -153,7 +159,7 @@ pkg/ui draws no title bar. GNOME's compositor (checked on Mutter 50.1, headless)
 ## Next
 
 1. Keep the words of a stopped reply too: the model is told it was stopped but not what it had said.
-2. Desktop on a real GPU and a physical desktop session (only software rendering on headless X11 and Wayland servers has run).
+2. Desktop on a physical desktop session, and with hardware rendering. On an Apple M5 under Fedora the window ran in a headless Mutter but drew in software: its Vulkan driver reports conformance 0.0.0.0, and the bundled wgpu hides such adapters. No run has used a GPU.
 3. Desktop memory: about 200 MB resident idle with software rendering (measured by the interaction script at `ce4abf8`), 219 MB after listing a 4 MB session (measured earlier).
 
 ## Platform status
@@ -171,7 +177,7 @@ pkg/ui draws no title bar. GNOME's compositor (checked on Mutter 50.1, headless)
 
 Release: `scripts/release-linux.sh`, then `scripts/test-packages.sh dist/release` and `dist/release-arm64`. Binaries need glibc 2.34.
 
-Last release: `ce4abf8`, x86-64 and ARM64 (2026-12-29). Unit tests 145 and desktop 16 passed in the release container, and eight install checks passed for each architecture (ARM64 under QEMU). On ARM hardware the released command line passed 43 session and 40 provider scenarios and the terminal test, and the released desktop rendered a reply off-screen.
+Last release: `50bc48d`, x86-64 and ARM64 (2026-12-29). Unit tests 150 and desktop 19 passed in the release container, eight install checks passed for each architecture (ARM64 under QEMU) and 19 checks passed driving the released desktop in a real window. At the earlier release `ce4abf8`, on ARM hardware the released command line passed 43 session and 40 provider scenarios and the terminal test, and the released desktop rendered a reply off-screen.
 
 ## Known limits from Blood 0.0.25 `ui` on Linux
 

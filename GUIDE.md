@@ -66,7 +66,7 @@ Mouse tracking is off by default so the terminal can highlight text; scroll with
 
 **Pick up where you left off:** `bloodpie -c` continues the last session in this folder and `bloodpie -r` lets you choose one. `--session FILE`, `--session-id`, `--fork`, `--name`, `--model`, `--provider` and `--thinking` also open the terminal app. Any other flag, such as `--no-tools` or `--repl`, opens the plain line mode, which honours all of them.
 
-Use `/compact` to summarize older context in a long chat. Use `/new` to start another session and `/resume` to return to a saved one. Sessions live in `~/.bloodpie/agent/sessions` by default. Type `/quit` to exit.
+Use `/compact` to summarize older context in a long chat. Use `/new` to start another session and `/resume` to return to a saved one: type to narrow the list, **Enter** opens the highlighted session and **Ctrl+D** deletes it. `/session` shows the current one's model, usage and file. Sessions live in `~/.bloodpie/agent/sessions` by default. Type `/quit` to exit.
 
 ## Use the shell
 

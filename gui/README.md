@@ -37,6 +37,8 @@ The sidebar lists this project's sessions and, under them, up to five other
 projects with saved sessions. Click one, or type `/open DIR`, to open it in a
 new window. Each window has its own project, trust decision and running reply.
 
+`/resume` lists saved sessions from every project and narrows as you type.
+
 ## Project trust
 
 A project's MCP servers, extensions, skills and prompt files are used only once
