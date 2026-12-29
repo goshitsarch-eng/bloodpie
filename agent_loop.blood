@@ -30,6 +30,29 @@ priv fn fail_truncated_calls(msg: bloodpie.ai.Message, exts: Vec<bloodpie.ext.Ex
     (out, drafts)
 }
 
+/// Settings of the loop itself (Pi `AgentLoopConfig`), beside what a turn takes.
+pub struct LoopOptions {
+    /// Most tool rounds in a row for one user message. 0 is no limit, as in Pi.
+    max_tool_rounds: u64 = 0,
+}
+
+/// What ends a run that reached `maxToolRounds`. It is the turn's reply and
+/// stays in the conversation, so the user and the model both know why the
+/// work stopped and that it can go on.
+priv fn round_limit_reply(limit: u64) -> bloodpie.ai.Message {
+    bloodpie.ai.Message { role: .Assistant, content: [bloodpie.ai.Content.Text("Stopped after $limit tool rounds in a row, the limit set by maxToolRounds. Send a message to continue.")] }
+}
+
+/// Shows the round-limit reply like any other: as streamed text and as a message,
+/// after a `tool_round_limit` event that names the limit.
+priv fn say_round_limit(reply: bloodpie.ai.Message, model: bloodpie.ai.Model, limit: u64) needs { bloodpie.ai.Deltas, std.sys.Clock } {
+    bloodpie.ai.Deltas.event("tool_round_limit", "{\"limit\":$limit}")
+    let payload = "{\"message\":${bloodpie.rpc.message_json(reply, model.provider, model.id, bloodpie.cli.now_ms())}}"
+    bloodpie.ai.Deltas.event("message_start", payload.clone())
+    bloodpie.ai.Deltas.delta(bloodpie.ai.message_text(reply))
+    bloodpie.ai.Deltas.event("message_end", payload)
+}
+
 /// One request as a scripted provider received it.
 priv struct Asked { model: str, system: str, messages: Vec<bloodpie.ai.Message>, tools: Vec<str>, thinking: str }
 
@@ -145,5 +168,102 @@ test "the buffered loop does not run a cut-off tool call either" {
         assert requests.len() == 2
         let second = requests[1].messages.clone()
         assert bloodpie.ai.message_text(second[second.len() - 1].clone()).contains("was not executed: the response hit the output token limit")
+    }
+}
+
+priv fn read_rounds(count: u64, last: str) -> Vec<bloodpie.ai.Message> {
+    let script: Vec<bloodpie.ai.Message> = []
+    for i in 0..count { script.push(move tool_call_reply("r$i", "read", "{\"path\":\"/a.txt\"}")) }
+    script.push(move text_reply(last.clone()))
+    script
+}
+
+test "a run goes on past the old cap of 32 tool rounds" {
+    let replies = std.sync.Shared.new_mutex<Vec<bloodpie.ai.Message>>(move read_rounds(40, "all done"))
+    defer std.sync.Shared.release_mutex(move replies)
+    let asked = std.sync.Shared.new_mutex<Vec<Asked>>([])
+    defer std.sync.Shared.release_mutex(move asked)
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { Scripted(replies, asked), Recorded(log), std.sys.MemFs, std.sys.Process.Test, std.sys.Dns.Memory, std.sys.Poll.Test, std.sys.TlsRoots.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), std.sys.SystemStdio, std.sys.SystemEnv, bloodpie.ai.FauxClassifier, bloodpie.ai.FauxImageGen } {
+        std.sys.write_text("/a.txt", "body")?
+        let model = bloodpie.ai.Model { id: "faux-1", name: "Faux", provider: "faux", api: .PiMessages }
+        let pool = bloodpie.mcp.Pool.empty()
+        defer bloodpie.mcp.Pool.close(move pool)
+        let turn = run_hosted_traced(model, "sys", [], "read it many times", .Off, ".", mut pool)?
+        assert bloodpie.ai.message_text(turn.reply) == "all done"
+        // Forty rounds of call and result, then the answer.
+        assert turn.transcript.len() == 81
+        let requests = std.sync.Shared.with_mutex<Vec<Asked>, Vec<Asked>>(asked, { mut v => v.clone() })
+        assert requests.len() == 41
+        for line in recorded(log) { assert !line.starts_with("tool_round_limit") }
+    }
+    let again = std.sync.Shared.new_mutex<Vec<bloodpie.ai.Message>>(move read_rounds(40, "all done"))
+    defer std.sync.Shared.release_mutex(move again)
+    let asked_again = std.sync.Shared.new_mutex<Vec<Asked>>([])
+    defer std.sync.Shared.release_mutex(move asked_again)
+    provide { Scripted(again, asked_again), bloodpie.ai.NoDeltas, std.sys.MemFs, std.sys.Process.Test, std.sys.Dns.Memory, std.sys.Poll.Test, std.sys.TlsRoots.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), std.sys.SystemStdio, std.sys.SystemEnv, bloodpie.ai.FauxClassifier, bloodpie.ai.FauxImageGen } {
+        std.sys.write_text("/a.txt", "body")?
+        let model = bloodpie.ai.Model { id: "faux-1", name: "Faux", provider: "faux", api: .PiMessages }
+        let pool = bloodpie.mcp.Pool.empty()
+        defer bloodpie.mcp.Pool.close(move pool)
+        let reply = run_buffered(model, "sys", [], "read it many times", .Off, ".", mut pool)?
+        assert bloodpie.ai.message_text(reply) == "all done"
+    }
+}
+
+test "a set round limit ends the run with a reply and an event" {
+    let replies = std.sync.Shared.new_mutex<Vec<bloodpie.ai.Message>>(move read_rounds(10, "never reached"))
+    defer std.sync.Shared.release_mutex(move replies)
+    let asked = std.sync.Shared.new_mutex<Vec<Asked>>([])
+    defer std.sync.Shared.release_mutex(move asked)
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { Scripted(replies, asked), Recorded(log), std.sys.MemFs, std.sys.Process.Test, std.sys.Dns.Memory, std.sys.Poll.Test, std.sys.TlsRoots.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), std.sys.SystemStdio, std.sys.SystemEnv, bloodpie.ai.FauxClassifier, bloodpie.ai.FauxImageGen } {
+        std.sys.write_text("/a.txt", "body")?
+        let model = bloodpie.ai.Model { id: "faux-1", name: "Faux", provider: "faux", api: .PiMessages }
+        let pool = bloodpie.mcp.Pool.empty()
+        defer bloodpie.mcp.Pool.close(move pool)
+        // Every argument up to `rules`, which is last.
+        let turn = run_hosted_traced(model, "sys", [], "read it many times", .Off, ".", mut pool, "", [], .None, .None,
+            "sh", [], true, 16384, 20000, "one-at-a-time", "", false, .None, .None, true, [], "", "", "", "", [], 3, 2000, 60000, false,
+            LoopOptions { max_tool_rounds: 3 })?
+        let said = "Stopped after 3 tool rounds in a row, the limit set by maxToolRounds. Send a message to continue."
+        assert bloodpie.ai.message_text(turn.reply) == said
+        let requests = std.sync.Shared.with_mutex<Vec<Asked>, Vec<Asked>>(asked, { mut v => v.clone() })
+        assert requests.len() == 3
+        // Three rounds of call and result, then the notice, which stays in the conversation.
+        assert turn.transcript.len() == 7
+        assert bloodpie.ai.message_text(turn.transcript[6].clone()) == said
+        let events = recorded(log)
+        assert events.contains("tool_round_limit {\"limit\":3}")
+        let shown = false
+        for line in events { if line.starts_with("message_end ") && line.contains("Stopped after 3 tool rounds") { shown = true } }
+        assert shown
+    }
+    let again = std.sync.Shared.new_mutex<Vec<bloodpie.ai.Message>>(move read_rounds(10, "never reached"))
+    defer std.sync.Shared.release_mutex(move again)
+    let asked_again = std.sync.Shared.new_mutex<Vec<Asked>>([])
+    defer std.sync.Shared.release_mutex(move asked_again)
+    provide { Scripted(again, asked_again), bloodpie.ai.NoDeltas, std.sys.MemFs, std.sys.Process.Test, std.sys.Dns.Memory, std.sys.Poll.Test, std.sys.TlsRoots.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), std.sys.SystemStdio, std.sys.SystemEnv, bloodpie.ai.FauxClassifier, bloodpie.ai.FauxImageGen } {
+        std.sys.write_text("/a.txt", "body")?
+        let model = bloodpie.ai.Model { id: "faux-1", name: "Faux", provider: "faux", api: .PiMessages }
+        let pool = bloodpie.mcp.Pool.empty()
+        defer bloodpie.mcp.Pool.close(move pool)
+        let reply = run_buffered(model, "sys", [], "read it many times", .Off, ".", mut pool, "", [], .None, "sh", [], true, 16384, 20000, "", false, .None, .None, true, [], "", "", "", 3, 2000, 60000,
+            LoopOptions { max_tool_rounds: 2 })?
+        assert bloodpie.ai.message_text(reply) == "Stopped after 2 tool rounds in a row, the limit set by maxToolRounds. Send a message to continue."
+    }
+}
+
+test "maxToolRounds is read from settings, kept on save and handed to the loop" {
+    provide { std.sys.MemFs, std.sys.SystemEnv } {
+        assert bloodpie.turn.loop_options(bloodpie.config.defaults()).max_tool_rounds == 0
+        std.sys.Fs.make_dir_all("/h/.bloodpie/agent")?
+        std.sys.write_text("/h/.bloodpie/agent/settings.json", "{\"maxToolRounds\":7}")?
+        let settings = bloodpie.config.load_settings_in("/h/.bloodpie/agent")
+        assert bloodpie.turn.loop_options(settings).max_tool_rounds == 7
+        std.sys.write_text("/h/.bloodpie/agent/settings.json", bloodpie.config.encode_settings(settings))?
+        assert bloodpie.config.load_settings_in("/h/.bloodpie/agent").max_tool_rounds == 7
     }
 }
