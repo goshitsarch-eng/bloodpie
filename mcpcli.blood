@@ -1,0 +1,1241 @@
+/// `bloodpie mcp …`: Pi's commands for MCP servers outside a session (`add`,
+/// `remove`, `list`, `login`, `logout`), with Pi's options, messages, JSON
+/// shape and exit codes. mcp.json is edited one server at a time, so members
+/// this program does not know stay in the file.
+namespace bloodpie.mcpcli
+
+const HINT: str = "Use \"bloodpie mcp --help\" for usage."
+
+/// A command that ends with this message on standard error and exit code 1.
+/// An empty message prints nothing.
+pub struct Refused { message: str }
+
+/// Why mcp.json could not be read or written.
+pub struct Failed { message: str }
+
+/// What a command line holds: positional arguments, flags, options with one
+/// value and options that may repeat (name, value).
+pub struct Parsed { positional: Vec<str> = [], flags: Vec<str> = [], values: Vec<(str, str)> = [], lists: Vec<(str, str)> = [] }
+
+/// What `list` says about one server.
+pub struct Report { name: str, scope: str, source: str, override_path: str = "", enabled: bool = true, exposure: str = "codemode", transport: str = "", auth_provider: str = "", state: str = "disabled", tools: Vec<str> = [], tool_exposure: Vec<(str, str)> = [], resources: bool = false, error: str = "", challenge: str = "" }
+
+pub fn help() -> str {
+    let lines: Vec<str> = [
+        "Usage:",
+        "  bloodpie mcp add <server> [options] -- <command> [args...]",
+        "  bloodpie mcp add <server> [options] --url <url>",
+        "  bloodpie mcp remove <server> [-l]",
+        "  bloodpie mcp list [--json]",
+        "  bloodpie mcp login <server> [-l] [--timeout <seconds>]",
+        "  bloodpie mcp logout <server> [-l]",
+        "",
+        "Configure and check MCP servers and sign in to OAuth servers without starting a session.",
+        "Reads ~/.bloodpie/agent/mcp.json and, in trusted projects, .bloodpie/mcp.json.",
+        "",
+        "Commands:",
+        "  add <server>            Add or replace a server in mcp.json",
+        "  remove <server>         Remove a server from mcp.json",
+        "  list                    Show state, tools, and errors (exits 1 on failure)",
+        "  login <server>          Sign in through the browser",
+        "  logout <server>         Delete the stored OAuth credentials",
+        "",
+        "Options for add, remove, login, and logout:",
+        "  -l, --local             Use .bloodpie/mcp.json in the current project instead of the global file",
+        "",
+        "Options for add:",
+        "  --url <url>             Streamable HTTP server URL (instead of a command)",
+        "  --env <KEY=VALUE>       Environment variable for a stdio server (repeatable)",
+        "  --cwd <dir>             Working directory for a stdio server",
+        "  --header <KEY=VALUE>    HTTP header (repeatable)",
+        "  --bearer-token-env-var <NAME>",
+        "                          Send \"Authorization: Bearer $${NAME}\"",
+        "  --oauth-client-id <id>  Pre-registered OAuth client id",
+        "  --oauth-client-secret <secret>",
+        "                          OAuth client secret (may be $${NAME} or !command)",
+        "  --oauth-callback-port <port>",
+        "                          Fixed OAuth callback port",
+        "  --oauth-client-name <name>",
+        "                          Client name sent when registering with the OAuth server",
+        "  --oauth-client-registration <mode>",
+        "                          auto (default) or dcr",
+        "  --exposure <mode>       codemode (default), deferred, direct, or hidden",
+        "  --description <text>    What the server offers, shown in the system prompt",
+        "",
+        "Other options:",
+        "  --json                  Print the list as JSON",
+        "  --timeout <seconds>     Time limit for the whole sign-in (default: 300)",
+        "",
+        "Also in bloodpie:",
+        "  bloodpie mcp tools                    List the tools of every server",
+        "  bloodpie mcp resources <server>       List a server's resources",
+        "  bloodpie mcp read <server> <uri>      Read one resource",
+    ]
+    std.text.join(lines, "\n")
+}
+
+priv fn option_kind(known: Vec<(str, str)>, name: str) -> str {
+    for k in known { if k.0 == name { return k.1.clone() } }
+    ""
+}
+
+/// Pi's option reading: `--name value` options, `-l` for `--local`. `--`
+/// ends the options, and so does the `max_positionals`-th positional
+/// argument, so a server command keeps its own options.
+pub fn parse_options(args: Vec<str>, known: Vec<(str, str)>, max_positionals: u64) -> Parsed fails { Refused } {
+    let out = Parsed {}
+    let i: u64 = 0
+    while i < args.len() {
+        let typed = args[i].clone()
+        let arg = if typed == "-l" { "--local" } else { typed.clone() }
+        if arg == "--" || out.positional.len() >= max_positionals {
+            let j: u64 = if arg == "--" { i + 1 } else { i }
+            while j < args.len() {
+                out.positional.push(move args[j].clone())
+                j += 1
+            }
+            break
+        }
+        if !arg.starts_with("--") {
+            out.positional.push(move arg)
+            i += 1
+            continue
+        }
+        let name = arg[2..arg.len()].clone()
+        let kind = option_kind(known, name)
+        if kind.is_empty() { fail Refused { message: "Unknown option ${typed}.\n$HINT" } }
+        if kind == "flag" {
+            out.flags.push(move name)
+            i += 1
+            continue
+        }
+        if i + 1 >= args.len() { fail Refused { message: "$arg needs a value." } }
+        let text = args[i + 1].clone()
+        if kind == "list" { out.lists.push(move (name, text)) } else { out.values.push(move (name, text)) }
+        i += 2
+    }
+    out
+}
+
+priv fn given(p: Parsed, name: str) -> bool {
+    for f in p.flags { if f == name { return true } }
+    for kv in p.values { if kv.0 == name { return true } }
+    for kv in p.lists { if kv.0 == name { return true } }
+    false
+}
+
+/// The last value given for a one-value option.
+priv fn value(p: Parsed, name: str) -> Option<str> {
+    let found: Option<str> = .None
+    for kv in p.values { if kv.0 == name { found = .Some(kv.1.clone()) } }
+    found
+}
+
+priv fn listed(p: Parsed, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for kv in p.lists { if kv.0 == name { out.push(move kv.1.clone()) } }
+    out
+}
+
+priv fn json_kind(raw: str) -> str {
+    let t = raw.trim()
+    if t.starts_with("\"") { return "string" }
+    if t.starts_with("{") { return "object" }
+    if t.starts_with("[") { return "array" }
+    if t == "true" || t == "false" { return "boolean" }
+    if t == "null" { return "null" }
+    "number"
+}
+
+/// The members of a JSON object as (name, value as written).
+priv fn object_fields(raw: str) -> Option<Vec<(str, str)>> {
+    if json_kind(raw) != "object" { return .None }
+    bloodpie.jsonedit.fields(raw)
+}
+
+priv fn raw_in(all: Vec<(str, str)>, key: str) -> Option<str> {
+    for kv in all { if kv.0 == key { return .Some(kv.1.clone()) } }
+    .None
+}
+
+priv fn all_digits(text: str) -> bool {
+    if text.is_empty() { return false }
+    for i in 0..text.len() { if !std.text.is_ascii_digit(text.byte(i)) { return false } }
+    true
+}
+
+/// What is wrong with the server entry `raw` named `name`, in Pi's words;
+/// empty when the entry is valid. The check is the one a session reads
+/// mcp.json with, so `add` never writes what a session would leave out.
+pub fn problem(name: str, raw: str) -> str {
+    let bytes = std.bytes.of_str(raw)
+    bloodpie.mcp.entry_problem(name, std.json.Cursor.new(bytes.view_of()))
+}
+
+/// `text` without a leading byte-order mark.
+priv fn unmarked(text: str) -> str {
+    if text.len() >= 3 && text.byte(0) == 0xEF && text.byte(1) == 0xBB && text.byte(2) == 0xBF { text[3..text.len()].clone() } else { text.clone() }
+}
+
+priv fn valid_json(text: str) -> bool {
+    let shown: Option<str> = try std.json.format_pretty(text.clone())
+    shown is .Some(_)
+}
+
+priv fn expected(path: str) -> str { "$path: expected an object with an \"mcpServers\" object" }
+
+/// Whether the project's own mcp.json counts: the saved decision, else the
+/// `defaultProjectTrust` setting. The command never asks.
+pub fn project_trusted(home: str, cwd: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if bloodpie.config.trust_decision(home.clone(), cwd.clone()) is .Some(decided) { return decided }
+    let preset = bloodpie.config.load_settings(home.clone()).default_project_trust
+    preset == "trusted" || preset == "always"
+}
+
+/// mcp.json at `path` as (its members, its servers, its text). A file that
+/// does not exist yet is empty.
+priv fn opened(path: str) -> (Vec<(str, str)>, Vec<(str, str)>, str) needs { std.sys.Fs } fails { Failed } {
+    let read: Option<str> = try std.sys.Fs.read_text(path.clone())
+    let text = unmarked(read ?? "")
+    let none: Vec<(str, str)> = []
+    if text.trim().is_empty() { return (none.clone(), none, text) }
+    let shape = if valid_json(text) { expected(path) } else { "the file is not valid JSON" }
+    let .Some(top) = object_fields(text) else { fail Failed { message: shape } }
+    let .Some(written) = raw_in(top, "mcpServers") else { return (top, none, text) }
+    let .Some(servers) = object_fields(written) else { fail Failed { message: expected(path) } }
+    (top, servers, text)
+}
+
+/// The indentation the file uses: the spaces before its first indented
+/// line, two when it has none.
+priv fn indent_of(text: str) -> u64 {
+    for line in text.split("\n") {
+        let n: u64 = 0
+        while n < line.len() && line.byte(n) == ' ' { n += 1 }
+        if n > 0 && n < line.len() && line.byte(n) > 32 { return if n > 10 { 10 } else { n } }
+    }
+    2
+}
+
+priv fn saved(path: str, top: Vec<(str, str)>, servers: Vec<(str, str)>, indent: u64) needs { std.sys.Fs } fails { Failed } {
+    let body = bloodpie.jsonedit.object(servers)
+    let members: Vec<(str, str)> = []
+    let found = false
+    for kv in top {
+        if kv.0 == "mcpServers" {
+            members.push(move ("mcpServers", body.clone()))
+            found = true
+        } else {
+            members.push(move (kv.0.clone(), kv.1.clone()))
+        }
+    }
+    if !found { members.push(move ("mcpServers", body.clone())) }
+    let compact = bloodpie.jsonedit.object(members)
+    let pretty: Option<str> = try std.json.format_pretty_with(compact.clone(), std.json.PrettyOptions { indent })
+    let shown = pretty ?? compact
+    let slash = path.rfind("/") ?? 0
+    if slash > 0 {
+        std.sys.Fs.make_dir_all(path[0..slash].clone()) catch {
+            std.sys.IoError { kind, .. } => fail Failed { message: std.sys.IoKind.message(kind) },
+        }
+    }
+    std.sys.write_text(path.clone(), "$shown\n") catch {
+        std.sys.IoError { kind, .. } => fail Failed { message: std.sys.IoKind.message(kind) },
+    }
+}
+
+/// Puts server `name` into mcp.json at `path`; true when it replaced one.
+pub fn put_server(path: str, name: str, raw: str) -> bool needs { std.sys.Fs } fails { Failed } {
+    let doc = opened(path)?
+    let servers: Vec<(str, str)> = []
+    let replaced = false
+    for kv in doc.1 {
+        if kv.0 == name {
+            servers.push(move (name.clone(), raw.clone()))
+            replaced = true
+        } else {
+            servers.push(move (kv.0.clone(), kv.1.clone()))
+        }
+    }
+    if !replaced { servers.push(move (name.clone(), raw.clone())) }
+    saved(path, doc.0.clone(), servers, indent_of(doc.2.clone()))?
+    replaced
+}
+
+/// Takes server `name` out of mcp.json at `path`; false when it is not there.
+pub fn take_server(path: str, name: str) -> bool needs { std.sys.Fs } fails { Failed } {
+    let there: Option<bool> = try std.sys.Fs.exists(path.clone())
+    if !(there ?? false) { return false }
+    let doc = opened(path)?
+    let servers: Vec<(str, str)> = []
+    let removed = false
+    for kv in doc.1 {
+        if kv.0 == name { removed = true } else { servers.push(move (kv.0.clone(), kv.1.clone())) }
+    }
+    if !removed { return false }
+    saved(path, doc.0.clone(), servers, indent_of(doc.2.clone()))?
+    true
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { Refused } {
+    match try std.sys.Stdio.write_out("$line\n") {
+        .Ok(_) => {},
+        .Err(_) => fail Refused { message: "" },
+    }
+}
+
+/// `KEY=VALUE` pairs of a repeatable option; a later pair for the same key
+/// replaces the earlier value.
+priv fn pairs(option: str, items: Vec<str>) -> Vec<(str, str)> fails { Refused } {
+    let out: Vec<(str, str)> = []
+    for pair in items {
+        let at = pair.find("=") ?? 0
+        if at == 0 { fail Refused { message: "--$option expects KEY=VALUE, got \"$pair\"." } }
+        out = with_pair(out, pair[0..at].clone(), pair[at + 1..pair.len()].clone())
+    }
+    out
+}
+
+priv fn with_pair(all: Vec<(str, str)>, key: str, text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let found = false
+    for kv in all {
+        if kv.0 == key {
+            out.push(move (key.clone(), text.clone()))
+            found = true
+        } else {
+            out.push(move (kv.0.clone(), kv.1.clone()))
+        }
+    }
+    if !found { out.push(move (key.clone(), text.clone())) }
+    out
+}
+
+/// A JSON object of strings.
+priv fn string_object(all: Vec<(str, str)>) -> str {
+    let quoted: Vec<(str, str)> = []
+    for kv in all { quoted.push(move (kv.0.clone(), bloodpie.jsonedit.quote(kv.1.clone()))) }
+    bloodpie.jsonedit.object(quoted)
+}
+
+priv fn has_authorization(headers: Vec<(str, str)>) -> bool {
+    for kv in headers { if std.text.ascii_lower_str(kv.0.clone()) == "authorization" { return true } }
+    false
+}
+
+/// The entry `add` writes for its options, as Pi builds it.
+priv fn entry_for(p: Parsed) -> str fails { Refused } {
+    let config: Vec<(str, str)> = []
+    if value(p, "url") is .Some(url) {
+        let headers = pairs("header", listed(p, "header"))?
+        if value(p, "bearer-token-env-var") is .Some(variable) {
+            let bearer = "Bearer $$"
+            bearer.push("{")
+            bearer.push(variable)
+            bearer.push("}")
+            headers = with_pair(headers, "Authorization", bearer)
+        }
+        let oauth: Vec<(str, str)> = []
+        if value(p, "oauth-client-id") is .Some(id) { oauth.push(move ("clientId", bloodpie.jsonedit.quote(id))) }
+        if value(p, "oauth-client-secret") is .Some(secret) { oauth.push(move ("clientSecret", bloodpie.jsonedit.quote(secret))) }
+        if value(p, "oauth-callback-port") is .Some(port) {
+            // Pi writes the number, and what is not one fails the check below.
+            let digits = port.trim().clone()
+            let number: Option<u64> = try std.num.parse_u64(digits)
+            let written = if all_digits(digits) && number is .Some(n) { "$n" } else { "null" }
+            oauth.push(move ("callbackPort", written))
+        }
+        if value(p, "oauth-client-name") is .Some(client) { oauth.push(move ("clientName", bloodpie.jsonedit.quote(client))) }
+        if value(p, "oauth-client-registration") is .Some(mode) { oauth.push(move ("clientRegistration", bloodpie.jsonedit.quote(mode))) }
+        config.push(move ("url", bloodpie.jsonedit.quote(url)))
+        if !headers.is_empty() { config.push(move ("headers", string_object(headers))) }
+        if !oauth.is_empty() { config.push(move ("oauth", bloodpie.jsonedit.object(oauth))) }
+    } else {
+        let env = pairs("env", listed(p, "env"))?
+        config.push(move ("command", bloodpie.jsonedit.quote(p.positional.get_cloned(1) ?? "")))
+        if p.positional.len() > 2 {
+            let args: Vec<str> = []
+            for i in 2..p.positional.len() { args.push(move bloodpie.jsonedit.quote(p.positional[i].clone())) }
+            config.push(move ("args", "[${std.text.join(args, ", ")}]"))
+        }
+        if !env.is_empty() { config.push(move ("env", string_object(env))) }
+        if value(p, "cwd") is .Some(dir) { config.push(move ("cwd", bloodpie.jsonedit.quote(dir))) }
+    }
+    if value(p, "exposure") is .Some(exposure) {
+        config.push(move ("exposure", bloodpie.jsonedit.quote(if exposure == "codemode-deferred" { "codemode" } else { exposure.clone() })))
+    }
+    if value(p, "description") is .Some(description) { config.push(move ("description", bloodpie.jsonedit.quote(description))) }
+    bloodpie.jsonedit.object(config)
+}
+
+priv fn add(args: Vec<str>, home: str, root: str, cwd: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { Refused } {
+    let known: Vec<(str, str)> = [("local", "flag"), ("url", "value"), ("env", "list"), ("cwd", "value"), ("header", "list"), ("bearer-token-env-var", "value"), ("oauth-client-id", "value"), ("oauth-client-secret", "value"), ("oauth-callback-port", "value"), ("oauth-client-name", "value"), ("oauth-client-registration", "value"), ("exposure", "value"), ("description", "value")]
+    let p = parse_options(args, known, 2)?
+    let name = p.positional.get_cloned(0) ?? ""
+    let has_url = given(p, "url")
+    let has_command = p.positional.len() > 1
+    if name.is_empty() || has_url == has_command {
+        fail Refused { message: "Usage: bloodpie mcp add <server> [options] (--url <url> | -- <command> [args...])\n$HINT" }
+    }
+    let http_only: Vec<str> = ["header", "bearer-token-env-var", "oauth-client-id", "oauth-client-secret", "oauth-callback-port", "oauth-client-name", "oauth-client-registration"]
+    let stdio_only: Vec<str> = ["env", "cwd"]
+    let applies = if has_url { "stdio servers" } else { "HTTP servers (--url)" }
+    let misplaced = if has_url { stdio_only } else { http_only }
+    for option in misplaced {
+        if given(p, option) { fail Refused { message: "--$option only applies to ${applies}." } }
+    }
+    let raw = entry_for(p)?
+    let wrong = problem(name, raw)
+    if !wrong.is_empty() { fail Refused { message: wrong } }
+    let local = given(p, "local")
+    let path = if local { "$cwd/.bloodpie/mcp.json" } else { "$root/mcp.json" }
+    let scope = if local { "project" } else { "global" }
+    let replaced = match try put_server(path, name, raw) {
+        .Ok(was_there) => was_there,
+        .Err(e) => fail Refused { message: "Could not update $path: ${e.message}" },
+    }
+    let verb = if replaced { "Replaced" } else { "Added" }
+    say("$verb $scope MCP server \"$name\" in ${path}.")?
+    if local && !project_trusted(home, cwd) { say("The project is not trusted, so $path is ignored until you start bloodpie in the project and trust it.")? }
+    // An HTTP server without an Authorization header may use OAuth.
+    let members: Vec<(str, str)> = object_fields(raw) ?? []
+    let headers: Vec<(str, str)> = object_fields(raw_in(members, "headers") ?? "{}") ?? []
+    let sign_in = if has_url && !has_authorization(headers) { ". If it requires sign-in: bloodpie mcp login $name" } else { "" }
+    say("Check it with: bloodpie mcp list$sign_in")?
+    0
+}
+
+priv fn remove(args: Vec<str>, root: str, cwd: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Refused } {
+    let known: Vec<(str, str)> = [("local", "flag")]
+    let p = parse_options(args, known, std.u64.MAX)?
+    let name = p.positional.get_cloned(0) ?? ""
+    if name.is_empty() || p.positional.len() > 1 { fail Refused { message: "Usage: bloodpie mcp remove <server> [-l]\n$HINT" } }
+    let local = given(p, "local")
+    let path = if local { "$cwd/.bloodpie/mcp.json" } else { "$root/mcp.json" }
+    let scope = if local { "project" } else { "global" }
+    let removed = match try take_server(path, name) {
+        .Ok(was_there) => was_there,
+        .Err(e) => fail Refused { message: "Could not update $path: ${e.message}" },
+    }
+    if removed {
+        say("Removed $scope MCP server \"$name\" from ${path}.")?
+        return 0
+    }
+    let elsewhere = ""
+    let everywhere = bloodpie.mcp.load_config_in(root, cwd, true)
+    for e in everywhere.servers {
+        if e.name == name && e.scope != scope {
+            let advice = if e.scope == "project" { "; use --local" } else { "; omit --local" }
+            elsewhere = " It is defined in ${e.source}${advice}."
+        }
+    }
+    fail Refused { message: "No $scope MCP server named \"$name\" in ${path}.$elsewhere" }
+}
+
+/// What `list` knows about a server before it connects.
+pub fn report_of(c: bloodpie.mcp.ServerConfig) -> Report {
+    let r = Report { name: c.name.clone(), scope: c.scope.clone(), source: c.source.clone(), override_path: c.override_file.clone() }
+    r.enabled = !c.disabled
+    r.exposure = c.exposure.clone()
+    if c.url.is_empty() {
+        let words: Vec<str> = [c.command.clone()]
+        for a in c.args { words.push(move a.clone()) }
+        r.transport = std.text.join(words, " ")
+    } else {
+        r.transport = c.url.clone()
+        r.auth_provider = c.auth_provider.clone()
+    }
+    r
+}
+
+priv fn stdio_facts(move c: bloodpie.mcp.Client, mut r: Report) needs { std.sys.Process } {
+    r.state = "connected"
+    r.tools = c.names.clone()
+    r.resources = c.has_resources
+    bloodpie.mcp.Client.close(move c)
+}
+
+priv fn web_facts(move c: bloodpie.mcp.HttpClient, mut r: Report) needs { http.Client } {
+    r.state = "connected"
+    r.tools = c.names.clone()
+    r.resources = c.has_resources
+    bloodpie.mcp.HttpClient.close(mut c)
+}
+
+/// Why a connection failed, without the client's own `mcp <name>: ` in front.
+priv fn reason(name: str, e: bloodpie.mcp.McpError) -> str {
+    let prefix = "mcp $name: "
+    if e.message.starts_with(prefix) { e.message[prefix.len()..e.message.len()].clone() } else { e.message.clone() }
+}
+
+priv fn reach(cfg: bloodpie.mcp.ServerConfig, root: str, cwd: str, mut r: Report) needs { std.sys.Process, http.Client, std.sys.Clock, std.sys.Fs } {
+    if cfg.url.is_empty() {
+        let started: Result<bloodpie.mcp.Client, bloodpie.mcp.McpError> = try bloodpie.mcp.Client.connect(cfg.clone(), cwd)
+        match started {
+            .Ok(c) => stdio_facts(move c, mut r),
+            .Err(e) => {
+                r.state = "failed"
+                r.error = reason(cfg.name, e)
+            },
+        }
+        return
+    }
+    // The stored sign-in of a server that uses OAuth is sent, and renewed when it ran out.
+    let asked: Result<bloodpie.mcp.HttpClient, bloodpie.mcp.McpError> = try bloodpie.mcp.HttpClient.connect(cfg.clone(), cwd, [], root)
+    match asked {
+        .Ok(c) => web_facts(move c, mut r),
+        .Err(e) => {
+            if e.status == 401 || (e.status == 403 && e.challenge.contains("insufficient_scope")) {
+                r.state = "needs-auth"
+                r.challenge = e.challenge.clone()
+            } else {
+                r.state = "failed"
+                r.error = reason(cfg.name, e)
+            }
+        },
+    }
+}
+
+/// Connects to one server as a session does (`~`, variables and commands in
+/// its values resolved, the bearer variable read, the stored sign-in sent) and
+/// records its state, tools and error in `r`. It never starts a sign-in.
+priv fn connect(cfg: bloodpie.mcp.ServerConfig, root: str, cwd: str, mut r: Report) needs { std.sys.Process, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let filled: Result<bloodpie.mcp.ServerConfig, bloodpie.mcp.McpError> = try bloodpie.mcp.prepared(cfg.clone(), home, root.clone())
+    match filled {
+        .Ok(ready) => reach(ready, root, cwd, mut r),
+        .Err(e) => {
+            r.state = "failed"
+            r.error = reason(cfg.name, e)
+        },
+    }
+}
+
+/// The tools whose exposure differs from their server's.
+priv fn tool_overrides(cfg: bloodpie.mcp.ServerConfig, r: Report) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if cfg.tool_exposure.is_empty() { return out }
+    let server = r.exposure.clone()
+    for tool in r.tools {
+        let exposure = bloodpie.mcp.effective_exposure(server, cfg.tool_exposure, tool)
+        if exposure != server { out.push(move (tool.clone(), exposure)) }
+    }
+    out
+}
+
+priv fn report_json(r: Report) -> str {
+    let all: Vec<(str, str)> = []
+    all.push(move ("name", bloodpie.jsonedit.quote(r.name.clone())))
+    all.push(move ("scope", bloodpie.jsonedit.quote(r.scope.clone())))
+    all.push(move ("source", bloodpie.jsonedit.quote(r.source.clone())))
+    if !r.override_path.is_empty() { all.push(move ("override", bloodpie.jsonedit.quote(r.override_path.clone()))) }
+    all.push(move ("enabled", if r.enabled { "true" } else { "false" }))
+    all.push(move ("exposure", bloodpie.jsonedit.quote(r.exposure.clone())))
+    all.push(move ("transport", bloodpie.jsonedit.quote(r.transport.clone())))
+    if !r.auth_provider.is_empty() { all.push(move ("authProvider", bloodpie.jsonedit.quote(r.auth_provider.clone()))) }
+    all.push(move ("state", bloodpie.jsonedit.quote(r.state.clone())))
+    let tools: Vec<str> = []
+    for t in r.tools { tools.push(move bloodpie.jsonedit.quote(t.clone())) }
+    all.push(move ("tools", "[${std.text.join(tools, ", ")}]"))
+    if !r.tool_exposure.is_empty() { all.push(move ("toolExposure", string_object(r.tool_exposure.clone()))) }
+    if r.resources { all.push(move ("resources", "true")) }
+    if !r.error.is_empty() { all.push(move ("error", bloodpie.jsonedit.quote(r.error.clone()))) }
+    bloodpie.jsonedit.object(all)
+}
+
+/// `list --json`: `{servers, errors, note?}`, indented by two spaces as Pi prints it.
+pub fn list_json(reports: Vec<Report>, errors: Vec<str>, note: str) -> str {
+    let servers: Vec<str> = []
+    for r in reports { servers.push(move report_json(r.clone())) }
+    let problems: Vec<str> = []
+    for e in errors { problems.push(move bloodpie.jsonedit.quote(e.clone())) }
+    let all: Vec<(str, str)> = [("servers", "[${std.text.join(servers, ", ")}]"), ("errors", "[${std.text.join(problems, ", ")}]")]
+    if !note.is_empty() { all.push(move ("note", bloodpie.jsonedit.quote(note.clone()))) }
+    let compact = bloodpie.jsonedit.object(all)
+    let pretty: Option<str> = try std.json.format_pretty(compact.clone())
+    pretty ?? compact
+}
+
+/// The lines `list` prints.
+pub fn list_lines(reports: Vec<Report>, errors: Vec<str>, note: str, root: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    if reports.is_empty() && errors.is_empty() { lines.push(move "No MCP servers configured. Add them to $root/mcp.json or .bloodpie/mcp.json.") }
+    for r in reports {
+        let plural = if r.tools.len() == 1 { "" } else { "s" }
+        let state = if r.state == "connected" { "connected, ${r.tools.len()} tool$plural" } else if r.state == "needs-auth" { "needs sign-in" } else { r.state.clone() }
+        lines.push(move "${r.name}: $state (${r.exposure}, ${r.scope})")
+        lines.push(move "  ${r.transport}")
+        if !r.override_path.is_empty() { lines.push(move "  project override: ${r.override_path}") }
+        if r.state == "needs-auth" {
+            lines.push(move if r.auth_provider.is_empty() { "  sign in with: bloodpie mcp login ${r.name}" } else { "  sign in with: /login ${r.auth_provider} in bloodpie" })
+        }
+        if !r.tools.is_empty() {
+            let tools: Vec<str> = []
+            for t in r.tools {
+                let named = bloodpie.authcli.shown(t.clone())
+                tools.push(move match raw_in(r.tool_exposure, t) { .Some(exposure) => "$named [$exposure]", .None => named })
+            }
+            lines.push(move "  tools: ${std.text.join(tools, ", ")}")
+        }
+        if r.resources { lines.push(move "  offers resources") }
+        if !r.error.is_empty() {
+            for part in r.error.split("\n") { lines.push(move "  ${bloodpie.authcli.shown(part.clone())}") }
+        }
+    }
+    for e in errors { lines.push(move "config error: $e") }
+    if !note.is_empty() { lines.push(move note.clone()) }
+    lines
+}
+
+/// Pi's exit rule for `list`: a configuration error, or an enabled server
+/// that is not connected, is a failure.
+pub fn list_failed(reports: Vec<Report>, errors: Vec<str>) -> bool {
+    if !errors.is_empty() { return true }
+    for r in reports { if r.enabled && r.state != "connected" { return true } }
+    false
+}
+
+priv fn list(args: Vec<str>, loaded: bloodpie.mcp.LoadedConfig, note: str, root: str, cwd: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, http.Client, std.sys.Clock } fails { Refused } {
+    let known: Vec<(str, str)> = [("json", "flag")]
+    let p = parse_options(args, known, std.u64.MAX)?
+    if !p.positional.is_empty() { fail Refused { message: "Usage: bloodpie mcp list [--json]\n$HINT" } }
+    let reports: Vec<Report> = []
+    for cfg in loaded.servers {
+        let r = report_of(cfg.clone())
+        if r.enabled {
+            connect(cfg.clone(), root, cwd, mut r)
+            r.tool_exposure = tool_overrides(cfg.clone(), r.clone())
+        }
+        reports.push(move r)
+    }
+    if given(p, "json") {
+        say(list_json(reports, loaded.errors, note))?
+    } else {
+        for line in list_lines(reports, loaded.errors, note, root) { say(line)? }
+    }
+    if list_failed(reports, loaded.errors) { 1 } else { 0 }
+}
+
+priv fn least(a: u64, b: u64, c: u64) -> u64 {
+    let m = if a < b { a } else { b }
+    if m < c { m } else { c }
+}
+
+/// Levenshtein distance, to suggest a configured name for a mistyped one.
+pub fn distance(a: str, b: str) -> u64 {
+    let previous: Vec<u64> = []
+    let width = b.len() + 1
+    for j in 0..width {
+        let start: u64 = j
+        previous.push(move start)
+    }
+    for i in 0..a.len() {
+        let current: Vec<u64> = [i + 1]
+        for j in 0..b.len() {
+            let cost: u64 = if a.byte(i) == b.byte(j) { 0 } else { 1 }
+            let best = least(previous[j + 1] + 1, current[j] + 1, previous[j] + cost)
+            current.push(move best)
+        }
+        previous = current
+    }
+    previous[b.len()]
+}
+
+/// Whole seconds of a `--timeout` value, rounded up; `None` unless it is a
+/// positive number.
+pub fn seconds_of(text: str) -> Option<u64> {
+    let t = text.trim().clone()
+    let dot = t.find(".") ?? t.len()
+    let whole_text = t[0..dot].clone()
+    let fraction = if dot < t.len() { t[dot + 1..t.len()].clone() } else { "" }
+    if !all_digits(whole_text) || whole_text.len() > 9 || (dot < t.len() && !all_digits(fraction)) { return .None }
+    let whole_number: Option<u64> = try std.num.parse_u64(whole_text)
+    let .Some(whole) = whole_number else { return .None }
+    let part = false
+    for i in 0..fraction.len() { if fraction.byte(i) != '0' { part = true } }
+    let seconds = if part { whole + 1 } else { whole }
+    if seconds == 0 { .None } else { .Some(seconds) }
+}
+
+/// Whether a line is waiting at the terminal, looked for during `wait_ms`.
+priv fn input_seen(wait_ms: u64) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    let p = std.sys.Poll.open()?
+    let events: Vec<std.sys.PollEvent> = []
+    let found: Result<u64, std.sys.IoError> = try {
+        std.sys.Poll.register(mut p, 0, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        std.sys.Poll.wait(mut p, mut events, .Some(wait_ms * 1_000_000))?
+    }
+    let _closed = try std.sys.Poll.close(mut p)
+    match found {
+        .Ok(n) => n > 0,
+        .Err(e) => fail e.clone(),
+    }
+}
+
+/// As `input_seen`; `None` when this input cannot be watched (a file, or none).
+priv fn input_waiting(wait_ms: u64) -> Option<bool> needs { std.sys.Poll } {
+    let seen: Option<bool> = try input_seen(wait_ms)
+    seen
+}
+
+/// One line typed at the terminal; `None` when nothing more can come.
+priv fn typed_line() -> Option<str> needs { std.sys.Stdio } {
+    let reader = std.io.StdinLineReader.new(.{})
+    let line: Option<str> = reader.next_line() catch {
+        std.sys.IoError { .. } => .None,
+        // Not an address: the wait for the browser goes on.
+        std.Malformed { .. } => .Some(""),
+        std.io.TooLong { .. } => .Some(""),
+    }
+    line
+}
+
+/// The answer of a sign-in: the browser coming back to `listener`, or, when
+/// `ask` is set, the redirect address pasted at the terminal, for a browser
+/// that cannot reach this machine. Both are watched at once, so neither waits
+/// for the other. `None`: `timeout_s` seconds passed without either.
+priv fn redirect_answer(listener: std.os.Fd, path: str, state: str, redirect: str, timeout_s: u64, ask: bool) -> Option<bloodpie.mcp.AuthResponse> needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Poll } fails { bloodpie.mcp.McpError } {
+    if ask { std.sys.Stdio.eprintln("If the browser cannot reach this machine, paste the URL it was redirected to and press Enter.") }
+    let asking = ask
+    let nothing: Option<bloodpie.mcp.AuthResponse> = .None
+    loop (waited: u64 = 0) {
+        if waited >= timeout_s * 10 { break nothing }
+        match try std.sys.Net.accept_nonblocking(listener) {
+            .Ok(fd) => {
+                let turn = bloodpie.mcp.answer_callback(move fd, path, state)
+                if turn.done {
+                    if !turn.problem.is_empty() { fail bloodpie.mcp.McpError { message: turn.problem.clone() } }
+                    let came: Option<bloodpie.mcp.AuthResponse> = .Some(turn.response.clone())
+                    break came
+                }
+            },
+            .Err(std.sys.IoError { kind, .. }) => {
+                if !(kind is .WouldBlock) { fail bloodpie.mcp.McpError { message: "OAuth callback server closed" } }
+            },
+        }
+        let waiting: Option<bool> = if asking { input_waiting(100) } else { .None }
+        match waiting {
+            .Some(true) => {
+                match typed_line() {
+                    .Some(line) => {
+                        let typed = line.trim()
+                        if !typed.is_empty() {
+                            let answer = bloodpie.mcp.response_from_redirect_url(typed, state, redirect)?
+                            let pasted: Option<bloodpie.mcp.AuthResponse> = .Some(answer)
+                            break pasted
+                        }
+                    },
+                    // The terminal is gone: only the browser can answer now.
+                    .None => { asking = false },
+                }
+            },
+            .Some(false) => {},
+            .None => {
+                asking = false
+                std.sys.Clock.sleep(std.time.millis(100))
+            },
+        }
+        continue(waited + 1)
+    }
+}
+
+/// The sign-in itself, as `bloodpie.mcp.sign_in` runs it for a session, with
+/// what a person at a terminal gets on top: the browser is opened, and the
+/// redirect address can be pasted. False: the time ran out.
+priv fn browser_sign_in(cfg: bloodpie.mcp.ServerConfig, root: str, challenge_header: str, timeout_s: u64, ask: bool) -> bool needs { http.Client, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Poll } fails { bloodpie.mcp.McpError } {
+    let back = bloodpie.mcp.loopback_settings(cfg.oauth_callback_url.clone(), cfg.oauth_callback_port)?
+    // A configured port is required; the port of the kept client's redirect URI is only preferred.
+    let kept = bloodpie.mcp.load_stored_auth(root.clone(), cfg.name.clone(), cfg.url.clone()).client.redirects.get_cloned(0) ?? ""
+    let preferred: u64 = match bloodpie.mcp.split_url(kept) {
+        .Some(k) => k.port,
+        .None => 0,
+    }
+    let first: Result<std.os.Fd, bloodpie.mcp.McpError> = try bloodpie.mcp.open_callback_listener(back.host.clone(), if back.port > 0 { back.port } else { preferred })
+    let listener = match first {
+        .Ok(fd) => fd,
+        .Err(e) => {
+            if back.port > 0 || preferred == 0 { fail e.clone() }
+            bloodpie.mcp.open_callback_listener(back.host.clone(), 0)?
+        },
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener) catch { std.sys.IoError { .. } => fail bloodpie.mcp.McpError { message: "OAuth callback server did not bind to TCP" } }
+    let redirect = if !back.fixed.is_empty() { back.fixed.clone() } else { "http://${back.redirect_host}:$port${back.path}" }
+    let start = bloodpie.mcp.start_sign_in(cfg.clone(), root.clone(), bloodpie.mcp.parse_challenge(challenge_header), redirect.clone())?
+    let address = bloodpie.authcli.shown(start.url.clone())
+    match try std.sys.Stdio.write_out("Sign in to MCP server \"${cfg.name}\" in your browser:\n$address\n") {
+        .Ok(_) => {},
+        .Err(_) => fail bloodpie.mcp.McpError { message: "the sign-in address could not be shown" },
+    }
+    bloodpie.authcli.open_url(start.url.clone())
+    let answer = redirect_answer(listener, back.path.clone(), start.state.clone(), redirect, timeout_s, ask)?
+    let .Some(response) = answer else { return false }
+    bloodpie.mcp.finish_sign_in(cfg, root, start, response)?
+    true
+}
+
+priv fn login(cfg: bloodpie.mcp.ServerConfig, timeout_s: u64, root: str, cwd: str) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, http.Client, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Poll } fails { Refused } {
+    let name = cfg.name.clone()
+    // Connecting first answers whether a sign-in is needed and brings the server's challenge.
+    let first = report_of(cfg.clone())
+    connect(cfg.clone(), root.clone(), cwd.clone(), mut first)
+    if first.state == "connected" {
+        say("Already signed in to MCP server \"$name\" (${first.tools.len()} tools).")?
+        return 0
+    }
+    if first.state != "needs-auth" {
+        let why = if first.error.is_empty() { "unknown error" } else { first.error.clone() }
+        fail Refused { message: "MCP server \"$name\" failed to connect: $why" }
+    }
+    // The client secret may be a variable or a command, as in a session.
+    let home = std.sys.Env.var("HOME") ?? ""
+    let filled: Result<bloodpie.mcp.ServerConfig, bloodpie.mcp.McpError> = try bloodpie.mcp.prepared(cfg.clone(), home, root.clone())
+    let ready = match filled {
+        .Ok(resolved) => resolved,
+        .Err(e) => fail Refused { message: "Sign-in to MCP server \"$name\" failed: ${reason(name, e)}" },
+    }
+    let signed: Result<bool, bloodpie.mcp.McpError> = try browser_sign_in(ready, root.clone(), first.challenge.clone(), timeout_s, std.sys.Stdio.is_tty(0))
+    match signed {
+        .Ok(done) => {
+            if !done { fail Refused { message: "Sign-in to MCP server \"$name\" was cancelled or not completed within $timeout_s seconds." } }
+        },
+        .Err(e) => fail Refused { message: "Sign-in to MCP server \"$name\" failed: ${e.message}" },
+    }
+    let again = report_of(cfg.clone())
+    connect(cfg, root, cwd, mut again)
+    if again.state != "connected" {
+        let why = if again.state == "needs-auth" { "the server still asks for a sign-in" } else if again.error.is_empty() { "unknown error" } else { again.error.clone() }
+        fail Refused { message: "Signed in, but MCP server \"$name\" failed to connect: $why" }
+    }
+    say("Signed in to MCP server \"$name\" (${again.tools.len()} tools).")?
+    0
+}
+
+/// `login` and `logout`: Pi's checks, then the sign-in or the removal.
+priv fn sign(command: str, args: Vec<str>, loaded: bloodpie.mcp.LoadedConfig, note: str, root: str, cwd: str) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, http.Client, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Poll } fails { Refused } {
+    let known: Vec<(str, str)> = [("local", "flag")]
+    if command == "login" { known.push(move ("timeout", "value")) }
+    let p = parse_options(args, known, std.u64.MAX)?
+    let name = p.positional.get_cloned(0) ?? ""
+    if name.is_empty() || p.positional.len() > 1 { fail Refused { message: "Usage: bloodpie mcp $command <server> [-l]\n$HINT" } }
+    let found: Option<bloodpie.mcp.ServerConfig> = .None
+    for e in loaded.servers { if e.name == name { found = .Some(e.clone()) } }
+    let .Some(entry) = found else {
+        let names: Vec<str> = []
+        let suggestion = ""
+        for e in loaded.servers {
+            names.push(move e.name.clone())
+            if suggestion.is_empty() && distance(e.name.clone(), name) <= 2 { suggestion = " Did you mean \"${e.name}\"?" }
+        }
+        let ignored = if note.is_empty() { "" } else { " $note" }
+        let configured = if names.is_empty() { "none" } else { std.text.join(names, ", ") }
+        fail Refused { message: "No MCP server named \"$name\".$suggestion$ignored Configured: ${configured}." }
+    }
+    if given(p, "local") && entry.scope != "project" { fail Refused { message: "MCP server \"$name\" is defined in ${entry.source}, not in the project; omit --local." } }
+    let provider = entry.auth_provider.clone()
+    if !provider.is_empty() { fail Refused { message: "MCP server \"$name\" uses the credentials of provider \"$provider\". Run \"bloodpie auth $command $provider\"." } }
+    if !bloodpie.mcp.uses_oauth(entry.clone()) { fail Refused { message: "MCP server \"$name\" does not use OAuth. Only HTTP servers without an Authorization header do." } }
+    if command == "logout" {
+        let removed = bloodpie.config.remove_auth_entry_in(root.clone(), "mcp:$name")
+        say(if removed { "Signed out of MCP server \"$name\"." } else { "No stored credentials for MCP server \"$name\"." })?
+        return 0
+    }
+    let limit: Option<u64> = match value(p, "timeout") {
+        .Some(typed) => seconds_of(typed),
+        .None => .Some(300),
+    }
+    let .Some(timeout_s) = limit else { fail Refused { message: "--timeout must be a positive number of seconds." } }
+    login(entry, timeout_s, root, cwd)?
+}
+
+/// One of Pi's five commands, for the agent folder `root` and the project `cwd`.
+pub fn carry_out(command: str, rest: Vec<str>, home: str, root: str, cwd: str) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, http.Client, std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Poll } fails { Refused } {
+    if command == "add" { return add(rest, home, root, cwd)? }
+    if command == "remove" { return remove(rest, root, cwd)? }
+    if command != "list" && command != "login" && command != "logout" { fail Refused { message: "Unknown mcp command \"$command\".\n$HINT" } }
+    let trust = project_trusted(home, cwd)
+    let loaded = bloodpie.mcp.load_config_in(root, cwd, trust)
+    let project = "$cwd/.bloodpie/mcp.json"
+    let there: Option<bool> = try std.sys.Fs.exists(project.clone())
+    let note = if !trust && (there ?? false) { "$project is ignored because the project is not trusted. Start bloodpie in the project to trust it." } else { "" }
+    if command == "list" { return list(rest, loaded, note, root, cwd)? }
+    sign(command, rest, loaded, note, root, cwd)?
+}
+
+/// `bloodpie mcp …`; `argv` starts at `mcp`. Returns the exit code.
+pub fn run(argv: Vec<str>, home: str) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, http.Client, std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Poll } fails { std.sys.IoError, std.Malformed } {
+    let args: Vec<str> = []
+    for i in 1..argv.len() { args.push(move argv[i].clone()) }
+    let command = args.get_cloned(0) ?? ""
+    if command.is_empty() || command == "help" || args.contains("--help") || args.contains("-h") {
+        std.sys.Stdio.write_out("${help()}\n")?
+        return 0
+    }
+    // bloodpie's own three commands that talk to a server.
+    if command == "tools" || command == "resources" || command == "read" { return bloodpie.cli.mcp_cmd(argv, home)? }
+    let rest: Vec<str> = []
+    for i in 1..args.len() { rest.push(move args[i].clone()) }
+    match try carry_out(command, rest, home, bloodpie.config.agent_root(home.clone()), bloodpie.config.work_dir()) {
+        .Ok(code) => code,
+        .Err(refused) => {
+            if !refused.message.is_empty() { std.sys.Stdio.eprintln(refused.message.clone()) }
+            1
+        },
+    }
+}
+
+priv fn parsed(args: Vec<str>, known: Vec<(str, str)>, max: u64) -> Parsed {
+    match try parse_options(args, known, max) {
+        .Ok(p) => p,
+        .Err(e) => Parsed { flags: [e.message.clone()] },
+    }
+}
+
+/// What a command printed and how it ended: "<code>: <stdout>|<stderr>".
+priv fn outcome(command: str, rest: Vec<str>) -> str needs { std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Fs, std.sys.Process, http.Client, std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Poll } {
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+    let code: u8 = match try carry_out(command, rest, "/home/u", "/agent", "/proj") {
+        .Ok(done) => done,
+        .Err(refused) => {
+            std.sys.Stdio.eprintln(refused.message.clone())
+            1
+        },
+    }
+    let printed: Option<str> = try std.sys.Stdio.Capture.stdout_text()
+    let complained: Option<str> = try std.sys.Stdio.Capture.stderr_text()
+    let shown = printed ?? "(not text)"
+    let errors = complained ?? "(not text)"
+    "$code: $shown|$errors"
+}
+
+test "mcp help is Pi's, with bloodpie's names" {
+    assert help().starts_with("Usage:\n  bloodpie mcp add <server> [options] -- <command> [args...]\n  bloodpie mcp add <server> [options] --url <url>\n")
+    assert help().contains("Reads ~/.bloodpie/agent/mcp.json and, in trusted projects, .bloodpie/mcp.json.")
+    assert help().contains("                          Send \"Authorization: Bearer $${NAME}\"\n")
+    assert help().contains("  --timeout <seconds>     Time limit for the whole sign-in (default: 300)")
+    assert !help().contains(" pi ") && !help().contains(".pi/")
+}
+
+test "mcp options: -l, --, the positional limit, and Pi's two errors" {
+    let known: Vec<(str, str)> = [("local", "flag"), ("url", "value"), ("env", "list")]
+    let p = parsed(["-l", "srv", "--env", "A=1", "--env", "B=2", "--url", "http://h/mcp"], known, std.u64.MAX)
+    assert p.positional == ["srv"] && given(p, "local") && listed(p, "env") == ["A=1", "B=2"] && value(p, "url") == .Some("http://h/mcp")
+    // After `--` everything is the server's command, options included.
+    let dashed = parsed(["srv", "--env", "A=1", "--", "npx", "-y", "--local", "pkg"], known, 2)
+    assert dashed.positional == ["srv", "npx", "-y", "--local", "pkg"] && !given(dashed, "local") && listed(dashed, "env") == ["A=1"]
+    // So is everything after the second positional argument.
+    let limited = parsed(["srv", "node", "--url", "x"], known, 2)
+    assert limited.positional == ["srv", "node", "--url", "x"] && !given(limited, "url")
+    assert parsed(["srv", "--frobnicate"], known, 2).flags == ["Unknown option --frobnicate.\nUse \"bloodpie mcp --help\" for usage."]
+    assert parsed(["srv", "--url"], known, 2).flags == ["--url needs a value."]
+    assert parsed(["-x"], known, 2).positional == ["-x"]
+}
+
+test "a server entry is checked as Pi checks it" {
+    assert problem("fs", "{\"command\": \"npx\", \"args\": [\"-y\", \"pkg\"], \"env\": {\"A\": \"1\"}, \"cwd\": \"/w\"}") == ""
+    assert problem("docs", "{\"url\": \"https://example.com/mcp\", \"headers\": {\"X\": \"1\"}, \"oauth\": {\"clientId\": \"c\", \"callbackPort\": 8123}}") == ""
+    assert problem("bad name", "{}") == "invalid server name \"bad name\" (use letters, digits, \"_\" and \"-\")"
+    assert problem("a", "[]") == "server \"a\" must be an object"
+    assert problem("a", "{}") == "server \"a\" needs either \"command\" (stdio) or \"url\" (streamable HTTP)"
+    assert problem("a", "{\"command\": \"x\", \"type\": \"http\"}") == "server \"a\" needs either \"command\" (stdio) or \"url\" (streamable HTTP)"
+    assert problem("a", "{\"url\": \"https://h/sse\", \"type\": \"sse\"}") == "server \"a\": legacy SSE transport is not supported; use the streamable HTTP URL"
+    assert problem("a", "{\"command\": \"x\", \"enabled\": \"no\"}") == "server \"a\": enabled must be a boolean"
+    assert problem("a", "{\"command\": \"x\", \"protocol\": \"2024-01-01\"}") == "server \"a\": protocol must be \"auto\" or \"2026-07-28\""
+    assert problem("a", "{\"command\": \"x\", \"description\": 3}") == "server \"a\": description must be a string"
+    assert problem("a", "{\"command\": \"x\", \"timeout\": 0}") == "server \"a\": timeout must be a positive number of seconds"
+    assert problem("a", "{\"command\": \"x\", \"timeout\": 0.5}") == ""
+    assert problem("a", "{\"command\": \"x\", \"args\": [1]}") == "server \"a\": args must be an array of strings"
+    assert problem("a", "{\"command\": \"x\", \"env\": {\"A\": 1}}") == "server \"a\": env must map names to strings"
+    assert problem("a", "{\"command\": \"x\", \"cwd\": 1}") == "server \"a\": cwd must be a string"
+    assert problem("a", "{\"url\": \"ftp://h/x\"}") == "server \"a\": url must be an http or https URL"
+    assert problem("a", "{\"url\": \"https://h/x\", \"headers\": []}") == "server \"a\": headers must map names to strings"
+    assert problem("a", "{\"url\": \"https://h/x\", \"oauth\": 1}") == "server \"a\": oauth must be an object"
+    assert problem("a", "{\"url\": \"https://h/x\", \"oauth\": {\"callbackPort\": 70000}}") == "server \"a\": oauth.callbackPort must be a port number"
+    assert problem("a", "{\"url\": \"https://h/x\", \"oauth\": {\"callbackPort\": null}}") == "server \"a\": oauth.callbackPort must be a port number"
+    assert problem("a", "{\"url\": \"https://h/x\", \"oauth\": {\"callbackUrl\": \"https://localhost/callback\"}}") == "server \"a\": oauth.callbackUrl must be an http URI on localhost, 127.0.0.1, or [::1] without query or fragment"
+    assert problem("a", "{\"url\": \"https://h/x\", \"oauth\": {\"callbackUrl\": \"http://127.0.0.1:9000/callback\", \"callbackPort\": 9001}}") == "server \"a\": oauth.callbackUrl and oauth.callbackPort name different ports"
+    assert problem("a", "{\"url\": \"https://h/x\", \"oauth\": {\"callbackUrl\": \"http://[::1]:9000/callback\", \"callbackPort\": 9000}}") == ""
+    assert problem("a", "{\"url\": \"https://h/x\", \"oauth\": {\"clientName\": \" \"}}") == "server \"a\": oauth.clientName must be a non-empty string"
+    assert problem("a", "{\"url\": \"https://h/x\", \"oauth\": {\"clientRegistration\": \"manual\"}}") == "server \"a\": oauth.clientRegistration must be \"auto\", \"dcr\", or \"cimd\""
+    assert problem("a", "{\"url\": \"https://h/x\", \"oauth\": {\"clientRegistration\": \"cimd\", \"clientId\": \"c\"}}") == "server \"a\": oauth.clientRegistration \"cimd\" cannot be combined with oauth.clientId or oauth.clientName"
+    assert problem("a", "{\"url\": \"https://h/x\", \"oauth\": {\"clientRegistration\": \"cimd\"}}") == "server \"a\": oauth.clientRegistration \"cimd\" is not supported: there are no Client ID Metadata Documents"
+    assert problem("a", "{\"url\": \"https://h/x\", \"oauth\": {\"authServerMetadataUrl\": \"http://example.com/meta\"}}") == "server \"a\": oauth.authServerMetadataUrl must be an https URL, or http on localhost, 127.0.0.1, or [::1]"
+    assert problem("a", "{\"command\": \"x\", \"exposure\": \"all\"}") == "server \"a\": exposure must be one of \"codemode\", \"deferred\", \"direct\", \"hidden\""
+    assert problem("a", "{\"command\": \"x\", \"exposure\": \"codemode-deferred\"}") == ""
+    assert problem("a", "{\"command\": \"x\", \"toolExposure\": []}") == "server \"a\": toolExposure must map tool names to exposures"
+    assert problem("a", "{\"command\": \"x\", \"toolExposure\": {\"t\": \"open\"}}") == "server \"a\": toolExposure \"t\" must be one of \"codemode\", \"deferred\", \"direct\", \"hidden\""
+    assert problem("a", "{\"url\": \"https://h/x\", \"auth\": {}}") == "server \"a\": auth.provider must be a provider name"
+    assert problem("a", "{\"url\": \"http://example.com/x\", \"auth\": {\"provider\": \"p\"}}") == "server \"a\": auth requires an https URL, or http on localhost, 127.0.0.1, or [::1]"
+    assert problem("a", "{\"url\": \"http://localhost:8080/x\", \"auth\": {\"provider\": \"p\"}}") == ""
+}
+
+test "servers of both scopes: a project entry replaces, an override changes three members" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/agent")?
+        std.sys.Fs.make_dir_all("/proj/.bloodpie")?
+        std.sys.write_text("/agent/mcp.json", "{\"mcpServers\": {\"fs\": {\"command\": \"npx\", \"args\": [\"-y\", \"pkg\"]}, \"docs\": {\"url\": \"https://example.com/mcp\"}, \"my-tools\": {\"command\": \"t\"}}}")?
+        std.sys.write_text("/proj/.bloodpie/mcp.json", "{\"mcpServers\": {\"fs\": {\"enabled\": false}, \"docs\": {\"url\": \"https://proj.example/mcp\"}, \"ghost\": {\"exposure\": \"direct\"}, \"my_tools\": {\"command\": \"u\"}, \"fs2\": {\"command\": \"x\", \"cwd\": 1}, \"auth\": {\"url\": \"https://h/x\", \"auth\": {\"provider\": \"p\"}}}, \"autoEnableCodemode\": \"yes\"}")?
+        // An untrusted project's file is not read at all.
+        let alone = bloodpie.mcp.load_config_in("/agent", "/proj", false)
+        assert alone.servers.len() == 3 && alone.errors.is_empty() && alone.servers[1].scope == "global" && alone.servers[1].source == "/agent/mcp.json"
+        let both = bloodpie.mcp.load_config_in("/agent", "/proj", true)
+        assert both.servers.len() == 3
+        // The override keeps the command and names the file that changed it.
+        assert both.servers[0].name == "fs" && both.servers[0].scope == "global" && both.servers[0].override_file == "/proj/.bloodpie/mcp.json"
+        assert !report_of(both.servers[0].clone()).enabled && report_of(both.servers[0].clone()).transport == "npx -y pkg"
+        assert both.servers[1].name == "docs" && both.servers[1].scope == "project" && report_of(both.servers[1].clone()).transport == "https://proj.example/mcp"
+        assert both.errors == [
+            "/proj/.bloodpie/mcp.json: autoEnableCodemode must be a boolean",
+            "/proj/.bloodpie/mcp.json: server \"ghost\" needs \"command\" or \"url\", or a global server to override",
+            "/proj/.bloodpie/mcp.json: server \"my_tools\" conflicts with \"my-tools\"",
+            "/proj/.bloodpie/mcp.json: server \"fs2\": cwd must be a string",
+            "/proj/.bloodpie/mcp.json: server \"auth\": auth is only allowed in the global mcp.json",
+        ]
+        std.sys.write_text("/proj/.bloodpie/mcp.json", "{\"mcpServers\": {\"fs\": {\"enabled\": false, \"cwd\": \"/x\"}}}")?
+        assert bloodpie.mcp.load_config_in("/agent", "/proj", true).errors == ["/proj/.bloodpie/mcp.json: server \"fs\": an override can only set enabled, exposure, toolExposure"]
+        std.sys.write_text("/agent/mcp.json", "{\"mcpServers\": []}")?
+        assert bloodpie.mcp.load_config_in("/agent", "/proj", false).errors == ["/agent/mcp.json: expected an object with an \"mcpServers\" object"]
+        std.sys.write_text("/agent/mcp.json", "{broken")?
+        // What is not JSON is reported with the place where it stops being JSON.
+        let broken = bloodpie.mcp.load_config_in("/agent", "/proj", false)
+        assert broken.servers.is_empty() && broken.errors.len() == 1 && broken.errors[0].starts_with("/agent/mcp.json: ")
+    }
+}
+
+test "mcp add writes Pi's entry, keeps the rest of the file, and says what Pi says" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.tasks.PoolTasks , std.sys.Poll.Test } {
+        std.sys.Env.Test.set("BLOODPIE_CODING_AGENT_DIR", "/agent")
+        std.sys.Fs.make_dir_all("/agent")?
+        std.sys.write_text("/agent/mcp.json", "{\n    \"autoEnableCodemode\": false,\n    \"mcpServers\": {\n        \"old\": {\"command\": \"o\", \"futureMember\": [1, 2]}\n    }\n}\n")?
+        assert outcome("add", ["fs", "--env", "A=1", "--env", "B=x=y", "--cwd", "/w", "--exposure", "direct", "--description", "Files", "--", "npx", "-y", "--local", "pkg"]) == "0: Added global MCP server \"fs\" in /agent/mcp.json.\nCheck it with: bloodpie mcp list\n|"
+        // The file keeps its indentation, its other members and the other server.
+        assert std.sys.Fs.read_text("/agent/mcp.json")? == "{\n    \"autoEnableCodemode\": false,\n    \"mcpServers\": {\n        \"old\": {\n            \"command\": \"o\",\n            \"futureMember\": [\n                1,\n                2\n            ]\n        },\n        \"fs\": {\n            \"command\": \"npx\",\n            \"args\": [\n                \"-y\",\n                \"--local\",\n                \"pkg\"\n            ],\n            \"env\": {\n                \"A\": \"1\",\n                \"B\": \"x=y\"\n            },\n            \"cwd\": \"/w\",\n            \"exposure\": \"direct\",\n            \"description\": \"Files\"\n        }\n    }\n}\n"
+        assert outcome("add", ["fs", "--", "node", "server.js"]) == "0: Replaced global MCP server \"fs\" in /agent/mcp.json.\nCheck it with: bloodpie mcp list\n|"
+        assert report_of(bloodpie.mcp.load_config_in("/agent", "/proj", false).servers[1].clone()).transport == "node server.js"
+        // An HTTP server: headers as KEY=VALUE, the bearer variable as a header, OAuth members.
+        assert outcome("add", ["docs", "--url", "https://example.com/mcp", "--header", "X-Team=core", "--oauth-client-id", "cid", "--oauth-callback-port", "8123", "--oauth-client-name", "Docs"]) == "0: Added global MCP server \"docs\" in /agent/mcp.json.\nCheck it with: bloodpie mcp list. If it requires sign-in: bloodpie mcp login docs\n|"
+        assert std.sys.Fs.read_text("/agent/mcp.json")?.contains("        \"docs\": {\n            \"url\": \"https://example.com/mcp\",\n            \"headers\": {\n                \"X-Team\": \"core\"\n            },\n            \"oauth\": {\n                \"clientId\": \"cid\",\n                \"callbackPort\": 8123,\n                \"clientName\": \"Docs\"\n            }\n        }")
+        assert outcome("add", ["api", "--url", "https://example.com/api", "--bearer-token-env-var", "API_TOKEN"]) == "0: Added global MCP server \"api\" in /agent/mcp.json.\nCheck it with: bloodpie mcp list\n|"
+        assert std.sys.Fs.read_text("/agent/mcp.json")?.contains("        \"api\": {\n            \"url\": \"https://example.com/api\",\n            \"headers\": {\n                \"Authorization\": \"Bearer $${API_TOKEN}\"\n            }\n        }")
+        assert !bloodpie.mcp.uses_oauth(bloodpie.mcp.load_config_in("/agent", "/proj", false).servers[3].clone()) && bloodpie.mcp.uses_oauth(bloodpie.mcp.load_config_in("/agent", "/proj", false).servers[2].clone())
+        // A project server goes to the project's file, with the note for a project not yet trusted.
+        assert outcome("add", ["-l", "tools", "--", "uvx", "tools-mcp"]) == "0: Added project MCP server \"tools\" in /proj/.bloodpie/mcp.json.\nThe project is not trusted, so /proj/.bloodpie/mcp.json is ignored until you start bloodpie in the project and trust it.\nCheck it with: bloodpie mcp list\n|"
+        assert std.sys.Fs.read_text("/proj/.bloodpie/mcp.json")? == "{\n  \"mcpServers\": {\n    \"tools\": {\n      \"command\": \"uvx\",\n      \"args\": [\n        \"tools-mcp\"\n      ]\n    }\n  }\n}\n"
+    }
+}
+
+test "mcp add and remove change one server and keep every member of the others" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.tasks.PoolTasks , std.sys.Poll.Test } {
+        std.sys.Env.Test.set("BLOODPIE_CODING_AGENT_DIR", "/agent")
+        std.sys.Fs.make_dir_all("/agent")?
+        // Members the commands never write themselves, and one no program knows.
+        let docs_entry = "\"docs\": {\n      \"url\": \"https://docs.example/mcp\",\n      \"timeout\": 90,\n      \"protocol\": \"2026-07-28\",\n      \"oauth\": {\n        \"clientId\": \"cid\",\n        \"scope\": \"read\",\n        \"callbackPort\": 8123\n      },\n      \"futureMember\": {\n        \"a\": [\n          1,\n          null\n        ]\n      }\n    }"
+        let gate_entry = "\"gate\": {\n      \"url\": \"https://gate.example/mcp\",\n      \"auth\": {\n        \"provider\": \"radius\"\n      },\n      \"timeout\": 2.5\n    }"
+        std.sys.write_text("/agent/mcp.json", "{\n  \"mcpServers\": {\n    $docs_entry,\n    $gate_entry,\n    \"old\": {\n      \"command\": \"o\"\n    }\n  },\n  \"somethingElse\": true\n}\n")?
+        assert outcome("add", ["fs", "--", "npx", "pkg"]) == "0: Added global MCP server \"fs\" in /agent/mcp.json.\nCheck it with: bloodpie mcp list\n|"
+        assert outcome("remove", ["old"]) == "0: Removed global MCP server \"old\" from /agent/mcp.json.\n|"
+        let text = std.sys.Fs.read_text("/agent/mcp.json")?
+        assert text.contains(docs_entry) && text.contains(gate_entry) && text.contains("\"somethingElse\": true")
+        assert !text.contains("\"old\"") && text.contains("\"fs\": {\n      \"command\": \"npx\"")
+        // A session still reads from the file what the entries say.
+        let read = bloodpie.mcp.load_config_in("/agent", "/proj", false)
+        assert read.errors.is_empty() && read.servers.len() == 3
+        let docs = read.servers[0].clone()
+        assert docs.name == "docs" && docs.timeout_s == 90 && docs.protocol == "2026-07-28" && docs.oauth_client_id == "cid" && docs.oauth_scope == "read" && docs.oauth_callback_port == 8123
+        assert read.servers[1].name == "gate" && read.servers[1].auth_provider == "radius" && read.servers[2].name == "fs"
+        // Replacing a server changes that server alone as well.
+        assert outcome("add", ["fs", "--", "node", "server.js"]) == "0: Replaced global MCP server \"fs\" in /agent/mcp.json.\nCheck it with: bloodpie mcp list\n|"
+        let again = std.sys.Fs.read_text("/agent/mcp.json")?
+        assert again.contains(docs_entry) && again.contains(gate_entry) && again.contains("\"somethingElse\": true") && again.contains("\"command\": \"node\"")
+    }
+}
+
+test "mcp add refuses what Pi refuses and leaves the file alone" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.tasks.PoolTasks , std.sys.Poll.Test } {
+        std.sys.Env.Test.set("BLOODPIE_CODING_AGENT_DIR", "/agent")
+        std.sys.Fs.make_dir_all("/agent")?
+        let usage = "1: |Usage: bloodpie mcp add <server> [options] (--url <url> | -- <command> [args...])\nUse \"bloodpie mcp --help\" for usage.\n"
+        assert outcome("add", []) == usage
+        assert outcome("add", ["fs"]) == usage
+        assert outcome("add", ["fs", "--url", "https://h/x", "--", "npx"]) == usage
+        assert outcome("add", ["fs", "--header", "A=1", "--", "npx"]) == "1: |--header only applies to HTTP servers (--url).\n"
+        assert outcome("add", ["fs", "--url", "https://h/x", "--cwd", "/w"]) == "1: |--cwd only applies to stdio servers.\n"
+        assert outcome("add", ["fs", "--url", "https://h/x", "--header", "Name: value"]) == "1: |--header expects KEY=VALUE, got \"Name: value\".\n"
+        assert outcome("add", ["fs", "--env", "=1", "--", "npx"]) == "1: |--env expects KEY=VALUE, got \"=1\".\n"
+        assert outcome("add", ["fs", "--url", "example.com"]) == "1: |server \"fs\": url must be an http or https URL\n"
+        assert outcome("add", ["fs", "--url", "https://h/x", "--oauth-callback-port", "http"]) == "1: |server \"fs\": oauth.callbackPort must be a port number\n"
+        assert outcome("add", ["fs", "--exposure", "all", "--", "npx"]) == "1: |server \"fs\": exposure must be one of \"codemode\", \"deferred\", \"direct\", \"hidden\"\n"
+        assert outcome("add", ["my server", "--", "npx"]) == "1: |invalid server name \"my server\" (use letters, digits, \"_\" and \"-\")\n"
+        assert outcome("add", ["fs", "--verbose", "--", "npx"]) == "1: |Unknown option --verbose.\nUse \"bloodpie mcp --help\" for usage.\n"
+        assert !std.sys.Fs.exists("/agent/mcp.json")?
+        // A file that is not Pi's shape is not overwritten.
+        std.sys.write_text("/agent/mcp.json", "{\"mcpServers\": []}")?
+        assert outcome("add", ["fs", "--", "npx"]) == "1: |Could not update /agent/mcp.json: /agent/mcp.json: expected an object with an \"mcpServers\" object\n"
+        std.sys.write_text("/agent/mcp.json", "{broken")?
+        assert outcome("add", ["fs", "--", "npx"]) == "1: |Could not update /agent/mcp.json: the file is not valid JSON\n"
+        assert std.sys.Fs.read_text("/agent/mcp.json")? == "{broken"
+    }
+}
+
+test "mcp remove: gone, not there, and where it is defined instead" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.tasks.PoolTasks , std.sys.Poll.Test } {
+        std.sys.Env.Test.set("BLOODPIE_CODING_AGENT_DIR", "/agent")
+        std.sys.Fs.make_dir_all("/agent")?
+        std.sys.Fs.make_dir_all("/proj/.bloodpie")?
+        std.sys.write_text("/agent/mcp.json", "{\"mcpServers\": {\"fs\": {\"command\": \"npx\"}, \"docs\": {\"url\": \"https://example.com/mcp\"}}, \"autoEnableCodemode\": true}")?
+        std.sys.write_text("/proj/.bloodpie/mcp.json", "{\"mcpServers\": {\"tools\": {\"command\": \"uvx\"}}}")?
+        assert outcome("remove", []) == "1: |Usage: bloodpie mcp remove <server> [-l]\nUse \"bloodpie mcp --help\" for usage.\n"
+        assert outcome("remove", ["fs", "docs"]) == "1: |Usage: bloodpie mcp remove <server> [-l]\nUse \"bloodpie mcp --help\" for usage.\n"
+        assert outcome("remove", ["fs"]) == "0: Removed global MCP server \"fs\" from /agent/mcp.json.\n|"
+        assert std.sys.Fs.read_text("/agent/mcp.json")? == "{\n  \"mcpServers\": {\n    \"docs\": {\n      \"url\": \"https://example.com/mcp\"\n    }\n  },\n  \"autoEnableCodemode\": true\n}\n"
+        assert outcome("remove", ["fs"]) == "1: |No global MCP server named \"fs\" in /agent/mcp.json.\n"
+        assert outcome("remove", ["tools"]) == "1: |No global MCP server named \"tools\" in /agent/mcp.json. It is defined in /proj/.bloodpie/mcp.json; use --local.\n"
+        assert outcome("remove", ["docs", "-l"]) == "1: |No project MCP server named \"docs\" in /proj/.bloodpie/mcp.json. It is defined in /agent/mcp.json; omit --local.\n"
+        assert outcome("remove", ["tools", "--local"]) == "0: Removed project MCP server \"tools\" from /proj/.bloodpie/mcp.json.\n|"
+    }
+}
+
+test "mcp list: what is printed for each state, as text and as JSON, and when it fails" {
+    let fs = Report { name: "fs", scope: "global", source: "/agent/mcp.json", exposure: "direct", transport: "npx -y pkg", state: "connected", tools: ["read", "write"], tool_exposure: [("write", "hidden")], resources: true }
+    let docs = Report { name: "docs", scope: "project", source: "/proj/.bloodpie/mcp.json", transport: "https://example.com/mcp", state: "needs-auth" }
+    let radius = Report { name: "radius", scope: "global", source: "/agent/mcp.json", transport: "https://r.example/mcp", auth_provider: "radius", state: "needs-auth" }
+    let broken = Report { name: "broken", scope: "global", source: "/agent/mcp.json", override_path: "/proj/.bloodpie/mcp.json", transport: "nope", state: "failed", error: "mcp broken: spawn failed: nope\nlast words" }
+    let off = Report { name: "off", scope: "global", source: "/agent/mcp.json", enabled: false, transport: "x" }
+    let one = Report { name: "one", scope: "global", source: "/agent/mcp.json", transport: "y", state: "connected", tools: ["only"] }
+    assert list_lines([fs.clone(), docs.clone(), radius, broken.clone(), off.clone(), one], ["/agent/mcp.json: server \"z\" must be an object"], "/proj/.bloodpie/mcp.json is ignored because the project is not trusted. Start bloodpie in the project to trust it.", "/agent") == [
+        "fs: connected, 2 tools (direct, global)",
+        "  npx -y pkg",
+        "  tools: read, write [hidden]",
+        "  offers resources",
+        "docs: needs sign-in (codemode, project)",
+        "  https://example.com/mcp",
+        "  sign in with: bloodpie mcp login docs",
+        "radius: needs sign-in (codemode, global)",
+        "  https://r.example/mcp",
+        "  sign in with: /login radius in bloodpie",
+        "broken: failed (codemode, global)",
+        "  nope",
+        "  project override: /proj/.bloodpie/mcp.json",
+        "  mcp broken: spawn failed: nope",
+        "  last words",
+        "off: disabled (codemode, global)",
+        "  x",
+        "one: connected, 1 tool (codemode, global)",
+        "  y",
+        "  tools: only",
+        "config error: /agent/mcp.json: server \"z\" must be an object",
+        "/proj/.bloodpie/mcp.json is ignored because the project is not trusted. Start bloodpie in the project to trust it.",
+    ]
+    assert list_lines([], [], "", "/agent") == ["No MCP servers configured. Add them to /agent/mcp.json or .bloodpie/mcp.json."]
+    // A disabled server does not fail the list; a failed, a signed-out one or a config error does.
+    assert !list_failed([fs.clone(), off.clone()], []) && list_failed([fs.clone(), docs.clone()], []) && list_failed([broken.clone()], []) && list_failed([], ["e"])
+    let json = list_json([fs, broken, off], ["bad"], "note")
+    assert json.starts_with("{\n  \"servers\": [\n    {\n      \"name\": \"fs\",\n      \"scope\": \"global\",\n      \"source\": \"/agent/mcp.json\",\n      \"enabled\": true,\n      \"exposure\": \"direct\",\n      \"transport\": \"npx -y pkg\",\n      \"state\": \"connected\",\n      \"tools\": [\n        \"read\",\n        \"write\"\n      ],\n      \"toolExposure\": {\n        \"write\": \"hidden\"\n      },\n      \"resources\": true\n    },\n")
+    assert json.contains("      \"override\": \"/proj/.bloodpie/mcp.json\",\n      \"enabled\": true,") && json.contains("      \"state\": \"failed\",\n      \"tools\": [],\n      \"error\": \"mcp broken: spawn failed: nope\\nlast words\"\n")
+    assert json.contains("      \"enabled\": false,") && json.contains("      \"state\": \"disabled\",\n      \"tools\": []\n    }\n  ],\n  \"errors\": [\n    \"bad\"\n  ],\n  \"note\": \"note\"\n}")
+}
+
+test "mcp list reads every scope without starting what is switched off" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.tasks.PoolTasks , std.sys.Poll.Test } {
+        std.sys.Env.Test.set("BLOODPIE_CODING_AGENT_DIR", "/agent")
+        std.sys.Fs.make_dir_all("/agent")?
+        std.sys.Fs.make_dir_all("/proj/.bloodpie")?
+        assert outcome("list", []) == "0: No MCP servers configured. Add them to /agent/mcp.json or .bloodpie/mcp.json.\n|"
+        assert outcome("list", ["extra"]) == "1: |Usage: bloodpie mcp list [--json]\nUse \"bloodpie mcp --help\" for usage.\n"
+        // Pi's list has no --local: the project's file is read when the project is trusted.
+        assert outcome("list", ["--local"]) == "1: |Unknown option --local.\nUse \"bloodpie mcp --help\" for usage.\n"
+        std.sys.write_text("/agent/mcp.json", "{\"mcpServers\": {\"fs\": {\"command\": \"npx\", \"args\": [\"-y\", \"pkg\"], \"enabled\": false, \"exposure\": \"deferred\"}}}")?
+        std.sys.write_text("/proj/.bloodpie/mcp.json", "{\"mcpServers\": {\"tools\": {\"command\": \"uvx\", \"enabled\": false}}}")?
+        assert outcome("list", []) == "0: fs: disabled (deferred, global)\n  npx -y pkg\n/proj/.bloodpie/mcp.json is ignored because the project is not trusted. Start bloodpie in the project to trust it.\n|"
+        bloodpie.config.set_trust("/home/u", "/proj", true)?
+        assert outcome("list", []) == "0: fs: disabled (deferred, global)\n  npx -y pkg\ntools: disabled (codemode, project)\n  uvx\n|"
+        assert outcome("list", ["--json"]).starts_with("0: {\n  \"servers\": [\n    {\n      \"name\": \"fs\",\n      \"scope\": \"global\",\n      \"source\": \"/agent/mcp.json\",\n      \"enabled\": false,\n      \"exposure\": \"deferred\",\n      \"transport\": \"npx -y pkg\",\n      \"state\": \"disabled\",\n      \"tools\": []\n    },\n")
+        // A configuration error is listed and fails the command.
+        std.sys.write_text("/proj/.bloodpie/mcp.json", "{\"mcpServers\": {\"tools\": {\"args\": []}}}")?
+        assert outcome("list", []) == "1: fs: disabled (deferred, global)\n  npx -y pkg\nconfig error: /proj/.bloodpie/mcp.json: server \"tools\" needs \"command\" or \"url\", or a global server to override\n|"
+    }
+}
+
+test "mcp login and logout check the server before any sign-in" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.tasks.PoolTasks , std.sys.Poll.Test } {
+        std.sys.Env.Test.set("BLOODPIE_CODING_AGENT_DIR", "/agent")
+        std.sys.Fs.make_dir_all("/agent")?
+        std.sys.Fs.make_dir_all("/proj/.bloodpie")?
+        std.sys.write_text("/agent/mcp.json", "{\"mcpServers\": {\"sentry\": {\"url\": \"https://mcp.example/mcp\"}, \"fs\": {\"command\": \"npx\"}, \"keyed\": {\"url\": \"https://k.example/mcp\", \"headers\": {\"authorization\": \"Bearer x\"}}, \"radius\": {\"url\": \"https://r.example/mcp\", \"auth\": {\"provider\": \"radius\"}}}}")?
+        std.sys.write_text("/proj/.bloodpie/mcp.json", "{\"mcpServers\": {\"tools\": {\"command\": \"uvx\"}}}")?
+        assert outcome("login", []) == "1: |Usage: bloodpie mcp login <server> [-l]\nUse \"bloodpie mcp --help\" for usage.\n"
+        assert outcome("logout", ["a", "b"]) == "1: |Usage: bloodpie mcp logout <server> [-l]\nUse \"bloodpie mcp --help\" for usage.\n"
+        assert outcome("logout", ["sentry", "--timeout", "5"]) == "1: |Unknown option --timeout.\nUse \"bloodpie mcp --help\" for usage.\n"
+        // A mistyped name gets the nearest one; an untrusted project's servers are not counted.
+        assert outcome("login", ["sentri"]) == "1: |No MCP server named \"sentri\". Did you mean \"sentry\"? /proj/.bloodpie/mcp.json is ignored because the project is not trusted. Start bloodpie in the project to trust it. Configured: sentry, fs, keyed, radius.\n"
+        assert outcome("login", ["tools"]) == "1: |No MCP server named \"tools\". /proj/.bloodpie/mcp.json is ignored because the project is not trusted. Start bloodpie in the project to trust it. Configured: sentry, fs, keyed, radius.\n"
+        assert outcome("login", ["sentry", "-l"]) == "1: |MCP server \"sentry\" is defined in /agent/mcp.json, not in the project; omit --local.\n"
+        assert outcome("login", ["radius"]) == "1: |MCP server \"radius\" uses the credentials of provider \"radius\". Run \"bloodpie auth login radius\".\n"
+        assert outcome("logout", ["radius"]) == "1: |MCP server \"radius\" uses the credentials of provider \"radius\". Run \"bloodpie auth logout radius\".\n"
+        assert outcome("login", ["fs"]) == "1: |MCP server \"fs\" does not use OAuth. Only HTTP servers without an Authorization header do.\n"
+        assert outcome("login", ["keyed"]) == "1: |MCP server \"keyed\" does not use OAuth. Only HTTP servers without an Authorization header do.\n"
+        assert outcome("login", ["sentry", "--timeout", "soon"]) == "1: |--timeout must be a positive number of seconds.\n"
+        assert outcome("login", ["sentry", "--timeout", "0"]) == "1: |--timeout must be a positive number of seconds.\n"
+        // Signing out succeeds whether or not something was stored, and takes only that server's entry.
+        assert outcome("logout", ["sentry"]) == "0: No stored credentials for MCP server \"sentry\".\n|"
+        bloodpie.config.upsert_auth_entry_in("/agent", "mcp:sentry", "\"mcp:sentry\":{\"type\":\"oauth\",\"access\":\"access-token\",\"refresh\":\"refresh-token\"}")?
+        bloodpie.config.upsert_auth_entry_in("/agent", "mcp:other", "\"mcp:other\":{\"type\":\"oauth\",\"access\":\"a\",\"refresh\":\"r\"}")?
+        assert outcome("logout", ["sentry"]) == "0: Signed out of MCP server \"sentry\".\n|"
+        assert bloodpie.config.auth_key_in("/agent", "mcp:sentry").is_empty() && bloodpie.config.auth_key_in("/agent", "mcp:other") == "a"
+        assert outcome("frobnicate", []) == "1: |Unknown mcp command \"frobnicate\".\nUse \"bloodpie mcp --help\" for usage.\n"
+    }
+}
+
+test "sign-in helpers: the nearest name and the time limit" {
+    assert distance("sentry", "sentri") == 1 && distance("fs", "fs") == 0 && distance("", "abc") == 3 && distance("kitten", "sitting") == 3
+    assert seconds_of("300") == .Some(300) && seconds_of("1.5") == .Some(2) && seconds_of(" 20 ") == .Some(20) && seconds_of("0.0") is .None
+    assert seconds_of("0") is .None && seconds_of("-5") is .None && seconds_of("soon") is .None && seconds_of("") is .None && seconds_of("1.x") is .None
+}
+
+priv fn visit(url: str, ms: i64) needs { http.Client, std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(ms))
+    let _page = try http.Client.execute(http.ClientRequest.get(url))
+}
+
+test "the wait for a sign-in ends with the browser's answer, or when the time is up" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let listener = bloodpie.mcp.open_callback_listener("127.0.0.1", 27070)?
+        defer std.sys.Net.close_quiet(move listener)
+        let redirect = "http://127.0.0.1:27070/callback"
+        // Nobody comes: the wait ends without an answer.
+        assert redirect_answer(listener, "/callback", "st-1", redirect, 0, false)? is .None
+        // The browser comes back, first with a stray request, then with the code.
+        let stray_url = "http://127.0.0.1:27070/favicon.ico"
+        let back_url = "$redirect?code=the-code&state=st-1"
+        let came: Result<Option<bloodpie.mcp.AuthResponse>, bloodpie.mcp.McpError> = .Err(bloodpie.mcp.McpError { message: "not asked" })
+        scope {
+            let stray = fork { visit(stray_url, 100) }
+            let browser = fork { visit(back_url, 300) }
+            came = try redirect_answer(listener, "/callback", "st-1", redirect, 20, false)
+            std.tasks.Task.join_ok(move stray); ()
+            std.tasks.Task.join_ok(move browser); ()
+        }
+        assert came is .Ok(answer) && answer is .Some(response) && response.code == "the-code" && response.state == "st-1"
+        // A request that belongs to another sign-in is turned away and the wait goes on to its end.
+        let other_url = "$redirect?code=the-code&state=someone-else"
+        let ignored: Result<Option<bloodpie.mcp.AuthResponse>, bloodpie.mcp.McpError> = .Err(bloodpie.mcp.McpError { message: "not asked" })
+        scope {
+            let other = fork { visit(other_url, 100) }
+            ignored = try redirect_answer(listener, "/callback", "st-1", redirect, 1, false)
+            std.tasks.Task.join_ok(move other); ()
+        }
+        assert ignored is .Ok(nobody) && nobody is .None
+        // The authorization server's refusal ends the wait as a failure, in its words.
+        let denied_url = "$redirect?error=access_denied&error_description=The%20user%20said%20no&state=st-1"
+        let refused: Result<Option<bloodpie.mcp.AuthResponse>, bloodpie.mcp.McpError> = .Err(bloodpie.mcp.McpError { message: "not asked" })
+        scope {
+            let denied = fork { visit(denied_url, 100) }
+            refused = try redirect_answer(listener, "/callback", "st-1", redirect, 20, false)
+            std.tasks.Task.join_ok(move denied); ()
+        }
+        assert refused is .Err(e) && e.message == "The user said no"
+        // A pasted address is read by the same rules as the browser's request.
+        assert bloodpie.mcp.response_from_redirect_url("$redirect?code=the-code&state=st-1", "st-1", redirect)?.code == "the-code"
+    }
+}

@@ -1,0 +1,512 @@
+/// New Bloodpie releases: finding out about them, and what `bloodpie update`
+/// does about them.
+///
+/// Releases are published on GitHub as archives and deb/rpm packages beside
+/// a SHA256SUMS file (scripts/package.py, scripts/release.sh). They are not
+/// signed, and the checksums come from the same place as the files, so this
+/// program has nothing of its own to check new code against. It therefore
+/// never downloads or replaces itself: `update` prints the exact commands,
+/// which check the download against SHA256SUMS, or runs the command the
+/// user configured.
+namespace bloodpie.selfupdate
+
+const RELEASES_PAGE: str = "https://github.com/goshitsarch-eng/bloodpie/releases"
+
+/// A published release: its version, its git tag and the names of its files.
+pub struct Release {
+    version: str = "",
+    tag: str = "",
+    files: Vec<str> = [],
+}
+
+/// Why the newest release could not be found out.
+pub struct CheckFailed { message: str }
+
+@derive(std.Eq, std.Show)
+pub enum Install { Deb, Rpm, Archive, Source }
+
+/// The running version: `0.1.0` out of `bloodpie 0.1.0 (blood 0.0.25)`.
+pub fn current_version() -> str {
+    version_in(bloodpie.version())
+}
+
+/// The second word of a `--version` line, the version.
+priv fn version_in(line: str) -> str {
+    let words = std.text.split_whitespace(line)
+    if words.len() > 1 { words[1].clone() } else { "" }
+}
+
+priv fn all_digits(text: str) -> bool {
+    if text.is_empty() { return false }
+    for i in 0..text.len() { if !std.text.is_ascii_digit(text.byte(i)) { return false } }
+    true
+}
+
+/// The three numbers and the pre-release part of `X.Y.Z[-pre][+build]`; a
+/// leading `v` is allowed. `None` when the text is not such a version.
+priv fn semver(text: str) -> Option<(u64, u64, u64, str)> {
+    let trimmed = text.trim().clone()
+    let body = if trimmed.starts_with("v") { trimmed[1..trimmed.len()].clone() } else { trimmed.clone() }
+    let plus = body.find("+") ?? body.len()
+    let dash = body.find("-") ?? plus
+    let core_end = if dash < plus { dash } else { plus }
+    let core = body[0..core_end].clone()
+    let pre = if core_end < plus { body[core_end + 1..plus].clone() } else { "" }
+    if core_end < plus && pre.is_empty() { return .None }
+    let numbers: Vec<u64> = []
+    for part in core.split(".") {
+        if !all_digits(part.clone()) { return .None }
+        numbers.push(std.num.parse_u64(part.clone()) ?? 0)
+    }
+    if numbers.len() != 3 { return .None }
+    .Some((numbers[0], numbers[1], numbers[2], pre))
+}
+
+/// Pre-release parts by semantic-version rules: none is newest, numbers
+/// compare as numbers and sort before words, and a longer list wins a tie.
+priv fn compare_pre(a: str, b: str) -> i32 {
+    if a == b { return 0 }
+    if a.is_empty() { return 1 }
+    if b.is_empty() { return -1 }
+    let left = a.split(".")
+    let right = b.split(".")
+    let i: u64 = 0
+    while i < left.len() && i < right.len() {
+        let p = left[i].clone()
+        let q = right[i].clone()
+        i += 1
+        if p == q { continue }
+        let p_number = all_digits(p.clone())
+        let q_number = all_digits(q.clone())
+        if p_number && q_number {
+            let x: u64 = std.num.parse_u64(p) ?? 0
+            let y: u64 = std.num.parse_u64(q) ?? 0
+            if x == y { continue }
+            return if x > y { 1 } else { -1 }
+        }
+        if p_number { return -1 }
+        if q_number { return 1 }
+        return if std.text.cmp(p, q) is .Greater { 1 } else { -1 }
+    }
+    if left.len() == right.len() { 0 } else if left.len() > right.len() { 1 } else { -1 }
+}
+
+/// 1, 0 or -1 as version `a` is newer than, the same as or older than `b`.
+/// `None` when either is not a semantic version.
+pub fn compare(a: str, b: str) -> Option<i32> {
+    let .Some(x) = semver(a) else { return .None }
+    let .Some(y) = semver(b) else { return .None }
+    if x.0 != y.0 { return .Some(if x.0 > y.0 { 1 } else { -1 }) }
+    if x.1 != y.1 { return .Some(if x.1 > y.1 { 1 } else { -1 }) }
+    if x.2 != y.2 { return .Some(if x.2 > y.2 { 1 } else { -1 }) }
+    .Some(compare_pre(x.3.clone(), y.3.clone()))
+}
+
+/// Whether `candidate` is a newer version than `current` (Pi
+/// `isNewerPackageVersion`: two texts that are not versions are compared as
+/// text, and any difference counts).
+pub fn is_newer(candidate: str, current: str) -> bool {
+    match compare(candidate, current) {
+        .Some(order) => order > 0,
+        .None => candidate.trim() != current.trim(),
+    }
+}
+
+/// Characters that are safe in a command line the user is told to run.
+priv fn plain_name(text: str) -> bool {
+    if text.is_empty() || text.starts_with("-") || text.starts_with(".") { return false }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '.' || b == '_' || b == '+' || b == '-') { return false }
+    }
+    true
+}
+
+/// One release of GitHub's answer. Its version stays empty when it is a
+/// draft, a pre-release or not tagged with a version: those are not offered.
+priv fn release_at(cur: std.json.Cursor) -> Release fails { std.json.Bad } {
+    let r = Release {}
+    let draft = cur.opt_bool("draft")? ?? false
+    let early = cur.opt_bool("prerelease")? ?? false
+    let tag = cur.opt_str("tag_name")? ?? ""
+    let parts = semver(tag.clone()) ?? (0, 0, 0, "-")
+    if draft || early || !parts.3.is_empty() || !plain_name(tag.clone()) { return r }
+    r.version = "${parts.0}.${parts.1}.${parts.2}"
+    r.tag = tag
+    match cur.get_field("assets")? {
+        .Some(list) => {
+            let walk = list
+            let item = walk.next_elem()?
+            while item is .Some(file) {
+                let name = file.opt_str("name")? ?? ""
+                // A name that would need quoting never reaches a printed command.
+                if plain_name(name.clone()) { r.files.push(move name) }
+                item = walk.next_elem()?
+            }
+        },
+        .None => {},
+    }
+    r
+}
+
+priv fn releases_in(text: str) -> Vec<Release> fails { std.json.Bad } {
+    let out: Vec<Release> = []
+    let cur = std.json.Cursor.new(std.bytes.of_str(text.clone()).view_of())
+    if cur.kind()? is .Object {
+        out.push(move release_at(cur)?)
+        return out
+    }
+    let item = cur.next_elem()?
+    while item is .Some(one) {
+        out.push(move release_at(one)?)
+        item = cur.next_elem()?
+    }
+    out
+}
+
+/// The newest stable release in GitHub's answer (a list of releases, or one
+/// release). Its version is empty when no stable release is published.
+/// `None` when the answer cannot be read.
+pub fn newest_release(text: str) -> Option<Release> {
+    let read: Option<Vec<Release>> = try releases_in(text.trim().clone())
+    let .Some(all) = read else { return .None }
+    let best = Release {}
+    for r in all {
+        if !r.version.is_empty() && (best.version.is_empty() || is_newer(r.version.clone(), best.version.clone())) { best = r.clone() }
+    }
+    .Some(best)
+}
+
+/// Where the list of releases is asked for: GitHub, or the place named by
+/// `BLOODPIE_RELEASES_URL` (a mirror, or a test).
+pub fn releases_url() -> str needs { std.sys.Env } {
+    std.sys.Env.var_non_empty("BLOODPIE_RELEASES_URL") ?? "https://api.github.com/repos/goshitsarch-eng/bloodpie/releases"
+}
+
+/// Asks for the newest stable release, once, giving up after `timeout_ms`.
+pub fn latest_release(timeout_ms: u64) -> Release needs { http.Client, std.sys.Env } fails { CheckFailed } {
+    release_from(releases_url(), timeout_ms)?
+}
+
+/// The newest stable release in the list at `url`. It reads nothing of the
+/// environment, so a forked task can ask.
+pub fn release_from(url: str, timeout_ms: u64) -> Release needs { http.Client } fails { CheckFailed } {
+    let limit = http.ClientTimeout { connect_ms: timeout_ms, headers_ms: timeout_ms, total_ms: timeout_ms, idle_ms: timeout_ms }
+    // GitHub refuses a request that does not say what program sent it.
+    let named: Option<http.ClientRequest> = try http.ClientRequest.get(url.clone()).with_header("User-Agent", "bloodpie/${current_version()}")
+    let request = (named ?? http.ClientRequest.get(url)).with_timeout(limit)
+    match try http.Client.execute(request) {
+        .Err(e) => fail CheckFailed { message: http.ClientError.describe(e) },
+        .Ok(resp) => {
+            if resp.status < 200 || resp.status >= 300 { fail CheckFailed { message: "HTTP ${resp.status}" } }
+            let text: str = resp.text() ?? ""
+            let .Some(found) = newest_release(text) else { fail CheckFailed { message: "the list of releases could not be read" } }
+            found
+        },
+    }
+}
+
+/// Whether the environment turns the version check at start-up off:
+/// `PI_SKIP_VERSION_CHECK` or `PI_OFFLINE`, or the same names starting with
+/// `BLOODPIE_`, set to anything; and `BLOODPIE_HTTP=0`, which keeps the whole
+/// program off the network.
+pub fn check_disabled() -> bool needs { std.sys.Env } {
+    for name in ["BLOODPIE_SKIP_VERSION_CHECK", "PI_SKIP_VERSION_CHECK", "BLOODPIE_OFFLINE", "PI_OFFLINE"] {
+        if !(std.sys.Env.var(name) ?? "").is_empty() { return true }
+    }
+    (std.sys.Env.var("BLOODPIE_HTTP") ?? "") == "0"
+}
+
+/// What an interface shows when a newer release exists (Pi's "Update
+/// Available" notice): a title line, what to run, and where the changes are
+/// described.
+pub fn notice_text(r: Release) -> str {
+    "Update Available\nNew version ${r.version} is available. Run bloodpie update\nChangelog: $RELEASES_PAGE/tag/${r.tag}"
+}
+
+/// The start-up notice about a newer release in the list at `url`, or ""
+/// when there is nothing to say: the question could not be asked or found
+/// nothing newer. It makes one request and gives up after five seconds, and
+/// reads nothing of the environment, so an interface runs it on a task of
+/// its own (after `check_disabled` and `releases_url`, which do read it)
+/// and shows the text when it comes.
+pub fn notice_at(url: str) -> str needs { http.Client } {
+    let asked: Option<Release> = try release_from(url, 5000)
+    let .Some(r) = asked else { return "" }
+    if r.version.is_empty() || !is_newer(r.version.clone(), current_version()) { return "" }
+    notice_text(r)
+}
+
+priv fn there(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+/// How the running program was installed, from the folder its executable
+/// is in: /usr/lib/bloodpie belongs to the deb or rpm package, a folder that
+/// also holds the release's GUIDE.md and LICENSE is an unpacked archive, and
+/// anything else was built from a checkout (scripts/install.sh).
+pub fn install_kind(exe_dir: str) -> Install needs { std.sys.Fs } {
+    if exe_dir == "/usr/lib/bloodpie" {
+        if there("/var/lib/dpkg/info/bloodpie.list") { return .Deb }
+        return .Rpm
+    }
+    if there("$exe_dir/GUIDE.md") && there("$exe_dir/LICENSE") { return .Archive }
+    .Source
+}
+
+/// The release file for an installation: the deb or rpm package or the
+/// archive for this processor. Empty when the release has none.
+pub fn file_for(r: Release, kind: Install, arch: str) -> str {
+    let deb_arch = if arch == "aarch64" { "arm64" } else { "amd64" }
+    for name in r.files {
+        let fits = match kind {
+            .Deb => name.starts_with("bloodpie_") && name.ends_with("_${deb_arch}.deb"),
+            .Rpm => name.starts_with("bloodpie-${r.version}-") && name.ends_with(".${arch}.rpm"),
+            _ => name == "bloodpie-${r.version}-linux-${arch}.tar.gz",
+        }
+        if fits { return name.clone() }
+    }
+    ""
+}
+
+/// `text` as one word of a shell command.
+priv fn shell_word(text: str) -> str {
+    "'${text.replace("'", "'\\''")}'"
+}
+
+/// The commands that bring an installation to release `r`, one per line, or
+/// the page to download from when the release has no file for it. The
+/// commands check the download against the release's SHA256SUMS before
+/// anything is installed.
+pub fn manual_steps(r: Release, kind: Install, arch: str, exe_dir: str) -> Vec<str> {
+    if kind is .Source {
+        return ["In the checkout this copy was built from:", "  git pull", "  ./scripts/install.sh ${shell_word(exe_dir)}"]
+    }
+    let file = file_for(r.clone(), kind, arch)
+    if file.is_empty() { return ["Download from: $RELEASES_PAGE/tag/${r.tag}"] }
+    let base = "$RELEASES_PAGE/download/${r.tag}"
+    let steps: Vec<str> = ["  curl -fLO $base/$file", "  curl -fLO $base/SHA256SUMS", "  sha256sum --check --ignore-missing SHA256SUMS"]
+    match kind {
+        .Deb => steps.push(move "  sudo apt install ./$file"),
+        .Rpm => steps.push(move "  sudo dnf install ./$file"),
+        _ => steps.push(move "  tar --unlink-first -xzf $file --strip-components=1 -C ${shell_word(exe_dir)}"),
+    }
+    steps
+}
+
+priv fn exit_text(status: std.sys.Exit) -> str {
+    match status {
+        .Code { code } => "exited with code $code",
+        .Signal { number } => "terminated by signal $number",
+        _ => "exited with code unknown",
+    }
+}
+
+/// Runs the user's own update command, then says which version the
+/// `bloodpie` on PATH now reports: exit code 0 alone does not prove an update.
+priv fn run_configured(words: Vec<str>, r: Release) -> u8 needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let shown = std.text.join(words.clone(), " ")
+    std.sys.Stdio.write_out("Updating bloodpie with $shown...\n")?
+    let cmd = std.sys.argv_command(words.clone())
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    let ran: Option<std.sys.Output> = try std.sys.Process.run_status(cmd)
+    let .Some(out) = ran else {
+        std.sys.Stdio.eprintln("Error: ${words[0]} could not be started")
+        return 1
+    }
+    if !(out.status is .Code(0)) {
+        std.sys.Stdio.eprintln("Error: $shown ${exit_text(out.status)}")
+        return 1
+    }
+    let asked: Option<std.sys.Output> = try std.sys.Process.run_status(std.sys.argv_command(["bloodpie", "--version"]))
+    let now = match asked {
+        .Some(reply) => if reply.status is .Code(0) { version_in(reply.stdout.clone()) } else { "" },
+        .None => "",
+    }
+    if now == r.version {
+        std.sys.Stdio.write_out("Updated bloodpie from ${current_version()} to ${r.version}\n")?
+    } else {
+        std.sys.Stdio.write_out("Ran $shown, but `bloodpie --version` reports ${if now.is_empty() { "no version" } else { now }}, not ${r.version}.\n")?
+    }
+    0
+}
+
+/// `bloodpie update` for the program itself (Pi `update --self`): finds the
+/// newest release and, when it is newer or `force` is set, runs the user's
+/// own update command or prints the commands for this installation.
+pub fn update_self(force: bool, home: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, http.Client } fails { std.sys.IoError } {
+    let current = current_version()
+    // Pi asks nothing of the network when offline, and says it cannot tell.
+    let offline = !(std.sys.Env.var_non_empty("BLOODPIE_OFFLINE") ?? std.sys.Env.var("PI_OFFLINE") ?? "").is_empty()
+    if offline {
+        std.sys.Stdio.eprintln("Error: Could not determine latest bloodpie version.")
+        return 1
+    }
+    let r = Release {}
+    let problem = ""
+    // Pi retries twice before it gives up.
+    for _attempt in 0..3 {
+        match try latest_release(10000) {
+            .Ok(found) => {
+                r = found
+                problem = ""
+                break
+            },
+            .Err(e) => { problem = e.message.clone() },
+        }
+    }
+    if !problem.is_empty() {
+        std.sys.Stdio.eprintln("Error: Could not determine latest bloodpie version: $problem")
+        return 1
+    }
+    let newer = !r.version.is_empty() && is_newer(r.version.clone(), current.clone())
+    if r.version.is_empty() || (!newer && !force) {
+        std.sys.Stdio.write_out("bloodpie is already up to date (v$current)\n")?
+        return 0
+    }
+    let settings = bloodpie.config.load_settings_for(bloodpie.config.agent_root(home), ".", false)
+    let own = bloodpie.config.self_update_command_line(settings, r.version.clone())
+    if !own.is_empty() { return run_configured(own, r)? }
+    let exe: str = std.sys.Process.self_path() ?? ""
+    let real: str = std.sys.Fs.resolve(exe.clone()) ?? exe.clone()
+    let dir = bloodpie.coding.parent_dir(real.clone())
+    let arch = if std.os.host_cpu() is .Aarch64 { "aarch64" } else { "x86_64" }
+    std.sys.Stdio.eprintln("error: bloodpie cannot self-update this installation.")
+    std.sys.Stdio.eprintln("bloodpie ${r.version} is published (this is $current). Releases are not signed, so bloodpie does not replace itself. To update:")
+    for line in manual_steps(r, install_kind(dir.clone()), arch, dir) { std.sys.Stdio.eprintln(line) }
+    std.sys.Stdio.eprintln("To make `bloodpie update` run your own update command, set BLOODPIE_SELF_UPDATE_COMMAND (or PI_SELF_UPDATE_COMMAND) or the selfUpdateCommand setting.")
+    if !real.is_empty() {
+        std.sys.Stdio.eprintln("")
+        std.sys.Stdio.eprintln("Location of bloodpie executable: $real")
+    }
+    1
+}
+
+test "versions compare as semantic versions, pre-releases included" {
+    assert current_version() == "0.1.0"
+    assert (compare("1.2.3", "1.2.3") ?? 9) == 0
+    assert (compare("v1.10.0", "1.9.9") ?? 9) == 1
+    assert (compare("0.1.0", "0.2.0") ?? 9) == -1
+    // A release is newer than its own release candidates.
+    assert (compare("0.1.0", "0.1.0-rc.2") ?? 9) == 1
+    assert (compare("0.1.0-rc.2", "0.1.0-rc.10") ?? 9) == -1
+    assert (compare("1.0.0-alpha", "1.0.0-alpha.1") ?? 9) == -1
+    assert (compare("1.0.0-1", "1.0.0-alpha") ?? 9) == -1
+    assert (compare("1.0.0+build5", "1.0.0") ?? 9) == 0
+    assert compare("1.2", "1.2.3") is .None
+    assert compare("latest", "1.2.3") is .None
+    assert compare("1.2.3-", "1.2.3") is .None
+    assert is_newer("0.2.0", "0.1.0") && !is_newer("0.1.0", "0.1.0") && !is_newer("0.1.0-rc.2", "0.1.0")
+    // Pi's fallback for texts that are not versions: any difference counts.
+    assert is_newer("nightly-2", "nightly-1") && !is_newer("nightly", " nightly ")
+}
+
+test "the newest stable release is picked out of GitHub's list" {
+    let list = "[{\"tag_name\":\"v0.3.0-rc.1\",\"prerelease\":true,\"assets\":[]},{\"tag_name\":\"v0.2.0\",\"draft\":false,\"prerelease\":false,\"assets\":[{\"name\":\"bloodpie-0.2.0-linux-aarch64.tar.gz\",\"browser_download_url\":\"https://example.test/x\"},{\"name\":\"bloodpie_0.2.0+git1234abcd_arm64.deb\"},{\"name\":\"bloodpie-0.2.0-1.git1234abcd.aarch64.rpm\"},{\"name\":\"bloodpie-desktop_0.2.0+git1234abcd_arm64.deb\"},{\"name\":\"evil; rm -rf ~\"},{\"name\":\"SHA256SUMS\"}]},{\"tag_name\":\"v0.9.0\",\"draft\":true},{\"tag_name\":\"v0.1.5\"},{\"tag_name\":\"nightly\"}]"
+    let r = newest_release(list) ?? Release {}
+    assert r.version == "0.2.0" && r.tag == "v0.2.0"
+    // A file name that is not plain is dropped: it would end up in a command line.
+    assert r.files.len() == 5
+    assert file_for(r.clone(), .Deb, "aarch64") == "bloodpie_0.2.0+git1234abcd_arm64.deb"
+    assert file_for(r.clone(), .Rpm, "aarch64") == "bloodpie-0.2.0-1.git1234abcd.aarch64.rpm"
+    assert file_for(r.clone(), .Archive, "aarch64") == "bloodpie-0.2.0-linux-aarch64.tar.gz"
+    assert file_for(r.clone(), .Archive, "x86_64").is_empty()
+    // One release object is read too, and only release candidates means nothing to offer.
+    assert (newest_release("{\"tag_name\":\"v1.0.0\"}") ?? Release {}).version == "1.0.0"
+    assert (newest_release("[{\"tag_name\":\"v0.1.0-rc.2\",\"prerelease\":true}]") ?? Release { version: "x" }).version.is_empty()
+    assert newest_release("<html>rate limited</html>") is .None
+}
+
+test "each kind of installation gets the commands that update it" {
+    let r = Release { version: "0.2.0", tag: "v0.2.0", files: ["bloodpie-0.2.0-linux-x86_64.tar.gz", "bloodpie_0.2.0+git1234abcd_amd64.deb", "bloodpie-0.2.0-1.git1234abcd.x86_64.rpm"] }
+    let base = "https://github.com/goshitsarch-eng/bloodpie/releases/download/v0.2.0"
+    let deb = manual_steps(r.clone(), .Deb, "x86_64", "/usr/lib/bloodpie")
+    assert deb.len() == 4
+    assert deb[0] == "  curl -fLO $base/bloodpie_0.2.0+git1234abcd_amd64.deb"
+    assert deb[1] == "  curl -fLO $base/SHA256SUMS"
+    assert deb[2] == "  sha256sum --check --ignore-missing SHA256SUMS"
+    assert deb[3] == "  sudo apt install ./bloodpie_0.2.0+git1234abcd_amd64.deb"
+    assert manual_steps(r.clone(), .Rpm, "x86_64", "/usr/lib/bloodpie")[3] == "  sudo dnf install ./bloodpie-0.2.0-1.git1234abcd.x86_64.rpm"
+    assert manual_steps(r.clone(), .Archive, "x86_64", "/opt/my tools/bloodpie")[3] == "  tar --unlink-first -xzf bloodpie-0.2.0-linux-x86_64.tar.gz --strip-components=1 -C '/opt/my tools/bloodpie'"
+    assert manual_steps(r.clone(), .Source, "x86_64", "/home/u/.local/bin")[2] == "  ./scripts/install.sh '/home/u/.local/bin'"
+    // No file for this processor: the page is named instead of a command that would fail.
+    let none = manual_steps(r.clone(), .Deb, "aarch64", "/usr/lib/bloodpie")
+    assert none.len() == 1 && none[0] == "Download from: https://github.com/goshitsarch-eng/bloodpie/releases/tag/v0.2.0"
+    provide { std.sys.MemFs } {
+        assert install_kind("/usr/lib/bloodpie") is .Rpm
+        std.sys.Fs.make_dir_all("/var/lib/dpkg/info")?
+        std.sys.write_text("/var/lib/dpkg/info/bloodpie.list", "/usr/lib/bloodpie\n")?
+        assert install_kind("/usr/lib/bloodpie") is .Deb
+        assert install_kind("/home/u/.local/bin") is .Source
+        std.sys.Fs.make_dir_all("/opt/bloodpie")?
+        std.sys.write_text("/opt/bloodpie/GUIDE.md", "guide")?
+        std.sys.write_text("/opt/bloodpie/LICENSE", "MIT")?
+        assert install_kind("/opt/bloodpie") is .Archive
+    }
+}
+
+test "the start-up notice can be switched off by the environment and is silent on failure" {
+    provide { std.sys.Env.Test, http.Client.Stub(.empty()) } {
+        std.sys.Env.Test.set("BLOODPIE_RELEASES_URL", "https://releases.test/list")
+        http.ClientStubCtrl.on_get("/list", 200, "[{\"tag_name\":\"v9.0.0\"}]")
+        assert notice_at(releases_url()) == "Update Available\nNew version 9.0.0 is available. Run bloodpie update\nChangelog: https://github.com/goshitsarch-eng/bloodpie/releases/tag/v9.0.0"
+        for name in ["PI_SKIP_VERSION_CHECK", "BLOODPIE_SKIP_VERSION_CHECK", "PI_OFFLINE", "BLOODPIE_OFFLINE"] {
+            std.sys.Env.Test.set(name, "1")
+            assert check_disabled()
+            std.sys.Env.Test.set(name, "")
+        }
+        std.sys.Env.Test.set("BLOODPIE_HTTP", "0")
+        assert check_disabled()
+        std.sys.Env.Test.set("BLOODPIE_HTTP", "1")
+        assert !check_disabled()
+        std.sys.Env.Test.set("BLOODPIE_HTTP", "")
+        assert !check_disabled()
+        assert http.ClientStubCtrl.request_count() == 1
+        // Nothing newer, an error page and an unreadable answer all say nothing.
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/list", 200, "[{\"tag_name\":\"v0.1.0\"}]")
+        assert notice_at(releases_url()).is_empty()
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/list", 403, "rate limit")
+        assert notice_at(releases_url()).is_empty()
+        http.ClientStubCtrl.clear_routes()
+        assert notice_at(releases_url()).is_empty()
+    }
+}
+
+test "update tells how to update, and runs only the user's own command" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, http.Client.Stub(.empty()) } {
+        std.sys.Env.Test.set("BLOODPIE_CODING_AGENT_DIR", "/agent")
+        std.sys.Env.Test.set("BLOODPIE_RELEASES_URL", "https://releases.test/list")
+        http.ClientStubCtrl.on_get("/list", 200, "[{\"tag_name\":\"v0.1.0\"},{\"tag_name\":\"v0.1.0-rc.2\",\"prerelease\":true}]")
+        assert update_self(false, "/home/u")? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "bloodpie is already up to date (v0.1.0)\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/list", 200, "[{\"tag_name\":\"v0.2.0\",\"assets\":[{\"name\":\"bloodpie-0.2.0-linux-x86_64.tar.gz\"}]}]")
+        assert update_self(false, "/home/u")? == 1
+        let told = std.sys.Stdio.Capture.stderr_text()?
+        assert told.starts_with("error: bloodpie cannot self-update this installation.\nbloodpie 0.2.0 is published (this is 0.1.0).")
+        assert told.contains("To make `bloodpie update` run your own update command, set BLOODPIE_SELF_UPDATE_COMMAND")
+        assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+        // The user's own command is run with the placeholders filled in.
+        std.sys.Fs.make_dir_all("/agent")?
+        std.sys.write_text("/agent/settings.json", "{\"selfUpdateCommand\": [\"mise\", \"use\", \"-g\", \"{installSpec}\"]}")?
+        assert update_self(false, "/home/u")? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "Updating bloodpie with mise use -g bloodpie@0.2.0...\nRan mise use -g bloodpie@0.2.0, but `bloodpie --version` reports no version, not 0.2.0.\n"
+        std.sys.Env.Test.set("PI_SELF_UPDATE_COMMAND", "  brew   upgrade {packageName} ")
+        assert std.text.join(bloodpie.config.self_update_command_line(bloodpie.config.Settings {}, "0.2.0"), "|") == "brew|upgrade|bloodpie"
+        std.sys.Env.Test.set("PI_SELF_UPDATE_COMMAND", "")
+        std.sys.write_text("/agent/settings.json", "{\"selfUpdateCommand\": [\"nix\", \"profile\", \"upgrade\", \"bloodpie\"]}")?
+        assert std.text.join(bloodpie.config.self_update_command_line(bloodpie.config.load_settings_for("/agent", ".", false), "0.2.0"), "|") == "nix|profile|upgrade|bloodpie"
+        assert bloodpie.config.self_update_command_line(bloodpie.config.Settings {}, "0.2.0").is_empty()
+        // Offline, nothing is asked of the network.
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Env.Test.set("PI_OFFLINE", "1")
+        let before = http.ClientStubCtrl.request_count()
+        assert update_self(true, "/home/u")? == 1
+        assert std.sys.Stdio.Capture.stderr_text()? == "Error: Could not determine latest bloodpie version.\n"
+        assert http.ClientStubCtrl.request_count() == before
+    }
+}

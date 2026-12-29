@@ -23,7 +23,7 @@ name="bloodpie-$version-rc-$(uname -s | tr '[:upper:]' '[:lower:]')-$(uname -m)"
 stage="$work/$name"
 mkdir "$stage"
 mv "$work/bloodpie" "$work/bloodpie-tui" "$work/bloodpie-chord" "$stage/"
-cp catalog.json bloodpie-goal.py bloodpie_memory.py README.md GUIDE.md PARITY.md RELEASE-AUDIT.md LICENSE "$stage/"
+cp catalog.json bloodpie-goal.py bloodpie_memory.py README.md GUIDE.md CHANGELOG.md PARITY.md RELEASE-AUDIT.md LICENSE "$stage/"
 cat >"$stage/INSTALL" <<'EOF'
 Bloodpie preview build
 Read RELEASE-AUDIT.md before connecting accounts. Use a compatible native

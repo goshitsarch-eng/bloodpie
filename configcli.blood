@@ -1,0 +1,1115 @@
+/// `bloodpie config`: interactive resource selector and reusable data layer
+/// for enabling/disabling extensions, skills, prompt templates and themes per
+/// package and in top-level user/project folders (Pi config-selector.ts and
+/// handleConfigCommand).
+///
+/// The terminal app and desktop app can reuse `load_resources` /
+/// `load_resources_in`, `toggle_item`, `switch_scope` and `plain_listing`.
+namespace bloodpie.configcli
+
+const USAGE: str = "bloodpie config [-l] [--approve|--no-approve]"
+
+/// Parsed flags for `bloodpie config`.
+pub struct Options {
+    local: bool = false,
+    /// 0 = saved decision, 1 = `--approve`, 2 = `--no-approve`.
+    approve: u8 = 0,
+    help: bool = false,
+    invalid_option: str = "",
+    invalid_argument: str = "",
+}
+
+/// One toggleable resource entry.
+pub struct ResourceItem {
+    /// "extensions", "skills", "prompts" or "themes".
+    kind: str,
+    /// Absolute path (or `builtin:<name>` for built-in extensions).
+    path: str,
+    /// Package-relative or base-relative filter target.
+    pattern: str,
+    display_name: str,
+    enabled: bool,
+    /// "package" or "top-level".
+    origin: str,
+    /// "user" or "project".
+    scope: str,
+    /// Package source string, "builtin", or "auto".
+    source: str,
+    /// Folder relative entries in the defining settings file start from.
+    base_dir: str,
+    group_key: str,
+    group_label: str,
+    /// Project write-scope override: "inherit", "load" or "unload".
+    override_state: str = "inherit",
+    inherited_enabled: bool = true,
+}
+
+/// Full state shared by the CLI selector, plain listing, terminal app and
+/// desktop app.
+pub struct ConfigModel {
+    root: str,
+    home: str,
+    cwd: str,
+    project_trusted: bool = false,
+    /// "global" or "project".
+    write_scope: str = "global",
+    items: Vec<ResourceItem> = [],
+    global_items: Vec<ResourceItem> = [],
+    warnings: Vec<str> = [],
+}
+
+/// One row of the grouped, optionally filtered selector list.
+pub struct Row {
+    /// "group", "subgroup" or "item".
+    row_kind: str,
+    label: str,
+    /// Index into `ConfigModel.items` when `row_kind == "item"`.
+    item_index: u64 = 0,
+    inherited: bool = false,
+}
+
+@derive(std.Show)
+enum CfgMsg { Redraw }
+
+/// Parses `argv` (with `"config"` as `argv[0]`).
+pub fn parse(argv: Vec<str>) -> Options {
+    let o = Options {}
+    let i: u64 = 1
+    while i < argv.len() {
+        let arg = argv[i].clone()
+        i += 1
+        if arg == "-h" || arg == "--help" {
+            o.help = true
+            continue
+        }
+        if arg == "-l" || arg == "--local" {
+            o.local = true
+            continue
+        }
+        if arg == "-a" || arg == "--approve" {
+            o.approve = 1
+            continue
+        }
+        if arg == "-na" || arg == "--no-approve" {
+            o.approve = 2
+            continue
+        }
+        if arg.starts_with("-") {
+            if o.invalid_option.is_empty() { o.invalid_option = arg }
+            continue
+        }
+        if o.invalid_argument.is_empty() { o.invalid_argument = arg }
+    }
+    o
+}
+
+pub fn usage() -> str { USAGE }
+
+pub fn help() -> str {
+    let lines: Vec<str> = [
+        "Usage:",
+        "  $USAGE",
+        "",
+        "Open an interactive selector to enable or disable package and top-level resources.",
+        "When stdin/stdout is not a terminal, prints the current resource list.",
+        "",
+        "Options:",
+        "  -l, --local       Edit project settings (.bloodpie/settings.json)",
+        "  -a, --approve     Trust project-local files for this command",
+        "  -na, --no-approve Ignore project-local files for this command",
+    ]
+    "${std.text.join(lines, "\n")}\n"
+}
+
+priv fn trim_slash(path: str) -> str {
+    if path.len() > 1 && path.ends_with("/") { path[0..path.len() - 1].clone() } else { path.clone() }
+}
+
+priv fn base_of(path: str) -> str {
+    let p = trim_slash(path)
+    let slash = p.rfind("/") ?? std.u64.MAX
+    if slash == std.u64.MAX { p } else { p[slash + 1..p.len()].clone() }
+}
+
+priv fn parent_of(path: str) -> str {
+    let p = trim_slash(path)
+    let slash = p.rfind("/") ?? std.u64.MAX
+    if slash == std.u64.MAX { "" } else if slash == 0 { "/" } else { p[0..slash].clone() }
+}
+
+priv fn rel_to(base: str, path: str) -> str {
+    let b = trim_slash(base)
+    let p = trim_slash(path)
+    if p == b { return "" }
+    let prefix = "$b/"
+    if p.starts_with(prefix) { p[prefix.len()..p.len()].clone() } else { p }
+}
+
+priv fn strip_marker(entry: str) -> str {
+    if entry.starts_with("!") || entry.starts_with("+") || entry.starts_with("-") { entry[1..entry.len()].clone() } else { entry.clone() }
+}
+
+priv fn kind_label(kind: str) -> str {
+    match kind {
+        "extensions" => "Extensions",
+        "skills" => "Skills",
+        "prompts" => "Prompts",
+        _ => "Themes",
+    }
+}
+
+priv fn kind_rank(kind: str) -> u64 {
+    match kind {
+        "extensions" => 0,
+        "skills" => 1,
+        "prompts" => 2,
+        _ => 3,
+    }
+}
+
+priv fn builtin_extension_names() -> Vec<str> {
+    ["codemode", "tool-search", "mcp", "llama.cpp"]
+}
+
+priv fn display_name_for(kind: str, path: str, source: str) -> str {
+    if source == "builtin" && path.starts_with("builtin:") { return path[8..path.len()].clone() }
+    let file = base_of(path)
+    let parent = base_of(parent_of(path))
+    if kind == "extensions" && !parent.is_empty() && parent != "extensions" { return "$parent/$file" }
+    if kind == "skills" && file == "SKILL.md" && !parent.is_empty() { return parent }
+    file
+}
+
+priv fn shorten_home(path: str, home: str) -> str {
+    let shown = if !home.is_empty() && (path == home || path.starts_with("$home/")) { "~${path[home.len()..path.len()]}" } else { path.clone() }
+    if shown.ends_with("/") { shown } else { "$shown/" }
+}
+
+priv fn group_label_for(origin: str, scope: str, source: str, base_dir: str, root: str, home: str) -> str {
+    if origin == "package" { return "$source ($scope)" }
+    if source == "builtin" { return if scope == "user" { "Built-in" } else { "Built-in (project override)" } }
+    if scope == "user" { return "User (${shorten_home(if base_dir.is_empty() { root } else { base_dir }, home)})" }
+    "Project (${if base_dir.ends_with("/.pi") { ".pi/" } else { ".bloodpie/" }})"
+}
+
+priv fn item_key(item: ResourceItem) -> str {
+    "${item.origin}:${item.source}:${item.kind}:${item.pattern}:${item.path}"
+}
+
+priv fn read_text_opt(path: str) -> str needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    text ?? ""
+}
+
+priv fn exists_quiet(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+priv fn walk_kind_files(dir: str, kind: str, depth: u64, mut out: Vec<str>) needs { std.sys.Fs } {
+    if depth > 6 { return }
+    let entries = std.sys.Fs.list(dir.clone()) catch { std.sys.IoError { .. } => return }
+    for e in entries {
+        if e.name == ".git" || e.name == "node_modules" || e.name.starts_with(".") { continue }
+        let full = if dir.ends_with("/") { "$dir${e.name}" } else { "$dir/${e.name}" }
+        match e.kind {
+            .Dir => {
+                if kind == "skills" {
+                    let skill_md = "$full/SKILL.md"
+                    if exists_quiet(skill_md.clone()) {
+                        out.push(move skill_md)
+                    } else {
+                        walk_kind_files(full, kind, depth + 1, mut out)
+                    }
+                } else if kind == "extensions" && depth == 0 {
+                    for entry in ["index.lua", "${e.name}.lua"] {
+                        let cand = "$full/$entry"
+                        if exists_quiet(cand.clone()) {
+                            out.push(move cand)
+                            break
+                        }
+                    }
+                }
+            },
+            .File => {
+                let want = match kind {
+                    "extensions" => e.name.ends_with(".lua"),
+                    "skills" => e.name.ends_with(".md") && (depth == 0 || e.name == "SKILL.md"),
+                    "prompts" => e.name.ends_with(".md"),
+                    _ => e.name.ends_with(".json"),
+                }
+                if want { out.push(move full) }
+            },
+            _ => {},
+        }
+    }
+}
+
+priv fn raw_entries_of(text: str, key: str) -> Vec<str> {
+    let raw = bloodpie.jsonedit.field_raw(text, key) ?? "[]"
+    let out: Vec<str> = []
+    for elem in bloodpie.jsonedit.elems(raw) {
+        let s = bloodpie.jsonedit.unquote(elem) ?? ""
+        if !s.is_empty() { out.push(move s) }
+    }
+    out
+}
+
+priv fn override_from_entries(entries: Vec<str>, targets: Vec<str>, empty_is_unload: bool) -> str {
+    if entries.is_empty() && empty_is_unload { return "unload" }
+    let state = "inherit"
+    for entry in entries {
+        let target = strip_marker(entry)
+        if !targets.contains(target) { continue }
+        state = if entry.starts_with("!") || entry.starts_with("-") { "unload" } else { "load" }
+    }
+    state
+}
+
+priv fn top_level_override_targets(item: ResourceItem, cwd: str) -> Vec<str> {
+    let targets: Vec<str> = [item.path.clone(), item.pattern.clone()]
+    let proj_base = "$cwd/.bloodpie"
+    let rel_proj = rel_to(proj_base, item.path)
+    if !rel_proj.is_empty() && !targets.contains(rel_proj.clone()) { targets.push(move rel_proj) }
+    if !item.base_dir.is_empty() {
+        let rel_own = rel_to(item.base_dir, item.path)
+        if !rel_own.is_empty() && !targets.contains(rel_own.clone()) { targets.push(move rel_own) }
+    }
+    targets
+}
+
+priv fn package_override_state(cwd: str, item: ResourceItem) -> str needs { std.sys.Fs } {
+    let text = read_text_opt("$cwd/.bloodpie/settings.json")
+    let raw = bloodpie.jsonedit.field_raw(text, "packages") ?? "[]"
+    let proj_base = "$cwd/.bloodpie"
+    let item_id = bloodpie.packages.identity(bloodpie.packages.parse_source(item.source.clone(), item.base_dir.clone()))
+    for elem in bloodpie.jsonedit.elems(raw) {
+        let t = elem.trim()
+        if !t.starts_with("{") { continue }
+        let src = bloodpie.config.package_source_of(t)
+        if src.is_empty() { continue }
+        if bloodpie.packages.identity(bloodpie.packages.parse_source(src, proj_base)) != item_id { continue }
+        let list_raw = bloodpie.jsonedit.field_raw(t, item.kind) ?? ""
+        if list_raw.is_empty() { return "inherit" }
+        let entries: Vec<str> = []
+        for x in bloodpie.jsonedit.elems(list_raw) {
+            let s = bloodpie.jsonedit.unquote(x) ?? ""
+            if !s.is_empty() { entries.push(move s) }
+        }
+        let autoload = (bloodpie.jsonedit.field_raw(t, "autoload") ?? "true").trim() != "false"
+        return override_from_entries(entries, [item.pattern.clone()], autoload)
+    }
+    "inherit"
+}
+
+priv fn pkg_filter_list(d: bloodpie.packages.PkgDecl, kind: str) -> (bool, Vec<str>) {
+    match kind {
+        "extensions" => (d.has_f_extensions, d.f_extensions.clone()),
+        "skills" => (d.has_f_skills, d.f_skills.clone()),
+        "prompts" => (d.has_f_prompts, d.f_prompts.clone()),
+        _ => (d.has_f_themes, d.f_themes.clone()),
+    }
+}
+
+priv fn pkg_res_list(res: bloodpie.packages.PkgResources, kind: str) -> Vec<str> {
+    match kind {
+        "extensions" => res.extensions.clone(),
+        "skills" => res.skills.clone(),
+        "prompts" => res.prompts.clone(),
+        _ => res.themes.clone(),
+    }
+}
+
+priv fn push_unique_path(mut paths: Vec<str>, path: str) {
+    if !paths.contains(path.clone()) { paths.push(move path.clone()) }
+}
+
+priv fn sort_items(mut items: Vec<ResourceItem>) {
+    let n = items.len()
+    let i: u64 = 0
+    while i < n {
+        let j = i + 1
+        while j < n {
+            let a = items[i].clone()
+            let b = items[j].clone()
+            let a_pkg = if a.origin == "package" { 0u64 } else { 1u64 }
+            let b_pkg = if b.origin == "package" { 0u64 } else { 1u64 }
+            let a_user = if a.scope == "user" { 0u64 } else { 1u64 }
+            let b_user = if b.scope == "user" { 0u64 } else { 1u64 }
+            let swap = false
+            if a_pkg != b_pkg { swap = a_pkg > b_pkg }
+            else if a_user != b_user { swap = a_user > b_user }
+            else if a.group_key != b.group_key { swap = std.text.cmp(a.group_key, b.group_key) is .Greater }
+            else if kind_rank(a.kind) != kind_rank(b.kind) { swap = kind_rank(a.kind) > kind_rank(b.kind) }
+            else if a.display_name != b.display_name { swap = std.text.cmp(a.display_name, b.display_name) is .Greater }
+            if swap {
+                items[i] = b
+                items[j] = a
+            }
+            j += 1
+        }
+        i += 1
+    }
+}
+
+priv fn collect_items(root: str, home: str, cwd: str, trusted: bool) -> (Vec<ResourceItem>, Vec<str>) needs { std.sys.Fs } {
+    let items: Vec<ResourceItem> = []
+    let warnings: Vec<str> = []
+    let settings = bloodpie.config.load_settings_for(root, cwd, trusted)
+    let off_builtins = bloodpie.config.disabled_builtins(settings.clone())
+    // 1. Package resources (both enabled and disabled candidates).
+    let decls = bloodpie.packages.all_decls_in(root, cwd, trusted)
+    for d in decls {
+        let dir = bloodpie.packages.install_dir(root, d)
+        let cands = bloodpie.packages.resources_of(dir, d, false)
+        for w in cands.warnings { warnings.push(move w.clone()) }
+        let scope = if d.project { "project" } else { "user" }
+        let gkey = "package:$scope:${d.source}:${d.base_dir}"
+        let glabel = group_label_for("package", scope, d.source, d.base_dir, root, home)
+        for kind in ["extensions", "skills", "prompts", "themes"] {
+            let paths = pkg_res_list(cands, kind)
+            if paths.is_empty() { continue }
+            let rels: Vec<str> = []
+            for p in paths { rels.push(move rel_to(dir, p)) }
+            let filter = pkg_filter_list(d, kind)
+            let active = bloodpie.packages.apply_filter(rels, filter.0, filter.1)
+            for idx in 0..paths.len() {
+                let p = trim_slash(paths[idx].clone())
+                let pat = rels[idx].clone()
+                items.push(move ResourceItem {
+                    kind: kind.clone(),
+                    path: p.clone(),
+                    pattern: pat.clone(),
+                    display_name: display_name_for(kind, p, d.source),
+                    enabled: active.contains(pat),
+                    origin: "package",
+                    scope: scope.clone(),
+                    source: d.source.clone(),
+                    base_dir: d.base_dir.clone(),
+                    group_key: gkey.clone(),
+                    group_label: glabel.clone(),
+                })
+            }
+        }
+    }
+    // 2. Built-in extensions.
+    let bgkey = "top-level:user:builtin:"
+    let bglabel = group_label_for("top-level", "user", "builtin", "", root, home)
+    for name in builtin_extension_names() {
+        let path = "builtin:$name"
+        items.push(move ResourceItem {
+            kind: "extensions",
+            path: path.clone(),
+            pattern: path.clone(),
+            display_name: name.clone(),
+            enabled: !off_builtins.contains(name),
+            origin: "top-level",
+            scope: "user",
+            source: "builtin",
+            base_dir: root.clone(),
+            group_key: bgkey.clone(),
+            group_label: bglabel.clone(),
+        })
+    }
+    // 3. Top-level user and (when trusted) project resources.
+    let scopes: Vec<(str, str)> = [("user", root.clone())]
+    if trusted {
+        scopes.push(move ("project", "$cwd/.bloodpie"))
+        if exists_quiet("$cwd/.pi") { scopes.push(move ("project", "$cwd/.pi")) }
+    }
+    for kind in ["extensions", "skills", "prompts", "themes"] {
+        let rules = bloodpie.config.resources_for_in(root, home, cwd, trusted, kind).1
+        for sc in scopes {
+            let scope = sc.0.clone()
+            let base = sc.1.clone()
+            let found: Vec<str> = []
+            let auto_dir = "$base/$kind"
+            if exists_quiet(auto_dir.clone()) { walk_kind_files(auto_dir, kind, 0, mut found) }
+            let entries = bloodpie.config.resource_entries(base, kind)
+            let extra = bloodpie.config.extra_resources_in(base, home, entries).0
+            for path in extra {
+                if exists_quiet(path.clone()) {
+                    let st: Option<std.sys.Stat> = try std.sys.Fs.stat(path.clone())
+                    if st is .Some(s) && s.kind is .Dir {
+                        let sub: Vec<str> = []
+                        walk_kind_files(path, kind, 0, mut sub)
+                        for sp in sub { push_unique_path(mut found, sp) }
+                    } else {
+                        push_unique_path(mut found, path)
+                    }
+                }
+            }
+            let gkey = "top-level:$scope:auto:$base"
+            let glabel = group_label_for("top-level", scope, "auto", base, root, home)
+            for p in found {
+                let pat = rel_to(base, p)
+                items.push(move ResourceItem {
+                    kind: kind.clone(),
+                    path: p.clone(),
+                    pattern: pat,
+                    display_name: display_name_for(kind, p, "auto"),
+                    enabled: !bloodpie.config.resource_excluded(p, rules),
+                    origin: "top-level",
+                    scope: scope.clone(),
+                    source: "auto",
+                    base_dir: base.clone(),
+                    group_key: gkey.clone(),
+                    group_label: glabel.clone(),
+                })
+            }
+        }
+    }
+    sort_items(mut items)
+    (items, warnings)
+}
+
+/// Loads all package, built-in and top-level resources for the terminal and
+/// desktop apps (and `bloodpie config`).
+pub fn load_resources(home: str, cwd: str, trusted: bool, write_scope: str = "global") -> ConfigModel needs { std.sys.Fs, std.sys.Env } {
+    load_resources_in(bloodpie.config.agent_root(home.clone()), home, cwd, trusted, write_scope)
+}
+
+/// Explicit-root form of `load_resources` for tests and workers without `Env`.
+pub fn load_resources_in(root: str, home: str, cwd: str, trusted: bool, write_scope: str = "global") -> ConfigModel needs { std.sys.Fs } {
+    let global = collect_items(root, home, cwd, false)
+    let active = if trusted { collect_items(root, home, cwd, true) } else { global.clone() }
+    let items = active.0
+    let global_items = global.0
+    let proj_text = if trusted { read_text_opt("$cwd/.bloodpie/settings.json") } else { "" }
+    let scope = if write_scope == "project" && trusted { "project" } else { "global" }
+    for idx in 0..items.len() {
+        let item = items[idx].clone()
+        let inherited = item.enabled
+        for g in global_items {
+            if item_key(g) == item_key(item) { inherited = g.enabled }
+        }
+        item.inherited_enabled = inherited
+        if trusted {
+            if item.origin == "top-level" {
+                let entries = raw_entries_of(proj_text, item.kind)
+                item.override_state = override_from_entries(entries, top_level_override_targets(item, cwd), false)
+            } else {
+                item.override_state = package_override_state(cwd, item)
+            }
+        }
+        items[idx] = item
+    }
+    let warnings = global.1
+    if trusted {
+        for w in active.1 {
+            if !warnings.contains(w.clone()) { warnings.push(move w.clone()) }
+        }
+    }
+    ConfigModel { root: root.clone(), home: home.clone(), cwd: cwd.clone(), project_trusted: trusted, write_scope: scope, items, global_items, warnings }
+}
+
+/// Switches between `"global"` and `"project"` write scope when the project
+/// is trusted. Returns whether the scope changed.
+pub fn switch_scope(mut model: ConfigModel) -> bool {
+    if !model.project_trusted { return false }
+    model.write_scope = if model.write_scope == "project" { "global" } else { "project" }
+    true
+}
+
+priv fn settings_error(path: str, err: std.sys.IoError) -> str {
+    if err.kind is .Invalid { "$path is not a JSON object, so it was left unchanged. Fix or remove the file, then save again." }
+    else { "Could not write $path: ${std.sys.IoKind.message(err.kind)}" }
+}
+
+priv fn json_str_list(items: Vec<str>) -> str {
+    let quoted: Vec<str> = []
+    for item in items { quoted.push(move bloodpie.jsonedit.quote(item)) }
+    bloodpie.jsonedit.array(quoted)
+}
+
+priv fn set_global_top_level(root: str, item: ResourceItem, enabled: bool) -> str needs { std.sys.Fs } {
+    let path = "$root/settings.json"
+    let text = read_text_opt(path)
+    let updated: Vec<str> = []
+    for entry in raw_entries_of(text, item.kind) {
+        if strip_marker(entry) != item.pattern { updated.push(move entry.clone()) }
+    }
+    updated.push(move "${if enabled { "+" } else { "-" }}${item.pattern}")
+    let change = bloodpie.config.SettingChange { path: [item.kind.clone()], raw: json_str_list(updated) }
+    match try bloodpie.config.change_global_settings(root, [change]) {
+        .Ok(_) => "",
+        .Err(e) => settings_error(path, e),
+    }
+}
+
+priv fn set_project_top_level(root: str, cwd: str, item: ResourceItem, state: str) -> str needs { std.sys.Fs } {
+    let path = "$cwd/.bloodpie/settings.json"
+    let text = read_text_opt(path)
+    let inherited = item.scope == "user"
+    let pattern = if inherited { item.path.clone() } else { rel_to("$cwd/.bloodpie", item.path) }
+    let targets = top_level_override_targets(item, cwd)
+    let updated: Vec<str> = []
+    for entry in raw_entries_of(text, item.kind) {
+        let target = strip_marker(entry)
+        let marked = entry.starts_with("!") || entry.starts_with("+") || entry.starts_with("-")
+        if marked && targets.contains(target.clone()) { continue }
+        if state == "inherit" && inherited && target == pattern { continue }
+        updated.push(move entry.clone())
+    }
+    if state != "inherit" {
+        if inherited && item.source != "builtin" && !updated.contains(pattern.clone()) { updated.push(move pattern.clone()) }
+        updated.push(move "${if state == "load" { "+" } else { "-" }}$pattern")
+    }
+    let raw = if updated.is_empty() { "" } else { json_str_list(updated) }
+    let change = bloodpie.config.SettingChange { path: [item.kind.clone()], raw }
+    match try bloodpie.config.change_project_settings(root, cwd, [change]) {
+        .Ok(_) => "",
+        .Err(e) => settings_error(path, e),
+    }
+}
+
+priv fn pkg_object_without_empty(fields: Vec<(str, str)>, kind: str, updated: Vec<str>) -> (Vec<(str, str)>, bool) {
+    let out: Vec<(str, str)> = []
+    let wrote_kind = false
+    for f in fields {
+        if f.0 == kind {
+            wrote_kind = true
+            if !updated.is_empty() { out.push(move (f.0.clone(), json_str_list(updated))) }
+        } else {
+            out.push(move f.clone())
+        }
+    }
+    if !wrote_kind && !updated.is_empty() { out.push(move (kind.clone(), json_str_list(updated))) }
+    let has_filters = false
+    for f in out {
+        if f.0 == "extensions" || f.0 == "skills" || f.0 == "prompts" || f.0 == "themes" { has_filters = true }
+    }
+    (out, has_filters)
+}
+
+priv fn set_global_package(root: str, item: ResourceItem, enabled: bool) -> str needs { std.sys.Fs } {
+    let path = "$root/settings.json"
+    let text = read_text_opt(path)
+    let raw_list = bloodpie.jsonedit.field_raw(text, "packages") ?? "[]"
+    let elems = bloodpie.jsonedit.elems(raw_list)
+    let found = false
+    let next: Vec<str> = []
+    for elem in elems {
+        let src = bloodpie.jsonedit.unquote(elem) ?? bloodpie.config.package_source_of(elem)
+        if found || src != item.source {
+            next.push(move elem.clone())
+            continue
+        }
+        found = true
+        let fields: Vec<(str, str)> = if elem.trim().starts_with("{") { bloodpie.jsonedit.fields(elem) ?? [] } else { [("source", bloodpie.jsonedit.quote(src))] }
+        let existing_raw = bloodpie.jsonedit.field_raw(elem, item.kind) ?? "[]"
+        let updated: Vec<str> = []
+        let has_positive = false
+        for x in bloodpie.jsonedit.elems(existing_raw) {
+            let s = bloodpie.jsonedit.unquote(x) ?? ""
+            if s.is_empty() { continue }
+            if strip_marker(s) != item.pattern {
+                if !s.starts_with("-") && !s.starts_with("!") { has_positive = true }
+                updated.push(move s)
+            }
+        }
+        // Only add +pattern when other positive entries already make this an
+        // allowlist; otherwise dropping -pattern re-enables the item without
+        // turning the list into an allowlist that hides its siblings.
+        if !enabled || has_positive { updated.push(move "${if enabled { "+" } else { "-" }}${item.pattern}") }
+        let rebuilt = pkg_object_without_empty(fields, item.kind, updated)
+        if !rebuilt.1 {
+            next.push(move bloodpie.jsonedit.quote(src))
+        } else {
+            next.push(move bloodpie.jsonedit.object(rebuilt.0))
+        }
+    }
+    if !found { return "" }
+    let change = bloodpie.config.SettingChange { path: ["packages"], raw: bloodpie.jsonedit.array(next) }
+    match try bloodpie.config.change_global_settings(root, [change]) {
+        .Ok(_) => "",
+        .Err(e) => settings_error(path, e),
+    }
+}
+
+priv fn project_override_source(item: ResourceItem, cwd: str) -> str {
+    let d = bloodpie.packages.parse_source(item.source.clone(), item.base_dir.clone())
+    if d.kind is .Local { bloodpie.pkgcli.relative_to("$cwd/.bloodpie", d.name) } else { item.source.clone() }
+}
+
+priv fn set_project_package(root: str, cwd: str, item: ResourceItem, state: str) -> str needs { std.sys.Fs } {
+    let path = "$cwd/.bloodpie/settings.json"
+    let text = read_text_opt(path)
+    let proj_base = "$cwd/.bloodpie"
+    let item_id = bloodpie.packages.identity(bloodpie.packages.parse_source(item.source.clone(), item.base_dir.clone()))
+    let elems = bloodpie.jsonedit.elems(bloodpie.jsonedit.field_raw(text, "packages") ?? "[]")
+    let found = false
+    let next: Vec<str> = []
+    for elem in elems {
+        let src = bloodpie.jsonedit.unquote(elem) ?? bloodpie.config.package_source_of(elem)
+        let matches = !src.is_empty() && bloodpie.packages.identity(bloodpie.packages.parse_source(src, proj_base)) == item_id
+        if found || !matches {
+            next.push(move elem.clone())
+            continue
+        }
+        found = true
+        let fields: Vec<(str, str)> = if elem.trim().starts_with("{") { bloodpie.jsonedit.fields(elem) ?? [] } else { [("source", bloodpie.jsonedit.quote(src))] }
+        let existing_raw = bloodpie.jsonedit.field_raw(elem, item.kind) ?? "[]"
+        let updated: Vec<str> = []
+        for x in bloodpie.jsonedit.elems(existing_raw) {
+            let s = bloodpie.jsonedit.unquote(x) ?? ""
+            if !s.is_empty() && strip_marker(s) != item.pattern { updated.push(move s) }
+        }
+        if state != "inherit" { updated.push(move "${if state == "load" { "+" } else { "-" }}${item.pattern}") }
+        let rebuilt = pkg_object_without_empty(fields, item.kind, updated)
+        let autoload_off = (bloodpie.jsonedit.field_raw(elem, "autoload") ?? "true").trim() == "false"
+        if !rebuilt.1 {
+            if !autoload_off { next.push(move bloodpie.jsonedit.quote(src)) }
+        } else {
+            next.push(move bloodpie.jsonedit.object(rebuilt.0))
+        }
+    }
+    if !found {
+        if state == "inherit" { return "" }
+        let stored = project_override_source(item, cwd)
+        let fields: Vec<(str, str)> = [("source", bloodpie.jsonedit.quote(stored))]
+        if item.scope == "user" { fields.push(move ("autoload", "false")) }
+        fields.push(move (item.kind.clone(), json_str_list(["${if state == "load" { "+" } else { "-" }}${item.pattern}"])))
+        next.push(move bloodpie.jsonedit.object(fields))
+    }
+    let change = bloodpie.config.SettingChange { path: ["packages"], raw: bloodpie.jsonedit.array(next) }
+    match try bloodpie.config.change_project_settings(root, cwd, [change]) {
+        .Ok(_) => "",
+        .Err(e) => settings_error(path, e),
+    }
+}
+
+priv fn next_override_state(current: str, inherited_enabled: bool) -> str {
+    if current == "inherit" { return if inherited_enabled { "unload" } else { "load" } }
+    if current == "unload" { return if inherited_enabled { "load" } else { "inherit" } }
+    if inherited_enabled { "inherit" } else { "unload" }
+}
+
+/// Toggles `model.items[index]` and persists the filter change to user or
+/// project settings. Returns `""` on success or the reason the change was
+/// refused or failed.
+pub fn toggle_item(mut model: ConfigModel, index: u64) -> str needs { std.sys.Fs } {
+    if index >= model.items.len() { return "Invalid resource selection." }
+    let item = model.items[index].clone()
+    if model.write_scope == "project" {
+        if !model.project_trusted { return "Project is not trusted. Use --approve to modify local resource config." }
+        let next_state = next_override_state(item.override_state, item.inherited_enabled)
+        let err = if item.origin == "top-level" {
+            set_project_top_level(model.root, model.cwd, item, next_state)
+        } else {
+            set_project_package(model.root, model.cwd, item, next_state)
+        }
+        if !err.is_empty() { return err }
+        item.override_state = next_state.clone()
+        item.enabled = if next_state == "inherit" { item.inherited_enabled } else { next_state == "load" }
+        model.items[index] = item
+        return ""
+    }
+    // Global write scope edits only user-scoped resources.
+    if item.scope != "user" { return "" }
+    let next_enabled = !item.enabled
+    let err = if item.origin == "top-level" {
+        set_global_top_level(model.root, item, next_enabled)
+    } else {
+        set_global_package(model.root, item, next_enabled)
+    }
+    if !err.is_empty() { return err }
+    item.enabled = next_enabled
+    item.inherited_enabled = next_enabled
+    model.items[index] = item
+    ""
+}
+
+/// Grouped rows for `model` matching `query` (case-insensitive substring on
+/// display name, resource type, or path).
+pub fn visible_rows(model: ConfigModel, query: str) -> Vec<Row> {
+    let q = std.text.ascii_lower_str(query.trim())
+    let rows: Vec<Row> = []
+    let last_group = ""
+    let last_sub = ""
+    for i in 0..model.items.len() {
+        let item = model.items[i].clone()
+        if model.write_scope == "global" && item.scope != "user" { continue }
+        if !q.is_empty() {
+            let name_l = std.text.ascii_lower_str(item.display_name)
+            let kind_l = std.text.ascii_lower_str(item.kind)
+            let path_l = std.text.ascii_lower_str(item.path)
+            if !name_l.contains(q) && !kind_l.contains(q) && !path_l.contains(q) { continue }
+        }
+        let inherited = model.write_scope == "project" && item.scope == "user"
+        if item.group_key != last_group {
+            last_group = item.group_key.clone()
+            last_sub = ""
+            let suffix = if inherited { " · inherited global" } else { "" }
+            rows.push(move Row { row_kind: "group", label: "${item.group_label}$suffix", inherited })
+        }
+        let sub_key = "${item.group_key}:${item.kind}"
+        if sub_key != last_sub {
+            last_sub = sub_key
+            rows.push(move Row { row_kind: "subgroup", label: kind_label(item.kind), inherited })
+        }
+        rows.push(move Row { row_kind: "item", label: item.display_name.clone(), item_index: i, inherited })
+    }
+    rows
+}
+
+priv fn checkbox_text(item: ResourceItem, write_scope: str) -> str {
+    if write_scope == "project" {
+        if item.override_state == "load" { return "[+]" }
+        if item.override_state == "unload" { return "[-]" }
+    }
+    if item.enabled { "[x]" } else { "[ ]" }
+}
+
+priv fn suffix_text(item: ResourceItem, write_scope: str) -> str {
+    if write_scope != "project" { return "" }
+    if item.override_state == "load" { return "  project load" }
+    if item.override_state == "unload" { return "  project unload" }
+    if item.scope == "user" { return "  inherited global" }
+    ""
+}
+
+/// Plain-text grouped resource listing (used when stdout/stdin is not a TTY).
+pub fn plain_listing(model: ConfigModel) -> str {
+    let rows = visible_rows(model, "")
+    if rows.is_empty() { return "No resources found.\n" }
+    let lines: Vec<str> = []
+    for row in rows {
+        if row.row_kind == "group" {
+            lines.push(move row.label.clone())
+        } else if row.row_kind == "subgroup" {
+            lines.push(move "  ${row.label}")
+        } else {
+            let item = model.items[row.item_index].clone()
+            lines.push(move "    ${checkbox_text(item, model.write_scope)} ${item.display_name}${suffix_text(item, model.write_scope)}")
+        }
+    }
+    "${std.text.join(lines, "\n")}\n"
+}
+
+priv fn first_item_row(rows: Vec<Row>) -> u64 {
+    for i in 0..rows.len() {
+        if rows[i].row_kind == "item" { return i }
+    }
+    0
+}
+
+priv fn move_selection(rows: Vec<Row>, from: u64, dir: i32) -> u64 {
+    if rows.is_empty() { return 0 }
+    if dir < 0 {
+        let i = from
+        while i > 0 {
+            i -= 1
+            if rows[i].row_kind == "item" { return i }
+        }
+        return from
+    }
+    let i = from + 1
+    while i < rows.len() {
+        if rows[i].row_kind == "item" { return i }
+        i += 1
+    }
+    from
+}
+
+priv fn draw_selector(mut v: tui.View<CfgMsg>, model: ConfigModel, query: str, rows: Vec<Row>, selected: u64, status: str, cols: u64, term_rows: u64) {
+    let title = if model.write_scope == "project" { "Project Local Resources" } else { "Global Resources" }
+    let tab_hint = if model.project_trusted { "Tab switch mode · " } else { "" }
+    let action_hint = if model.write_scope == "project" { "Space cycle inherit/+/-" } else { "Space toggle" }
+    let scope_note = if model.write_scope == "project" { ".bloodpie/settings.json · inherited global resources are dimmed" } else { "~/.bloodpie/agent/settings.json" }
+    let chrome: u64 = 7
+    let max_vis = if term_rows > chrome { term_rows - chrome } else { 5 }
+    let start: u64 = 0
+    if rows.len() > max_vis {
+        let half = max_vis / 2
+        if selected > half { start = selected - half }
+        if start + max_vis > rows.len() { start = rows.len() - max_vis }
+    }
+    let end = if start + max_vis < rows.len() { start + max_vis } else { rows.len() }
+    let _w = cols
+    v.col_keyed("cfg-root", .fill()) { mut v =>
+        v.text_untrusted("$title  ·  $tab_hint$action_hint · Esc close", .{ bold: true })
+        v.text_untrusted(scope_note, .{ dim: true })
+        v.text_untrusted("/ ${query}▏", .{})
+        v.text("", .{})
+        if rows.is_empty() {
+            v.text("  No resources found", .{ dim: true })
+        } else {
+            for i in start..end {
+                let row = rows[i].clone()
+                if row.row_kind == "group" {
+                    v.text_untrusted("  ${row.label}", .{ bold: !row.inherited, dim: row.inherited })
+                } else if row.row_kind == "subgroup" {
+                    v.text_untrusted("    ${row.label}", .{ dim: true })
+                } else {
+                    let item = model.items[row.item_index].clone()
+                    let is_sel = i == selected
+                    let mark = if is_sel { "> " } else { "  " }
+                    let dimmed = model.write_scope == "project" && row.inherited && item.override_state == "inherit"
+                    let line = "$mark    ${checkbox_text(item, model.write_scope)} ${item.display_name}${suffix_text(item, model.write_scope)}"
+                    v.text_untrusted(line, .{ bold: is_sel && !dimmed, dim: dimmed && !is_sel, width: .Fill })
+                }
+            }
+        }
+        if !status.is_empty() {
+            v.text_untrusted(status, .{ dim: true })
+        }
+    }
+}
+
+priv fn run_selector(mut model: ConfigModel) -> u8 needs { terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let h = terminal.Host.open_options(terminal.HostOptions { mouse: false, inline: 0 })
+    if !h.is_tty() {
+        let _closed = terminal.Host.close(move h)
+        let _out: Option<()> = try std.sys.Stdio.write_out(plain_listing(model))
+        return 0
+    }
+    let ws = h.size()
+    let cols: u16 = if ws.ws_col > 0 { ws.ws_col } else { 80 }
+    let term_rows: u16 = if ws.ws_row > 0 { ws.ws_row } else { 24 }
+    let rt = tui.Runtime.new<CfgMsg>(cols, term_rows, ui.tokens.Theme.Dark, terminal.caps_from_env(), tui.RunConfig { title: "bloodpie config", mouse: false })
+    let query = ""
+    let rows = visible_rows(model, query)
+    let selected = first_item_row(rows)
+    let status = if model.warnings.is_empty() { "" } else { model.warnings[0].clone() }
+    let scratch: [u8; 4096] = [0; 4096]
+    let events = Vec.with_capacity<terminal.Event>(32)
+    let quit = false
+    while !quit && h.is_tty() {
+        if rt.is_dirty() {
+            let now = h.now()
+            rt.paint_with_canvas(now, { mut v => draw_selector(mut v, model, query, rows, selected, status, rt.cols.to_u64(), rt.rows.to_u64()) }, { _d, _l, mut _g => () })
+            let _len = rt.commit()
+            if !rt.flush(mut h) { break }
+        }
+        rt.compact_rx()
+        let wait = rt.keys.wait_deadline(h.now() + 250000000)
+        let ready = rt.poll_host(mut h, wake, wait, mut scratch)
+        if ready < 0 { break }
+        let now = h.now()
+        events.clear()
+        rt.step_bytes(b"", now, mut events)
+        h.sync_input_deadline(rt.keys.deadline)
+        for ev in events {
+            if ev is .Key { kind: release, .. } && release == terminal.KEY_RELEASE { continue }
+            if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) || tui.matches_chord(tui.chord('c', terminal.MOD_CTRL), ev) {
+                quit = true
+                break
+            }
+            if tui.matches_chord(tui.chord(terminal.KEY_UP, 0), ev) {
+                selected = move_selection(rows, selected, -1)
+                rt.mark_dirty()
+            } else if tui.matches_chord(tui.chord(terminal.KEY_DOWN, 0), ev) {
+                selected = move_selection(rows, selected, 1)
+                rt.mark_dirty()
+            } else if tui.matches_chord(tui.chord(terminal.KEY_PAGE_UP, 0), ev) {
+                let target = if selected > 10 { selected - 10 } else { 0 }
+                while target < rows.len() && rows[target].row_kind != "item" { target += 1 }
+                if target < rows.len() { selected = target }
+                rt.mark_dirty()
+            } else if tui.matches_chord(tui.chord(terminal.KEY_PAGE_DOWN, 0), ev) {
+                let target = if selected + 10 < rows.len() { selected + 10 } else if rows.is_empty() { 0 } else { rows.len() - 1 }
+                while target > 0 && target < rows.len() && rows[target].row_kind != "item" { target -= 1 }
+                if target < rows.len() && rows[target].row_kind == "item" { selected = target }
+                rt.mark_dirty()
+            } else if tui.matches_chord(tui.chord(terminal.KEY_TAB, 0), ev) {
+                if switch_scope(mut model) {
+                    rows = visible_rows(model, query)
+                    selected = first_item_row(rows)
+                    status = ""
+                    rt.mark_dirty()
+                }
+            } else if tui.matches_chord(tui.chord(' ', 0), ev) || tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev) {
+                if selected < rows.len() && rows[selected].row_kind == "item" {
+                    let err = toggle_item(mut model, rows[selected].item_index)
+                    status = err
+                    rt.mark_dirty()
+                }
+            } else if tui.matches_chord(tui.chord(terminal.KEY_BACKSPACE, 0), ev) {
+                if !query.is_empty() {
+                    let cut = query.floor_char_boundary(query.len() - 1)
+                    query = query[0..cut].clone()
+                    rows = visible_rows(model, query)
+                    selected = first_item_row(rows)
+                    rt.mark_dirty()
+                }
+            } else if ev is .Key { code, mods, .. } && mods == 0 && code >= 33 && code < 127 {
+                let ch: Option<str> = try std.text.from_utf8([code.to_u8()])
+                if ch is .Some(s) {
+                    query.push(s)
+                    rows = visible_rows(model, query)
+                    selected = first_item_row(rows)
+                    rt.mark_dirty()
+                }
+            }
+        }
+    }
+    let closed = terminal.Host.close(move h)
+    if closed != 0 { 1 } else { 0 }
+}
+
+priv fn validate_options(o: Options) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if o.help {
+        std.sys.Stdio.write_out(help())?
+        return 0
+    }
+    if !o.invalid_option.is_empty() {
+        std.sys.Stdio.eprintln("Unknown option ${o.invalid_option} for \"config\".")
+        std.sys.Stdio.eprintln("Use \"bloodpie --help\" or \"$USAGE\".")
+        return 1
+    }
+    if !o.invalid_argument.is_empty() {
+        std.sys.Stdio.eprintln("Unexpected argument ${o.invalid_argument}.")
+        std.sys.Stdio.eprintln("Usage: $USAGE")
+        return 1
+    }
+    255
+}
+
+priv fn resolve_model(o: Options, home: str) -> Option<ConfigModel> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let cwd = bloodpie.config.work_dir()
+    let trusted = if o.approve == 1 { true } else if o.approve == 2 { false } else {
+        let decided: Option<bool> = try bloodpie.cli.resolve_trust(home, true)
+        decided ?? false
+    }
+    if o.local && !trusted {
+        std.sys.Stdio.eprintln("Project is not trusted. Use --approve to modify local resource config.")
+        return .None
+    }
+    let model = load_resources(home, cwd, trusted, if o.local { "project" } else { "global" })
+    for w in model.warnings { std.sys.Stdio.eprintln("Warning: $w") }
+    .Some(model)
+}
+
+/// Runs `bloodpie config` without opening a terminal screen (prints the
+/// grouped resource list). Used by `cli.pkg_cmd` and when stdout/stdin is not
+/// a TTY.
+pub fn run_noninteractive(argv: Vec<str>, home: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let o = parse(argv)
+    let checked = validate_options(o)?
+    if checked != 255 { return checked }
+    let .Some(model) = resolve_model(o, home) else { return 1 }
+    std.sys.Stdio.write_out(plain_listing(model))?
+    0
+}
+
+/// Runs `bloodpie config`: interactive selector in a terminal, plain grouped
+/// listing otherwise.
+pub fn run(argv: Vec<str>, home: str) -> u8 needs { terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let o = parse(argv)
+    let checked = validate_options(o)?
+    if checked != 255 { return checked }
+    let .Some(model) = resolve_model(o, home) else { return 1 }
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) {
+        std.sys.Stdio.write_out(plain_listing(model))?
+        return 0
+    }
+    run_selector(mut model)
+}
+
+test "config options, help, unknown options and untrusted -l" {
+    assert !parse(["config"]).local && parse(["config", "-l", "--approve"]).local && parse(["config", "-l", "--approve"]).approve == 1
+    assert parse(["config", "-na"]).approve == 2 && parse(["config", "--help"]).help
+    assert parse(["config", "--bogus"]).invalid_option == "--bogus"
+    assert parse(["config", "extra"]).invalid_argument == "extra"
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("BLOODPIE_CODING_AGENT_DIR", "/agent")
+        assert run_noninteractive(["config", "--help"], "/home/u")? == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.starts_with("Usage:\n  bloodpie config [-l] [--approve|--no-approve]\n")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_noninteractive(["config", "--bogus"], "/home/u")? == 1
+        assert std.sys.Stdio.Capture.stderr_text()? == "Unknown option --bogus for \"config\".\nUse \"bloodpie --help\" or \"bloodpie config [-l] [--approve|--no-approve]\".\n"
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run_noninteractive(["config", "extra"], "/home/u")? == 1
+        assert std.sys.Stdio.Capture.stderr_text()? == "Unexpected argument extra.\nUsage: bloodpie config [-l] [--approve|--no-approve]\n"
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run_noninteractive(["config", "-l", "--no-approve"], "/home/u")? == 1
+        assert std.sys.Stdio.Capture.stderr_text()? == "Project is not trusted. Use --approve to modify local resource config.\n"
+    }
+}
+
+test "load_resources lists disabled package items and toggles global filters" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/agent")?
+        std.sys.Fs.make_dir_all("/pkg/skills/alpha")?
+        std.sys.Fs.make_dir_all("/pkg/skills/beta")?
+        std.sys.write_text("/pkg/skills/alpha/SKILL.md", "---\nname: alpha\n---\n")?
+        std.sys.write_text("/pkg/skills/beta/SKILL.md", "---\nname: beta\n---\n")?
+        std.sys.Fs.make_dir_all("/agent/extensions")?
+        std.sys.write_text("/agent/extensions/hello.lua", "-- ext")?
+        std.sys.write_text("/agent/settings.json", "{\"theme\": \"dark\", \"packages\": [{\"source\": \"/pkg\", \"skills\": [\"-skills/beta\"]}]}")?
+        let model = load_resources_in("/agent", "/home/u", "/proj", false, "global")
+        let found_alpha: u64 = 999
+        let found_beta: u64 = 999
+        let found_hello: u64 = 999
+        let found_builtin: u64 = 999
+        for i in 0..model.items.len() {
+            let it = model.items[i].clone()
+            if it.origin == "package" && it.display_name == "alpha" { found_alpha = i; assert it.enabled }
+            if it.origin == "package" && it.display_name == "beta" { found_beta = i; assert !it.enabled }
+            if it.origin == "top-level" && it.display_name == "hello.lua" { found_hello = i; assert it.enabled }
+            if it.source == "builtin" && it.display_name == "mcp" { found_builtin = i; assert it.enabled }
+        }
+        assert found_alpha < 999 && found_beta < 999 && found_hello < 999 && found_builtin < 999
+        // Re-enabling the only disabled item drops -skills/beta and collapses
+        // the filter object back to a string so alpha stays enabled too.
+        assert toggle_item(mut model, found_beta).is_empty()
+        assert model.items[found_beta].enabled
+        let saved1 = std.sys.Fs.read_text("/agent/settings.json")?
+        assert saved1.contains("\"/pkg\"") && saved1.contains("\"theme\": \"dark\"") && !saved1.contains("skills/beta")
+        let reloaded = load_resources_in("/agent", "/home/u", "/proj", false, "global")
+        for it in reloaded.items {
+            if it.origin == "package" && (it.display_name == "alpha" || it.display_name == "beta") { assert it.enabled }
+        }
+        // Disabling a built-in extension writes -builtin:mcp.
+        assert toggle_item(mut model, found_builtin).is_empty()
+        assert !model.items[found_builtin].enabled
+        assert std.sys.Fs.read_text("/agent/settings.json")?.contains("\"-builtin:mcp\"")
+        // Disabling a top-level extension writes -extensions/hello.lua.
+        assert toggle_item(mut model, found_hello).is_empty()
+        assert !model.items[found_hello].enabled
+        assert std.sys.Fs.read_text("/agent/settings.json")?.contains("\"-extensions/hello.lua\"")
+        // Plain listing and filtering match by name or type.
+        let filtered = visible_rows(model, "beta")
+        assert filtered.len() == 3 && filtered[2].row_kind == "item" && filtered[2].label == "beta"
+        assert plain_listing(model).contains("[x] beta")
+    }
+}
+
+test "project scope cycles inherit, unload, load, inherit and leaves broken JSON alone" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/agent/prompts")?
+        std.sys.Fs.make_dir_all("/proj/.bloodpie")?
+        std.sys.Fs.make_dir_all("/pkg/prompts")?
+        std.sys.write_text("/agent/prompts/review.md", "hi")?
+        std.sys.write_text("/pkg/prompts/ship.md", "hi")?
+        std.sys.write_text("/agent/settings.json", "{\"packages\": [\"/pkg\"]}")?
+        let model = load_resources_in("/agent", "/home/u", "/proj", true, "project")
+        let idx_prompt: u64 = 999
+        let idx_pkg: u64 = 999
+        for i in 0..model.items.len() {
+            if model.items[i].origin == "top-level" && model.items[i].display_name == "review.md" { idx_prompt = i }
+            if model.items[i].origin == "package" && model.items[i].display_name == "ship.md" { idx_pkg = i }
+        }
+        assert idx_prompt < 999 && idx_pkg < 999
+        // inherit (enabled) -> unload -> load -> inherit
+        assert toggle_item(mut model, idx_prompt).is_empty() && model.items[idx_prompt].override_state == "unload" && !model.items[idx_prompt].enabled
+        assert std.sys.Fs.read_text("/proj/.bloodpie/settings.json")?.contains("-/agent/prompts/review.md")
+        assert toggle_item(mut model, idx_prompt).is_empty() && model.items[idx_prompt].override_state == "load" && model.items[idx_prompt].enabled
+        assert toggle_item(mut model, idx_prompt).is_empty() && model.items[idx_prompt].override_state == "inherit" && model.items[idx_prompt].enabled
+        assert !std.sys.Fs.read_text("/proj/.bloodpie/settings.json")?.contains("review.md")
+        // Package override adds autoload: false and cleans up back on inherit.
+        assert toggle_item(mut model, idx_pkg).is_empty() && model.items[idx_pkg].override_state == "unload"
+        let pjson = std.sys.Fs.read_text("/proj/.bloodpie/settings.json")?
+        assert pjson.contains("\"autoload\": false") && pjson.contains("-prompts/ship.md")
+        assert toggle_item(mut model, idx_pkg).is_empty() && model.items[idx_pkg].override_state == "load"
+        assert toggle_item(mut model, idx_pkg).is_empty() && model.items[idx_pkg].override_state == "inherit"
+        assert !std.sys.Fs.read_text("/proj/.bloodpie/settings.json")?.contains("ship.md")
+        // Broken JSON is never overwritten.
+        std.sys.write_text("/proj/.bloodpie/settings.json", "{broken")?
+        let err = toggle_item(mut model, idx_prompt)
+        assert err.contains("is not a JSON object")
+        assert std.sys.Fs.read_text("/proj/.bloodpie/settings.json")? == "{broken"
+    }
+}

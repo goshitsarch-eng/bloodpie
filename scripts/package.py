@@ -26,7 +26,7 @@ import tempfile
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 CLI = ["bloodpie", "bloodpie-tui", "bloodpie-chord"]
 DATA = ["catalog.json", "bloodpie-goal.py", "bloodpie_memory.py"]
-DOCS = ["README.md", "GUIDE.md", "LICENSE", "NOTICE.md"]
+DOCS = ["README.md", "GUIDE.md", "CHANGELOG.md", "LICENSE", "NOTICE.md"]
 DEB_ARCH = {"x86_64": "amd64", "aarch64": "arm64"}
 
 
