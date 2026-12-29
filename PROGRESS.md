@@ -1,6 +1,6 @@
 # Bloodpie engineering progress
 
-Branch: `claude/mission`. `main` (which another agent also edits) has the two security fixes below; the owner approved merging verified work into it. Last updated 2026-12-28.
+Work happens on `claude/mission` and is fast-forwarded into `main` (which another agent also edits) once verified; the owner approved that. Last updated 2026-12-28.
 
 ## How to work on this
 
@@ -18,7 +18,7 @@ Branch: `claude/mission`. `main` (which another agent also edits) has the two se
 - Linux ARM64 cross-compile from x86-64 with `--target linux-arm64`; `--version` ran under QEMU. Not yet run on ARM hardware.
 - Desktop toolchain on the build machine: Clang 21, wgpu-native 29.0.1.1, software Vulkan, IBM Plex.
 
-## Security fixes (also on `main`)
+## Security fixes
 
 Each has a regression test in `scripts/test-session-contracts.py` that fails on the previous build.
 

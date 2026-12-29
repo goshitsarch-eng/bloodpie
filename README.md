@@ -12,6 +12,14 @@ Use `/login` to connect a provider and `/model` to choose a model. Try asking *W
 
 Use `/new` to start fresh, `/resume` to reopen a chat and `/help` to see more commands.
 
+## Desktop app
+
+The same agent in a native window, for Linux. It shares sessions, settings and sign-ins with the terminal program.
+
+![Bloodpie Desktop showing a formatted reply](gui/screenshots/reply.jpg)
+
+Install the `bloodpie-desktop` package alongside `bloodpie`, or build it as described in the [desktop guide](gui/README.md).
+
 ## Background goals
 
 On Linux with systemd, preview a Markdown checklist with `./bloodpie goal start TODO.md --dry-run`. See [background goals](GUIDE.md#background-goals-experimental-linux) for verification, resource and billing limits before running an unattended worker.
