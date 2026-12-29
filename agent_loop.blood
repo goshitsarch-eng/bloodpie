@@ -118,6 +118,140 @@ priv fn exec_free(move w: ToolWork, cwd: str, exts: Vec<bloodpie.ext.Extension>,
     exec_builtin(move w, cwd, ui_state.share()) catch { std.sys.IoError { .. } => bloodpie.tools.Result { text: "tool io error", is_error: true } }
 }
 
+priv fn is_json_object(text: str) -> bool {
+    text.trim().starts_with("{") && is_json_value(text.clone())
+}
+
+/// Pi `prepareArguments`: a tool may repair the arguments a model sent, such as
+/// an older shape of them, before they are checked against its schema. The
+/// extension that declares the tool does it in Lua with
+/// `prepare_arguments(HOOK_JSON)`, where HOOK_JSON is
+/// `{"toolName":…,"arguments":{…}}`; a JSON object it returns replaces the
+/// arguments, anything else leaves them as they are.
+fn prepared_arguments(name: str, arguments: str, exts: Vec<bloodpie.ext.Extension>, cwd: str, ui_state: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, bloodpie.ai.Deltas, std.sys.Clock } {
+    let owner = bloodpie.ext.find_extension(exts.clone(), name.clone())
+    let .Some(ext) = owner else { return arguments.clone() }
+    let sent = if arguments.trim().is_empty() { "{}".clone() } else { arguments.trim().clone() }
+    if !is_json_value(sent.clone()) { return arguments.clone() }
+    let repaired = bloodpie.ext.hook_json_first([ext.clone()], "prepare_arguments", "{\"toolName\":\"${bloodpie.rpc.esc(name.clone())}\",\"arguments\":$sent}", cwd.clone(), .Some(ui_state.share()))
+    if is_json_object(repaired.clone()) { repaired } else { arguments.clone() }
+}
+
+priv fn raw_text(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    let bytes = c.raw()?
+    std.bytes.to_str(bytes) catch { std.Malformed { .. } => "" }
+}
+
+/// The conversation as a `transform_context` hook is shown it: every message
+/// but the tool change notes, numbered from 0.
+priv fn context_json(messages: Vec<bloodpie.ai.Message>) -> str {
+    let parts: Vec<str> = []
+    let at: u64 = 0
+    for m in messages {
+        if m.role is .System { continue }
+        let role = if m.role is .Assistant { "assistant".clone() } else if m.role is .ToolResult { "toolResult".clone() } else { "user".clone() }
+        let call = if m.role is .ToolResult { ",\"toolCallId\":\"${bloodpie.rpc.esc(m.tool_call_id.clone())}\",\"toolName\":\"${bloodpie.rpc.esc(m.tool_name.clone())}\",\"isError\":${m.is_error}".clone() } else { "".clone() }
+        parts.push(move "{\"index\":$at,\"role\":\"$role\"$call,\"content\":${bloodpie.session.content_json(m.content.clone())}}".clone())
+        at += 1
+    }
+    "{\"messages\":[${std.text.join(parts, ",")}]}"
+}
+
+/// What a `transform_context` answer chose: each message with the number of the
+/// shown message it came from, or the largest number for a new one. The flag is
+/// false when the answer is not `{"messages":[…]}`.
+priv fn context_choice(shown: Vec<bloodpie.ai.Message>, answer: str) -> (bool, Vec<(u64, bloodpie.ai.Message)>) fails { std.json.Bad } {
+    let chosen: Vec<(u64, bloodpie.ai.Message)> = []
+    let root = std.json.Cursor.new(std.bytes.of_str(answer.clone()).view_of())
+    if root.kind()? != .Object { return (false, chosen) }
+    let .Some(list) = root.get_field("messages")? else { return (false, chosen) }
+    if list.kind()? != .Array { return (false, chosen) }
+    let walk = list.clone()
+    loop (g: u64 = 0) {
+        if g > 100000 { break }
+        match walk.next_elem()? {
+            .Some(e) => {
+                if e.kind()? == .Object {
+                    let from = e.opt_u64("index")? ?? std.u64.MAX
+                    let has_content = false
+                    let content: Vec<bloodpie.ai.Content> = []
+                    if e.get_field("content")? is .Some(c) {
+                        if c.kind()? == .Str {
+                            content.push(move bloodpie.ai.Content.Text { text: c.as_str()? })
+                            has_content = true
+                        } else if c.kind()? == .Array {
+                            content = bloodpie.session.content_from_blocks(raw_text(c)?)
+                            has_content = true
+                        }
+                    }
+                    if from < shown.len() {
+                        let m = shown[from].clone()
+                        if has_content { m.content = content }
+                        chosen.push(move (from, m))
+                    } else if from == std.u64.MAX {
+                        let role = e.opt_str("role")? ?? "user"
+                        let fresh = bloodpie.ai.Message { role: if role == "assistant" { .Assistant } else if role == "toolResult" { .ToolResult } else { .User }, content, tool_call_id: e.opt_str("toolCallId")? ?? "", tool_name: e.opt_str("toolName")? ?? "", is_error: e.opt_bool("isError")? ?? false }
+                        chosen.push(move (std.u64.MAX, fresh))
+                    }
+                }
+            },
+            .None => break,
+        }
+        continue(g + 1)
+    }
+    (true, chosen)
+}
+
+/// Reads a `transform_context` answer against the messages it was asked about.
+/// None when it is not an answer: the context then stays as it was.
+priv fn context_from_json(before: Vec<bloodpie.ai.Message>, answer: str) -> Option<Vec<bloodpie.ai.Message>> {
+    let shown: Vec<bloodpie.ai.Message> = []
+    // Each tool change note with the number of shown messages in front of it.
+    let notes: Vec<(u64, bloodpie.ai.Message)> = []
+    for m in before {
+        if m.role is .System { notes.push(move (shown.len(), m.clone())) } else { shown.push(move m.clone()) }
+    }
+    let read: Option<(bool, Vec<(u64, bloodpie.ai.Message)>)> = try context_choice(shown.clone(), answer.clone())
+    let .Some(choice) = read else { return .None }
+    if !choice.0 { return .None }
+    let out: Vec<bloodpie.ai.Message> = []
+    for n in notes { if n.0 == 0 { out.push(move n.1.clone()) } }
+    let placed: Vec<u64> = []
+    for c in choice.1 {
+        out.push(move c.1.clone())
+        if c.0 == std.u64.MAX || placed.contains(c.0) { continue }
+        placed.push(c.0)
+        // A note stays behind the message it followed, while that message is still sent.
+        for n in notes { if n.0 == c.0 + 1 { out.push(move n.1.clone()) } }
+    }
+    .Some(out)
+}
+
+/// Pi `transformContext` (the extension event `context`): before every request
+/// an extension may rewrite the messages the model is sent, to prune or add to
+/// them. Nothing is saved: the transcript and the session keep the real ones.
+///
+/// Lua: `transform_context(HOOK_JSON)`, where HOOK_JSON is
+/// `{"messages":[{"index":0,"role":"user","content":[…]},…]}`. It answers
+/// `{"messages":[…]}`, each element one of `{"index":N}` (that message as it
+/// is), `{"index":N,"content":…}` (that message with other content, a text or
+/// content blocks) and `{"role":…,"content":…}` (a new message). A message left
+/// out is not sent. Extensions run in order, each on the list the one before
+/// it left. Tool change notes are not shown: each stays behind its message.
+fn request_context(messages: Vec<bloodpie.ai.Message>, exts: Vec<bloodpie.ext.Extension>, cwd: str, ui_state: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) -> Vec<bloodpie.ai.Message> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, bloodpie.ai.Deltas, std.sys.Clock } {
+    let now = messages.clone()
+    for ext in exts {
+        // Writing the whole conversation out costs: only for an extension that has the hook.
+        let src = std.sys.Fs.read_text(ext.path.clone()) catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+        if !src.contains("transform_context") { continue }
+        let answer = bloodpie.ext.hook_json_first([ext.clone()], "transform_context", context_json(now.clone()), cwd.clone(), .Some(ui_state.share()))
+        if answer.is_empty() { continue }
+        let next = context_from_json(now.clone(), answer)
+        if next is .Some(list) { now = list.clone() }
+    }
+    now
+}
+
 priv fn declares_output(decls: Vec<bloodpie.ai.ToolDecl>, name: str) -> bool {
     for d in decls { if d.name == name && !d.output_schema.is_empty() { return true } }
     false
@@ -1084,5 +1218,112 @@ test "the identity settings are read, kept on save and reach every request of th
         let requests = std.sync.Shared.with_mutex<Vec<Asked>, Vec<Asked>>(asked, { mut v => v.clone() })
         assert requests.len() == 3
         for r in requests { assert r.user_agent == "short" && !r.attribution }
+    }
+}
+
+test "an extension repairs its own tool's arguments before the hook and the check see them" {
+    provide { bloodpie.ai.NoDeltas, std.sys.MemFs, std.sys.Process.Test, std.sys.Dns.Memory, std.sys.Poll.Test, std.sys.TlsRoots.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), std.sys.SystemStdio, std.sys.SystemEnv, bloodpie.ai.FauxClassifier, bloodpie.ai.FauxImageGen } {
+        std.sys.write_text("/a.txt", "body")?
+        std.sys.Fs.make_dir_all("/ext")?
+        std.sys.write_text("/ext/shape.lua", "handlers = { shape = function(args) return 'got ' .. args end }\nfunction prepare_arguments(j)\n  local n = j:match('\"toolName\":\"shape\",\"arguments\":{\"count\":\"(%d+)\"}')\n  if n then return '{\"sides\":' .. n .. '}' end\n  return nil\nend\nfunction before_tool(name, args)\n  if args:find('count', 1, true) then return '{\"block\":true,\"reason\":\"the old shape reached the hook\"}' end\n  return args\nend\n")?
+        // It has the hook too, but the tools are not its own.
+        std.sys.write_text("/ext/other.lua", "function prepare_arguments(j) return '{\"sides\":99}' end\n")?
+        let shape = bloodpie.ai.ToolDecl { name: "shape", description: "s", parameters_json: "{\"type\":\"object\",\"properties\":{\"sides\":{\"type\":\"number\"}},\"required\":[\"sides\"]}" }
+        let exts: Vec<bloodpie.ext.Extension> = [bloodpie.ext.Extension { name: "other", path: "/ext/other.lua", decls: [] }, bloodpie.ext.Extension { name: "shape", path: "/ext/shape.lua", decls: [shape] }]
+        let msg = bloodpie.ai.Message { role: .Assistant, content: [
+            bloodpie.ai.Content.ToolCall { id: "old", name: "shape", arguments: "{\"count\":\"5\"}" },
+            bloodpie.ai.Content.ToolCall { id: "new", name: "shape", arguments: "{\"sides\":3}" },
+            bloodpie.ai.Content.ToolCall { id: "bad", name: "shape", arguments: "{\"edges\":1}" },
+            bloodpie.ai.Content.ToolCall { id: "r", name: "read", arguments: "{\"path\":\"/a.txt\"}" },
+        ] }
+        let pool = bloodpie.mcp.Pool.empty()
+        defer bloodpie.mcp.Pool.close(move pool)
+        let batch = run_tools(msg, ".", mut pool, exts)?
+        assert batch.0.len() == 4
+        // The older shape is repaired first, so neither the hook nor the check refuses it.
+        assert !batch.0[0].is_error && bloodpie.ai.message_text(batch.0[0].clone()) == "got {\"sides\":5}"
+        assert !batch.0[1].is_error && bloodpie.ai.message_text(batch.0[1].clone()) == "got {\"sides\":3}"
+        // What the repair leaves alone is still checked.
+        assert batch.0[2].is_error && bloodpie.ai.message_text(batch.0[2].clone()).starts_with("invalid arguments for shape:")
+        assert !batch.0[3].is_error && bloodpie.ai.message_text(batch.0[3].clone()).contains("body")
+    }
+}
+
+test "a context answer keeps, changes, drops and adds messages" {
+    let user = bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text("one")] }
+    let call = bloodpie.ai.Message { role: .Assistant, content: [bloodpie.ai.Content.Thinking { text: "hm", signature: "sig-1" }, bloodpie.ai.Content.ToolCall { id: "c1", name: "read", arguments: "{}" }] }
+    let note = bloodpie.ai.Message { role: .System, content: [bloodpie.ai.Content.Text("tools changed")] }
+    let result = bloodpie.ai.Message { role: .ToolResult, content: [bloodpie.ai.Content.Text("long output")], tool_call_id: "c1", tool_name: "read", details: "{\"lines\":9}" }
+    let before: Vec<bloodpie.ai.Message> = [user.clone(), call, note.clone(), result]
+    // The hook is shown the conversation without the tool change note.
+    assert context_json(before.clone()) == "{\"messages\":[{\"index\":0,\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"one\"}]},{\"index\":1,\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"hm\",\"thinkingSignature\":\"sig-1\"},{\"type\":\"toolCall\",\"id\":\"c1\",\"name\":\"read\",\"arguments\":{}}]},{\"index\":2,\"role\":\"toolResult\",\"toolCallId\":\"c1\",\"toolName\":\"read\",\"isError\":false,\"content\":[{\"type\":\"text\",\"text\":\"long output\"}]}]}"
+
+    let kept: Vec<bloodpie.ai.Message> = context_from_json(before.clone(), "{\"messages\":[{\"index\":0},{\"index\":1},{\"index\":2,\"content\":\"short\"},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"added\"}]},{\"role\":\"toolResult\",\"toolCallId\":\"c9\",\"toolName\":\"ls\",\"isError\":true,\"content\":\"gone\"}]}") ?? []
+    assert kept.len() == 6
+    assert kept[0].role is .User && bloodpie.ai.message_text(kept[0].clone()) == "one"
+    // A message named by its number is the real one, signatures and all.
+    assert kept[1].role is .Assistant && kept[1].content.len() == 2 && bloodpie.ai.message_thinking(kept[1].clone()) == "hm"
+    assert bloodpie.session.content_json(kept[1].content.clone()).contains("\"thinkingSignature\":\"sig-1\"")
+    // The note stays behind the message it followed.
+    assert kept[2].role is .System && bloodpie.ai.message_text(kept[2].clone()) == "tools changed"
+    // New content, the same call.
+    assert kept[3].role is .ToolResult && bloodpie.ai.message_text(kept[3].clone()) == "short" && kept[3].tool_call_id == "c1" && kept[3].details == "{\"lines\":9}"
+    assert kept[4].role is .User && bloodpie.ai.message_text(kept[4].clone()) == "added"
+    assert kept[5].role is .ToolResult && kept[5].tool_call_id == "c9" && kept[5].tool_name == "ls" && kept[5].is_error && bloodpie.ai.message_text(kept[5].clone()) == "gone"
+
+    // A message left out is not sent, and the note that followed it goes with it; a number that names nothing is skipped.
+    let pruned: Vec<bloodpie.ai.Message> = context_from_json(before.clone(), "{\"messages\":[{\"index\":9},{\"index\":2}]}") ?? []
+    assert pruned.len() == 1 && pruned[0].role is .ToolResult && bloodpie.ai.message_text(pruned[0].clone()) == "long output"
+    // A note in front of everything keeps its place.
+    let led: Vec<bloodpie.ai.Message> = context_from_json([note, user], "{\"messages\":[{\"index\":0}]}") ?? []
+    assert led.len() == 2 && led[0].role is .System && led[1].role is .User
+    let emptied = context_from_json(before.clone(), "{\"messages\":[]}")
+    assert emptied is .Some(_) && (emptied ?? before.clone()).is_empty()
+    // Anything else is not an answer: the context stays as it was.
+    let no_list = context_from_json(before.clone(), "{\"action\":\"continue\"}")
+    let wrong_kind = context_from_json(before.clone(), "{\"messages\":5}")
+    let no_json = context_from_json(before.clone(), "keep")
+    let an_array = context_from_json(before, "[{\"index\":0}]")
+    assert no_list is .None && wrong_kind is .None && no_json is .None && an_array is .None
+}
+
+test "an extension can rewrite what the model is sent, and the transcript keeps the real messages" {
+    let replies = std.sync.Shared.new_mutex<Vec<bloodpie.ai.Message>>([tool_call_reply("c1", "read", "{\"path\":\"/a.txt\"}"), text_reply("done"), tool_call_reply("c2", "read", "{\"path\":\"/a.txt\"}"), text_reply("buffered done")])
+    defer std.sync.Shared.release_mutex(move replies)
+    let asked = std.sync.Shared.new_mutex<Vec<Asked>>([])
+    defer std.sync.Shared.release_mutex(move asked)
+    provide { Scripted(replies, asked), bloodpie.ai.NoDeltas, std.sys.MemFs, std.sys.Process.Test, std.sys.Dns.Memory, std.sys.Poll.Test, std.sys.TlsRoots.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), std.sys.SystemStdio, std.sys.SystemEnv, bloodpie.ai.FauxClassifier, bloodpie.ai.FauxImageGen } {
+        std.sys.write_text("/a.txt", "body")?
+        std.sys.Fs.make_dir_all("/ext")?
+        // Once there is a tool result: hide its text and add a reminder.
+        std.sys.write_text("/ext/trim.lua", "function transform_context(j)\n  if j:find('\"index\":2', 1, true) and not j:find('\"index\":3', 1, true) then\n    return '{\"messages\":[{\"index\":0},{\"index\":1},{\"index\":2,\"content\":\"(file body hidden)\"},{\"role\":\"user\",\"content\":\"Answer in one word.\"}]}'\n  end\n  return nil\nend\n")?
+        // Runs after it, on what it left: drops the first message.
+        std.sys.write_text("/ext/second.lua", "function transform_context(j)\n  if j:find('Answer in one word.', 1, true) then return '{\"messages\":[{\"index\":1},{\"index\":2},{\"index\":3}]}' end\n  return nil\nend\n")?
+        let exts: Vec<bloodpie.ext.Extension> = [bloodpie.ext.Extension { name: "trim", path: "/ext/trim.lua", decls: [] }, bloodpie.ext.Extension { name: "second", path: "/ext/second.lua", decls: [] }]
+        let model = bloodpie.ai.Model { id: "faux-1", name: "Faux", provider: "faux", api: .PiMessages }
+        let pool = bloodpie.mcp.Pool.empty()
+        defer bloodpie.mcp.Pool.close(move pool)
+        let turn = run_hosted_traced(model, "sys", [], "go", .Off, ".", mut pool, "", exts.clone())?
+        assert bloodpie.ai.message_text(turn.reply.clone()) == "done"
+        let sent = std.sync.Shared.with_mutex<Vec<Asked>, Vec<Asked>>(asked, { mut v => v.clone() })
+        assert sent.len() == 2
+        // The first request has nothing to rewrite.
+        assert sent[0].messages.len() == 1 && bloodpie.ai.message_text(sent[0].messages[0].clone()) == "go"
+        // The second is what both extensions left.
+        assert sent[1].messages.len() == 3
+        assert sent[1].messages[0].role is .Assistant && bloodpie.session.content_json(sent[1].messages[0].content.clone()).contains("\"id\":\"c1\"")
+        assert sent[1].messages[1].role is .ToolResult && sent[1].messages[1].tool_call_id == "c1" && bloodpie.ai.message_text(sent[1].messages[1].clone()) == "(file body hidden)"
+        assert sent[1].messages[2].role is .User && bloodpie.ai.message_text(sent[1].messages[2].clone()) == "Answer in one word."
+        // What is kept is what really happened.
+        assert turn.transcript.len() == 3
+        assert turn.transcript[1].role is .ToolResult && bloodpie.ai.message_text(turn.transcript[1].clone()).contains("body")
+        for m in turn.transcript { assert !bloodpie.ai.message_text(m.clone()).contains("Answer in one word.") }
+
+        // The loop that does not stream does the same.
+        let buffered = run_buffered(model, "sys", [], "go", .Off, ".", mut pool, "", exts)?
+        assert bloodpie.ai.message_text(buffered) == "buffered done"
+        let all = std.sync.Shared.with_mutex<Vec<Asked>, Vec<Asked>>(asked, { mut v => v.clone() })
+        assert all.len() == 4
+        assert all[3].messages.len() == 3 && bloodpie.ai.message_text(all[3].messages[1].clone()) == "(file body hidden)" && bloodpie.ai.message_text(all[3].messages[2].clone()) == "Answer in one word."
     }
 }
