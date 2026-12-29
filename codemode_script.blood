@@ -1,0 +1,825 @@
+/// Code mode scripts (Pi `packages/codemode`): what a script the model wrote
+/// can reach, and how its tool calls get to the agent.
+///
+/// A script runs in a forked task and cannot run a tool itself. It posts each
+/// call on the `ToolBridge`. The agent's tool runner, which owns the hooks,
+/// the tool allowlist and the MCP connections, runs it exactly as it runs a
+/// call the model makes directly, and posts the answer back.
+namespace bloodpie.codemode
+
+/// `ToolBridge.request_name` of a request that carries a script's tool calls.
+const BATCH: str = "__batch__"
+
+/// Most calls one script's record keeps, and the bytes of arguments kept per
+/// call and in all (Pi `NESTED_CALL_LIMITS`).
+const MAX_RECORDED_CALLS: u64 = 256
+const MAX_ARG_BYTES: u64 = 8192
+const MAX_ARG_BYTES_TOTAL: u64 = 32768
+
+/// Bytes of a command's output a script receives (Pi `STRUCTURED_OUTPUT_MAX_BYTES`).
+const MAX_BASH_OUTPUT: u64 = 1048576
+
+/// Lua run before a script. It takes the host functions into locals and
+/// clears their globals, so a script sees only the documented names.
+const SCRIPT_PRELUDE: str = r##"
+local host_tools, host_call, host_text = __cm_tools, __cm_call, __cm_text
+__cm_tools, __cm_call, __cm_text = nil, nil, nil
+
+local function comparable(name)
+  return (string.gsub(string.lower(name), "[^a-z0-9]", ""))
+end
+
+local function split(name)
+  local parts, from = {}, 1
+  while true do
+    local a, b = string.find(name, "__", from, true)
+    if not a then
+      parts[#parts + 1] = string.sub(name, from)
+      return parts
+    end
+    parts[#parts + 1] = string.sub(name, from, a - 1)
+    from = b + 1
+  end
+end
+
+-- A member spelled like exactly one member but for case and punctuation is
+-- that member. Reading any other member that does not exist is an error that
+-- names the close matches, instead of a later "attempt to call a nil value".
+local function guard(target, label, keys, hint, fallback, called)
+  local meta = {}
+  meta.__index = function(_, property)
+    if type(property) ~= "string" then return nil end
+    local wanted = comparable(property)
+    local exact = {}
+    for _, key in ipairs(keys) do
+      if comparable(key) == wanted then exact[#exact + 1] = key end
+    end
+    if #exact == 1 then return rawget(target, exact[1]) end
+    if fallback then
+      local found = fallback(property)
+      if found ~= nil then return found end
+    end
+    local close = exact
+    if #close == 0 and wanted ~= "" then
+      for _, key in ipairs(keys) do
+        local other = comparable(key)
+        if string.find(other, wanted, 1, true) or string.find(wanted, other, 1, true) then
+          close[#close + 1] = key
+        end
+      end
+    end
+    local message = label .. "." .. property .. " does not exist."
+    if #close > 0 then
+      local shown = {}
+      for i = 1, math.min(#close, 5) do shown[i] = label .. "." .. close[i] end
+      message = message .. " Did you mean " .. table.concat(shown, ", ") .. "?"
+    elseif #keys <= 20 then
+      message = message .. " Available: " .. table.concat(keys, ", ") .. "."
+    end
+    if hint then message = message .. " " .. hint(property) end
+    error(message .. ' Check for a member with "' .. property .. '" in ' .. label .. ".", 0)
+  end
+  meta.__newindex = function()
+    error(label .. " cannot be changed", 0)
+  end
+  if called then meta.__call = called end
+  return setmetatable(target, meta)
+end
+
+local members, names, all = {}, {}, {}
+for _, tool in ipairs(host_tools()) do
+  local name = tool.name
+  local fn = function(args) return host_call(name, args) end
+  -- The first tool wins when two names give the same identifier.
+  if members[tool.id] == nil then
+    members[tool.id] = fn
+    names[#names + 1] = tool.id
+    all[#all + 1] = { name = tool.id, description = tool.description }
+  end
+  if members[name] == nil then members[name] = fn end
+end
+
+local function tools_hint()
+  return function() return "ALL_TOOLS lists every tool." end
+end
+
+-- Models often write a namespace as a member: tools.a__b.c (or tools.a.b.c)
+-- calls tools.a__b__c. Names compare by their `__`-separated segments.
+local segments = {}
+for i, name in ipairs(names) do
+  local parts = split(name)
+  for j, part in ipairs(parts) do parts[j] = comparable(part) end
+  segments[i] = parts
+end
+local namespaces = {}
+local namespace_of
+namespace_of = function(prefix)
+  local known = namespaces[prefix]
+  if known ~= nil then return known or nil end
+  local wanted = split(prefix)
+  for j, part in ipairs(wanted) do wanted[j] = comparable(part) end
+  local inside, keys = {}, {}
+  for i, name in ipairs(names) do
+    local have = segments[i]
+    local under = #have > #wanted
+    if under then
+      for j, part in ipairs(wanted) do
+        if have[j] ~= part then
+          under = false
+          break
+        end
+      end
+    end
+    if under then
+      local raw, rest = split(name), {}
+      for j = #wanted + 1, #raw do rest[#rest + 1] = raw[j] end
+      local key = table.concat(rest, "__")
+      if inside[key] == nil then
+        inside[key] = members[name]
+        keys[#keys + 1] = key
+      end
+    end
+  end
+  if #keys == 0 then
+    namespaces[prefix] = false
+    return nil
+  end
+  local label = "tools." .. prefix
+  local value = guard(inside, label, keys, tools_hint(), function(property)
+    return namespace_of(prefix .. "__" .. property)
+  end, function()
+    error(label .. " is a namespace, not a tool: call one of its tools, " .. label .. "." .. keys[1] .. "(args). ALL_TOOLS lists every tool.", 0)
+  end)
+  namespaces[prefix] = value
+  return value
+end
+
+tools = guard(members, "tools", names, tools_hint(), namespace_of)
+ALL_TOOLS = all
+function text(value) host_text(value) end
+models = { classifiers = models_classifiers, classify = models_classify, images = models_images, generateImages = models_generate_images }
+"##
+
+/// The host functions of a script run, each a global until the prelude takes it.
+priv fn script_fns() -> Vec<str> {
+    ["__cm_tools", "__cm_call", "__cm_text", "store", "load", "image", "models_classifiers", "models_classify", "models_images", "models_generate_images"]
+}
+
+/// Makes `vm` the sandbox of a model-written script.
+priv fn register_script(mut vm: lua.Vm) {
+    for name in script_fns() {
+        let _r = try vm.register_fn(name)
+    }
+}
+
+/// The name a script writes for a tool: every character a Lua identifier
+/// cannot hold becomes `_` (`my-tool` is `tools.my_tool`).
+pub fn tool_identifier(name: str) -> str {
+    let out = ""
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        // One `_` for a whole non-ASCII character.
+        if b >= 128 && b < 192 { continue }
+        let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+        let digit = b >= '0' && b <= '9'
+        if letter || (digit && !out.is_empty()) { out.push_byte(b) } else { out.push("_") }
+    }
+    if out.is_empty() { "_" } else { out }
+}
+
+priv fn find_tool(tools: Vec<bloodpie.ai.ToolDecl>, name: str) -> Option<bloodpie.ai.ToolDecl> {
+    for t in tools { if t.name == name { return .Some(t.clone()) } }
+    .None
+}
+
+/// `text` as a JSON string.
+priv fn quoted(text: str) -> str {
+    "\"${bloodpie.rpc.esc(text)}\""
+}
+
+/// A number as JSON writes it: whole numbers without a fraction, and `null`
+/// for the values JSON cannot hold.
+priv fn push_number(mut out: str, n: f64) {
+    if !std.f64.is_finite(n) {
+        out.push("null")
+    } else if std.f64.trunc(n) == n && n > -9007199254740992.0 && n < 9007199254740992.0 {
+        out.push_i64(n.to_i64())
+    } else {
+        out.push_f64_shortest(n)
+    }
+}
+
+/// The part of a JSON schema under `key`, when it has one.
+priv fn schema_part(schema: Option<std.json.Cursor>, key: str) -> Option<std.json.Cursor> {
+    let .Some(cur) = schema else { return .None }
+    match try cur.get_field(key) {
+        .Ok(found) => found,
+        .Err(_) => .None,
+    }
+}
+
+priv fn wants_array(schema: Option<std.json.Cursor>) -> bool {
+    let .Some(cur) = schema else { return false }
+    match try cur.opt_str("type") {
+        .Ok(.Some(kind)) => kind == "array",
+        _ => false,
+    }
+}
+
+/// Entry indexes in key order when a table's keys are exactly 1..n: such a
+/// table is a list.
+priv fn list_order(entries: Vec<lua.Entry>) -> Option<Vec<u64>> {
+    let n = entries.len()
+    let order: Vec<u64> = []
+    while order.len() < n { order.push(move entries.len()) }
+    for i in 0..n {
+        let .Some(k) = entries[i].key.as_i64() else { return .None }
+        if k < 1 || k.to_u64() > n { return .None }
+        let slot = k.to_u64() - 1
+        if order[slot] != n { return .None }
+        order[slot] = i
+    }
+    .Some(order)
+}
+
+priv fn key_text(key: lua.Value) -> str {
+    match key {
+        .Str(bytes) => std.text.from_utf8_lossy(bytes),
+        .Num(n) => { let out = ""; push_number(mut out, n); out },
+        .Bool(b) => if b { "true" } else { "false" },
+        _ => "",
+    }
+}
+
+/// Appends the JSON form of a script's value: a table whose keys are 1..n is
+/// an array and any other table an object. An empty table is `{}`, or `[]`
+/// where `schema` asks for an array. False when the value holds a function,
+/// which has no JSON form.
+priv fn push_json(mut out: str, v: lua.Value, schema: Option<std.json.Cursor>) -> bool {
+    match v {
+        .Nil => out.push("null"),
+        .Bool(b) => out.push(if b { "true" } else { "false" }),
+        .Num(n) => push_number(mut out, n),
+        .Str(bytes) => out.push(quoted(std.text.from_utf8_lossy(bytes))),
+        .Function => return false,
+        .Table(entries) => {
+            if entries.is_empty() {
+                out.push(if wants_array(schema) { "[]" } else { "{}" })
+            } else if list_order(entries) is .Some(order) {
+                let items = schema_part(schema, "items")
+                out.push("[")
+                for slot in 0..order.len() {
+                    if slot > 0 { out.push(",") }
+                    if !push_json(mut out, entries[order[slot]].value, items) { return false }
+                }
+                out.push("]")
+            } else {
+                let props = schema_part(schema, "properties")
+                out.push("{")
+                for i in 0..entries.len() {
+                    if i > 0 { out.push(",") }
+                    let key = key_text(entries[i].key)
+                    out.push(quoted(key))
+                    out.push(":")
+                    if !push_json(mut out, entries[i].value, schema_part(props, key)) { return false }
+                }
+                out.push("}")
+            }
+        },
+    }
+    true
+}
+
+/// JSON text of a script's value, or nothing when it has no JSON form.
+priv fn json_of(v: lua.Value, schema_json: str = "") -> Option<str> {
+    let bytes = std.bytes.of_str(schema_json)
+    let schema: Option<std.json.Cursor> = if schema_json.is_empty() { .None } else { .Some(std.json.Cursor.new(bytes.view_of())) }
+    let out = ""
+    if push_json(mut out, v, schema) { .Some(out) } else { .None }
+}
+
+/// A JSON value as a script holds it: objects and arrays are tables, and a
+/// `null` member is absent, as `nil` is in Lua.
+priv fn lua_of_json(cur: std.json.Cursor) -> lua.Value fails { std.json.Bad } {
+    match cur.kind()? {
+        .Null => lua.Value.Nil,
+        .Bool => lua.Value.Bool(cur.as_bool()?),
+        .Number => lua.Value.Num(cur.as_f64()?),
+        .Str => lua.Value.from_str(cur.as_str()?),
+        .Array => {
+            let entries: Vec<lua.Entry> = []
+            let items = cur
+            let at: u64 = 0
+            loop {
+                let .Some(item) = items.next_elem()? else { break }
+                at += 1
+                let value = lua_of_json(item)?
+                if !value.is_nil() { entries.push(move lua.Entry { key: lua.Value.Num(at.to_f64()), value }) }
+            }
+            lua.Value.Table(entries)
+        },
+        .Object => {
+            let entries: Vec<lua.Entry> = []
+            let fields = cur
+            loop {
+                let .Some(field) = fields.next_field()? else { break }
+                let value = lua_of_json(field.value)?
+                if !value.is_nil() { entries.push(move lua.Entry { key: lua.Value.from_str(field.key_str()?), value }) }
+            }
+            lua.Value.Table(entries)
+        },
+    }
+}
+
+priv fn field(key: str, move value: lua.Value) -> lua.Entry {
+    lua.Entry { key: lua.Value.from_str(key), value }
+}
+
+priv fn list(move items: Vec<lua.Value>) -> lua.Value {
+    let entries: Vec<lua.Entry> = []
+    let at: u64 = 0
+    for item in move items {
+        at += 1
+        entries.push(move lua.Entry { key: lua.Value.Num(at.to_f64()), value: item })
+    }
+    lua.Value.Table(entries)
+}
+
+/// Stops a script the agent aborted, and one past its deadline, at its next
+/// call into the host. `pcall` cannot catch a limit error, so the script ends.
+priv fn stop_check(bridge: std.sync.Shared<std.sync.Mutex<ToolBridge>>) needs { std.sys.Clock } fails { lua.Error } {
+    let now = std.sys.Clock.now()
+    let why = ""
+    std.sync.Shared.with_mutex<ToolBridge, ()>(bridge, { mut b =>
+        if b.stop.is_empty() {
+            if b.abort { b.stop = "aborted" } else if b.deadline > 0 && now >= b.deadline { b.stop = "timeout" }
+        }
+        why = b.stop.clone()
+    })
+    if !why.is_empty() { fail lua.Error { kind: .Limit, message: "script stopped: $why" } }
+}
+
+/// Posts a request for the agent and waits for its answer.
+priv fn bridge_request(bridge: std.sync.Shared<std.sync.Mutex<ToolBridge>>, name: str, args: str) -> str needs { std.sys.Clock } fails { lua.Error } {
+    std.sync.Shared.with_mutex<ToolBridge, ()>(bridge, { mut b => b.request_name = name.clone(); b.request_args = args.clone(); b.has_answer = false; b.has_request = true })
+    loop {
+        let got: Option<str> = .None
+        std.sync.Shared.with_mutex<ToolBridge, ()>(bridge, { mut b => if b.has_answer { got = .Some(b.answer.clone()); b.has_answer = false; b.answer = "" } })
+        stop_check(bridge)?
+        if got is .Some(answer) { return answer }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+/// What one tool call gave a script: a value, or the reason it failed.
+priv struct Outcome {
+    ok: bool,
+    value: lua.Value,
+    error: str,
+}
+
+priv fn failed(error: str) -> Outcome {
+    Outcome { ok: false, value: lua.Value.Nil, error: error.clone() }
+}
+
+/// Sends a script's tool calls, `(name, arguments)` each, to the agent and
+/// returns what each gave, in order. Only the agent runs tools: a script
+/// started without one, as in Pi without a session, has none.
+priv fn run_calls(bridge: std.sync.Shared<std.sync.Mutex<ToolBridge>>, calls: Vec<(str, lua.Value)>) -> Vec<Outcome> needs { std.sys.Clock } fails { lua.Error } {
+    let catalog: Vec<bloodpie.ai.ToolDecl> = []
+    let active = false
+    std.sync.Shared.with_mutex<ToolBridge, ()>(bridge, { mut b => catalog = b.catalog.clone(); active = b.active })
+    let outcomes: Vec<Outcome> = []
+    let sent: Vec<u64> = []
+    let request = "["
+    for call in calls {
+        let .Some(tool) = find_tool(catalog, call.0) else {
+            outcomes.push(move failed("Unknown tool \"${call.0}\""))
+            continue
+        }
+        if !active {
+            outcomes.push(move failed("Tool calls need a session"))
+            continue
+        }
+        // No arguments is an empty object, as for a tool that takes none.
+        let args: Option<str> = if call.1.is_nil() { .Some("{}") } else { json_of(call.1, tool.parameters_json) }
+        let .Some(args_json) = args else {
+            outcomes.push(move failed("The arguments of tools.${tool_identifier(tool.name)}() are not JSON-serializable"))
+            continue
+        }
+        if !sent.is_empty() { request.push(",") }
+        request.push("{\"name\":${quoted(tool.name)},\"args\":$args_json}")
+        sent.push(move outcomes.len())
+        outcomes.push(move failed("Tool \"${tool.name}\" failed"))
+    }
+    request.push("]")
+    if sent.is_empty() { return outcomes }
+    let answer = bridge_request(bridge, BATCH, request)?
+    let bytes = std.bytes.of_str(answer)
+    let read: Result<(), std.json.Bad> = try {
+        let items = std.json.Cursor.new(bytes.view_of())
+        for i in sent {
+            let .Some(item) = items.next_elem()? else { break }
+            if item.field("ok")?.as_bool()? {
+                outcomes[i] = Outcome { ok: true, value: lua_of_json(item.field("value")?)?, error: "" }
+            } else {
+                outcomes[i] = failed(item.field("error")?.as_str()?)
+            }
+        }
+    }
+    if read is .Err(_) { fail lua.Error.host("The agent's answer to a tool call could not be read") }
+    outcomes
+}
+
+/// The tools of a script as the prelude reads them: the tool's name, the
+/// identifier scripts write, and what `ALL_TOOLS` says of it.
+priv fn tools_value(bridge: std.sync.Shared<std.sync.Mutex<ToolBridge>>) -> lua.Value {
+    let catalog: Vec<bloodpie.ai.ToolDecl> = []
+    std.sync.Shared.with_mutex<ToolBridge, ()>(bridge, { mut b => catalog = b.catalog.clone() })
+    let rows: Vec<lua.Value> = []
+    for t in catalog {
+        rows.push(move lua.Value.Table([
+            field("name", move lua.Value.from_str(t.name)),
+            field("id", move lua.Value.from_str(tool_identifier(t.name))),
+            field("description", move lua.Value.from_str(t.description)),
+        ]))
+    }
+    list(move rows)
+}
+
+/// A script's call into the host (`__cm_*`, see `SCRIPT_PRELUDE`).
+priv fn script_host(name: str, args: Vec<lua.Value>, out: std.sync.Shared<std.sync.Mutex<Vec<str>>>, bridge: std.sync.Shared<std.sync.Mutex<ToolBridge>>) -> Vec<lua.Value> needs { std.sys.Clock } fails { lua.Error } {
+    stop_check(bridge)?
+    match name {
+        "__cm_tools" => [tools_value(bridge)],
+        "__cm_call" => {
+            let tool = arg(args, 0)
+            let outcomes = run_calls(bridge, [(tool.clone(), args.get_cloned(1) ?? lua.Value.Nil)])?
+            if outcomes.is_empty() { fail lua.Error.host("Tool \"$tool\" failed") }
+            if !outcomes[0].ok { fail lua.Error.host(outcomes[0].error) }
+            [outcomes[0].value.clone()]
+        },
+        "__cm_text" => {
+            let line = arg(args, 0)
+            std.sync.Shared.with_mutex<Vec<str>, ()>(out, { mut v => v.push(move line.clone()) })
+            []
+        },
+        _ => fail lua.Error.host("unknown function $name"),
+    }
+}
+
+/// The tools a script may call: the tools the model is offered itself, but
+/// for `codemode` (a script starts no script) and `tool_search` (it loads
+/// tools for direct calls), and the tools kept for scripts and searches.
+/// A hidden or inactive tool is in neither list.
+pub fn script_tools(offered: Vec<bloodpie.ai.ToolDecl>, searchable: Vec<bloodpie.ai.ToolDecl>) -> Vec<bloodpie.ai.ToolDecl> {
+    let out: Vec<bloodpie.ai.ToolDecl> = []
+    for d in offered {
+        if d.name != "codemode" && d.name != "tool_search" && find_tool(out, d.name) is .None { out.push(move d.clone()) }
+    }
+    for d in searchable {
+        if find_tool(out, d.name) is .None { out.push(move d.clone()) }
+    }
+    out
+}
+
+/// The bridge of one `codemode` call: `call_id` is the call's id and `tools`
+/// what its script may call (`script_tools`).
+pub fn script_bridge(call_id: str, code: str, cwd: str, home: str, tools: Vec<bloodpie.ai.ToolDecl>) -> ToolBridge {
+    ToolBridge { active: true, code: code.clone(), cwd: cwd.clone(), agent_root: home.clone(), call_id: call_id.clone(), catalog: tools.clone() }
+}
+
+/// Tells the script the turn was aborted; true once it was. The script ends at
+/// its next call into the host.
+pub fn bridge_abort(bridge: std.sync.Shared<std.sync.Mutex<ToolBridge>>, abort: Option<std.tasks.CancelToken>) -> bool needs { std.tasks.Tasks } {
+    let fired = match abort {
+        .Some(token) => token.is_cancelled(),
+        .None => false,
+    }
+    let cancelled = std.tasks.scope_cancelled()
+    let aborted = false
+    std.sync.Shared.with_mutex<ToolBridge, ()>(bridge, { mut b =>
+        if fired || cancelled { b.abort = true }
+        aborted = b.abort
+    })
+    aborted
+}
+
+/// Runs beside a script's tool calls and cancels `target`, the scope they run
+/// in, when the turn is aborted or the script is out of time, so a long
+/// command does not outlive its script. Ends when `finished` fires.
+pub fn cancel_when_stopped(move bridge: std.sync.Shared<std.sync.Mutex<ToolBridge>>, abort: Option<std.tasks.CancelToken>, move finished: std.tasks.CancelSource, target: std.tasks.CancelToken) needs { std.sys.Clock, std.tasks.Tasks } {
+    while !finished.is_cancelled() {
+        let fired = match abort {
+            .Some(token) => token.is_cancelled(),
+            .None => false,
+        }
+        let now = std.sys.Clock.now()
+        let stop = false
+        std.sync.Shared.with_mutex<ToolBridge, ()>(bridge, { mut b =>
+            if fired { b.abort = true }
+            stop = b.abort || !b.stop.is_empty() || (b.deadline > 0 && now >= b.deadline)
+        })
+        if stop {
+            target.cancel()
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    std.tasks.CancelSource.close(move finished)
+    std.sync.Shared.release_mutex(move bridge)
+}
+
+/// One tool call of a script: its id (`<codemode call id>/<n>`), the tool, the
+/// arguments as JSON, and why it was refused before it reached the tool runner.
+pub struct NestedCall {
+    id: str,
+    name: str,
+    args: str,
+    refused: str = "",
+}
+
+/// A script's request as the agent runs it: `message` holds the calls the
+/// tool runner takes, `calls` every call the script made.
+pub struct NestedBatch {
+    message: bloodpie.ai.Message,
+    calls: Vec<NestedCall>,
+    started: i64,
+}
+
+/// Turns a script's request into the assistant message the agent's tool
+/// runner takes, so each call passes the gate, the `before_tool` hook and the
+/// argument check a call from the model passes. A tool the script may not
+/// call (not in `ToolBridge.catalog`, or `codemode` itself) is refused here
+/// and never reaches the runner.
+pub fn nested_batch(bridge: std.sync.Shared<std.sync.Mutex<ToolBridge>>, ui: std.sync.Shared<std.sync.Mutex<UiState>>, request: str) -> NestedBatch needs { std.sys.Clock } {
+    let catalog: Vec<bloodpie.ai.ToolDecl> = []
+    let parent = ""
+    let seq: u64 = 0
+    std.sync.Shared.with_mutex<ToolBridge, ()>(bridge, { mut b => catalog = b.catalog.clone(); parent = b.call_id.clone(); seq = b.seq })
+    let calls: Vec<NestedCall> = []
+    let content: Vec<bloodpie.ai.Content> = []
+    let bytes = std.bytes.of_str(request)
+    let read: Result<(), std.json.Bad> = try {
+        let items = std.json.Cursor.new(bytes.view_of())
+        loop {
+            let .Some(item) = items.next_elem()? else { break }
+            let name = item.field("name")?.as_str()?
+            let args = std.text.from_utf8_lossy(item.field("args")?.raw()?)
+            seq += 1
+            let id = "$parent/$seq"
+            if name == "codemode" || find_tool(catalog, name) is .None {
+                calls.push(move NestedCall { id, name: name.clone(), args, refused: "Unknown tool \"$name\"" })
+            } else {
+                content.push(move bloodpie.ai.Content.ToolCall { id: id.clone(), name: name.clone(), arguments: args.clone() })
+                calls.push(move NestedCall { id, name, args })
+            }
+        }
+    }
+    // A request that cannot be read runs nothing.
+    if read is .Err(_) {
+        content.clear()
+        calls.clear()
+    }
+    std.sync.Shared.with_mutex<ToolBridge, ()>(bridge, { mut b => b.seq = seq })
+    std.sync.Shared.with_mutex<UiState, ()>(ui, { mut st => st.nested_parent = parent.clone(); st.nested_seen.clear() })
+    NestedBatch { message: bloodpie.ai.Message { role: .Assistant, content }, calls, started: std.sys.Clock.wall().ns }
+}
+
+/// Called by the agent for every tool result on its way to the model. While a
+/// script's calls run, keeps each result so the script can be given what the
+/// result's text does not carry: a command's exit code, an image. `same_text`
+/// is false when an extension's hook rewrote the text.
+pub fn note_result(ui: std.sync.Shared<std.sync.Mutex<UiState>>, id: str, same_text: bool, r: bloodpie.tools.Result) {
+    std.sync.Shared.with_mutex<UiState, ()>(ui, { mut st =>
+        if !st.nested_parent.is_empty() && id.starts_with("${st.nested_parent}/") { st.nested_seen.push(move (id.clone(), r.clone(), same_text)) }
+    })
+}
+
+/// What `tools.bash` gives a script (Pi's bash output type): the whole output
+/// up to 1 MiB instead of the shortened text the model reads, and the exit code.
+priv fn bash_value(r: bloodpie.tools.Result, same_text: bool, text: str, seconds: f64) -> str {
+    // A hook that rewrote the text decides what leaves the tool.
+    let full = if same_text { r.raw.clone() } else { text.clone() }
+    let out = "{\"output\":"
+    if full.len() <= MAX_BASH_OUTPUT {
+        out.push(quoted(full))
+        out.push(",\"truncated\":false")
+    } else {
+        let head = full.floor_char_boundary(MAX_BASH_OUTPUT / 2)
+        let tail = full.len() - MAX_BASH_OUTPUT / 2
+        while tail < full.len() && !full.is_char_boundary(tail) { tail += 1 }
+        out.push(quoted("${full[0..head]}\n\n[... ${tail - head} bytes omitted ...]\n\n${full[tail..full.len()]}"))
+        out.push(",\"truncated\":true")
+        if r.full_output_path.is_empty() {
+            out.push(",\"full_output_error\":\"the full output was not saved\"")
+        } else {
+            out.push(",\"full_output_path\":${quoted(r.full_output_path)}")
+        }
+    }
+    out.push(",\"exit_code\":${r.exit_code},\"wall_time_seconds\":")
+    push_number(mut out, std.f64.round(seconds * 10.0) / 10.0)
+    out.push("}")
+    out
+}
+
+/// What one call gives the script, as `(resolved, text)`: the value as JSON
+/// when resolved, else the error text. A tool with an output type
+/// resolves with a value also when it reports a failure (a command that exits
+/// non-zero, an MCP result with `isError`); any other failure is an error.
+priv fn script_value(call: NestedCall, results: Vec<bloodpie.ai.Message>, seen: Vec<(str, bloodpie.tools.Result, bool)>, seconds: f64) -> (bool, str) {
+    let reply: Option<bloodpie.ai.Message> = .None
+    for m in results { if m.tool_call_id == call.id { reply = .Some(m.clone()) } }
+    let .Some(msg) = reply else { return (false, "Tool \"${call.name}\" failed") }
+    let text = bloodpie.ai.message_text(msg)
+    for s in seen {
+        if s.0 != call.id { continue }
+        // The tool ran: `s.1` is its result.
+        if call.name == "bash" && s.1.exit_code >= 0 && !(s.1.is_error && s.1.exit_code == 0) {
+            return (true, bash_value(s.1, s.2, text, seconds))
+        }
+        if bloodpie.mcp.is_mcp_tool(call.name) && !text.starts_with("invalid arguments for ${call.name}: ") {
+            return (true, "{\"content\":[{\"type\":\"text\",\"text\":${quoted(text)}}]${if msg.is_error { ",\"isError\":true" } else { "" }}}")
+        }
+        if !msg.is_error && !s.1.image_data.is_empty() {
+            return (true, "{\"type\":\"image\",\"data\":${quoted(s.1.image_data)},\"mimeType\":${quoted(s.1.image_mime)},\"note\":${quoted(text)}}")
+        }
+    }
+    if msg.is_error { return (false, if text.is_empty() { "Tool \"${call.name}\" failed" } else { text }) }
+    (true, quoted(text))
+}
+
+/// Keeps one finished call in the script's records: the nested calls of the
+/// tool result (Pi `nestedCalls`, bounded like Pi's) and the rows of the
+/// result's details.
+priv fn record_call(mut b: ToolBridge, call: NestedCall, status: str, ms: i64, error: str) {
+    b.calls.push(move (call.name.clone(), status.clone()))
+    let preview = if call.args.len() > 200 { "${call.args[0..call.args.floor_char_boundary(197)]}..." } else { call.args.clone() }
+    let short = if error.len() > 500 { error[0..error.floor_char_boundary(500)].clone() } else { error.clone() }
+    let err_part = if short.is_empty() { "" } else { ",\"error\":${quoted(short)}" }
+    b.call_rows.push(move "{\"id\":${quoted(call.id)},\"name\":${quoted(call.name)},\"args\":${quoted(preview)},\"status\":\"$status\",\"durationMs\":$ms$err_part}")
+    if b.nested.len() >= MAX_RECORDED_CALLS {
+        b.nested_complete = false
+        return
+    }
+    let args = call.args.trim()
+    let args_part = if args.starts_with("{") && args.len() <= MAX_ARG_BYTES && b.arg_bytes + args.len() <= MAX_ARG_BYTES_TOTAL {
+        b.arg_bytes += args.len()
+        ",\"arguments\":$args"
+    } else {
+        b.nested_complete = false
+        ",\"argumentsBytes\":${args.len()}"
+    }
+    // The session's record knows a call as done or failed; a cancelled one failed.
+    let state = if status == "ok" { "ok" } else { "error" }
+    b.nested.push(move "{\"id\":${quoted(call.id)},\"name\":${quoted(call.name)}$args_part,\"status\":\"$state\",\"durationMs\":$ms$err_part}")
+}
+
+/// The answer to a script's request, from the tool runner's results: one
+/// `{"ok":true,"value":…}` or `{"ok":false,"error":"…"}` per call, in order.
+pub fn nested_answer(bridge: std.sync.Shared<std.sync.Mutex<ToolBridge>>, ui: std.sync.Shared<std.sync.Mutex<UiState>>, batch: NestedBatch, results: Vec<bloodpie.ai.Message>, drafts: Vec<str>) -> bloodpie.tools.Result needs { std.sys.Clock } {
+    let seen: Vec<(str, bloodpie.tools.Result, bool)> = []
+    std.sync.Shared.with_mutex<UiState, ()>(ui, { mut st => seen = st.nested_seen.clone(); st.nested_seen.clear(); st.nested_parent = "" })
+    let ended = std.sys.Clock.wall().ns
+    let ms = if ended > batch.started { (ended - batch.started) / 1000000 } else { 0 }
+    let answers: Vec<str> = []
+    std.sync.Shared.with_mutex<ToolBridge, ()>(bridge, { mut b =>
+        let stopped = b.abort || !b.stop.is_empty()
+        for call in batch.calls {
+            let outcome = if call.refused.is_empty() { script_value(call, results, seen, ms.to_f64() / 1000.0) } else { (false, call.refused.clone()) }
+            if outcome.0 {
+                record_call(mut b, call, "ok", ms, "")
+                answers.push(move "{\"ok\":true,\"value\":${outcome.1}}")
+            } else {
+                record_call(mut b, call, if stopped { "cancelled" } else { "error" }, ms, outcome.1)
+                answers.push(move "{\"ok\":false,\"error\":${quoted(outcome.1)}}")
+            }
+        }
+    })
+    bloodpie.tools.Result { text: "[${std.text.join(answers, ",")}]", appended: drafts.clone() }
+}
+
+/// Runs `code` as the model's `codemode` call runs: through the agent's tool runner.
+priv fn script_turn(code: str, exts: Vec<bloodpie.ext.Extension> = [], only_tools: Vec<str> = [], abort: Option<std.tasks.CancelToken> = .None) -> bloodpie.ai.Message needs { bloodpie.ai.Classifier, bloodpie.ai.ImageGen, std.sys.Fs, std.sys.Process, http.Client, std.tasks.Tasks, bloodpie.ai.Deltas, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let call = bloodpie.ai.Message { role: .Assistant, content: [bloodpie.ai.Content.ToolCall { id: "c1", name: "codemode", arguments: "{\"code\":${quoted(code)}}" }] }
+    let pool = bloodpie.mcp.Pool.empty()
+    defer bloodpie.mcp.Pool.close(move pool)
+    let results = bloodpie.agent.run_tools(call, "/", mut pool, exts, "sh", only_tools, "", false, .None, [], [], .None, true, 0, 0, 0, [], "", abort)?
+    results.0[0].clone()
+}
+
+test "a script's tool call runs through the agent and is recorded" {
+    provide { bloodpie.ai.Faux, bloodpie.ai.NoDeltas, std.sys.MemFs, std.sys.Process.Test, std.sys.Dns.Memory, std.sys.Poll.Test, std.sys.TlsRoots.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), std.sys.SystemStdio, std.sys.SystemEnv, bloodpie.ai.FauxClassifier, bloodpie.ai.FauxImageGen } {
+        std.sys.write_text("/a.txt", "lua-was-here")?
+        let reply = script_turn("local s = tools.read({ path = '/a.txt' })\ntext('got:' .. s)\ntext('tools:' .. #ALL_TOOLS .. ' first:' .. ALL_TOOLS[1].name)\nreturn 'done'")?
+        let said = bloodpie.ai.message_text(reply)
+        assert !reply.is_error
+        assert said.contains("got:lua-was-here") && said.contains("done")
+        // Every built-in but `codemode` itself: a script starts no script.
+        assert said.contains("tools:7 first:read")
+        assert reply.nested_calls.contains("\"id\":\"c1/1\",\"name\":\"read\",\"arguments\":{\"path\":\"/a.txt\"},\"status\":\"ok\"")
+        let nested = script_turn("return tools.codemode({ code = 'return 1' })")?
+        assert nested.is_error && bloodpie.ai.message_text(nested).contains("tools.codemode does not exist.")
+        // A name that differs only in case and punctuation is the same tool.
+        let loose = script_turn("return tools.Read({ path = '/a.txt' })")?
+        assert bloodpie.ai.message_text(loose).contains("lua-was-here")
+    }
+}
+
+test "a before_tool hook refuses a script's tool call" {
+    provide { bloodpie.ai.Faux, bloodpie.ai.NoDeltas, std.sys.MemFs, std.sys.Process.Test, std.sys.Dns.Memory, std.sys.Poll.Test, std.sys.TlsRoots.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), std.sys.SystemStdio, std.sys.SystemEnv, bloodpie.ai.FauxClassifier, bloodpie.ai.FauxImageGen } {
+        std.sys.write_text("/a.txt", "kept")?
+        std.sys.Fs.make_dir_all("/ext")?
+        std.sys.write_text("/ext/guard.lua", "function before_tool(name, args_json)\n  if name == 'write' then return nil end\n  return args_json\nend\n")?
+        let exts: Vec<bloodpie.ext.Extension> = [bloodpie.ext.Extension { name: "guard", path: "/ext/guard.lua", decls: [] }]
+        let reply = script_turn("local ok, err = pcall(tools.write, { path = '/a.txt', content = 'overwritten' })\ntext(tostring(ok) .. ': ' .. tostring(err))\nreturn tools.read({ path = '/a.txt' })", exts)?
+        let said = bloodpie.ai.message_text(reply)
+        assert said.contains("false: blocked by extension")
+        assert std.sys.Fs.read_text("/a.txt")? == "kept"
+        assert said.contains("kept")
+        assert reply.nested_calls.contains("\"id\":\"c1/1\",\"name\":\"write\"")
+        assert reply.nested_calls.contains("\"status\":\"error\",\"durationMs\":0,\"error\":\"blocked by extension\"")
+        assert reply.nested_calls.contains("\"id\":\"c1/2\",\"name\":\"read\"")
+        // Uncaught, the refusal fails the script.
+        let uncaught = script_turn("tools.write({ path = '/a.txt', content = 'overwritten' })\nreturn 'unreachable'", exts)?
+        assert uncaught.is_error
+        assert bloodpie.ai.message_text(uncaught).contains("blocked by extension")
+        assert !bloodpie.ai.message_text(uncaught).contains("unreachable")
+        assert std.sys.Fs.read_text("/a.txt")? == "kept"
+        // The hook sees the `codemode` call itself too.
+        std.sys.write_text("/ext/guard.lua", "function before_tool(name, args_json)\n  if name == 'codemode' then return nil end\n  return args_json\nend\n")?
+        let refused = script_turn("return tools.read({ path = '/a.txt' })", exts)?
+        assert refused.is_error && bloodpie.ai.message_text(refused) == "blocked by extension"
+    }
+}
+
+test "a script cannot call a tool that is not active" {
+    provide { bloodpie.ai.Faux, bloodpie.ai.NoDeltas, std.sys.MemFs, std.sys.Process.Test, std.sys.Dns.Memory, std.sys.Poll.Test, std.sys.TlsRoots.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), std.sys.SystemStdio, std.sys.SystemEnv, bloodpie.ai.FauxClassifier, bloodpie.ai.FauxImageGen } {
+        std.sys.write_text("/a.txt", "readable")?
+        let only: Vec<str> = ["codemode", "read"]
+        let reply = script_turn("text(tools.read({ path = '/a.txt' }))\nreturn tools.write({ path = '/b.txt', content = 'x' })", [], only)?
+        let said = bloodpie.ai.message_text(reply)
+        assert reply.is_error
+        assert said.contains("readable")
+        assert said.contains("tools.write does not exist. Available: read.")
+        assert !std.sys.Fs.exists("/b.txt")?
+        // The agent refuses too, whatever the script side lets through.
+        let bridge = std.sync.Shared.new_mutex(script_bridge("c9", "", "/", "", script_tools([bloodpie.tools.declarations()[0].clone(), declaration()], [])))
+        let ui = ui_new("")
+        let batch = nested_batch(bridge, ui, "[{\"name\":\"write\",\"args\":{\"path\":\"/b.txt\",\"content\":\"x\"}},{\"name\":\"codemode\",\"args\":{\"code\":\"return 1\"}},{\"name\":\"read\",\"args\":{\"path\":\"/a.txt\"}}]")
+        assert batch.calls.len() == 3
+        assert batch.calls[0].refused == "Unknown tool \"write\""
+        assert batch.calls[1].refused == "Unknown tool \"codemode\""
+        assert batch.calls[2].refused.is_empty() && batch.calls[2].id == "c9/3"
+        assert batch.message.content.len() == 1
+        let answer = nested_answer(bridge, ui, batch, [], [])
+        assert answer.text.starts_with("[{\"ok\":false,\"error\":\"Unknown tool \\\"write\\\"\"},{\"ok\":false,\"error\":\"Unknown tool \\\"codemode\\\"\"},")
+        std.sync.Shared.release_mutex(move ui)
+        std.sync.Shared.release_mutex(move bridge)
+    }
+}
+
+test "a script's tool call with invalid arguments is refused" {
+    provide { bloodpie.ai.Faux, bloodpie.ai.NoDeltas, std.sys.MemFs, std.sys.Process.Test, std.sys.Dns.Memory, std.sys.Poll.Test, std.sys.TlsRoots.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), std.sys.SystemStdio, std.sys.SystemEnv, bloodpie.ai.FauxClassifier, bloodpie.ai.FauxImageGen } {
+        std.sys.write_text("/a.txt", "secret")?
+        let reply = script_turn("local ok, err = pcall(tools.read, { path = { nested = true } })\ntext(tostring(ok) .. ': ' .. tostring(err))\nlocal ok2, err2 = pcall(tools.write, { path = '/c.txt' })\ntext(tostring(ok2) .. ': ' .. tostring(err2))\nlocal ok3, err3 = pcall(tools.read, function() end)\nreturn tostring(ok3) .. ': ' .. tostring(err3)")?
+        let said = bloodpie.ai.message_text(reply)
+        assert said.contains("false: invalid arguments for read:")
+        assert said.contains("false: invalid arguments for write:")
+        assert said.contains("false: The arguments of tools.read() are not JSON-serializable")
+        assert !said.contains("secret")
+        assert !std.sys.Fs.exists("/c.txt")?
+    }
+}
+
+test "an aborted turn stops the script before its tool call" {
+    provide { bloodpie.ai.Faux, bloodpie.ai.NoDeltas, std.sys.MemFs, std.sys.Process.Test, std.sys.Dns.Memory, std.sys.Poll.Test, std.sys.TlsRoots.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), std.sys.SystemStdio, std.sys.SystemEnv, bloodpie.ai.FauxClassifier, bloodpie.ai.FauxImageGen } {
+        let src = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move src)
+        src.cancel()
+        let reply = script_turn("pcall(tools.write, { path = '/d.txt', content = 'x' })\nreturn 'finished'", [], [], .Some(src.token()))?
+        assert reply.is_error
+        assert !bloodpie.ai.message_text(reply).contains("finished")
+        assert !std.sys.Fs.exists("/d.txt")?
+    }
+}
+
+test "script values cross to JSON and back" {
+    assert tool_identifier("my-tool") == "my_tool" && tool_identifier("mcp__docs__search") == "mcp__docs__search"
+    assert tool_identifier("7zip") == "_zip" && tool_identifier("") == "_"
+    let value = lua.Value.Table([
+        field("name", move lua.Value.from_str("a\"b")),
+        field("count", move lua.Value.Num(3.0)),
+        field("ratio", move lua.Value.Num(0.5)),
+        field("on", move lua.Value.Bool(true)),
+        field("items", move list([lua.Value.from_str("x"), lua.Value.Num(2.0)])),
+        field("none", move lua.Value.Table([])),
+    ])
+    assert (json_of(value) ?? "") == "{\"name\":\"a\\\"b\",\"count\":3,\"ratio\":0.5,\"on\":true,\"items\":[\"x\",2],\"none\":{}}"
+    // An empty table is an array where the tool's schema asks for one.
+    assert (json_of(value, "{\"type\":\"object\",\"properties\":{\"none\":{\"type\":\"array\"}}}") ?? "").ends_with("\"none\":[]}")
+    assert json_of(lua.Value.Function) is .None
+    let bytes = std.bytes.of_str("{\"a\":[1,null,\"two\"],\"b\":{\"c\":false},\"d\":null}")
+    let back = lua_of_json(std.json.Cursor.new(bytes.view_of())) catch { std.json.Bad { .. } => lua.Value.Nil }
+    assert (json_of(back) ?? "") == "{\"a\":{\"1\":1,\"3\":\"two\"},\"b\":{\"c\":false}}"
+}

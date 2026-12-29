@@ -100,6 +100,7 @@ fn result_message_hooked(w: ToolWork, r0: bloodpie.tools.Result, exts: Vec<blood
         r.text = patched.0
         r.is_error = patched.1
     }
+    bloodpie.codemode.note_result(ui_state, w.id, r.text == r0.text, r)
     result_message(w, r)
 }
 
@@ -226,17 +227,39 @@ fn service_generate_images(bridge: std.sync.Shared<std.sync.Mutex<bloodpie.codem
     bloodpie.codemode.images_result_json(model.clone(), result.clone())
 }
 
-fn exec_codemode_bridged(w: ToolWork, cwd: str, mut mcp_clients: bloodpie.mcp.Pool, exts: Vec<bloodpie.ext.Extension>, move ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) -> bloodpie.tools.Result needs { bloodpie.ai.Classifier, bloodpie.ai.ImageGen, std.sys.Fs, std.sys.Process, http.Client, std.tasks.Tasks, bloodpie.ai.Deltas, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+/// The tool calls of a script (`codemode`), run as the model's own calls are:
+/// the same gate, hooks, argument check and events. They are stopped when the
+/// turn is aborted or the script is out of time.
+fn run_script_calls(calls: bloodpie.ai.Message, move bridge: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.ToolBridge>>, w: ToolWork, cwd: str, mut mcp_clients: bloodpie.mcp.Pool, exts: Vec<bloodpie.ext.Extension>, only_tools: Vec<str>, move ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>, abort: Option<std.tasks.CancelToken>) -> (Vec<bloodpie.ai.Message>, Vec<str>) needs { bloodpie.ai.Classifier, bloodpie.ai.ImageGen, std.sys.Fs, std.sys.Process, http.Client, std.tasks.Tasks, bloodpie.ai.Deltas, std.sys.Stdio, std.sys.Clock } {
+    defer std.sync.Shared.release_mutex(move ui)
+    defer std.sync.Shared.release_mutex(move bridge)
+    let finished = std.tasks.CancelSource.new()
+    let ran: (Vec<bloodpie.ai.Message>, Vec<str>) = ([], [])
+    scope {
+        let control = std.tasks.scope_token()
+        scope {
+            let watcher = fork { bloodpie.codemode.cancel_when_stopped(bridge.share(), abort, finished.share(), control) }
+            // A call that never got a reply is reported to the script as failed.
+            if (try run_tools(calls, cwd, mut mcp_clients, exts, w.shell, only_tools, w.cmd_prefix, w.block_images, .Some(ui.share()), [], [], .None, w.auto_resize, w.img_max_w, w.img_max_h, w.img_max_bytes, w.session_env, w.home, abort)) is .Ok(done) { ran = done }
+            finished.cancel()
+            std.tasks.Task.join_ok(move watcher); ()
+        }
+    }
+    std.tasks.CancelSource.close(move finished)
+    ran
+}
+
+fn exec_codemode_bridged(w: ToolWork, cwd: str, mut mcp_clients: bloodpie.mcp.Pool, exts: Vec<bloodpie.ext.Extension>, move ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>, only_tools: Vec<str> = [], abort: Option<std.tasks.CancelToken> = .None) -> bloodpie.tools.Result needs { bloodpie.ai.Classifier, bloodpie.ai.ImageGen, std.sys.Fs, std.sys.Process, http.Client, std.tasks.Tasks, bloodpie.ai.Deltas, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
     defer std.sync.Shared.release_mutex(move ui)
     let code = bloodpie.tools.arg_str(w.arguments.clone(), "code")
-    // Always bridged: the service loop also answers models.classify, which
-    // needs the agent-side Classifier service.
-    let bridge = std.sync.Shared.new_mutex(bloodpie.codemode.ToolBridge { active: true, code, cwd: cwd.clone(), agent_root: w.home.clone() })
+    // Always bridged: the service loop runs the script's tool calls and
+    // answers models.classify, which needs the agent-side Classifier service.
+    let offered = assemble_tools(exts, mcp_clients, only_tools)
+    let bridge = std.sync.Shared.new_mutex(bloodpie.codemode.script_bridge(w.id, code, cwd, w.home, bloodpie.codemode.script_tools(offered.0, offered.1)))
     defer std.sync.Shared.release_mutex(move bridge)
+    bloodpie.codemode.bridge_abort(bridge, abort)
     scope {
         let task = fork { bloodpie.codemode.run_bridged(bridge.share(), ui.share()) }
-        let iters: u64 = 0
-        let timed_out = false
         loop {
             let req_name = ""
             let req_args = ""
@@ -252,24 +275,20 @@ fn exec_codemode_bridged(w: ToolWork, cwd: str, mut mcp_clients: bloodpie.mcp.Po
                     bloodpie.tools.Result { text: service_classify(bridge, req_args.clone()) }
                 } else if req_name == "__generate_images__" {
                     bloodpie.tools.Result { text: service_generate_images(bridge, req_args.clone()) }
-                } else if bloodpie.mcp.is_mcp_tool(req_name.clone()) {
-                    bloodpie.mcp.dispatch(mut mcp_clients, req_name.clone(), req_args.clone())
-                } else if bloodpie.ext.find_extension(exts.clone(), req_name.clone()) is .Some(ext2) {
-                    bloodpie.ext.run_extension(ext2, req_name.clone(), req_args.clone(), cwd.clone(), .Some(ui.share()))
                 } else {
-                    bloodpie.tools.execute_with_shell(req_name.clone(), req_args.clone(), cwd.clone(), w.shell.clone(), w.cmd_prefix.clone(), w.session_env.clone(), w.home) catch { std.sys.IoError { .. } => bloodpie.tools.Result { text: "tool io error", is_error: true } }
+                    // A script's tool calls take the path the model's own calls take.
+                    let batch = bloodpie.codemode.nested_batch(bridge, ui, req_args)
+                    let ran = run_script_calls(batch.message, bridge.share(), w, cwd, mut mcp_clients, exts, only_tools, ui.share(), abort)
+                    bloodpie.codemode.nested_answer(bridge, ui, batch, ran.0, ran.1)
                 }
                 bloodpie.codemode.record_nested(bridge, req_name.clone(), req_args.clone(), !rr.is_error, t0, std.sys.Clock.wall().ns, if rr.is_error { rr.text.clone() } else { "".clone() })
                 std.sync.Shared.with_mutex<bloodpie.codemode.ToolBridge, ()>(bridge, { mut b => b.answer = rr.text.clone(); for d in rr.appended { b.appended.push(move d.clone()) }; b.has_answer = true })
             }
             if finished { break }
-            iters += 1
-            if iters > 30000 { timed_out = true; break }
-            let _sl: Option<()> = try std.tasks.sleep(std.time.millis(10))
-        }
-        if timed_out {
-            std.tasks.Task.cancel(move task)
-            return bloodpie.tools.Result { text: "codemode: timed out after 300s", is_error: true }
+            // An aborted turn ends the script at its next call into the host.
+            bloodpie.codemode.bridge_abort(bridge, abort)
+            let slept: Option<()> = try std.tasks.sleep(std.time.millis(10))
+            if slept is .None { std.sys.Clock.sleep(std.time.millis(2)) }
         }
         std.tasks.Task.join_ok(move task)
     }
@@ -297,7 +316,7 @@ pub fn session_env_lines(model: bloodpie.ai.Model, thinking: bloodpie.ai.Thinkin
     out
 }
 
-pub fn run_tools(msg: bloodpie.ai.Message, cwd: str, mut mcp_clients: bloodpie.mcp.Pool, exts: Vec<bloodpie.ext.Extension> = [], shell: str = "sh", only_tools: Vec<str> = [], cmd_prefix: str = "", block_images: bool = false, move ui: Option<std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>> = .None, searchable: Vec<bloodpie.ai.ToolDecl> = [], declared: Vec<str> = [], move loaded: Option<std.sync.Shared<std.sync.Mutex<Vec<bloodpie.ai.ToolDecl>>>> = .None, auto_resize: bool = true, img_max_w: u64 = 0, img_max_h: u64 = 0, img_max_bytes: u64 = 0, session_env: Vec<str> = [], home: str = "") -> (Vec<bloodpie.ai.Message>, Vec<str>) needs { bloodpie.ai.Classifier, bloodpie.ai.ImageGen, std.sys.Fs, std.sys.Process, http.Client, std.tasks.Tasks, bloodpie.ai.Deltas, std.sys.Stdio , std.sys.Clock} fails { std.sys.IoError } {
+pub fn run_tools(msg: bloodpie.ai.Message, cwd: str, mut mcp_clients: bloodpie.mcp.Pool, exts: Vec<bloodpie.ext.Extension> = [], shell: str = "sh", only_tools: Vec<str> = [], cmd_prefix: str = "", block_images: bool = false, move ui: Option<std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>> = .None, searchable: Vec<bloodpie.ai.ToolDecl> = [], declared: Vec<str> = [], move loaded: Option<std.sync.Shared<std.sync.Mutex<Vec<bloodpie.ai.ToolDecl>>>> = .None, auto_resize: bool = true, img_max_w: u64 = 0, img_max_h: u64 = 0, img_max_bytes: u64 = 0, session_env: Vec<str> = [], home: str = "", abort: Option<std.tasks.CancelToken> = .None) -> (Vec<bloodpie.ai.Message>, Vec<str>) needs { bloodpie.ai.Classifier, bloodpie.ai.ImageGen, std.sys.Fs, std.sys.Process, http.Client, std.tasks.Tasks, bloodpie.ai.Deltas, std.sys.Stdio , std.sys.Clock} fails { std.sys.IoError } {
     let drafts_all: Vec<str> = []
     let ui_state = bloodpie.codemode.ui_take(move ui)
     defer std.sync.Shared.release_mutex(move ui_state)
@@ -320,7 +339,8 @@ pub fn run_tools(msg: bloodpie.ai.Message, cwd: str, mut mcp_clients: bloodpie.m
                 }
                 let gated = {
                     let is_builtin = { let f = false; for d in bloodpie.tools.declarations() { if d.name == name { f = true } }; f }
-                    let allowed = { let f = only_tools.is_empty(); for n2 in only_tools { if n2.trim() == name { f = true } }; f }
+                    // `codemode` is also on when it was offered without being listed (MCP tools kept for scripts).
+                    let allowed = { let f = only_tools.is_empty() || (name == "codemode" && declared.contains("codemode")); for n2 in only_tools { if n2.trim() == name { f = true } }; f }
                     (is_builtin || name == "codemode") && !allowed
                 }
                 if gated {
@@ -339,7 +359,7 @@ pub fn run_tools(msg: bloodpie.ai.Message, cwd: str, mut mcp_clients: bloodpie.m
                         continue
                     }
                 }
-                let hooked: Option<str> = if name == "codemode" { .Some(arguments.clone()) } else { bloodpie.ext.before_tool(exts.clone(), name.clone(), arguments.clone(), cwd.clone(), .Some(ui_state.share())) }
+                let hooked: Option<str> = bloodpie.ext.before_tool(exts.clone(), name.clone(), arguments.clone(), cwd.clone(), .Some(ui_state.share()))
                 match hooked {
                     .Some(a2) => {
                         let w = ToolWork { id: id.clone(), name: name.clone(), arguments: a2, schema_json, shell: shell.clone(), cmd_prefix: cmd_prefix.clone(), block_images, auto_resize, img_max_w, img_max_h, img_max_bytes, session_env: session_env.clone(), home: home.clone() }
@@ -419,7 +439,7 @@ pub fn run_tools(msg: bloodpie.ai.Message, cwd: str, mut mcp_clients: bloodpie.m
                 let r = if !invalid.is_empty() {
                     bloodpie.tools.Result { text: "invalid arguments for ${w.name}: $invalid", is_error: true }
                 } else if w.name == "codemode" {
-                    exec_codemode_bridged(w.clone(), cwd.clone(), mut mcp_clients, exts.clone(), ui_state.share())?
+                    exec_codemode_bridged(w.clone(), cwd.clone(), mut mcp_clients, exts.clone(), ui_state.share(), only_tools, abort)?
                 } else if w.name == "tool_search" {
                     let q = bloodpie.tools.json_str(w.arguments.clone(), "query")
                     let hits: Vec<str> = []
@@ -761,7 +781,7 @@ pub fn run_hosted_traced(model: bloodpie.ai.Model, system: str, history: Vec<blo
             for d in bloodpie.ext.emit(exts, "turn_end", "{\"turn\":$rounds}", cwd, .Some(ui_state.share())) { drafts_all.push(move d.clone()) }
             bloodpie.ai.Deltas.event("turn_end", "{\"message\":${bloodpie.rpc.message_json(reply, eff_model.provider, eff_model.id, bloodpie.cli.now_ms())},\"toolResults\":[]}")
         } else {
-            let results_pair = run_tools(reply, cwd, mut mcp_clients, exts, shell, only_tools, cmd_prefix, block_images, .Some(ui_state.share()), searchable.clone(), decl_names(tools.clone()), .Some(loaded_box.share()), auto_resize, model.image_max_w, model.image_max_h, model.image_max_bytes, session_env_lines(model.clone(), thinking, session_id.clone(), session_file.clone()), agent_root.clone())?
+            let results_pair = run_tools(reply, cwd, mut mcp_clients, exts, shell, only_tools, cmd_prefix, block_images, .Some(ui_state.share()), searchable.clone(), decl_names(tools.clone()), .Some(loaded_box.share()), auto_resize, model.image_max_w, model.image_max_h, model.image_max_bytes, session_env_lines(model.clone(), thinking, session_id.clone(), session_file.clone()), agent_root.clone(), abort)?
             let results = results_pair.0.clone()
             for d in results_pair.1 { drafts_all.push(move d.clone()) }
             for r in results { st.messages.push(move r.clone()) }
@@ -1244,7 +1264,7 @@ pub fn run_buffered(model: bloodpie.ai.Model, system: str, history: Vec<bloodpie
         bloodpie.ai.Deltas.event("turn_end", "$rounds")
             break
         }
-        let results = run_tools(reply.clone(), cwd.clone(), mut mcp_clients, exts.clone(), shell.clone(), only_tools.clone(), cmd_prefix.clone(), block_images, .Some(ui_state.share()), searchable.clone(), decl_names(tools.clone()), .Some(loaded_box.share()), auto_resize, model.image_max_w, model.image_max_h, model.image_max_bytes, session_env_lines(model.clone(), thinking, session_id.clone(), session_file.clone()), agent_root.clone())?.0.clone()
+        let results = run_tools(reply.clone(), cwd.clone(), mut mcp_clients, exts.clone(), shell.clone(), only_tools.clone(), cmd_prefix.clone(), block_images, .Some(ui_state.share()), searchable.clone(), decl_names(tools.clone()), .Some(loaded_box.share()), auto_resize, model.image_max_w, model.image_max_h, model.image_max_bytes, session_env_lines(model.clone(), thinking, session_id.clone(), session_file.clone()), agent_root.clone(), abort)?.0.clone()
         for r in results { st.messages.push(move r.clone()) }
         rounds += 1
     }

@@ -24,7 +24,7 @@ pub fn frame_result(ok: bool, wall_ms: u64, output: str) -> str {
 pub fn declaration() -> bloodpie.ai.ToolDecl {
     bloodpie.ai.ToolDecl {
         name: "codemode",
-        description: "Run a Lua script that calls tools (tools_read(path), tools_write(path,content), tools_edit(path,old,new), tools_bash(cmd), tools_grep(pattern), tools_find(pattern), tools_ls(path)), persists values with store(key,value)/load(key), discovers functions with tools_search(query), calls any connected MCP/extension tool with tool_call(name, args_json) (also call_tool / tools.call / api.call), uses the tools.* table / api object aliases, and emits output with text(v). Only the output reaches you.",
+        description: "Run a Lua script that calls tools. A tool is `tools.<name>(args)` with one table of arguments, as in `tools.read({ path = \"a.txt\" })`; `ALL_TOOLS` lists the tools a script can call. A call returns the tool's text, or a table for a tool with structured results (`tools.bash` returns `{ output, truncated, exit_code, wall_time_seconds }`), and raises an error when the tool fails (catch it with `pcall`). `store(key, value)` and `load(key)` keep strings between scripts. Emit output with `text(v)` or `return`: only the output reaches you.",
         parameters_json: "{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\"}},\"required\":[\"code\"]}",
         grammar: "start: options_source | plain_source\noptions_source: OPTIONS_LINE NEWLINE SOURCE\nplain_source: SOURCE\n\nOPTIONS_LINE: /[ \t]*\\/\\/ @options:[^\\r\\n]*/\nNEWLINE: /\\r?\\n/\nSOURCE: /[\\s\\S]+/\n",
     }
@@ -155,6 +155,10 @@ pub struct UiState {
     seq: u64 = 0,
     question: str = "",
     answer: Option<str> = .None,
+    /// While a script's tool calls run: the script's call id, and the result
+    /// of each call with whether its text is as the tool gave it (`note_result`).
+    nested_parent: str = "",
+    nested_seen: Vec<(str, bloodpie.tools.Result, bool)> = [],
 }
 
 /// Prompt text for terminal/TUI presentation of a dialog.
@@ -519,10 +523,27 @@ pub struct ToolBridge {
     agent_root: str = "",
     providers: Vec<str> = [],
     images_out: Vec<(str, str)> = [],
+    /// A script the model wrote (`run_script`): the id of its `codemode` call
+    /// and the tools it may call. Extension code leaves these unset.
+    call_id: str = "",
+    catalog: Vec<bloodpie.ai.ToolDecl> = [],
+    /// Set by the agent when the turn is aborted. `stop` says why the host
+    /// ended the script: "aborted", "timeout", "exit" or "output".
+    abort: bool = false,
+    stop: str = "",
+    /// Monotonic time after which the script is out of time; 0 is no limit.
+    deadline: u64 = 0,
+    seq: u64 = 0,
+    arg_bytes: u64 = 0,
+    /// The script's tool calls as `(name, status)` and as rows of the result's details.
+    calls: Vec<(str, str)> = [],
+    call_rows: Vec<str> = [],
 }
 
 /// Record one nested tool call (Pi NestedToolCalls; bounded at 64).
 pub fn record_nested(bridge: std.sync.Shared<std.sync.Mutex<ToolBridge>>, name: str, args_json: str, ok: bool, started_ns: i64, ended_ns: i64, error: str = "") {
+    // A script's tool calls are recorded one by one, by `nested_answer`.
+    if name == BATCH { return }
     std.sync.Shared.with_mutex<ToolBridge, ()>(bridge, { mut b =>
         if b.nested.len() >= 64 { b.nested_complete = false; return }
         let seq = b.nested.len() + 1
@@ -537,6 +558,7 @@ pub layer ToolsHost(out: std.sync.Shared<std.sync.Mutex<Vec<str>>>, cwd: str, st
     fn call(name: str, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
         let argv: Vec<lua.Value> = []
         for a in args { argv.push(move a.clone()) }
+        if name.starts_with("__cm_") { return script_host(name, argv, out, bridge)? }
         if name == "ui_confirm" {
             let ans = ui_dialog(ui, "confirm", arg(argv.clone(), 0), arg(argv.clone(), 1), [])
             return [lua.Value.Bool(ans == "true")]
@@ -814,7 +836,7 @@ pub fn run_bridged(move bridge: std.sync.Shared<std.sync.Mutex<ToolBridge>>, mov
     let cwd = ""
     std.sync.Shared.with_mutex<ToolBridge, ()>(bridge, { mut b => code = b.code.clone(); cwd = b.cwd.clone() })
     let r = run_script(code, cwd, ui.share(), .Some(bridge.share()))
-    std.sync.Shared.with_mutex<ToolBridge, ()>(bridge, { mut b => b.result = r.text.clone(); b.is_error = r.is_error; for d in r.appended { b.appended.push(move d.clone()) }; b.done = true })
+    std.sync.Shared.with_mutex<ToolBridge, ()>(bridge, { mut b => b.result = r.text.clone(); b.is_error = r.is_error; for d in r.appended { b.appended.push(move d.clone()) }; if !r.details.is_empty() { b.details = r.details.clone() }; b.done = true })
     std.sync.Shared.release_mutex(move bridge)
 }
 
@@ -1021,6 +1043,10 @@ pub fn bridge_usage(bridge: std.sync.Shared<std.sync.Mutex<ToolBridge>>) -> bloo
     u
 }
 
+/// Runs one script the model wrote and frames what it printed (Pi result
+/// shape). Its tool calls go over `bridge_in` to the agent, which runs them as
+/// it runs the model's own calls. Without a bridge, as in Pi without a
+/// session, a script has no tools.
 pub fn run_script(code: str, cwd: str, move ui: std.sync.Shared<std.sync.Mutex<UiState>>, move bridge_in: Option<std.sync.Shared<std.sync.Mutex<ToolBridge>>> = .None, home: str = "") -> bloodpie.tools.Result needs { std.sys.Fs, std.sys.Process, std.sys.Stdio , std.sys.Clock, bloodpie.ai.Deltas} {
     defer std.sync.Shared.release_mutex(move ui)
     let bridge: std.sync.Shared<std.sync.Mutex<ToolBridge>> = match bridge_in {
@@ -1034,13 +1060,17 @@ pub fn run_script(code: str, cwd: str, move ui: std.sync.Shared<std.sync.Mutex<U
     let store = std.sync.Shared.new_mutex<Vec<(str, str)>>(load_store(cwd.clone()))
     defer std.sync.Shared.release_mutex(move store)
     let vm = lua.Vm.with_limits(lua.Limits { max_steps: 2_000_000 }) catch { _ => return bloodpie.tools.Result { text: "codemode: vm init failed", is_error: true } }
-    register_all(mut vm)
+    register_script(mut vm)
     let notes = std.sync.Shared.new_mutex<Vec<str>>([])
     defer std.sync.Shared.release_mutex(move notes)
     let appended = appended_box()
     defer std.sync.Shared.release_mutex(move appended)
-    let result = provide { ToolsHost(out, cwd.clone(), store, notes, ui, bridge, appended) , std.sys.SystemStdio } {
-        try vm.eval_with_host("${prelude()}$code")
+    // The prelude runs as its own chunk, so the script's line numbers are its own.
+    let result: Result<lua.Value, lua.Error> = provide { ToolsHost(out, cwd.clone(), store, notes, ui, bridge, appended) , std.sys.SystemStdio } {
+        match try vm.eval_with_host(SCRIPT_PRELUDE) {
+            .Ok(_) => try vm.eval_with_host(code),
+            .Err(e) => .Err(e),
+        }
     }
     let entries: Vec<(str, str)> = []
     std.sync.Shared.with_mutex<Vec<(str, str)>, ()>(store, { mut v => for e in v { entries.push(move e.clone()) } })
@@ -1071,16 +1101,25 @@ test "codemode contract" {
     assert frame_result(true, 12, "out") == "Script completed (12ms)\nout"
 }
 
-test "codemode runs lua tools" {
+test "a script without a session has no tools" {
     provide { std.sys.MemFs, std.sys.Process.Test, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Fixed, bloodpie.ai.NoDeltas, bloodpie.ai.FauxClassifier } {
         std.sys.write_text("/a.txt", "lua-was-here")?
-        let r = run_script("local s = tools_read('/a.txt'); text('got:' .. s); return 'done'", "/", ui_new(""))
-        assert !r.is_error
-        assert r.nested_calls.len() == 1
-        assert r.nested_calls[0].contains("\"name\":\"read\"")
-        assert r.nested_calls[0].contains("\"status\":\"ok\"")
-        assert r.text.contains("got:lua-was-here")
-        assert r.text.contains("done")
+        // Only the agent runs tools (hooks, allowlist, argument check): a
+        // script started without one cannot reach a file.
+        let r = run_script("return tools.read({ path = '/a.txt' })", "/", ui_new(""))
+        assert r.is_error
+        assert r.text.contains("tools.read does not exist.")
+        assert !r.text.contains("lua-was-here")
+        assert r.nested_calls.is_empty()
+        // The host functions extensions use are not globals of a script.
+        let old = run_script("return tools_read('/a.txt')", "/", ui_new(""))
+        assert old.is_error && !old.text.contains("lua-was-here")
+        let raw = run_script("return __cm_call('read', { path = '/a.txt' })", "/", ui_new(""))
+        assert raw.is_error && !raw.text.contains("lua-was-here")
+        let fine = run_script("text('got:' .. #ALL_TOOLS); return 'done'", "/", ui_new(""))
+        assert !fine.is_error
+        assert fine.text.contains("got:0")
+        assert fine.text.contains("done")
         let num = run_script("text(6 * 7)", "/", ui_new(""))
         assert num.text.contains("42")
         let bad = run_script("error('boom')", "/", ui_new(""))
@@ -1090,9 +1129,5 @@ test "codemode runs lua tools" {
         assert !put.is_error
         let got = run_script("text('loaded=' .. load('k'))", "/", ui_new(""))
         assert got.text.contains("loaded=persisted-7")
-        let via_table = run_script("local s = tools.read('/a.txt'); api.text('tbl:' .. s)", "/", ui_new(""))
-        assert via_table.text.contains("tbl:lua-was-here")
-        let found = run_script("text(tools_search('persist'))", "/", ui_new(""))
-        assert found.text.contains("store(key, value)")
     }
 }
