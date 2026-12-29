@@ -553,7 +553,7 @@ test "a provider without a base URL is refused and nothing is sent" {
     assert unfilled.contains("needs CLOUDFLARE_ACCOUNT_ID")
     // The transport fails before any request, and the key is not in the text.
     let msgs: Vec<bloodpie.ai.Message> = [bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text("hi")] }]
-    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, bloodpie.ai.NoDeltas, std.tasks.PoolTasks, std.sys.MemFs, Http([("nvidia", "sk-nvidia-secret")], 0, 0, 60000, 0, "", "", false) } {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, bloodpie.ai.NoDeltas, std.tasks.PoolTasks, std.sys.MemFs, std.sys.Process.Test, std.sys.Random.Fixed, Http([("nvidia", "sk-nvidia-secret")], 0, 0, 60000, 0, "", "", false) } {
         let buffered = match try bloodpie.ai.Transport.complete(nvidia.clone(), "sys", msgs.clone(), [], bloodpie.ai.Options {}) { .Ok(_) => "".clone(), .Err(e) => e.message.clone() }
         let streamed = match try bloodpie.ai.Transport.stream(nvidia.clone(), "sys", msgs.clone(), [], bloodpie.ai.Options {}) { .Ok(_) => "".clone(), .Err(e) => e.message.clone() }
         assert buffered.contains("No base URL for provider nvidia") && !buffered.contains("sk-nvidia-secret")
@@ -1138,7 +1138,21 @@ fn url_encode(v: str) -> str {
 pub fn load_keys(include_stored: bool = true) -> Vec<(str, str)> needs { std.sys.Env, std.sys.Fs, std.sys.Process, http.Client, std.sys.Clock, std.sys.Random } {
     let out: Vec<(str, str)> = []
     let home = std.sys.Env.var("HOME") ?? ""
-    start_upkeep(bloodpie.config.agent_root(home.clone()))
+    let stored_root = bloodpie.config.agent_root(home.clone())
+    start_upkeep(stored_root.clone())
+    // Stored keys written as a command or with environment names are worked
+    // out once, here, for the whole run (Pi runs a command when the key is
+    // first needed and keeps what it printed for the process).
+    let ultra_secret = std.sys.Env.var("BLOODPIE_GOOGLE_ULTRA_CLIENT_SECRET") ?? ""
+    let ultra_id = std.sys.Env.var("BLOODPIE_GOOGLE_ULTRA_CLIENT_ID") ?? ""
+    if !ultra_secret.is_empty() { out.push(move (ULTRA_CLIENT.clone(), "$ultra_id|$ultra_secret".clone())) }
+    for p in bloodpie.config.stored_auth_providers_in(stored_root.clone()) {
+        let raw = stored_api_key(stored_root.clone(), p.clone())
+        if bloodpie.catalog.config_value_is_indirect(raw.clone()) {
+            let value = bloodpie.catalog.resolve_config_value(raw.clone(), stored_env_pairs(stored_root.clone(), p.clone())) ?? ""
+            out.push(move (stored_name(p.clone(), raw), value))
+        }
+    }
     let aws_region = std.sys.Env.var("AWS_REGION") ?? std.sys.Env.var("AWS_DEFAULT_REGION") ?? ""
     let aws_id = std.sys.Env.var("AWS_ACCESS_KEY_ID") ?? ""
     let aws_secret = std.sys.Env.var("AWS_SECRET_ACCESS_KEY") ?? ""
@@ -1181,8 +1195,8 @@ pub fn load_keys(include_stored: bool = true) -> Vec<(str, str)> needs { std.sys
         // Pi precedence: stored credential (auth.json) beats environment.
         let entry = if include_stored { bloodpie.config.auth_entry(home, p) } else { ("", "") }
         if !entry.0.is_empty() {
-            let v = if entry.1.is_empty() { entry.0.clone() } else { "${entry.0}|${entry.1}" }
-            out.push(move (p.clone(), v))
+            let v = if entry.1.is_empty() { sendable_stored(out.clone(), p.clone(), entry.0.clone()) ?? "" } else { "${entry.0}|${entry.1}".clone() }
+            if !v.is_empty() { out.push(move (p.clone(), v)) }
             continue
         }
         if p == "anthropic" {
@@ -1204,7 +1218,10 @@ pub fn load_keys(include_stored: bool = true) -> Vec<(str, str)> needs { std.sys
     for kv in out { if kv.0 == "google-vertex" { has_vertex = true } }
     if !has_vertex {
         let vertex_root = bloodpie.config.agent_root(home.clone())
-        let minted = bloodpie.vertex.resolve(vertex_root.clone(), home.clone()) catch { _ => "" }
+        let found = bloodpie.vertex.resolve(vertex_root.clone(), home.clone()) catch { _ => "" }
+        // An exchanged token names what it came from, so the session can exchange again in time.
+        if found.contains("|") { out.push(move ("env:VERTEX_SOURCE".clone(), bloodpie.vertex.source_of(bloodpie.vertex.ambient(vertex_root.clone(), home.clone())))) }
+        let minted = sendable_stored(out.clone(), "google-vertex", found) ?? ""
         if !minted.is_empty() { out.push(move ("google-vertex".clone(), minted)) } else {
             let why = bloodpie.vertex.problem(bloodpie.vertex.ambient(vertex_root, home.clone()))
             if !why.is_empty() { out.push(move ("env:VERTEX_PROBLEM".clone(), why)) }
@@ -1225,7 +1242,8 @@ pub fn load_keys(include_stored: bool = true) -> Vec<(str, str)> needs { std.sys
             for e in out { if e.0 == m.provider { seen = true } }
             if !seen && include_stored {
                 let entry = bloodpie.config.auth_entry(home.clone(), m.provider.clone())
-                if !entry.0.is_empty() { out.push(move (m.provider.clone(), entry.0.clone())) }
+                let sendable = if entry.0.is_empty() { "".clone() } else { sendable_stored(out.clone(), m.provider.clone(), entry.0.clone()) ?? "" }
+                if !sendable.is_empty() { out.push(move (m.provider.clone(), sendable)) }
             }
         }
     }
@@ -1349,6 +1367,113 @@ fn with_stored(keys: Vec<(str, str)>, root: str, provider: str, value: str) -> V
     out
 }
 
+fn auth_text(root: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text("$root/auth.json") catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+}
+
+/// The `key` of a stored API-key credential as it is written in auth.json
+/// ("" for an account sign-in, which has none).
+fn stored_api_key(root: str, provider: str) -> str needs { std.sys.Fs } {
+    let text = auth_text(root)
+    if text.is_empty() { return "" }
+    let got: Option<str> = try {
+        let doc = std.json.Cursor.new(std.bytes.of_str(text).view_of())
+        match doc.get_field(provider.clone())? {
+            .Some(entry) => entry.opt_str("key")? ?? "",
+            .None => "".clone(),
+        }
+    }
+    got ?? ""
+}
+
+/// The stored credential's `env` object: its values win over the
+/// environment for that provider (Pi credential env).
+fn stored_env_pairs(root: str, provider: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    let text = auth_text(root)
+    if text.is_empty() { return out }
+    let _walked: Option<bool> = try {
+        let doc = std.json.Cursor.new(std.bytes.of_str(text).view_of())
+        if doc.get_field(provider.clone())? is .Some(entry) {
+            if entry.get_field("env")? is .Some(env) {
+                let walk = env.clone()
+                loop (g: u64 = 0) {
+                    if g > 64 { break }
+                    match walk.next_field()? {
+                        .Some(f) => { out.push(move (f.key_str()?, f.value.as_str()?)) },
+                        .None => break,
+                    }
+                    continue(g + 1)
+                }
+            }
+        }
+        true
+    }
+    out
+}
+
+fn stored_name(provider: str, raw: str) -> str { "stored:$provider:$raw" }
+
+/// Where `load_keys` puts Google AI Ultra's client id and secret
+/// ("id|secret") for the session's renewals.
+const ULTRA_CLIENT: str = "google-ai-ultra:client"
+
+/// A stored key as it is sent: itself, or what was worked out for a key
+/// written as a `!command` or with `$$NAME` references. `.None` when that
+/// did not resolve: the text as written is never used as a key.
+fn sendable_stored(keys: Vec<(str, str)>, provider: str, raw: str) -> Option<str> {
+    if !bloodpie.catalog.config_value_is_indirect(raw.clone()) { return .Some(raw.clone()) }
+    let want = stored_name(provider, raw)
+    for kv in keys { if kv.0 == want && !kv.1.is_empty() { return .Some(kv.1.clone()) } }
+    .None
+}
+
+/// For the provider lists of `/login`: whether the provider's stored key is
+/// a command or a template that did not resolve (Pi shows "stored key did
+/// not resolve"). `keys` is what `load_keys` returned.
+pub fn stored_key_unresolved(keys: Vec<(str, str)>, root: str, provider: str) -> bool needs { std.sys.Fs } {
+    let raw = stored_api_key(root, provider.clone())
+    !raw.is_empty() && sendable_stored(keys, provider, raw) is .None
+}
+
+/// What a long session needs and only a caller with a child process can
+/// do. A Google AI Ultra token is renewed before it expires (its request is
+/// signed by openssl). Vertex credentials are exchanged again when the kept
+/// token is fifty minutes old. A key stored during this session as a
+/// command, or with names from its own env, is worked out (one stored
+/// before the start was worked out by `load_keys`, once). The transport has
+/// no environment, so what comes from it travels in `keys`.
+fn session_upkeep(keys: Vec<(str, str)>, root: str, model: bloodpie.ai.Model, opts: bloodpie.ai.Options) -> Vec<(str, str)> needs { std.sys.Fs, std.sys.Process, http.Client, std.sys.Clock, std.sys.Random } fails { bloodpie.ai.ProviderError } {
+    if root.is_empty() || !opts.api_key.is_empty() { return keys.clone() }
+    if model.provider == "google-ai-ultra" {
+        let client = raw_key(keys.clone(), ULTRA_CLIENT)
+        let cut = client.find("|") ?? client.len()
+        let secret = if cut < client.len() { client[cut + 1..client.len()].clone() } else { "".clone() }
+        let _renewed = bloodpie.signin.renew_ultra_with(root.clone(), client[0..cut].clone(), secret) catch {
+            bloodpie.signin.SigninError { message } => fail bloodpie.ai.ProviderError { message: "OAuth refresh failed for google-ai-ultra: $message. Sign in again with /login google-ai-ultra" },
+        }
+        return keys.clone()
+    }
+    if model.provider == "google-vertex" && !fact(keys.clone(), "VERTEX_SOURCE").is_empty() {
+        let fresh = bloodpie.vertex.exchange(root.clone(), fact(keys.clone(), "VERTEX_SOURCE")) catch { std.sys.IoError { .. } => "" }
+        if !fresh.contains("|") || fresh == raw_key(keys.clone(), "google-vertex") { return keys.clone() }
+        let out: Vec<(str, str)> = []
+        for kv in keys { if kv.0 != "google-vertex" { out.push(move (kv.0.clone(), kv.1.clone())) } }
+        out.push(move ("google-vertex".clone(), fresh))
+        return out
+    }
+    let raw = stored_api_key(root.clone(), model.provider.clone())
+    if bloodpie.catalog.config_value_is_indirect(raw.clone()) && sendable_stored(keys.clone(), model.provider.clone(), raw.clone()) is .None {
+        let worked = if raw.starts_with("!") { bloodpie.catalog.run_config_command(raw.clone()) } else { bloodpie.catalog.resolve_config_template(raw.clone(), stored_env_pairs(root.clone(), model.provider.clone())) }
+        if worked is .Some(value) {
+            let out = keys.clone()
+            out.push(move (stored_name(model.provider.clone(), raw), value))
+            return out
+        }
+    }
+    keys.clone()
+}
+
 /// The provider's credential for this request. A stored credential wins
 /// over the environment and is re-read every time, so a sign-in or sign-out
 /// in another window takes effect at once. An account token with under five
@@ -1375,6 +1500,12 @@ fn request_keys(keys: Vec<(str, str)>, root: str, model: bloodpie.ai.Model, opts
     }
     let entry = bloodpie.config.auth_entry_in(root.clone(), model.provider.clone())
     if entry.0.is_empty() { return keys.clone() }
+    let entry: (str, str) = if !entry.1.is_empty() { entry } else {
+        match sendable_stored(keys.clone(), model.provider.clone(), entry.0.clone()) {
+            .Some(value) => (value, "".clone()),
+            .None => fail bloodpie.ai.ProviderError { message: "The stored key for ${model.provider} did not resolve: its command failed or printed nothing, or it names an environment variable that is not set. Correct it (bloodpie auth login ${model.provider}) and start bloodpie again." },
+        }
+    }
     if model.provider == "amazon-bedrock" && !entry.0.contains("|") {
         // A stored Bedrock key is a bearer token (Pi bedrockAuth); the region is the stored or ambient one.
         let held = with_stored(keys.clone(), root, "amazon-bedrock", "")
@@ -3331,7 +3462,7 @@ test "Pi Messages request and stream (Radius wire)" {
         if plain.body is .Json { data: body } { assert body == "{\"model\":\"auto\",\"context\":{\"messages\":[]},\"options\":{}}" } else { assert false }
     }
     let ok = "data: {\"type\":\"start\"}\n\ndata: {\"type\":\"thinking_start\",\"contentIndex\":0}\n\ndata: {\"type\":\"thinking_delta\",\"contentIndex\":0,\"delta\":\"hm\"}\n\ndata: {\"type\":\"thinking_end\",\"contentIndex\":0,\"content\":\"hmm\",\"contentSignature\":\"sig1\"}\n\ndata: {\"type\":\"text_start\",\"contentIndex\":1}\n\ndata: {\"type\":\"text_delta\",\"contentIndex\":1,\"delta\":\"Hel\"}\n\ndata: {\"type\":\"text_end\",\"contentIndex\":1,\"content\":\"Hello\"}\n\ndata: {\"type\":\"toolcall_start\",\"contentIndex\":2,\"id\":\"t1\",\"toolName\":\"ls\"}\n\ndata: {\"type\":\"toolcall_delta\",\"contentIndex\":2,\"delta\":\"{\\\"pa\"}\n\ndata: {\"type\":\"toolcall_end\",\"contentIndex\":2,\"toolCall\":{\"type\":\"toolCall\",\"id\":\"t1\",\"name\":\"ls\",\"arguments\":{\"path\":\"src\"}}}\n\ndata: {\"type\":\"done\",\"reason\":\"toolUse\",\"usage\":{\"input\":11,\"output\":7,\"cacheRead\":3,\"cacheWrite\":2,\"totalTokens\":23,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"responseId\":\"r-1\",\"responseModel\":\"claude-x\"}\n\n"
-    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, bloodpie.ai.NoDeltas, std.tasks.PoolTasks, std.sys.MemFs, Http([("radius", "radius-key")], 0, 0, 60000, 0, "", "", false) } {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, bloodpie.ai.NoDeltas, std.tasks.PoolTasks, std.sys.MemFs, std.sys.Process.Test, std.sys.Random.Fixed, Http([("radius", "radius-key")], 0, 0, 60000, 0, "", "", false) } {
         http.ClientStubCtrl.on_post("/v1/messages", 200, ok)
         for streamed in [true, false] {
             let reply = if streamed { bloodpie.ai.Transport.stream(m.clone(), "sys", hist.clone(), tools.clone(), bloodpie.ai.Options {})? } else { bloodpie.ai.Transport.complete(m.clone(), "sys", hist.clone(), tools.clone(), bloodpie.ai.Options {})? }
@@ -3585,12 +3716,12 @@ fn http_stream(keys: Vec<(str, str)>, model: bloodpie.ai.Model, system: str, mes
 
 /// Real HTTP transport (Blood `pkg/http`); keys pre-loaded via `load_keys()`
 /// (--api-key opts still win per call). Shareable: safe in task workers.
-pub layer Http(move keys: Vec<(str, str)>, retry_max: u64, retry_delay_ms: u64, timeout_ms: u64, idle_ms: u64, retention: str, root: str, offline: bool): bloodpie.ai.Transport needs { std.sys.Fs, http.Client, std.sys.Clock, bloodpie.ai.Deltas, std.tasks.Tasks } {
+pub layer Http(move keys: Vec<(str, str)>, retry_max: u64, retry_delay_ms: u64, timeout_ms: u64, idle_ms: u64, retention: str, root: str, offline: bool): bloodpie.ai.Transport needs { std.sys.Fs, http.Client, std.sys.Clock, bloodpie.ai.Deltas, std.tasks.Tasks, std.sys.Process, std.sys.Random } {
     fn complete(model: bloodpie.ai.Model, system: str, messages: Vec<bloodpie.ai.Message>, tools: Vec<bloodpie.ai.ToolDecl>, opts: bloodpie.ai.Options) -> bloodpie.ai.Message fails { bloodpie.ai.ProviderError } {
         if offline || model.provider == "faux" {
             return provide { bloodpie.ai.Faux } { bloodpie.ai.Transport.complete(model, system, messages, tools, opts)? }
         }
-        let keys = request_keys(keys, root, model, opts)?
+        let keys = request_keys(session_upkeep(keys, root, model, opts)?, root, model, opts)?
         if model.api == .GoogleInteractions || model.api == .OpenaiCodexResponses || model.api == .PiMessages {
             stoppable_stream(keys, model, system, messages, tools, opts, retry_max, retry_delay_ms, timeout_ms, idle_ms, retention, root)?
         } else {
@@ -3601,7 +3732,7 @@ pub layer Http(move keys: Vec<(str, str)>, retry_max: u64, retry_delay_ms: u64, 
         if offline || model.provider == "faux" {
             return provide { bloodpie.ai.Faux } { bloodpie.ai.Transport.stream(model, system, messages, tools, opts)? }
         }
-        let keys = request_keys(keys, root, model, opts)?
+        let keys = request_keys(session_upkeep(keys, root, model, opts)?, root, model, opts)?
         stoppable_stream(keys, model, system, messages, tools, opts, retry_max, retry_delay_ms, timeout_ms, idle_ms, retention, root)?
     }
 }
@@ -3612,7 +3743,7 @@ priv fn ask(m: bloodpie.ai.Model, streamed: bool) -> bloodpie.ai.Message needs {
 
 test "an account token is renewed before the request, and after a 401 in both paths" {
     let m = bloodpie.ai.Model { provider: "anthropic", id: "claude-x", name: "X", api: .AnthropicMessages, base_url: "https://api.anthropic.com" }
-    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, bloodpie.ai.NoDeltas, std.tasks.PoolTasks, std.sys.MemFs, Http([("anthropic", "sk-env-key"), ("env:PI_RADIUS_GATEWAY", "https://other.example")], 0, 0, 60000, 0, "", "/agent", false) } {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, bloodpie.ai.NoDeltas, std.tasks.PoolTasks, std.sys.MemFs, std.sys.Process.Test, std.sys.Random.Fixed, Http([("anthropic", "sk-env-key"), ("env:PI_RADIUS_GATEWAY", "https://other.example")], 0, 0, 60000, 0, "", "/agent", false) } {
         std.sys.Fs.make_dir_all("/agent")?
         // Under five minutes left: renewed and saved before anything is sent to the provider.
         bloodpie.signin.save("/agent", "anthropic", bloodpie.signin.Credential { access: "sk-ant-oat-old", refresh: "rt-old", expires: 60000 })?
@@ -3637,7 +3768,7 @@ test "an account token is renewed before the request, and after a 401 in both pa
     }
     // A 401 for a token that did not look expired: renewed once, saved, and the request sent again.
     for streamed in [false, true] {
-        provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, bloodpie.ai.NoDeltas, std.tasks.PoolTasks, std.sys.MemFs, Http([], 0, 0, 60000, 0, "", "/agent", false) } {
+        provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, bloodpie.ai.NoDeltas, std.tasks.PoolTasks, std.sys.MemFs, std.sys.Process.Test, std.sys.Random.Fixed, Http([], 0, 0, 60000, 0, "", "/agent", false) } {
             std.sys.Fs.make_dir_all("/agent")?
             bloodpie.signin.save("/agent", "xai", bloodpie.signin.Credential { access: "xai-old", refresh: "xai-rt", expires: 9000000 })?
             let x = bloodpie.ai.Model { provider: "xai", id: "grok-x", name: "G", api: .OpenaiCompletions, base_url: "https://api.x.ai/v1" }
@@ -3654,7 +3785,7 @@ test "an account token is renewed before the request, and after a 401 in both pa
 
 test "a Radius token is sent to the gateway that issued it and to no other" {
     let m = bloodpie.ai.Model { provider: "radius", id: "auto", name: "Auto", api: .PiMessages, base_url: "https://radius.pi.dev/v1" }
-    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, bloodpie.ai.NoDeltas, std.tasks.PoolTasks, std.sys.MemFs, Http([], 0, 0, 60000, 0, "", "/agent", false) } {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, bloodpie.ai.NoDeltas, std.tasks.PoolTasks, std.sys.MemFs, std.sys.Process.Test, std.sys.Random.Fixed, Http([], 0, 0, 60000, 0, "", "/agent", false) } {
         std.sys.Fs.make_dir_all("/agent")?
         bloodpie.signin.save("/agent", "radius", bloodpie.signin.Credential { access: "rad-token", refresh: "rad-rt", expires: 9000000, fields: [("gateway", "https://gw.example.com")] })?
         let said = match try bloodpie.ai.Transport.stream(m.clone(), "sys", [], [], bloodpie.ai.Options {}) { .Ok(_) => "".clone(), .Err(e) => e.message.clone() }
@@ -4021,7 +4152,7 @@ test "provider payloads" {
 }
 
 test "http transport via stub" {
-    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, bloodpie.ai.NoDeltas, std.tasks.PoolTasks, std.sys.MemFs, Http([], 0, 0, 60000, 0, "", "", false) } {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, bloodpie.ai.NoDeltas, std.tasks.PoolTasks, std.sys.MemFs, std.sys.Process.Test, std.sys.Random.Fixed, Http([], 0, 0, 60000, 0, "", "", false) } {
         http.ClientStubCtrl.on_post("/v1/chat/completions", 200, "{\"choices\":[{\"message\":{\"content\":\"live-ish\"}}],\"usage\":{\"total_tokens\":9}}")
         let m = bloodpie.ai.Model { id: "gpt-5-mini", name: "x", provider: "openai", api: .OpenaiCompletions }
         let msgs: Vec<bloodpie.ai.Message> = [bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text("q")] }]
@@ -5073,6 +5204,84 @@ test "Pi Images and OpenRouter Images send Pi's requests and read its replies" {
     }
 }
 
+test "Bedrock and Vertex credentials come from where Pi takes them" {
+    let root = "/home/u/.bloodpie/agent"
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u"), ("AWS_ACCESS_KEY_ID", "AKIAENV"), ("AWS_SECRET_ACCESS_KEY", "envsecret"), ("AWS_PROFILE", "work"), ("GOOGLE_CLOUD_PROJECT", "proj"), ("GOOGLE_CLOUD_LOCATION", "us-east5")])?), std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(.empty()) } {
+        std.sys.Fs.make_dir_all("/home/u/.aws")?
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.make_dir_all("/home/u/.config/gcloud")?
+        std.sys.write_text("/home/u/.aws/credentials", "[work]\naws_access_key_id = AKIAWORK\naws_secret_access_key = worksecret\n[other]\naws_access_key_id = AKIAOTHER\naws_secret_access_key = othersecret\n")?
+        std.sys.write_text("/home/u/.aws/config", "[profile work]\nregion = eu-west-1\n[profile other]\nregion = ap-south-1\n")?
+        // The environment's profile is tried before its static keys (Pi's order).
+        assert raw_key(load_keys(false), "amazon-bedrock") == "AKIAWORK|worksecret||eu-west-1"
+        // The stored credential's profile wins over the environment's.
+        bloodpie.signin.save_key(root, "amazon-bedrock", [("AWS_PROFILE", "other")])?
+        let ambient = load_keys(false)
+        assert raw_key(ambient.clone(), "amazon-bedrock") == "AKIAOTHER|othersecret||ap-south-1"
+        assert credentialed_provider_names("/home/u").contains("amazon-bedrock")
+        // A stored Bedrock key is a bearer token, for the stored region or else the one in use.
+        let bm = bloodpie.ai.Model { id: "anthropic.claude", name: "C", provider: "amazon-bedrock", api: .BedrockConverseStream, base_url: "" }
+        bloodpie.signin.save_key(root, "amazon-bedrock", [("key", "bedrock-bearer")])?
+        assert raw_key(request_keys(ambient.clone(), root, bm.clone(), bloodpie.ai.Options {})?, "amazon-bedrock") == "bearer|bedrock-bearer||ap-south-1"
+        bloodpie.signin.save_key(root, "amazon-bedrock", [("key", "bedrock-bearer"), ("AWS_REGION", "eu-central-1")])?
+        assert raw_key(request_keys(ambient, root, bm, bloodpie.ai.Options {})?, "amazon-bedrock") == "bearer|bedrock-bearer||eu-central-1"
+        // Vertex: gcloud's own file with user credentials, exchanged once and kept.
+        assert !credentialed_provider_names("/home/u").contains("google-vertex")
+        std.sys.write_text("/home/u/.config/gcloud/application_default_credentials.json", "{\"type\":\"authorized_user\",\"client_id\":\"cid\",\"client_secret\":\"sec\",\"refresh_token\":\"rt\"}")?
+        assert credentialed_provider_names("/home/u").contains("google-vertex")
+        http.ClientStubCtrl.on_post("/token", 200, "{\"access_token\":\"ya29.first\"}")
+        let keys = load_keys(false)
+        assert raw_key(keys.clone(), "google-vertex") == "ya29.first|proj|us-east5" && fact(keys.clone(), "VERTEX_SOURCE") == "/home/u/.config/gcloud/application_default_credentials.json|proj|us-east5"
+        // In the session the kept token is used: no exchange per request, and none at the next start.
+        let vm = bloodpie.ai.Model { id: "gemini-2.5-pro", name: "G", provider: "google-vertex", api: .GoogleVertex, base_url: "https://{location}-aiplatform.googleapis.com" }
+        let before = http.ClientStubCtrl.request_count()
+        assert raw_key(session_upkeep(keys.clone(), root, vm.clone(), bloodpie.ai.Options {})?, "google-vertex") == "ya29.first|proj|us-east5"
+        assert raw_key(load_keys(false), "google-vertex") == "ya29.first|proj|us-east5" && http.ClientStubCtrl.request_count() == before
+        // When the kept token is gone (or fifty minutes old), the session exchanges again.
+        std.sys.Fs.remove(bloodpie.vertex.token_path(root))?
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/token", 200, "{\"access_token\":\"ya29.second\"}")
+        assert raw_key(session_upkeep(keys, root, vm, bloodpie.ai.Options {})?, "google-vertex") == "ya29.second|proj|us-east5"
+    }
+    // A credentials file without a location: nothing is exchanged, and the request says what is missing.
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u"), ("GCLOUD_PROJECT", "proj")])?), std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(.empty()) } {
+        std.sys.Fs.make_dir_all("/home/u/.config/gcloud")?
+        std.sys.write_text("/home/u/.config/gcloud/application_default_credentials.json", "{\"type\":\"authorized_user\",\"client_id\":\"cid\",\"client_secret\":\"sec\",\"refresh_token\":\"rt\"}")?
+        let keys = load_keys(false)
+        assert raw_key(keys.clone(), "google-vertex").is_empty() && fact(keys, "VERTEX_PROBLEM") == "Vertex AI requires a location. Set GOOGLE_CLOUD_LOCATION or pass location in options." && http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "a stored key written as a command or with environment names is worked out, and never sent as written" {
+    let root = "/home/u/.bloodpie/agent"
+    let m = bloodpie.ai.Model { provider: "groq", id: "llama", name: "L", api: .OpenaiCompletions, base_url: "https://api.groq.com/openai/v1" }
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u"), ("TEAM_KEY", "gsk-from-env")])?), std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(.empty()) } {
+        std.sys.Fs.make_dir_all(root)?
+        bloodpie.signin.save_key(root, "groq", [("key", "$$TEAM_KEY")])?
+        assert stored_api_key(root, "groq") == "$$TEAM_KEY"
+        // Worked out at start, in the apps (which read the store at each request) and in print mode.
+        assert resolve_key(request_keys(load_keys(false), root, m.clone(), bloodpie.ai.Options {})?, m.clone(), bloodpie.ai.Options {}) == "gsk-from-env"
+        assert raw_key(load_keys(true), "groq") == "gsk-from-env"
+        // The credential's own env wins over the environment.
+        bloodpie.signin.save_key(root, "groq", [("key", "$${TEAM_KEY}-x"), ("TEAM_KEY", "gsk-own")])?
+        assert stored_env_pairs(root, "groq").len() == 1
+        assert resolve_key(request_keys(load_keys(false), root, m.clone(), bloodpie.ai.Options {})?, m.clone(), bloodpie.ai.Options {}) == "gsk-own-x"
+        // Stored during the session: the transport, which has no environment, works it out from the credential's own env.
+        let started = load_keys(false)
+        bloodpie.signin.save_key(root, "groq", [("key", "pre-$$TEAM_KEY"), ("TEAM_KEY", "gsk-late")])?
+        let late = request_keys(session_upkeep(started.clone(), root, m.clone(), bloodpie.ai.Options {})?, root, m.clone(), bloodpie.ai.Options {})?
+        assert resolve_key(late, m.clone(), bloodpie.ai.Options {}) == "pre-gsk-late"
+        // A name without a value: the request fails, and the text as written is not the key.
+        bloodpie.signin.save_key(root, "groq", [("key", "$$NO_SUCH_NAME")])?
+        let why = match try request_keys(load_keys(false), root, m.clone(), bloodpie.ai.Options {}) { .Ok(_) => "".clone(), .Err(e) => e.message.clone() }
+        assert why.starts_with("The stored key for groq did not resolve") && !why.contains("NO_SUCH_NAME")
+        assert stored_key_unresolved(load_keys(false), root, "groq") && !stored_key_unresolved(load_keys(false), root, "openai")
+        assert raw_key(load_keys(true), "groq").is_empty()
+        // An explicit key for the request is used as given.
+        assert resolve_key(request_keys(load_keys(false), root, m.clone(), bloodpie.ai.Options { api_key: "sk-given" })?, m, bloodpie.ai.Options { api_key: "sk-given" }) == "sk-given"
+    }
+}
+
 test "classifier requests use the account's address and only the secret" {
     let qs: Vec<bloodpie.ai.ClassifierQuestion> = [bloodpie.ai.ClassifierQuestion { name: "spam", kind: "bool", true_means: "junk" }]
     provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.MemFs, HttpClassifier([("env:CLOUDFLARE_ACCOUNT_ID", "acct-env")], "/agent", false) } {
@@ -5103,7 +5312,7 @@ test "classifier requests use the account's address and only the secret" {
 }
 
 test "Codex reads rotated credentials, routes by account and streams responses" {
-    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, bloodpie.ai.NoDeltas, std.tasks.PoolTasks, std.sys.MemFs, Http([], 0, 0, 60000, 0, "", "/agent", false) } {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, bloodpie.ai.NoDeltas, std.tasks.PoolTasks, std.sys.MemFs, std.sys.Process.Test, std.sys.Random.Fixed, Http([], 0, 0, 60000, 0, "", "/agent", false) } {
         let m = bloodpie.ai.Model { provider: "openai-codex", id: "gpt-5.4", name: "Codex", api: .OpenaiCodexResponses, base_url: "https://chatgpt.com/backend-api" }
         let claims = "{\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"acct-test\"}}"
         let data = std.enc.base64_str(std.bytes.of_str(claims).view_of(), .UrlNoPad)
