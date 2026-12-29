@@ -1,0 +1,272 @@
+/// Pictures in the conversation, for a terminal that draws them: the room a
+/// call's box leaves for each, where that room is on the screen, and the
+/// escape sequences that put the pictures there once a frame is out.
+namespace bloodpie.tuiapp
+
+/// Where a picture stands on the screen: the entry whose call returned it and
+/// which of that call's pictures it is, the session it belongs to, its top
+/// left cell (from 1) and its size in cells.
+struct Spot { entry: u64, nth: u64, epoch: u64 = 0, column: u64, row: u64, columns: u64, rows: u64 }
+
+priv fn same_spot(a: Spot, b: Spot) -> bool {
+    a.entry == b.entry && a.nth == b.nth && a.epoch == b.epoch && a.column == b.column && a.row == b.row && a.columns == b.columns && a.rows == b.rows
+}
+
+priv fn has_spot(spots: Vec<Spot>, spot: Spot) -> bool {
+    for other in spots { if same_spot(other, spot) { return true } }
+    false
+}
+
+/// The number Kitty knows a picture by: below 2^31, as Konsole needs, and
+/// another for the same place in another session.
+priv fn picture_id(spot: Spot) -> u64 {
+    (spot.epoch % 1000) * 1_000_000 + (spot.entry % 60_000) * 16 + spot.nth % 16 + 1
+}
+
+/// The rows a call's box leaves empty for its pictures when the terminal
+/// draws pictures: as wide as Pi draws them, and no higher than `look.tall`.
+fn picture_rows(mut rows: Vec<TranscriptRow>, call: bloodpie.toolview.Call, look: Layout, inner: u64, back: u8, at: u64) {
+    if look.pictures is .None || at == std.u64.MAX || look.tall == 0 { return }
+    for nth in 0..call.images.len() {
+        let label = call.images[nth].clone()
+        // Kitty takes PNG only.
+        if look.pictures is .Kitty && !label.starts_with("image/png") { continue }
+        let cells = bloodpie.termimage.transcript_size(look.pictures, bloodpie.toolview.image_size(label), inner)
+        let high = std.num.min(cells.1, look.tall)
+        let wide = if high < cells.1 { std.num.max(1, cells.0 * high / cells.1) } else { cells.0 }
+        for r in 0..high {
+            rows.push(move TranscriptRow { text: "", kind: .Call, back, entry: at, pic: nth + 1, pic_row: r, pic_wide: wide, pic_high: high })
+        }
+    }
+}
+
+/// Whether a line of a call's output only names a picture that is drawn:
+/// Pi shows the name where it cannot show the picture.
+fn names_drawn_picture(call: bloodpie.toolview.Call, look: Layout, at: u64, text: str) -> bool {
+    if look.pictures is .None || at == std.u64.MAX || look.tall == 0 { return false }
+    for label in call.images {
+        if look.pictures is .Kitty && !label.starts_with("image/png") { continue }
+        if bloodpie.toolview.image_note(label) == text { return true }
+    }
+    false
+}
+
+/// The blank cells a picture goes over. Each row of each picture has a colour
+/// of its own, which nobody sees, so that a frame in which the picture moved
+/// writes these cells again: that is what takes an iTerm2 picture, which
+/// lives in the cells, off the screen.
+fn picture_room(row: TranscriptRow) -> str {
+    let blank = ""
+    for _ in 0..row.pic_wide { blank.push(" ") }
+    blank
+}
+
+fn picture_tone(row: TranscriptRow) -> tui.Color {
+    tui.Color.rgb((row.entry % 200 + 1).to_u8(), (row.pic_row % 200 + 1).to_u8(), (row.pic % 200 + 1).to_u8())
+}
+
+/// The spot of a picture whose first row is drawn at `line` of the screen
+/// (from 0) with all its rows in view.
+fn spot_of(s: State, row: TranscriptRow, line: u64, pad: u64) -> Spot {
+    Spot { entry: row.entry, nth: row.pic - 1, epoch: s.pictures_epoch, column: pad + 1, row: line + 1, columns: row.pic_wide, rows: row.pic_high }
+}
+
+/// Notes, while a frame is drawn, the pictures whose room is wholly among
+/// the rows `first..end` of the conversation. `lead` rows of the header come
+/// before the indexed ones, and the conversation starts under the title rows.
+fn find_spots(mut s: State, first: u64, end: u64, lead: u64, pad: u64) {
+    let spots: Vec<Spot> = []
+    if !(s.pictures is .None) {
+        let top = (if s.custom_title.is_empty() { 0 } else { 1 }) + (if s.header_text.is_empty() { 0 } else { s.header_text.split("\n").len() })
+        for i in first..end {
+            if i < lead || i - lead >= s.view.rows.len() { continue }
+            let row = s.view.rows[i - lead].clone()
+            if row.pic > 0 && row.pic_row == 0 && i + row.pic_high <= end { spots.push(move spot_of(s, row, top + i - first, pad)) }
+        }
+    }
+    // A frame may be drawn more than once before it is out: what the first
+    // drawing asked for stands until `ask_paint` takes it.
+    if keep_spots(mut s, spots) { s.paint_due = true }
+}
+
+/// Asks, from where frames are drawn, for the pictures to be painted once
+/// this frame is out. It never waits: the inbox is read by the one who asks.
+fn ask_paint(mut s: State, inbox: std.sync.Shared<std.sync.Mutex<std.sync.Sink<Msg>>>, waker: terminal.Waker) needs { terminal.TermWakeSys } {
+    if !s.paint_due { return }
+    s.paint_due = false
+    let sent = std.sync.Shared.with_mutex<std.sync.Sink<Msg>, bool>(inbox, { mut sk => sk.try_send(move Msg.Painted) is .Ok(_) })
+    if !sent {
+        s.paint_asked = false
+        return
+    }
+    let _woke = waker.wake()
+}
+
+/// Writes what `paint_text` asks for, when the frame it waited for is out.
+fn paint_pictures(mut s: State) needs { std.sys.Stdio } {
+    if !s.paint_now { return }
+    s.paint_now = false
+    let text = paint_text(mut s)
+    if !text.is_empty() { let _sent: Option<()> = try std.sys.Stdio.write_out(text) }
+}
+
+/// Keeps where the frame just drawn left room for pictures. True when the
+/// screen has to be brought in line with it and nobody was asked to yet.
+fn keep_spots(mut s: State, spots: Vec<Spot>) -> bool {
+    if spots.is_empty() && s.spots.is_empty() && s.painted.is_empty() { return false }
+    s.spots = spots.clone()
+    let due = s.spots.len() != s.painted.len()
+    for spot in s.spots { if !has_spot(s.painted, spot) { due = true } }
+    if !due || s.paint_asked { return false }
+    s.paint_asked = true
+    true
+}
+
+/// A result's pictures, kept to be drawn: (entry, mime, data).
+fn keep_pictures(mut s: State, at: u64, result: bloodpie.ai.Message) {
+    if s.pictures is .None { return }
+    for part in result.content {
+        if part is .Image { data, mime } { s.images.push(move (at, mime.clone(), data.clone())) }
+    }
+}
+
+priv fn picture_of(images: Vec<(u64, str, str)>, spot: Spot) -> Option<(str, str)> {
+    let seen: u64 = 0
+    for image in images {
+        if image.0 != spot.entry { continue }
+        if seen == spot.nth { return .Some((image.1.clone(), image.2.clone())) }
+        seen += 1
+    }
+    .None
+}
+
+/// What brings the screen in line with the last frame, to be written once
+/// that frame is out. Kitty keeps a picture it was sent and is only told
+/// where it goes; a picture of an earlier session is freed. iTerm2's picture
+/// was written over by the frame wherever it moved, and is sent again.
+fn paint_text(mut s: State) -> str {
+    let out = ""
+    s.paint_asked = false
+    if s.pictures is .Kitty {
+        for old in s.painted {
+            if has_spot(s.spots, old) { continue }
+            let id = picture_id(old)
+            if old.epoch == s.pictures_epoch { out.push(bloodpie.termimage.kitty_hide(id)) } else {
+                out.push(bloodpie.termimage.kitty_delete(id))
+                let kept: Vec<u64> = []
+                for sent in s.pictures_sent { if sent != id { kept.push(sent) } }
+                s.pictures_sent = kept
+            }
+        }
+    }
+    for spot in s.spots {
+        if has_spot(s.painted, spot) { continue }
+        let id = picture_id(spot)
+        if s.pictures is .Kitty && s.pictures_sent.contains(id) {
+            out.push(bloodpie.termimage.placed_at(id, spot.column, spot.row, spot.columns, spot.rows))
+            continue
+        }
+        let .Some(picture) = picture_of(s.images, spot) else { continue }
+        out.push(bloodpie.termimage.drawn_at(s.pictures, picture.1, picture.0, spot.column, spot.row, spot.columns, spot.rows, id))
+        if s.pictures is .Kitty { s.pictures_sent.push(id) }
+    }
+    s.painted = s.spots.clone()
+    out
+}
+
+/// A new session: its pictures are not the last one's.
+fn forget_pictures(mut s: State) {
+    s.spots.clear()
+    s.pictures_epoch += 1
+}
+
+priv const DOT: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+
+priv fn with_picture(way: bloodpie.termimage.Protocol) -> State {
+    let s = State.new()
+    s.pictures = way
+    s.lines.push(move "you: look")
+    s.history.push(move bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text("look")] })
+    s.busy = true
+    let _a = on(mut s, .ToolStart { id: "1", name: "read", args: "{\"path\":\"dot.png\"}" })
+    let _b = on(mut s, .ToolEnd { id: "1", failed: false, output: "", images: [("image/png", DOT)] })
+    s.busy = false
+    s
+}
+
+test "a picture gets room under its call, and is sent to Kitty once and then only placed" {
+    let s = with_picture(.Kitty)
+    let app = tui.TestApp.new<Msg>(80, 40)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert s.spots.len() == 1 && s.paint_due
+    // What `ask_paint` does in the app.
+    s.paint_due = false
+    let spot = s.spots[0].clone()
+    assert spot.columns >= 1 && spot.rows >= 1 && spot.column == s.output_pad + 1 && spot.row > 1
+    let id = picture_id(spot)
+    let first = paint_text(mut s)
+    assert first == bloodpie.termimage.drawn_at(.Kitty, DOT, "image/png", spot.column, spot.row, spot.columns, spot.rows, id)
+    assert first.starts_with("\x1b7\x1b[${spot.row};${spot.column}H\x1b_Ga=T,f=100,q=2,C=1,c=${spot.columns},r=${spot.rows},i=${id};") && first.ends_with("\x1b\\\x1b8")
+    // Nothing moved: nothing is written.
+    app.draw { mut v => draw(mut s, mut v) }
+    assert !s.paint_due && paint_text(mut s).is_empty()
+    // A screen too short for it: it is taken off, and kept.
+    let short = tui.TestApp.new<Msg>(80, 12)
+    short.draw { mut v => draw(mut s, mut v) }
+    assert s.spots.is_empty() && paint_text(mut s) == bloodpie.termimage.kitty_hide(id)
+    // Room again: it is placed without being sent again.
+    app.draw { mut v => draw(mut s, mut v) }
+    assert paint_text(mut s) == bloodpie.termimage.placed_at(id, spot.column, spot.row, spot.columns, spot.rows)
+    // A new session frees it.
+    reset_session(mut s)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert paint_text(mut s) == bloodpie.termimage.kitty_delete(id) && s.pictures_sent.is_empty()
+}
+
+test "iTerm2 is sent the picture with its box, and a terminal without pictures gets no room" {
+    let s = with_picture(.Iterm2)
+    let app = tui.TestApp.new<Msg>(80, 40)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert s.spots.len() == 1
+    let spot = s.spots[0].clone()
+    let text = paint_text(mut s)
+    assert text == "\x1b7\x1b[${spot.row};${spot.column}H\x1b]1337;File=inline=1;size=70;width=${spot.columns};height=${spot.rows}:${DOT}\x07\x1b8"
+    let plain = with_picture(.None)
+    let rows_with = s.view.rows.len()
+    app.draw { mut v => draw(mut plain, mut v) }
+    assert plain.spots.is_empty() && !plain.paint_due && paint_text(mut plain).is_empty()
+    assert plain.view.rows.len() + spot.rows == rows_with
+    // Opened, the row names the picture it cannot show; where the picture is
+    // drawn, it is not named as well.
+    plain.expand_tools = true
+    plain.view = Transcript {}
+    app.draw { mut v => draw(mut plain, mut v) }
+    assert app.contains("[Image: [image/png] 1x1]")
+    s.expand_tools = true
+    s.view = Transcript {}
+    app.draw { mut v => draw(mut s, mut v) }
+    assert !app.contains("[Image: [image/png] 1x1]") && s.spots.len() == 1
+}
+
+test "a result's pictures are taken from the reply's history when its end did not bring them" {
+    let s = State.new()
+    s.pictures = .Kitty
+    s.busy = true
+    let _a = on(mut s, .ToolStart { id: "7", name: "read", args: "{\"path\":\"dot.png\"}" })
+    let _b = on(mut s, .ToolEnd { id: "7", failed: false, output: "" })
+    assert s.images.is_empty() && s.call_ended.len() == 1
+    s.history.push(move bloodpie.ai.Message { role: .ToolResult, tool_call_id: "7", tool_name: "read", content: [bloodpie.ai.Content.Image { data: DOT, mime: "image/png" }] })
+    late_pictures(mut s)
+    assert s.images.len() == 1 && s.call_ended.is_empty()
+    let parsed = bloodpie.toolview.parse(s.lines[s.images[0].0])
+    assert parsed is .Some(call) && call.images.len() == 1 && call.images[0] == "image/png 1x1"
+    // Asked again, it adds nothing.
+    late_pictures(mut s)
+    assert s.images.len() == 1
+}
+
+test "a picture's size is read from its label" {
+    assert bloodpie.toolview.image_size("image/png 640x480").0 == 640 && bloodpie.toolview.image_size("image/png 640x480").1 == 480
+    assert bloodpie.toolview.image_size("image/png").0 == 0 && bloodpie.toolview.image_size("image/png axb").1 == 0
+    assert bloodpie.toolview.image_note("image/png 640x480") == "[Image: [image/png] 640x480]" && bloodpie.toolview.image_note("image/gif") == "[Image: [image/gif]]"
+}
