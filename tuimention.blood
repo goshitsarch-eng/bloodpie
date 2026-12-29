@@ -471,11 +471,76 @@ pub fn is_folder(path: str) -> bool needs { std.sys.Fs } {
     found is .Some(st) && st.kind is .Dir
 }
 
+/// Reads the `core.excludesfile` setting from a Git config file, returning
+/// `.Some(path)` when the key is present (empty string disables the default).
+priv fn config_excludesfile(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(body) = text else { return .None }
+    let in_core = false
+    let found: Option<str> = .None
+    for raw in body.replace("\r", "").split("\n") {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") || line.starts_with(";") { continue }
+        if line.starts_with("[") {
+            let end = line.find("]") ?? line.len()
+            let header = line[1..end].trim().lower()
+            in_core = header == "core"
+            continue
+        }
+        if !in_core { continue }
+        let eq = line.find("=") ?? line.len()
+        if eq >= line.len() { continue }
+        let key = line[0..eq].trim().lower()
+        if key != "excludesfile" { continue }
+        let val = line[eq + 1..line.len()].trim()
+        if val.starts_with("\"") {
+            let close = val[1..val.len()].find("\"") ?? val.len()
+            val = if close < val.len() { val[1..close + 1].clone() } else { val[1..val.len()].clone() }
+        } else {
+            let cut = val.len()
+            for i in 0..val.len() {
+                let b = val.byte(i)
+                if b == '#' || b == ';' { cut = i; break }
+            }
+            val = val[0..cut].trim().clone()
+        }
+        found = .Some(val)
+    }
+    found
+}
+
+/// Reads Git's global excludes file (`core.excludesfile`, else
+/// `$XDG_CONFIG_HOME/git/ignore` or `~/.config/git/ignore`) into `rules`
+/// before repository-local ignore files.
+priv fn read_global_excludes(mut rules: Vec<Rule>, top: str, home: str, xdg_config: str) needs { std.sys.Fs } {
+    let xdg = if !xdg_config.is_empty() { xdg_config.clone() } else if !home.is_empty() { "${with_slash(home)}.config" } else { "" }
+    let setting: Option<str> = .None
+    if !xdg.is_empty() {
+        if config_excludesfile("${with_slash(xdg)}git/config") is .Some(v) { setting = .Some(v) }
+    }
+    if !home.is_empty() {
+        if config_excludesfile("${with_slash(home)}.gitconfig") is .Some(v) { setting = .Some(v) }
+    }
+    let path = match setting {
+        .Some(v) => {
+            if v.is_empty() { "" }
+            else if v.starts_with("~/") && !home.is_empty() { "${with_slash(home)}${v[2..v.len()]}" }
+            else if v.starts_with("/") { v }
+            else { "${with_slash(top)}$v" }
+        },
+        .None => if !xdg.is_empty() { "${with_slash(xdg)}git/ignore" } else { "" },
+    }
+    if path.is_empty() { return }
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    if text is .Some(body) { add_rules(mut rules, with_slash(top), body) }
+}
+
 /// Everything under `root` that an `@` search may offer, nearest first,
 /// folders ending in `/`: what the `fd` program lists for Pi. Hidden files are
-/// in, `.git` is out, and so is what `.gitignore` (inside a Git repository),
-/// `.ignore` and `.fdignore` leave out. Stops after `limit` paths.
-pub fn scan(root: str, limit: u64) -> Vec<str> needs { std.sys.Fs } {
+/// in, `.git` is out, and so is what Git's global excludes, `.gitignore`
+/// (inside a Git repository), `.ignore` and `.fdignore` leave out. Stops after
+/// `limit` paths.
+pub fn scan(root: str, limit: u64, home: str = "", xdg_config: str = "") -> Vec<str> needs { std.sys.Fs } {
     let out: Vec<str> = []
     let rules: Vec<Rule> = []
     // Ignore files above the folder speak for it too, up to the repository.
@@ -491,6 +556,7 @@ pub fn scan(root: str, limit: u64) -> Vec<str> needs { std.sys.Fs } {
     }
     let in_git = !top.is_empty()
     if in_git {
+        read_global_excludes(mut rules, top, home, xdg_config)
         read_rules(mut rules, top, ".git/info/exclude")
         let i = above.len()
         while i > 0 {
@@ -716,5 +782,31 @@ test "the project's files are listed without what Git ignores" {
         let inside = listing("/p", "/home/u", "docs/")
         assert inside.len() == 1 && inside[0].value == "docs/guide.md"
         assert listing("/p", "/home/u", "nothing/he").is_empty()
+    }
+}
+
+test "global Git excludes apply below repository rules" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo/.git")?
+        std.sys.Fs.make_dir_all("/home/u/.config/git")?
+        std.sys.Fs.make_dir_all("/xdg/git")?
+        std.sys.write_text("/repo/keep.tmp", "x")?
+        std.sys.write_text("/repo/drop.tmp", "x")?
+        std.sys.write_text("/repo/custom.bak", "x")?
+        std.sys.write_text("/repo/main.blood", "x")?
+        std.sys.write_text("/repo/.gitignore", "!keep.tmp\n")?
+        // Default fallback under ~/.config/git/ignore; .gitignore can re-include.
+        std.sys.write_text("/home/u/.config/git/ignore", "*.tmp\n")?
+        assert scan("/repo", 100, "/home/u", "") == [".gitignore", "custom.bak", "keep.tmp", "main.blood"]
+        // XDG_CONFIG_HOME overrides ~/.config when set.
+        std.sys.write_text("/xdg/git/ignore", "*.bak\n")?
+        assert scan("/repo", 100, "/home/u", "/xdg") == [".gitignore", "drop.tmp", "keep.tmp", "main.blood"]
+        // core.excludesfile in ~/.gitconfig overrides the default and expands ~/.
+        std.sys.write_text("/home/u/.gitconfig", "[core]\n\texcludesFile = \"~/my-ignore\"\n")?
+        std.sys.write_text("/home/u/my-ignore", "*.bak\n*.tmp\n")?
+        assert scan("/repo", 100, "/home/u", "/xdg") == [".gitignore", "keep.tmp", "main.blood"]
+        // An empty core.excludesfile disables the default fallback file.
+        std.sys.write_text("/home/u/.gitconfig", "[core]\n\texcludesfile = \"\"\n")?
+        assert scan("/repo", 100, "/home/u", "/xdg") == [".gitignore", "custom.bak", "drop.tmp", "keep.tmp", "main.blood"]
     }
 }
