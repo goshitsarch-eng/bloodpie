@@ -1,0 +1,699 @@
+/// Metrics, histogram bucketing, OTLP/JSON encoders (traces + metrics), and
+/// trace text rendering (Pi `packages/telemetry` TE-4, TE-6).
+namespace bloodpie.telemetry
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum MetricKind { Counter, UpDownCounter, Histogram }
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct InstrumentOptions {
+    name: str,
+    description: str = "",
+    unit: str = "",
+    boundaries: Vec<f64> = [],
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct Measurement {
+    kind: MetricKind,
+    name: str,
+    description: str = "",
+    unit: str = "",
+    boundaries: Vec<f64> = [],
+    value: f64 = 0.0,
+    attributes: Vec<Attr> = [],
+    trace_id: str = "",
+    span_id: str = "",
+    time_ns: u64 = 0,
+    interval_ms: u64 = 0,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct MetricQuery {
+    name: str,
+    has_start_min: bool = false,
+    start_min_ms: u64 = 0,
+    has_start_max: bool = false,
+    start_max_ms: u64 = 0,
+    attributes: Vec<Attr> = [],
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct StoredMetric {
+    interval_ms: u64,
+    name: str,
+    kind: MetricKind,
+    unit: str = "",
+    attributes: Vec<Attr> = [],
+    count: u64 = 1,
+    sum: f64 = 0.0,
+    min: f64 = 0.0,
+    max: f64 = 0.0,
+}
+
+/// Default OpenTelemetry HTTP/LLM latency histogram boundaries in milliseconds.
+pub fn default_duration_boundaries() -> Vec<f64> {
+    [0.0, 5.0, 10.0, 25.0, 50.0, 75.0, 100.0, 250.0, 500.0, 750.0, 1000.0, 2500.0, 5000.0, 7500.0, 10000.0]
+}
+
+pub fn interval_10s_ms(time_ns: u64) -> u64 {
+    let ms = time_ns / 1000000
+    (ms / 10000) * 10000
+}
+
+/// Compute explicit histogram bucket counts for `boundaries` (length `k + 1`).
+/// Bucket `i` counts values with `boundaries[i - 1] < v <= boundaries[i]`.
+pub fn histogram_bucket_counts(values: Vec<f64>, boundaries: Vec<f64>) -> Vec<u64> {
+    let counts: Vec<u64> = []
+    let n = boundaries.len() + 1
+    let i: u64 = 0
+    while i < n {
+        counts.push(0)
+        i += 1
+    }
+    for v in values {
+        if !std.f64.is_finite(v) { continue }
+        let idx = boundaries.len()
+        let j: u64 = 0
+        while j < boundaries.len() {
+            if v <= boundaries[j] {
+                idx = j
+                break
+            }
+            j += 1
+        }
+        counts[idx] = counts[idx] + 1
+    }
+    counts
+}
+
+pub fn push_json_f64(mut out: str, n: f64) {
+    if !std.f64.is_finite(n) {
+        out.push("0")
+    } else if std.f64.trunc(n) == n && n > -9007199254740992.0 && n < 9007199254740992.0 {
+        out.push_i64(n.to_i64())
+    } else {
+        out.push_f64_shortest(n)
+    }
+}
+
+/// Format nanoseconds as milliseconds rounded to the microsecond, stripping trailing zeros.
+priv fn format_ms(ns: u64) -> str {
+    let us = (ns + 500) / 1000
+    let whole = us / 1000
+    let frac = us % 1000
+    if frac == 0 { return "$whole" }
+    let pad = "00$frac"
+    let three = pad[(pad.len() - 3)..pad.len()].clone()
+    while three.ends_with("0") {
+        three = three[0..(three.len() - 1)].clone()
+    }
+    "$whole.$three"
+}
+
+priv fn attr_value_eq(a: AttrValue, b: AttrValue) -> bool {
+    match a {
+        .Str(x) => match b { .Str(y) => x == y, _ => false },
+        .Int(x) => match b { .Int(y) => x == y, _ => false },
+        .Float(x) => match b { .Float(y) => x == y, _ => false },
+        .Bool(x) => match b { .Bool(y) => x == y, _ => false },
+        .StrList(x) => match b { .StrList(y) => x == y, _ => false },
+        .IntList(x) => match b { .IntList(y) => x == y, _ => false },
+        .FloatList(x) => match b { .FloatList(y) => x == y, _ => false },
+        .BoolList(x) => match b { .BoolList(y) => x == y, _ => false },
+    }
+}
+
+priv fn attrs_match(have: Vec<Attr>, want: Vec<Attr>) -> bool {
+    for w in want {
+        let matched = false
+        for h in have {
+            if h.key == w.key && attr_value_eq(h.value, w.value) {
+                matched = true
+                break
+            }
+        }
+        if !matched { return false }
+    }
+    true
+}
+
+priv fn attrs_exact_eq(a: Vec<Attr>, b: Vec<Attr>) -> bool {
+    if a.len() != b.len() { return false }
+    attrs_match(a.clone(), b)
+}
+
+priv fn attrs_key(attrs: Vec<Attr>) -> str {
+    let pairs: Vec<str> = []
+    for a in attrs {
+        pairs.push("${bloodpie.rpc.esc(a.key.clone())}=${attr_value_plain_json(a.value.clone())}")
+    }
+    pairs.sort()
+    std.text.join(pairs, "\n")
+}
+
+pub fn otlp_attr_value_json(v: AttrValue) -> str {
+    match v {
+        .Str(s) => "{\"stringValue\":\"${bloodpie.rpc.esc(s)}\"}",
+        .Int(i) => "{\"intValue\":\"$i\"}",
+        .Float(f) => {
+            let out = "{\"doubleValue\":"
+            push_json_f64(mut out, f)
+            out.push("}")
+            out
+        },
+        .Bool(b) => "{\"boolValue\":$b}",
+        .StrList(xs) => {
+            let out = "{\"arrayValue\":{\"values\":["
+            let first = true
+            for x in xs {
+                if !first { out.push(",") }
+                first = false
+                out.push("{\"stringValue\":\"${bloodpie.rpc.esc(x.clone())}\"}")
+            }
+            out.push("]}}")
+            out
+        },
+        .IntList(xs) => {
+            let out = "{\"arrayValue\":{\"values\":["
+            let first = true
+            for x in xs {
+                if !first { out.push(",") }
+                first = false
+                out.push("{\"intValue\":\"$x\"}")
+            }
+            out.push("]}}")
+            out
+        },
+        .FloatList(xs) => {
+            let out = "{\"arrayValue\":{\"values\":["
+            let first = true
+            for x in xs {
+                if !first { out.push(",") }
+                first = false
+                out.push("{\"doubleValue\":")
+                push_json_f64(mut out, x)
+                out.push("}")
+            }
+            out.push("]}}")
+            out
+        },
+        .BoolList(xs) => {
+            let out = "{\"arrayValue\":{\"values\":["
+            let first = true
+            for x in xs {
+                if !first { out.push(",") }
+                first = false
+                out.push("{\"boolValue\":$x}")
+            }
+            out.push("]}}")
+            out
+        },
+    }
+}
+
+pub fn otlp_attrs_json(attrs: Vec<Attr>) -> str {
+    let out = "["
+    let first = true
+    for a in attrs {
+        if !first { out.push(",") }
+        first = false
+        out.push("{\"key\":\"${bloodpie.rpc.esc(a.key.clone())}\",\"value\":${otlp_attr_value_json(a.value.clone())}}")
+    }
+    out.push("]")
+    out
+}
+
+priv fn attr_value_plain_json(v: AttrValue) -> str {
+    match v {
+        .Str(s) => "\"${bloodpie.rpc.esc(s)}\"",
+        .Int(i) => "$i",
+        .Float(f) => {
+            let out = ""
+            push_json_f64(mut out, f)
+            out
+        },
+        .Bool(b) => "$b",
+        .StrList(xs) => {
+            let out = "["
+            let first = true
+            for x in xs {
+                if !first { out.push(",") }
+                first = false
+                out.push("\"${bloodpie.rpc.esc(x.clone())}\"")
+            }
+            out.push("]")
+            out
+        },
+        .IntList(xs) => {
+            let out = "["
+            let first = true
+            for x in xs {
+                if !first { out.push(",") }
+                first = false
+                out.push("$x")
+            }
+            out.push("]")
+            out
+        },
+        .FloatList(xs) => {
+            let out = "["
+            let first = true
+            for x in xs {
+                if !first { out.push(",") }
+                first = false
+                push_json_f64(mut out, x)
+            }
+            out.push("]")
+            out
+        },
+        .BoolList(xs) => {
+            let out = "["
+            let first = true
+            for x in xs {
+                if !first { out.push(",") }
+                first = false
+                out.push("$x")
+            }
+            out.push("]")
+            out
+        },
+    }
+}
+
+pub fn span_kind_code(k: SpanKind) -> u64 {
+    match k {
+        .Internal => 1,
+        .Server => 2,
+        .Client => 3,
+        .Producer => 4,
+        .Consumer => 5,
+    }
+}
+
+/// Encode spans as a complete OTLP/HTTP protobuf-JSON `resourceSpans` payload.
+pub fn otlp_traces_json(spans: Vec<SpanRecord>, service_name: str, scope_name: str) -> str {
+    let out = "{\"resourceSpans\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"${bloodpie.rpc.esc(service_name)}\"}}]},\"scopeSpans\":[{\"scope\":{\"name\":\"${bloodpie.rpc.esc(scope_name)}\"},\"spans\":["
+    let first_span = true
+    for s in spans {
+        if !first_span { out.push(",") }
+        first_span = false
+        out.push("{\"traceId\":\"${bloodpie.rpc.esc(s.trace_id.clone())}\",\"spanId\":\"${bloodpie.rpc.esc(s.span_id.clone())}\"")
+        if !s.parent_span_id.is_empty() {
+            out.push(",\"parentSpanId\":\"${bloodpie.rpc.esc(s.parent_span_id.clone())}\"")
+        }
+        if !s.trace_state.is_empty() {
+            out.push(",\"traceState\":\"${bloodpie.rpc.esc(s.trace_state.clone())}\"")
+        }
+        out.push(",\"name\":\"${bloodpie.rpc.esc(s.name.clone())}\",\"kind\":${span_kind_code(s.kind)},\"startTimeUnixNano\":\"${s.start_ns}\",\"endTimeUnixNano\":\"${s.end_ns}\",\"attributes\":${otlp_attrs_json(s.attributes.clone())}")
+        if !s.events.is_empty() {
+            out.push(",\"events\":[")
+            let first_ev = true
+            for ev in s.events {
+                if !first_ev { out.push(",") }
+                first_ev = false
+                out.push("{\"timeUnixNano\":\"${ev.time_ns}\",\"name\":\"${bloodpie.rpc.esc(ev.name.clone())}\",\"attributes\":${otlp_attrs_json(ev.attributes.clone())}}")
+            }
+            out.push("]")
+        }
+        if !s.links.is_empty() {
+            out.push(",\"links\":[")
+            let first_lk = true
+            for lk in s.links {
+                if !first_lk { out.push(",") }
+                first_lk = false
+                out.push("{\"traceId\":\"${bloodpie.rpc.esc(lk.trace_id.clone())}\",\"spanId\":\"${bloodpie.rpc.esc(lk.span_id.clone())}\"")
+                if !lk.trace_state.is_empty() {
+                    out.push(",\"traceState\":\"${bloodpie.rpc.esc(lk.trace_state.clone())}\"")
+                }
+                out.push(",\"attributes\":${otlp_attrs_json(lk.attributes.clone())}}")
+            }
+            out.push("]")
+        }
+        match s.status {
+            .Ok => out.push(",\"status\":{\"code\":1}"),
+            .Error { name, message } => {
+                let text = if !name.is_empty() && !message.is_empty() {
+                    "$name: $message"
+                } else if !name.is_empty() {
+                    name.clone()
+                } else {
+                    message.clone()
+                }
+                if text.is_empty() {
+                    out.push(",\"status\":{\"code\":2}")
+                } else {
+                    out.push(",\"status\":{\"code\":2,\"message\":\"${bloodpie.rpc.esc(text)}\"}")
+                }
+            },
+        }
+        out.push("}")
+    }
+    out.push("]}]}]}")
+    out
+}
+
+struct MetricSeries {
+    kind: MetricKind,
+    name: str,
+    description: str,
+    unit: str,
+    boundaries: Vec<f64>,
+    attr_key: str,
+    attributes: Vec<Attr>,
+    values: Vec<f64>,
+    min_time_ns: u64,
+    max_time_ns: u64,
+    exemplar_trace: str,
+    exemplar_span: str,
+    exemplar_time_ns: u64,
+    exemplar_value: f64,
+}
+
+struct MetricGroup {
+    kind: MetricKind,
+    name: str,
+    description: str,
+    unit: str,
+    series: Vec<MetricSeries>,
+}
+
+/// Encode measurements as an OTLP/HTTP protobuf-JSON `resourceMetrics` payload.
+/// Aggregates measurements into cumulative `sum` (counters / up-down counters) and
+/// explicit-bucket `histogram` data points grouped by metric name and attributes.
+pub fn otlp_metrics_json(measurements: Vec<Measurement>, service_name: str, scope_name: str) -> str {
+    let groups: Vec<MetricGroup> = []
+    for m in measurements {
+        if !std.f64.is_finite(m.value) { continue }
+        let gi: Option<u64> = .None
+        let idx: u64 = 0
+        while idx < groups.len() {
+            if groups[idx].name == m.name && groups[idx].kind == m.kind {
+                gi = .Some(idx)
+                break
+            }
+            idx += 1
+        }
+        let g_idx = match gi {
+            .Some(found) => found,
+            .None => {
+                groups.push(move MetricGroup {
+                    kind: m.kind,
+                    name: m.name.clone(),
+                    description: m.description.clone(),
+                    unit: m.unit.clone(),
+                    series: [],
+                })
+                groups.len() - 1
+            },
+        }
+        let akey = attrs_key(m.attributes.clone())
+        let si: Option<u64> = .None
+        let sidx: u64 = 0
+        while sidx < groups[g_idx].series.len() {
+            if groups[g_idx].series[sidx].attr_key == akey {
+                si = .Some(sidx)
+                break
+            }
+            sidx += 1
+        }
+        match si {
+            .None => {
+                let bounds = if m.kind == .Histogram {
+                    if m.boundaries.is_empty() { default_duration_boundaries() } else { m.boundaries.clone() }
+                } else {
+                    []
+                }
+                groups[g_idx].series.push(move MetricSeries {
+                    kind: m.kind,
+                    name: m.name.clone(),
+                    description: m.description.clone(),
+                    unit: m.unit.clone(),
+                    boundaries: bounds,
+                    attr_key: akey,
+                    attributes: m.attributes.clone(),
+                    values: [m.value],
+                    min_time_ns: m.time_ns,
+                    max_time_ns: m.time_ns,
+                    exemplar_trace: m.trace_id.clone(),
+                    exemplar_span: m.span_id.clone(),
+                    exemplar_time_ns: m.time_ns,
+                    exemplar_value: m.value,
+                })
+            },
+            .Some(found) => {
+                groups[g_idx].series[found].values.push(m.value)
+                if m.time_ns < groups[g_idx].series[found].min_time_ns {
+                    groups[g_idx].series[found].min_time_ns = m.time_ns
+                }
+                if m.time_ns > groups[g_idx].series[found].max_time_ns {
+                    groups[g_idx].series[found].max_time_ns = m.time_ns
+                }
+                if !m.trace_id.is_empty() && !m.span_id.is_empty() {
+                    groups[g_idx].series[found].exemplar_trace = m.trace_id.clone()
+                    groups[g_idx].series[found].exemplar_span = m.span_id.clone()
+                    groups[g_idx].series[found].exemplar_time_ns = m.time_ns
+                    groups[g_idx].series[found].exemplar_value = m.value
+                }
+            },
+        }
+    }
+
+    let out = "{\"resourceMetrics\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"${bloodpie.rpc.esc(service_name)}\"}}]},\"scopeMetrics\":[{\"scope\":{\"name\":\"${bloodpie.rpc.esc(scope_name)}\"},\"metrics\":["
+    let first_g = true
+    for g in groups {
+        if !first_g { out.push(",") }
+        first_g = false
+        out.push("{\"name\":\"${bloodpie.rpc.esc(g.name.clone())}\"")
+        if !g.description.is_empty() {
+            out.push(",\"description\":\"${bloodpie.rpc.esc(g.description.clone())}\"")
+        }
+        if !g.unit.is_empty() {
+            out.push(",\"unit\":\"${bloodpie.rpc.esc(g.unit.clone())}\"")
+        }
+        match g.kind {
+            .Counter => {
+                out.push(",\"sum\":{\"aggregationTemporality\":2,\"isMonotonic\":true,\"dataPoints\":[")
+                push_sum_points(mut out, g.series)
+                out.push("]}")
+            },
+            .UpDownCounter => {
+                out.push(",\"sum\":{\"aggregationTemporality\":2,\"isMonotonic\":false,\"dataPoints\":[")
+                push_sum_points(mut out, g.series)
+                out.push("]}")
+            },
+            .Histogram => {
+                out.push(",\"histogram\":{\"aggregationTemporality\":2,\"dataPoints\":[")
+                push_histogram_points(mut out, g.series)
+                out.push("]}")
+            },
+        }
+        out.push("}")
+    }
+    out.push("]}]}]}")
+    out
+}
+
+priv fn push_exemplar(mut out: str, ser: MetricSeries) {
+    if ser.exemplar_trace.is_empty() || ser.exemplar_span.is_empty() { return }
+    out.push(",\"exemplars\":[{\"traceId\":\"${bloodpie.rpc.esc(ser.exemplar_trace.clone())}\",\"spanId\":\"${bloodpie.rpc.esc(ser.exemplar_span.clone())}\",\"timeUnixNano\":\"${ser.exemplar_time_ns}\",\"asDouble\":")
+    push_json_f64(mut out, ser.exemplar_value)
+    out.push("}]")
+}
+
+priv fn push_sum_points(mut out: str, series: Vec<MetricSeries>) {
+    let first = true
+    for ser in series {
+        if !first { out.push(",") }
+        first = false
+        let total = 0.0
+        for v in ser.values { total = total + v }
+        out.push("{\"startTimeUnixNano\":\"${ser.min_time_ns}\",\"timeUnixNano\":\"${ser.max_time_ns}\",\"attributes\":${otlp_attrs_json(ser.attributes.clone())},\"asDouble\":")
+        push_json_f64(mut out, total)
+        push_exemplar(mut out, ser.clone())
+        out.push("}")
+    }
+}
+
+priv fn push_histogram_points(mut out: str, series: Vec<MetricSeries>) {
+    let first = true
+    for ser in series {
+        if !first { out.push(",") }
+        first = false
+        let count = ser.values.len()
+        let total = 0.0
+        let vmin = ser.values[0]
+        let vmax = ser.values[0]
+        for v in ser.values {
+            total = total + v
+            if v < vmin { vmin = v }
+            if v > vmax { vmax = v }
+        }
+        let buckets = histogram_bucket_counts(ser.values.clone(), ser.boundaries.clone())
+        out.push("{\"startTimeUnixNano\":\"${ser.min_time_ns}\",\"timeUnixNano\":\"${ser.max_time_ns}\",\"attributes\":${otlp_attrs_json(ser.attributes.clone())},\"count\":\"$count\",\"sum\":")
+        push_json_f64(mut out, total)
+        out.push(",\"min\":")
+        push_json_f64(mut out, vmin)
+        out.push(",\"max\":")
+        push_json_f64(mut out, vmax)
+        out.push(",\"bucketCounts\":[")
+        let fb = true
+        for bc in buckets {
+            if !fb { out.push(",") }
+            fb = false
+            out.push("\"$bc\"")
+        }
+        out.push("],\"explicitBounds\":[")
+        let fe = true
+        for bd in ser.boundaries {
+            if !fe { out.push(",") }
+            fe = false
+            push_json_f64(mut out, bd)
+        }
+        out.push("]")
+        push_exemplar(mut out, ser.clone())
+        out.push("}")
+    }
+}
+
+/// Escape C0 (0x00..0x1f), DEL (0x7f), and C1 (U+0080..U+009f) control characters as `\uXXXX`.
+priv fn esc_ctrl(s: str) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 32 || b == 127 {
+            let hi = (b / 16).to_u64()
+            let lo = (b % 16).to_u64()
+            out.push_str("\\u00")
+            out.push_byte(digits.byte(hi))
+            out.push_byte(digits.byte(lo))
+            i += 1
+        } else if b == 0xc2 && i + 1 < s.len() && s.byte(i + 1) >= 0x80 && s.byte(i + 1) <= 0x9f {
+            let nb = s.byte(i + 1)
+            let hi = (nb / 16).to_u64()
+            let lo = (nb % 16).to_u64()
+            out.push_str("\\u00")
+            out.push_byte(digits.byte(hi))
+            out.push_byte(digits.byte(lo))
+            i += 2
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    std.bytes.to_str(out.view_of()) catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn format_render_attrs(attrs: Vec<Attr>) -> str {
+    let out = ""
+    for a in attrs {
+        out.push(" ${esc_ctrl(a.key.clone())}=${esc_ctrl(attr_value_plain_json(a.value.clone()))}")
+    }
+    out
+}
+
+/// Render stored spans as a chronological forest matching upstream `renderTrace()`.
+/// Deduplicates by `span_id`, treats absent parents as roots, never follows links,
+/// escapes control characters, and traverses iteratively (no recursion limit).
+pub fn render_trace(spans: Vec<SpanRecord>) -> str {
+    if spans.is_empty() { return "" }
+    let seen: Map<str, u64> = Map.new()
+    let unique: Vec<SpanRecord> = []
+    for s in spans {
+        if !seen.contains(s.span_id) {
+            seen.insert(s.span_id.clone(), unique.len())
+            unique.push(move s.clone())
+        }
+    }
+    let order: Vec<u64> = []
+    let i: u64 = 0
+    while i < unique.len() {
+        order.push(i)
+        i += 1
+    }
+    // Stable sort by start_ns ascending (preserve input index on ties).
+    order.sort_by { a, b =>
+        let sa = unique[a].start_ns
+        let sb = unique[b].start_ns
+        if sa < sb { .Less } else if sa > sb { .Greater } else if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    }
+
+    let roots: Vec<u64> = []
+    let children: Map<str, Vec<u64>> = Map.new()
+    for idx in order {
+        let pid = unique[idx].parent_span_id.clone()
+        if pid.is_empty() || !seen.contains(pid) {
+            roots.push(idx)
+        } else {
+            let list = match children.get_view(pid) {
+                .Some(existing) => {
+                    let copied: Vec<u64> = []
+                    for k in existing { copied.push(k) }
+                    copied.push(idx)
+                    copied
+                },
+                .None => {
+                    let fresh: Vec<u64> = [idx]
+                    fresh
+                },
+            }
+            children.insert(pid, move list)
+        }
+    }
+
+    let lines: Vec<str> = []
+    let stack: Vec<(u64, u64)> = []
+    let ri = roots.len()
+    while ri > 0 {
+        ri -= 1
+        stack.push((roots[ri], 0))
+    }
+    while !stack.is_empty() {
+        let item = stack.pop() catch { std.NotFound { .. } => break }
+        let idx = item.0
+        let depth = item.1
+        let s = unique[idx].clone()
+        let indent = ""
+        let d: u64 = 0
+        while d < depth {
+            indent.push("  ")
+            d += 1
+        }
+        let err = match s.status {
+            .Ok => "",
+            .Error { name, message } => {
+                if !name.is_empty() && !message.is_empty() {
+                    " error ${esc_ctrl(name)}: ${esc_ctrl(message)}"
+                } else if !name.is_empty() {
+                    " error ${esc_ctrl(name)}"
+                } else if !message.is_empty() {
+                    " error ${esc_ctrl(message)}"
+                } else {
+                    " error"
+                }
+            },
+        }
+        let dur_ns = if s.end_ns >= s.start_ns { s.end_ns - s.start_ns } else { 0 }
+        lines.push("${indent}${esc_ctrl(s.name.clone())}${format_render_attrs(s.attributes.clone())} (${format_ms(dur_ns)}ms)$err")
+        for ev in s.events {
+            let off_ns = if ev.time_ns >= s.start_ns { ev.time_ns - s.start_ns } else { 0 }
+            lines.push("${indent}  · ${esc_ctrl(ev.name.clone())}${format_render_attrs(ev.attributes.clone())} (+${format_ms(off_ns)}ms)")
+        }
+        for lk in s.links {
+            lines.push("${indent}  → link trace ${esc_ctrl(lk.trace_id.clone())} span ${esc_ctrl(lk.span_id.clone())}${format_render_attrs(lk.attributes.clone())}")
+        }
+        match children.get_view(s.span_id) {
+            .Some(kids) => {
+                let ki = kids.len()
+                while ki > 0 {
+                    ki -= 1
+                    stack.push((kids[ki], depth + 1))
+                }
+            },
+            .None => (),
+        }
+    }
+    std.text.join(lines, "\n")
+}

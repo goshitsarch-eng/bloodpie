@@ -1,0 +1,357 @@
+/// W3C Trace Context Level 1 (`traceparent` / `tracestate`) parsing, validation,
+/// formatting, and carrier propagation (Pi `packages/telemetry` TE-5).
+namespace bloodpie.telemetry
+
+/// One validated `key=value` member of a W3C `tracestate` header.
+@derive(std.Eq, std.Show, std.Json)
+pub struct TraceStateEntry { key: str, value: str }
+
+/// Ordered W3C `tracestate` vendor list (max 32 members, newest first).
+@derive(std.Eq, std.Show, std.Json)
+pub struct TraceState { entries: Vec<TraceStateEntry> = [] }
+
+/// Extracted or active W3C Trace Context.
+@derive(std.Eq, std.Show, std.Json)
+pub struct TraceContext {
+    version: u8 = 0,
+    trace_id: str = "",
+    span_id: str = "",
+    trace_flags: u8 = 0,
+    trace_state: TraceState = TraceState {},
+    remote: bool = false,
+}
+
+/// JSON-safe string header map used to carry propagation data across boundaries.
+@derive(std.Eq, std.Show, std.Json)
+pub struct CarrierEntry { key: str, value: str }
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct Carrier { headers: Vec<CarrierEntry> = [] }
+
+priv fn is_sampled(ctx: TraceContext) -> bool {
+    (ctx.trace_flags & 1) == 1
+}
+
+priv fn with_sampled(ctx: TraceContext, sampled: bool) -> TraceContext {
+    let flags: u8 = if sampled { ctx.trace_flags | 1 } else { ctx.trace_flags & 0xfe }
+    TraceContext {
+        version: ctx.version,
+        trace_id: ctx.trace_id.clone(),
+        span_id: ctx.span_id.clone(),
+        trace_flags: flags,
+        trace_state: ctx.trace_state.clone(),
+        remote: ctx.remote,
+    }
+}
+
+priv fn child_context(parent: TraceContext, new_span_id: str) -> TraceContext {
+    TraceContext {
+        version: 0,
+        trace_id: parent.trace_id.clone(),
+        span_id: new_span_id.clone(),
+        trace_flags: parent.trace_flags,
+        trace_state: parent.trace_state.clone(),
+        remote: false,
+    }
+}
+
+priv fn is_lower_hex(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+}
+
+priv fn is_lower_alpha(b: u8) -> bool {
+    b >= 97 && b <= 122
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn hex_val(b: u8) -> u8 {
+    if b >= 48 && b <= 57 { b - 48 } else { b - 87 }
+}
+
+priv fn is_valid_hex_id(s: str, expected_len: u64) -> bool {
+    if s.len() != expected_len { return false }
+    let all_zero = true
+    let i: u64 = 0
+    while i < expected_len {
+        let b = s.byte(i)
+        if !is_lower_hex(b) { return false }
+        if b != 48 { all_zero = false }
+        i += 1
+    }
+    !all_zero
+}
+
+priv fn trim_ows(s: str) -> str {
+    let start: u64 = 0
+    let end: u64 = s.len()
+    while start < end && (s.byte(start) == 32 || s.byte(start) == 9) { start += 1 }
+    while end > start && (s.byte(end - 1) == 32 || s.byte(end - 1) == 9) { end -= 1 }
+    s[start..end].clone()
+}
+
+priv fn byte_to_hex2(v: u8) -> str {
+    let digits = "0123456789abcdef"
+    let hi = (v / 16).to_u64()
+    let lo = (v % 16).to_u64()
+    "${digits[hi..(hi + 1)]}${digits[lo..(lo + 1)]}"
+}
+
+/// Strict W3C Trace Context Level 1 `traceparent` parser.
+/// Rejects uppercase hex, version `ff`, all-zero trace/span IDs, wrong lengths,
+/// misplaced hyphens, trailing fields on version `00`, and internal whitespace.
+pub fn parse_traceparent(raw: str) -> Option<TraceContext> {
+    let s = trim_ows(raw)
+    if s.len() < 55 { return .None }
+    if s.byte(2) != 45 || s.byte(35) != 45 || s.byte(52) != 45 { return .None }
+
+    let v0 = s.byte(0)
+    let v1 = s.byte(1)
+    if !is_lower_hex(v0) || !is_lower_hex(v1) { return .None }
+    let version: u8 = hex_val(v0) * 16 + hex_val(v1)
+    // Version `ff` is explicitly forbidden by W3C Trace Context.
+    if version == 255 { return .None }
+    if version == 0 {
+        if s.len() != 55 { return .None }
+    } else if s.len() > 55 {
+        // Future versions allow extra `-...` fields after trace-flags.
+        if s.byte(55) != 45 || s.len() == 56 { return .None }
+    }
+
+    let trace_id = s[3..35].clone()
+    let span_id = s[36..52].clone()
+    if !is_valid_hex_id(trace_id.clone(), 32) { return .None }
+    if !is_valid_hex_id(span_id.clone(), 16) { return .None }
+
+    let f0 = s.byte(53)
+    let f1 = s.byte(54)
+    if !is_lower_hex(f0) || !is_lower_hex(f1) { return .None }
+    let flags: u8 = hex_val(f0) * 16 + hex_val(f1)
+
+    .Some(TraceContext {
+        version,
+        trace_id,
+        span_id,
+        trace_flags: flags,
+        trace_state: TraceState {},
+        remote: true,
+    })
+}
+
+/// Format a valid `TraceContext` as a W3C version `00` `traceparent` header.
+/// Returns `""` if `trace_id` or `span_id` is not valid non-zero lowercase hex.
+priv fn format_traceparent(ctx: TraceContext) -> str {
+    if !is_valid_hex_id(ctx.trace_id.clone(), 32) { return "" }
+    if !is_valid_hex_id(ctx.span_id.clone(), 16) { return "" }
+    "00-${ctx.trace_id}-${ctx.span_id}-${byte_to_hex2(ctx.trace_flags)}"
+}
+
+priv fn is_key_char(b: u8) -> bool {
+    is_lower_alpha(b) || is_digit(b) || b == 95 || b == 45 || b == 42 || b == 47
+}
+
+priv fn is_valid_tracestate_key(key: str) -> bool {
+    if key.is_empty() || key.len() > 256 { return false }
+    let at_idx: Option<u64> = .None
+    let i: u64 = 0
+    while i < key.len() {
+        let b = key.byte(i)
+        if b == 64 {
+            if at_idx is .Some(_) { return false }
+            at_idx = .Some(i)
+        } else if !is_key_char(b) {
+            return false
+        }
+        i += 1
+    }
+    match at_idx {
+        .None => is_lower_alpha(key.byte(0)),
+        .Some(pos) => {
+            let tenant_len = pos
+            let system_len = key.len() - pos - 1
+            if tenant_len == 0 || tenant_len > 241 { return false }
+            if system_len == 0 || system_len > 14 { return false }
+            let t0 = key.byte(0)
+            if !is_lower_alpha(t0) && !is_digit(t0) { return false }
+            is_lower_alpha(key.byte(pos + 1))
+        },
+    }
+}
+
+priv fn is_valid_tracestate_value(val: str) -> bool {
+    if val.is_empty() || val.len() > 256 { return false }
+    let i: u64 = 0
+    while i < val.len() {
+        let b = val.byte(i)
+        // Printable ASCII 0x20..0x7e excluding `,` (44) and `=` (61).
+        if b < 32 || b > 126 || b == 44 || b == 61 { return false }
+        i += 1
+    }
+    // Last byte cannot be space (0x20).
+    val.byte(val.len() - 1) != 32
+}
+
+/// Strict W3C `tracestate` parser (up to 32 valid unique `key=value` entries).
+/// Empty list-members are skipped per W3C spec; duplicate or malformed members reject the header.
+pub fn parse_tracestate(raw: str) -> Option<TraceState> {
+    let s = trim_ows(raw)
+    if s.is_empty() { return .Some(TraceState {}) }
+    let parts = s.split(",")
+    let entries: Vec<TraceStateEntry> = []
+    for part in parts {
+        let item = trim_ows(part.clone())
+        if item.is_empty() { continue }
+        let eq = match try item.find("=") {
+            .Ok(pos) => pos,
+            .Err(std.NotFound { .. }) => return .None,
+        }
+        let key = item[0..eq].clone()
+        let val = item[(eq + 1)..item.len()].clone()
+        if !is_valid_tracestate_key(key.clone()) { return .None }
+        if !is_valid_tracestate_value(val.clone()) { return .None }
+        for existing in entries {
+            if existing.key == key { return .None }
+        }
+        if entries.len() >= 32 { return .None }
+        entries.push(move TraceStateEntry { key, value: val })
+    }
+    .Some(TraceState { entries })
+}
+
+pub fn format_tracestate(ts: TraceState) -> str {
+    let parts: Vec<str> = []
+    for entry in ts.entries {
+        if is_valid_tracestate_key(entry.key.clone()) && is_valid_tracestate_value(entry.value.clone()) {
+            parts.push("${entry.key}=${entry.value}")
+        }
+    }
+    std.text.join(parts, ",")
+}
+
+priv fn tracestate_get(ts: TraceState, key: str) -> Option<str> {
+    for entry in ts.entries {
+        if entry.key == key { return .Some(entry.value.clone()) }
+    }
+    .None
+}
+
+/// Set or update a `tracestate` member, moving it to the front and capping at 32 entries.
+/// Invalid keys or values leave `ts` unchanged.
+priv fn tracestate_set(ts: TraceState, key: str, value: str) -> TraceState {
+    if !is_valid_tracestate_key(key.clone()) || !is_valid_tracestate_value(value.clone()) {
+        return ts.clone()
+    }
+    let next: Vec<TraceStateEntry> = [TraceStateEntry { key: key.clone(), value: value.clone() }]
+    for entry in ts.entries {
+        if entry.key != key && next.len() < 32 {
+            next.push(move entry.clone())
+        }
+    }
+    TraceState { entries: next }
+}
+
+priv fn tracestate_delete(ts: TraceState, key: str) -> TraceState {
+    let next: Vec<TraceStateEntry> = []
+    for entry in ts.entries {
+        if entry.key != key { next.push(move entry.clone()) }
+    }
+    TraceState { entries: next }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 { out.push_byte(b + 32) } else { out.push_byte(b) }
+        i += 1
+    }
+    std.bytes.to_str(out.view_of()) catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn carrier_get(c: Carrier, name: str) -> Option<str> {
+    let target = ascii_lower(name)
+    for h in c.headers {
+        if ascii_lower(h.key.clone()) == target { return .Some(h.value.clone()) }
+    }
+    .None
+}
+
+priv fn inject_carrier(ctx: TraceContext) -> Carrier {
+    let tp = format_traceparent(ctx.clone())
+    if tp.is_empty() { return Carrier {} }
+    let headers: Vec<CarrierEntry> = [CarrierEntry { key: "traceparent", value: tp }]
+    let ts = format_tracestate(ctx.trace_state)
+    if !ts.is_empty() { headers.push(move CarrierEntry { key: "tracestate", value: ts }) }
+    Carrier { headers }
+}
+
+/// Extract a W3C `TraceContext` from a carrier. Invalid `traceparent` returns `None`
+/// cleanly; invalid `tracestate` is ignored without discarding a valid `traceparent`.
+priv fn extract_carrier(c: Carrier) -> Option<TraceContext> {
+    let .Some(tp) = carrier_get(c.clone(), "traceparent") else { return .None }
+    let .Some(ctx) = parse_traceparent(tp) else { return .None }
+    let state = match carrier_get(c, "tracestate") {
+        .Some(raw) => parse_tracestate(raw) ?? TraceState {},
+        .None => TraceState {},
+    }
+    .Some(TraceContext {
+        version: ctx.version,
+        trace_id: ctx.trace_id,
+        span_id: ctx.span_id,
+        trace_flags: ctx.trace_flags,
+        trace_state: state,
+        remote: true,
+    })
+}
+
+/// Extract incoming W3C context from `$TRACEPARENT` / `$TRACESTATE` (or lowercase variants).
+pub fn extract_env() -> Option<TraceContext> needs { std.sys.Env } {
+    let tp = std.sys.Env.var("TRACEPARENT") ?? (std.sys.Env.var("traceparent") ?? "")
+    if tp.is_empty() { return .None }
+    let .Some(ctx) = parse_traceparent(tp) else { return .None }
+    let raw_ts = std.sys.Env.var("TRACESTATE") ?? (std.sys.Env.var("tracestate") ?? "")
+    let state = if raw_ts.is_empty() { TraceState {} } else { parse_tracestate(raw_ts) ?? TraceState {} }
+    .Some(TraceContext {
+        version: ctx.version,
+        trace_id: ctx.trace_id,
+        span_id: ctx.span_id,
+        trace_flags: ctx.trace_flags,
+        trace_state: state,
+        remote: true,
+    })
+}
+
+priv fn carrier_to_json(c: Carrier) -> str {
+    let out = "{"
+    let first = true
+    for h in c.headers {
+        if !first { out.push(",") }
+        first = false
+        out.push("\"${bloodpie.rpc.esc(h.key.clone())}\":\"${bloodpie.rpc.esc(h.value.clone())}\"")
+    }
+    out.push("}")
+    out
+}
+
+priv fn carrier_from_json(raw: str) -> Option<Carrier> {
+    let .Ok(val) = try std.json.Value.parse(raw) else { return .None }
+    match val {
+        .Object { keys, values } => {
+            let headers: Vec<CarrierEntry> = []
+            let i: u64 = 0
+            while i < keys.len() && i < values.len() {
+                let k = keys[i].clone()
+                match values[i] {
+                    .Str(v) => headers.push(move CarrierEntry { key: k, value: v.clone() }),
+                    _ => (),
+                }
+                i += 1
+            }
+            .Some(Carrier { headers })
+        },
+        _ => .None,
+    }
+}

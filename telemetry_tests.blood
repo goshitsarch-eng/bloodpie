@@ -1,0 +1,571 @@
+/// Unit and conformance tests for `bloodpie.telemetry` (TE-1..TE-10).
+namespace bloodpie.telemetry
+
+priv fn test_model() -> bloodpie.ai.Model {
+    bloodpie.ai.Model {
+        id: "claude-sonnet-4",
+        name: "Claude Sonnet 4",
+        provider: "anthropic",
+        api: .AnthropicMessages,
+    }
+}
+
+priv fn req_body_str(req: http.ClientRequest) -> str {
+    match req.body {
+        .Json { data } => data.clone(),
+        .Text { data } => data.clone(),
+        .Bytes { data } => match try std.bytes.to_str(data.view_of()) {
+            .Ok(s) => s,
+            .Err(e) => "invalid-utf8: ${std.text.show(e)}",
+        },
+        .Empty => "",
+    }
+}
+
+test "w3c traceparent strict validation and round-trip" {
+    let valid = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    let .Some(ctx) = parse_traceparent(valid) else { assert false }
+    assert ctx.version == 0
+    assert ctx.trace_id == "4bf92f3577b34da6a3ce929d0e0e4736"
+    assert ctx.span_id == "00f067aa0ba902b7"
+    assert ctx.trace_flags == 1
+    assert is_sampled(ctx.clone())
+    assert format_traceparent(ctx.clone()) == valid
+    assert !is_sampled(with_sampled(ctx.clone(), false))
+    assert format_traceparent(with_sampled(ctx, false)) == "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00"
+
+    // Leading/trailing OWS trimmed cleanly.
+    assert parse_traceparent("  \t$valid \t") is .Some(_)
+    // Future version allows extra `-...` suffix.
+    assert parse_traceparent("01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra") is .Some(_)
+
+    // Rejected invalid inputs.
+    assert parse_traceparent("") is .None
+    assert parse_traceparent("ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01") is .None
+    assert parse_traceparent("00-00000000000000000000000000000000-00f067aa0ba902b7-01") is .None
+    assert parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01") is .None
+    assert parse_traceparent("00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01") is .None
+    assert parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00F067AA0BA902B7-01") is .None
+    assert parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra") is .None
+    assert parse_traceparent("01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-") is .None
+    assert parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-0g") is .None
+    assert parse_traceparent("00_4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01") is .None
+    assert parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7") is .None
+    assert parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\nfoo") is .None
+    assert format_traceparent(TraceContext { trace_id: "00000000000000000000000000000000", span_id: "00f067aa0ba902b7" }) == ""
+}
+
+test "w3c tracestate validation, ordering, and 32-member limit" {
+    let .Some(ts) = parse_tracestate("rojo=00f067aa0ba902b7, , congo=t61rcWkgMzE, 1tenant@sys=v1") else { assert false }
+    assert ts.entries.len() == 3
+    assert tracestate_get(ts.clone(), "rojo") == .Some("00f067aa0ba902b7")
+    assert tracestate_get(ts.clone(), "1tenant@sys") == .Some("v1")
+    let updated = tracestate_set(ts.clone(), "congo", "newval")
+    assert updated.entries[0].key == "congo"
+    assert updated.entries[0].value == "newval"
+    assert updated.entries.len() == 3
+    let deleted = tracestate_delete(updated, "rojo")
+    assert tracestate_get(deleted.clone(), "rojo") is .None
+    assert format_tracestate(deleted) == "congo=newval,1tenant@sys=v1"
+
+    // Reject duplicates, uppercase keys, bad chars, empty value, and control chars in value.
+    assert parse_tracestate("a=1,a=2") is .None
+    assert parse_tracestate("Bad=1") is .None
+    assert parse_tracestate("a= ") is .None
+    assert parse_tracestate("a=val\tmid") is .None
+    assert parse_tracestate("a=x=y") is .None
+    assert parse_tracestate("noequals") is .None
+    assert parse_tracestate("a@b@c=1") is .None
+    // Trailing OWS around list-member is trimmed per W3C ABNF.
+    let .Some(trimmed_ts) = parse_tracestate("a=val , b=2") else { assert false }
+    assert tracestate_get(trimmed_ts, "a") == .Some("val")
+
+    // Cap at 32 members, dropping tail on insert.
+    let big = TraceState {}
+    let i: u64 = 0
+    while i < 35 {
+        big = tracestate_set(big, "k$i", "v$i")
+        i += 1
+    }
+    assert big.entries.len() == 32
+    assert big.entries[0].key == "k34"
+    assert tracestate_get(big.clone(), "k0") is .None
+    assert tracestate_get(big, "k3") == .Some("v3")
+}
+
+test "w3c propagation multi-hop carrier round-trip and invalid header fallback" {
+    provide { std.sys.Clock.Fixed } {
+        let a = recorder_deterministic("hop-a", 1000, 10, true, .None)
+        let root = begin_span(mut a, .None, SpanOptions { name: "service.a" })
+        let .Some(wire_a) = inject_span(root.clone()) else { assert false }
+        let json_a = carrier_to_json(wire_a)
+        let .Some(parsed_a) = carrier_from_json(json_a) else { assert false }
+        let .Some(ctx_b) = extract_carrier(parsed_a) else { assert false }
+        assert ctx_b.remote
+        assert ctx_b.trace_id == root.trace_id
+        assert ctx_b.span_id == root.span_id
+
+        let b = recorder_deterministic("hop-b", 2000, 10, true, .Some(ctx_b))
+        let mid = begin_span(mut b, .None, SpanOptions { name: "service.b" })
+        assert mid.trace_id == root.trace_id
+        assert b.spans[0].parent_span_id == root.span_id
+        assert b.spans[0].parent_id is .None
+        assert mid.span_id != root.span_id
+
+        let .Some(wire_b) = inject_span(mid.clone()) else { assert false }
+        let .Some(ctx_c) = extract_carrier(wire_b) else { assert false }
+        let c = recorder_deterministic("hop-c", 3000, 10, false, .Some(ctx_c))
+        let leaf = begin_span(mut c, .None, SpanOptions { name: "service.c" })
+        assert leaf.trace_id == root.trace_id
+        assert c.spans[0].parent_span_id == mid.span_id
+        end_span(mut c, leaf)
+        end_span(mut b, mid)
+        end_span(mut a, root)
+
+        // Invalid tracestate is ignored without dropping valid traceparent.
+        let bad_ts = Carrier {
+            headers: [
+                CarrierEntry { key: "TRACEPARENT", value: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01" },
+                CarrierEntry { key: "TRACESTATE", value: "INVALID=1" },
+            ],
+        }
+        let .Some(ctx_ok) = extract_carrier(bad_ts) else { assert false }
+        assert ctx_ok.trace_id == "4bf92f3577b34da6a3ce929d0e0e4736"
+        assert ctx_ok.trace_state.entries.is_empty()
+
+        // Invalid traceparent returns None so caller starts a fresh root.
+        assert extract_carrier(Carrier { headers: [CarrierEntry { key: "traceparent", value: "bogus" }] }) is .None
+        assert extract_carrier(Carrier {}) is .None
+    }
+}
+
+test "span tree, events, links, status precedence, and post-settlement inertness" {
+    provide { std.sys.Clock.Fixed } {
+        let rec = recorder_deterministic("tree", 1000000, 1000000, false, .None)
+        let target = begin_span(mut rec, .None, SpanOptions { name: "target" })
+        end_span(mut rec, target.clone())
+
+        let root = begin_span(mut rec, .None, SpanOptions {
+            name: "root",
+            attributes: [Attr { key: "k", value: .Str("initial") }, Attr { key: "keep", value: .Bool(true) }],
+        })
+        set_attr(mut rec, root.clone(), "k", .Str("updated"))
+        add_event(mut rec, root.clone(), "ev1", [Attr { key: "i", value: .Int(1) }])
+        add_link_from_handle(mut rec, root.clone(), target.clone(), [Attr { key: "reason", value: .Str("trigger") }])
+
+        let c1 = begin_span(mut rec, .Some(root.clone()), SpanOptions { name: "child-1" })
+        let c2 = begin_span(mut rec, .Some(root.clone()), SpanOptions { name: "child-2" })
+        assert rec.spans[2].parent_id == .Some(root.id)
+        assert rec.spans[3].parent_id == .Some(root.id)
+        assert c1.trace_id == root.trace_id
+        assert c2.trace_id == root.trace_id
+        assert rec.spans[2].parent_span_id == root.span_id
+
+        // Last explicit status wins.
+        set_status(mut rec, c1.clone(), .Error { name: "First", message: "bad" })
+        set_status(mut rec, c1.clone(), .Ok)
+        end_span(mut rec, c2)
+        end_span(mut rec, c1)
+
+        // Callback lifecycle: explicit status is preserved even on error.
+        let r_explicit: Result<u64, str> = with_span(mut rec, .Some(root.clone()), SpanOptions { name: "explicit-err" }, { r, s =>
+            set_status(mut r, s, .Ok)
+            .Err("boom")
+        })
+        assert r_explicit is .Err(_)
+        let r_auto: Result<u64, str> = with_span(mut rec, .Some(root.clone()), SpanOptions { name: "auto-err" }, { _r, _s =>
+            .Err("kaboom")
+        })
+        assert r_auto is .Err(_)
+        let r_ok: Result<i64, str> = with_span(mut rec, .Some(root.clone()), SpanOptions { name: "auto-ok" }, { _r, _s =>
+            .Ok(42)
+        })
+        assert r_ok == Result.Ok(42)
+
+        end_span(mut rec, root.clone())
+        let settled_count = rec.spans.len()
+        // Calls after settlement are strictly inert.
+        set_attr(mut rec, root.clone(), "k", .Str("late"))
+        add_event(mut rec, root.clone(), "late-ev", [])
+        add_link_from_handle(mut rec, root.clone(), target, [])
+        set_status(mut rec, root.clone(), .Error { name: "Late", message: "ignored" })
+        let late_child = begin_span(mut rec, .Some(root.clone()), SpanOptions { name: "late-child" })
+        assert late_child.inert
+        assert rec.spans.len() == settled_count
+
+        let snaps = get_spans(rec)
+        let root_snap = snaps[1].clone()
+        assert root_snap.status == .Ok
+        assert root_snap.events.len() == 1
+        assert root_snap.links.len() == 1
+        assert attrs_match(root_snap.attributes, [Attr { key: "k", value: .Str("updated") }, Attr { key: "keep", value: .Bool(true) }])
+        assert snaps[2].status == .Ok
+        assert snaps[3].end_sequence < snaps[2].end_sequence
+        assert snaps[4].status == .Ok
+        assert snaps[5].status == .Error { name: "error", message: "kaboom" }
+        assert snaps[6].status == .Ok
+        assert span_duration_ms(root_snap) > 0.0
+    }
+}
+
+test "model request and tool call spans match pi schema and exclude sensitive content" {
+    provide { std.sys.Clock.Fixed } {
+        let rec = recorder_deterministic("ai", 1000000000, 5000000, false, .None)
+        let turn = begin_span(mut rec, .None, SpanOptions {
+            name: "agent.turn",
+            kind: .Client,
+            attributes: [Attr { key: "gen_ai.request.model", value: .Str("claude-sonnet-4") }],
+        })
+        let usage = bloodpie.ai.Usage {
+            input: 100,
+            output: 50,
+            cache_read: 20,
+            cache_write: 10,
+            total: 180,
+            cost_in_micro: 300,
+            cost_out_micro: 750,
+            cost_cr_micro: 6,
+            cost_cw_micro: 38,
+        }
+        let mreq = begin_model_request(mut rec, .Some(turn.clone()), test_model(), "high", false)
+        model_request_first_chunk(mut rec, mut mreq)
+        // Second call must be a no-op (only one pi.ai.first_chunk event).
+        model_request_first_chunk(mut rec, mut mreq)
+        model_request_block(mut rec, mreq.clone(), "text", 0, 128, "")
+        model_request_block(mut rec, mreq.clone(), "tool_call", 1, 42, "read")
+        end_model_request_stop(mut rec, mreq, .ToolUse, usage.clone(), "msg_123", "")
+
+        // Error stop truncates UTF-8 safely to 500 chars; aborted stays Ok.
+        let long_err = ""
+        let ei: u64 = 0
+        while ei < 600 {
+            long_err.push("é")
+            ei += 1
+        }
+        let ereq = begin_model_request(mut rec, .Some(turn.clone()), test_model(), "", false)
+        end_model_request_stop(mut rec, ereq, .Error, bloodpie.ai.Usage {}, "", long_err)
+
+        let areq = begin_model_request(mut rec, .Some(turn.clone()), test_model(), "", false)
+        end_model_request_stop(mut rec, areq, .Aborted, bloodpie.ai.Usage {}, "", "cancelled")
+
+        // Deferred poll with pending stop excludes token and cost counters.
+        let preq = begin_model_request(mut rec, .Some(turn.clone()), test_model(), "", true)
+        end_model_request(mut rec, preq, "pending", usage.clone(), "poll_1", "")
+
+        // Tool call span records sizes, never raw args or output.
+        let tcall = begin_tool_call(mut rec, .Some(turn.clone()), "bash", 19, "call_1")
+        end_tool_call(mut rec, tcall, true, 99, "permission denied")
+        end_span(mut rec, turn)
+
+        let ai_schema = ai_telemetry_schema()
+        let tool_schema = tool_telemetry_schema()
+        assert validate_schema(ai_schema.clone()).is_empty()
+        assert validate_schema(tool_schema.clone()).is_empty()
+        assert validate_span(ai_schema.clone(), rec.spans[1].clone()).is_empty()
+        assert validate_span(ai_schema.clone(), rec.spans[2].clone()).is_empty()
+        assert validate_span(ai_schema.clone(), rec.spans[3].clone()).is_empty()
+        assert validate_span(ai_schema.clone(), rec.spans[4].clone()).is_empty()
+        assert validate_span(tool_schema, rec.spans[5].clone()).is_empty()
+
+        // First chunk recorded once, block events have metadata only.
+        assert rec.spans[1].events.len() == 3
+        assert rec.spans[1].events[0].name == "pi.ai.first_chunk"
+        assert rec.spans[1].events[1].name == "pi.ai.block"
+        assert rec.spans[1].events[2].name == "pi.ai.block"
+
+        // Error truncated to 500 scalars = 1000 UTF-8 bytes for 'é'.
+        match rec.spans[2].status {
+            .Error { name, message } => {
+                assert name == "provider_error"
+                assert message.len() == 1000
+            },
+            .Ok => assert false,
+        }
+        assert rec.spans[3].status == .Ok
+        assert rec.spans[5].status == .Error { name: "tool_error", message: "permission denied" }
+
+        // Only the 3 non-pending requests emit tokens/cost (12 token + 3 cost = 15).
+        let token_rows = find_metrics(rec.clone(), MetricQuery { name: "pi.ai.tokens" })
+        let cost_rows = find_metrics(rec.clone(), MetricQuery { name: "pi.ai.cost" })
+        assert token_rows.len() == 12
+        assert cost_rows.len() == 3
+        for m in rec.measurements {
+            assert validate_metric(ai_schema, m).is_empty()
+        }
+
+        // OTLP JSON validity for both traces and metrics.
+        let traces_json = otlp_traces_json(rec.spans.clone(), "bloodpie", "bloodpie")
+        let metrics_json = otlp_metrics_json(rec.measurements.clone(), "bloodpie", "bloodpie")
+        let tv = std.json.Value.parse(traces_json.clone())?
+        let mv = std.json.Value.parse(metrics_json.clone())?
+        assert tv is .Object { .. }
+        assert mv is .Object { .. }
+        assert traces_json.contains("\"parentSpanId\":\"")
+        assert traces_json.contains("pi.ai.first_chunk")
+        assert traces_json.contains("pi.tool.execute")
+        assert metrics_json.contains("pi.ai.request.duration")
+        assert metrics_json.contains("pi.ai.first_chunk.duration")
+        assert metrics_json.contains("pi.ai.tokens")
+        assert metrics_json.contains("pi.ai.cost")
+        assert metrics_json.contains("bucketCounts")
+        assert metrics_json.contains("explicitBounds")
+        assert metrics_json.contains("exemplars")
+    }
+}
+
+test "histogram buckets, up-down counters, and store queries with pagination" {
+    provide { std.sys.Clock.Fixed } {
+        let counts = histogram_bucket_counts([-5.0, 0.0, 10.0, 10.1, 100.0, 999.0], [0.0, 10.0, 100.0])
+        assert counts == [2, 1, 2, 1]
+
+        let rec = recorder_deterministic("store", 20000000000, 1000000, false, .None)
+        let ud = InstrumentOptions { name: "calls.active" }
+        record_up_down(mut rec, ud.clone(), 2.0, [Attr { key: "valid", value: .Bool(true) }], 20000000000)
+        record_up_down(mut rec, ud, -1.0, [Attr { key: "valid", value: .Int(1) }], 20000000000)
+        // Typed equality: Bool(true) must NOT match Int(1).
+        let bool_rows = find_metrics(rec.clone(), MetricQuery { name: "calls.active", attributes: [Attr { key: "valid", value: .Bool(true) }] })
+        assert bool_rows.len() == 1
+        assert bool_rows[0].sum == 2.0
+
+        // Unsettled spans are excluded from find_traces / get_trace.
+        let open = begin_span_at(mut rec, .None, SpanOptions { name: "open" }, 10000)
+        assert get_trace(rec.clone(), open.trace_id.clone()) is .None
+        assert find_traces(rec.clone(), TraceQuery {}).traces.is_empty()
+        end_span_at(mut rec, open.clone(), 12000)
+        assert get_trace(rec.clone(), open.trace_id) is .Some(_)
+
+        // Tied start times paginate cleanly without duplicates.
+        let ti: u64 = 0
+        while ti < 5 {
+            let r = begin_span_at(mut rec, .None, SpanOptions {
+                name: "batch",
+                attributes: [Attr { key: "i", value: .Int(ti.to_i64()) }],
+            }, 50000)
+            if ti == 2 { set_status(mut rec, r.clone(), .Error { name: "E", message: "bad" }) }
+            end_span_at(mut rec, r, 60000)
+            ti += 1
+        }
+        let errs = find_traces(rec.clone(), TraceQuery { name: "batch", errors_only: true })
+        assert errs.traces.len() == 1
+
+        let seen_ids: Vec<str> = []
+        let cursor = ""
+        loop {
+            let page = find_traces(rec.clone(), TraceQuery { name: "batch", limit: 2, cursor: cursor.clone() })
+            for tr in page.traces {
+                assert !seen_ids.contains(tr.trace_id)
+                seen_ids.push(tr.trace_id.clone())
+            }
+            if page.cursor.is_empty() { break }
+            cursor = page.cursor
+        }
+        assert seen_ids.len() == 5
+    }
+}
+
+test "schema validation catches duplicates, high-cardinality metrics, and bad attrs" {
+    let bad = TelemetrySchema {
+        version: 1,
+        spans: [
+            SpanDef { name: "dup", description: "a" },
+            SpanDef { name: "dup", description: "b" },
+        ],
+        metrics: [
+            MetricDef {
+                name: "m",
+                kind: .Counter,
+                description: "bad",
+                boundaries: [1.0, 2.0],
+                attributes: [AttrDef { name: "req", kind: .Str, description: "id", cardinality: .High }],
+            },
+            MetricDef {
+                name: "h",
+                kind: .Histogram,
+                description: "unsorted",
+                boundaries: [10.0, 5.0],
+            },
+        ],
+    }
+    let errs = validate_schema(bad)
+    assert errs.len() == 4
+    let ai_json = std.json.encode(ai_telemetry_schema())
+    assert std.json.Value.parse(ai_json)? is .Object { .. }
+}
+
+test "render_trace escapes control chars, handles cycles, dedups, and deep trees" {
+    let hostile = "\x1b]0;PWN\x07\x7f\u{009b}"
+    let r = SpanRecord {
+        id: 1,
+        trace_id: "4bf92f3577b34da6a3ce929d0e0e4736",
+        span_id: "00f067aa0ba902b7",
+        parent_span_id: "missing-parent",
+        name: "root$hostile",
+        start_ns: 1000000,
+        end_ns: 1308000,
+        attributes: [Attr { key: "k$hostile", value: .Str("v$hostile") }],
+        events: [SpanEvent { name: "ev$hostile", time_ns: 1154000 }],
+        links: [SpanLink { trace_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", span_id: "bbbbbbbbbbbbbbbb" }],
+        status: .Error { name: "Err", message: "msg$hostile" },
+        settled: true,
+    }
+    let rendered = render_trace([r.clone(), r])
+    assert rendered.contains("(0.308ms)")
+    assert rendered.contains("(+0.154ms)")
+    assert rendered.contains("\\u001b]0;PWN\\u0007\\u007f\\u009b")
+    assert rendered.contains("→ link trace aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa span bbbbbbbbbbbbbbbb")
+    // Deduplicated to one root span (3 lines: span + event + link).
+    assert rendered.split("\n").len() == 3
+    let bi: u64 = 0
+    while bi < rendered.len() {
+        let b = rendered.byte(bi)
+        assert b == 10 || (b >= 32 && b != 127)
+        bi += 1
+    }
+
+    // Iterative rendering handles 1500-deep tree without stack overflow.
+    let deep: Vec<SpanRecord> = []
+    let d: u64 = 0
+    while d < 1500 {
+        let pid = if d == 0 { "" } else { seq_hex(d, 16) }
+        deep.push(move SpanRecord {
+            id: d + 1,
+            trace_id: "4bf92f3577b34da6a3ce929d0e0e4736",
+            span_id: seq_hex(d + 1, 16),
+            parent_span_id: pid,
+            name: "s$d",
+            start_ns: d,
+            end_ns: d + 1,
+            settled: true,
+        })
+        d += 1
+    }
+    let deep_out = render_trace(deep)
+    assert deep_out.split("\n").len() == 1500
+}
+
+test "noop recorder, determinism, and adapter contract" {
+    provide { std.sys.Clock.Fixed } {
+        let noop = recorder_noop()
+        let h = begin_span(mut noop, .None, SpanOptions { name: "ignored" })
+        assert h.inert
+        set_attr(mut noop, h.clone(), "a", .Int(1))
+        add_event(mut noop, h.clone(), "e", [])
+        record_counter(mut noop, InstrumentOptions { name: "c" }, 1.0, [], 1)
+        end_span(mut noop, h)
+        assert noop.spans.is_empty()
+        assert noop.measurements.is_empty()
+
+        // Determinism: two runs produce byte-identical OTLP JSON.
+        let r1 = recorder_deterministic("det-seed", 1000, 500, false, .None)
+        let h1 = begin_span(mut r1, .None, SpanOptions { name: "turn" })
+        end_span(mut r1, h1)
+        let r2 = recorder_deterministic("det-seed", 1000, 500, false, .None)
+        let h2 = begin_span(mut r2, .None, SpanOptions { name: "turn" })
+        end_span(mut r2, h2)
+        assert otlp_traces_json(r1.spans, "bloodpie", "bloodpie") == otlp_traces_json(r2.spans, "bloodpie", "bloodpie")
+
+        // Adapter contract: MemoryExporter and NoopExporter.
+        let tlog = std.sync.Shared.new_mutex<Vec<str>>([])
+        let mlog = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move tlog)
+        defer std.sync.Shared.release_mutex(move mlog)
+        record_counter(mut r1, InstrumentOptions { name: "pi.ai.tokens" }, 5.0, [], 2000)
+        provide { MemoryExporter(tlog, mlog) } {
+            let rep = flush_to_exporter(r1.clone())
+            assert rep.traces_exported && rep.metrics_exported && rep.errors.is_empty()
+        }
+        provide { NoopExporter } {
+            let rep = flush_to_exporter(r1)
+            assert rep.traces_exported && rep.metrics_exported && rep.errors.is_empty()
+        }
+        let tg: Vec<str> = []
+        let mg: Vec<str> = []
+        std.sync.Shared.with_mutex<Vec<str>, ()>(tlog, { mut v => for s in v { tg.push(move s.clone()) } })
+        std.sync.Shared.with_mutex<Vec<str>, ()>(mlog, { mut v => for s in v { mg.push(move s.clone()) } })
+        assert tg.len() == 1 && mg.len() == 1
+        assert std.json.Value.parse(tg[0].clone())? is .Object { .. }
+        assert std.json.Value.parse(mg[0].clone())? is .Object { .. }
+    }
+}
+
+test "export_span is a no-op when unset and exports traces, metrics, and traceparent when set" {
+    // 1. Unset -> zero files, zero HTTP requests.
+    provide { std.sys.Env.Test, std.sys.MemFs, http.Client.Stub(.empty()) } {
+        export_span(Span { name: "agent.turn", start_ns: 100, end_ns: 200 }, "m1", 42)
+        assert !(std.sys.Fs.exists("/traces.jsonl")?)
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+
+    // 2. File + HTTP + TRACEPARENT -> propagates parent, writes trace + metrics lines, POSTs /v1/traces and /v1/metrics.
+    provide { std.sys.Env.Test, std.sys.MemFs, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/traces", 200, "{}")
+        http.ClientStubCtrl.on_post("/v1/metrics", 200, "{}")
+        std.sys.Env.Test.set("BLOODPIE_TRACE_FILE", "/traces.jsonl")
+        std.sys.Env.Test.set("BLOODPIE_TRACE_METRICS", "1")
+        std.sys.Env.Test.set("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:4318/")
+        std.sys.Env.Test.set("TRACEPARENT", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+        std.sys.Env.Test.set("TRACESTATE", "vendor=abc")
+        export_span(Span { name: "agent.turn", start_ns: 1000, end_ns: 6000000 }, "faux-1", 12)
+
+        let text = std.sys.Fs.read_text("/traces.jsonl")?
+        let lines = text.trim().lines()
+        assert lines.len() == 2
+        let cur = std.json.Cursor.new(std.bytes.of_str(lines[0].clone()).view_of())
+        let sp = cur.field("resourceSpans")?.index(0)?.field("scopeSpans")?.index(0)?.field("spans")?.index(0)?
+        assert (sp.opt_str("traceId")? ?? "") == "4bf92f3577b34da6a3ce929d0e0e4736"
+        assert (sp.opt_str("parentSpanId")? ?? "") == "00f067aa0ba902b7"
+        assert (sp.opt_str("traceState")? ?? "") == "vendor=abc"
+        assert std.json.Value.parse(lines[1].clone())? is .Object { .. }
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2
+        assert reqs[0].url == "http://127.0.0.1:4318/v1/traces"
+        assert reqs[1].url == "http://127.0.0.1:4318/v1/metrics"
+        assert req_body_str(reqs[0].clone()).contains("4bf92f3577b34da6a3ce929d0e0e4736")
+        assert req_body_str(reqs[1].clone()).contains("pi.ai.request.duration")
+    }
+
+    // 3. No TRACEPARENT -> preserves legacy otlp_line IDs; text format renders readable tree.
+    provide { std.sys.Env.Test, std.sys.MemFs, http.Client.Stub(.empty()) } {
+        std.sys.Env.Test.set("BLOODPIE_TRACE_FILE", "/legacy.jsonl")
+        let s = Span { name: "agent.turn", start_ns: 1000, end_ns: 2000 }
+        export_span(s.clone(), "faux-1", 7)
+        let written = std.sys.Fs.read_text("/legacy.jsonl")?.trim()
+        assert written == otlp_line(s, "faux-1", 7)
+
+        std.sys.Env.Test.set("BLOODPIE_TRACE_FILE", "/trace.txt")
+        std.sys.Env.Test.set("BLOODPIE_TRACE_FORMAT", "text")
+        export_span(Span { name: "agent.turn", start_ns: 1000, end_ns: 2308000 }, "faux-1", 7)
+        let txt = std.sys.Fs.read_text("/trace.txt")?
+        assert txt.contains("agent.turn") && txt.contains("(2.307ms)")
+    }
+}
+
+test "export_run writes separate trace and metrics files and posts to OTLP endpoint" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/traces", 200, "{}")
+        http.ClientStubCtrl.on_post("/v1/metrics", 200, "{}")
+        let rec = recorder_deterministic("run-1", 1000000, 500000, false, .None)
+        let h = begin_span(mut rec, .None, SpanOptions { name: "turn" })
+        record_counter(mut rec, InstrumentOptions { name: "pi.ai.tokens", unit: "token" }, 9.0, [], 1500000)
+        end_span(mut rec, h)
+
+        let rep = export_run(rec, "/out-traces.jsonl", "/out-metrics.jsonl", "http://127.0.0.1:4318")
+        assert rep.traces_exported && rep.metrics_exported && rep.errors.is_empty()
+        let tf = std.sys.Fs.read_text("/out-traces.jsonl")?.trim()
+        let mf = std.sys.Fs.read_text("/out-metrics.jsonl")?.trim()
+        assert std.json.Value.parse(tf)? is .Object { .. }
+        assert std.json.Value.parse(mf)? is .Object { .. }
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+
+    // Missing parent directory surfaces an explicit error instead of silently succeeding.
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, http.Client.Stub(.empty()) } {
+        let rec = recorder_deterministic("run-err", 1000, 500, false, .None)
+        let h = begin_span(mut rec, .None, SpanOptions { name: "turn" })
+        end_span(mut rec, h)
+        let rep = export_run(rec, "/no/such/dir/traces.jsonl", "", "")
+        assert !rep.traces_exported && rep.errors.len() == 1
+        assert rep.errors[0].contains("trace file:")
+    }
+}
