@@ -95,8 +95,9 @@ at the top for the rest.
   command), as many as Pi shows, and a file that was read is its header only;
   a click on the row, or Ctrl+O for all rows, shows everything, the arguments
   and **Copy output**. An edit is a diff with line numbers, coloured rows and
-  the changed words marked. Reading a skill shows as `[skill] name` and an
-  instruction file as `read resource`. Images a tool returns, and images sent
+  the changed words marked. Reading a skill shows as `[skill] name`, an
+  instruction file as `read resource` and Bloodpie's own documentation as
+  `read docs`. A running call shows its arguments as soon as it starts. Images a tool returns, and images sent
   with a prompt, are shown.
 - `!command` output is a row of its own; `!!command` is marked as not sent to
   the model.
