@@ -1,6 +1,7 @@
 """Exercise the real interactive binary with an isolated offline session on a PTY."""
 import fcntl
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -16,15 +17,37 @@ import threading
 import time
 
 
-def wait_for(fd, marker, timeout=15):
+def load_term():
+    spec = importlib.util.spec_from_file_location("test_screen", Path(__file__).with_name("test-screen.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.Term
+
+
+def wait_for(fd, marker, timeout=15, term=None):
     output = bytearray()
     deadline = time.monotonic() + timeout
     while marker not in output:
         left = deadline - time.monotonic()
         if left <= 0 or not select.select([fd], [], [], left)[0]:
             raise AssertionError((marker, output[-500:]))
-        output.extend(os.read(fd, 65536))
+        chunk = os.read(fd, 65536)
+        if term is not None:
+            term.feed(chunk)
+        output.extend(chunk)
     return output
+
+
+def wait_for_screen(fd, term, marker, timeout=15):
+    deadline = time.monotonic() + timeout
+    while True:
+        screen = "\n".join(term.screen_lines())
+        if marker in screen:
+            return screen
+        left = deadline - time.monotonic()
+        if left <= 0 or not select.select([fd], [], [], left)[0]:
+            raise AssertionError((marker, screen))
+        term.feed(os.read(fd, 65536))
 
 
 def wait_exit(fd, proc, timeout=10):
@@ -53,13 +76,15 @@ def mouse_tracking_enabled(data):
     return bool(modes & {b'9', b'1000', b'1002', b'1003'})
 
 
-def wait_for_reply(fd, sessions, suffix):
+def wait_for_reply(fd, sessions, suffix, term=None):
     # A terminal diff can paint one reply in several disjoint writes.
     # Wait for the persisted turn while continuing to drain the PTY.
     deadline = time.monotonic() + 15
     while time.monotonic() < deadline:
         if select.select([fd], [], [], .01)[0]:
-            os.read(fd, 65536)
+            chunk = os.read(fd, 65536)
+            if term is not None:
+                term.feed(chunk)
         for path in sessions.glob("*/*.jsonl"):
             with path.open("rb") as file:
                 file.seek(max(0, os.fstat(file.fileno()).st_size - 4096))
@@ -93,8 +118,9 @@ def run(binary, home, count, track_mouse=False):
                             stderr=slave, start_new_session=True)
     os.close(slave)
     try:
+        term = load_term()(16, 72)
         sessions = settings.parent / "sessions"
-        startup = wait_for(master, b"Enter sends")
+        startup = wait_for(master, b"Enter sends", term=term)
         assert mouse_tracking_enabled(startup) == track_mouse, 'unexpected terminal mouse capture'
         if track_mouse:
             os.write(master, b"\x04")
@@ -102,17 +128,18 @@ def run(binary, home, count, track_mouse=False):
             return
         # Exceed the 64-message inbox in one turn, then submit another prompt.
         os.write(master, b"\x1b[200~" + b"word " * 500 + b"end-of-stream\x1b[201~\r")
-        wait_for_reply(master, sessions, b'end-of-stream"')
+        wait_for_reply(master, sessions, b'end-of-stream"', term=term)
         os.write(master, b"question after stream\r")
-        wait_for_reply(master, sessions, b'faux(faux-1): question after stream"')
+        wait_for_reply(master, sessions, b'faux(faux-1): question after stream"', term=term)
         for i in range(count):
             os.write(master, f"question {i}\r".encode())
-            wait_for_reply(master, sessions, f'faux(faux-1): question {i}"'.encode())
+            wait_for_reply(master, sessions, f'faux(faux-1): question {i}"'.encode(), term=term)
         os.write(master, b"\x1b[5~")
-        wait_for(master, "↓".encode())
+        wait_for_screen(master, term, "↓")
         os.write(master, b"\x1b[6~")
-        # Back at the end, the last reply is on screen again.
-        wait_for(master, f"question {count - 1}".encode())
+        # Back at the end, the last reply is on screen again (check rendered
+        # screen, not raw bytes, because differential redraws update in place).
+        wait_for_screen(master, term, f"question {count - 1}")
         compact_when_idle(master)
         os.write(master, b"after checkpoint\r")
         wait_for_reply(master, sessions, b'faux(faux-1): after checkpoint"')
