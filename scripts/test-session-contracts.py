@@ -578,16 +578,22 @@ handlers = { probe = function(args) return "fixture-ran" end }
         prompt = json.dumps(dict(type='prompt', message='hello')) + '\n'
         modes = [(('-p', 'hello'), ''), (('--repl',), 'hello\n/quit\n'),
                  (('--repl',), '/reload\nhello\n/quit\n'), (('--mode', 'rpc'), prompt)]
+        skill = self.home / 'extra/SKILL.md'
+        skill.parent.mkdir()
+        skill.write_text('---\nname: extra\ndescription: SKILL-MARKER\n---\nbody\n')
+        # One flag at a time: --system-prompt replaces the whole prompt, which
+        # would hide a flag that had been ignored.
+        cases = [((), 'CONTEXT-MARKER', True), (('--no-context-files',), 'CONTEXT-MARKER', False),
+                 (('--system-prompt', 'CUSTOM-PROMPT'), 'CUSTOM-PROMPT', True),
+                 (('--append-system-prompt', 'APPENDED-PROMPT'), 'APPENDED-PROMPT', True),
+                 (('--skill', str(skill)), 'SKILL-MARKER', True)]
         for args, stdin in modes:
-            with self.subTest(args=args, stdin=stdin):
-                bodies.clear()
-                self.project_run(project, (*common, '--system-prompt', 'CUSTOM-PROMPT', '--no-context-files', *args), stdin)
-                self.assertTrue(bodies, 'no request reached the provider')
-                self.assertIn('CUSTOM-PROMPT', bodies[0])
-                self.assertNotIn('CONTEXT-MARKER', bodies[0])
-                bodies.clear()
-                self.project_run(project, (*common, *args), stdin)
-                self.assertIn('CONTEXT-MARKER', bodies[0])
+            for flags, marker, expected in cases:
+                with self.subTest(args=args, stdin=stdin, flags=flags):
+                    bodies.clear()
+                    self.project_run(project, (*common, *flags, *args), stdin)
+                    self.assertTrue(bodies, 'no request reached the provider')
+                    self.assertEqual(marker in bodies[0], expected)
 
     def test_untrusted_project_cannot_change_the_system_prompt(self):
         bodies, common = self.capture_provider()
