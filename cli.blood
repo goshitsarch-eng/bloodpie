@@ -2563,37 +2563,196 @@ pub fn mcp_cmd(argv: Vec<str>, home: str) -> u8 needs { std.tasks.Tasks, std.sys
     }
 }
 
-pub fn env_cmd(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Fs , std.sys.Env} fails { std.sys.IoError } {
-    let action = if argv.len() > 1 { argv[1].clone() } else { "" }
-    if action == "serve" { return bloodpie.env.daemon_serve()? }
-    let use_daemon = argv.contains("--daemon")
-    let host = ""
-    let hi: u64 = 2
-    while hi < argv.len() {
-        if !argv[hi].starts_with("--") { host = argv[hi].clone(); break }
-        hi += 1
-    }
-    if host.is_empty() {
-        std.sys.Stdio.eprintln("usage: bloodpie env <exec|read|ls|grep|find|complete|serve> [user@]host [--daemon] [args...]")
-        return 1
-    }
-    let remote = bloodpie.env.parse_target(host)
+priv const ENV_USAGE: str = "usage: bloodpie env <exec|read|write|ls|grep|find|complete> [--daemon] [user@]host [--] [args...]\n       bloodpie env write [user@]host <path> [content...]   (content from standard input when none is given)\n       bloodpie env <scan|forget> [user@]host\n       bloodpie env accept [user@]host <fingerprint>...\n       bloodpie env serve"
+
+/// What one `bloodpie env` command line asks for.
+struct EnvPlan { action: str, host: str, daemon: bool, rest: Vec<str> }
+
+/// Reads `bloodpie env <action> [--daemon] [user@]host [--daemon] [--] [args...]`.
+/// `None` when the action is not one of the known ones or the host is
+/// missing: an unknown word is never run as a remote command. What follows
+/// the host (after `--daemon` and one `--`) is passed on as it is, so a
+/// remote command keeps its own `--` and `--daemon` arguments.
+fn env_plan(argv: Vec<str>) -> Option<EnvPlan> {
+    if argv.len() < 3 { return .None }
+    let action = argv[1].clone()
+    let known: Vec<str> = ["exec", "read", "write", "ls", "grep", "find", "complete", "scan", "accept", "forget"]
+    if !known.contains(action) { return .None }
+    let i: u64 = 2
+    let daemon = false
+    if argv[i] == "--daemon" { daemon = true; i += 1 }
+    if i >= argv.len() { return .None }
+    let host = argv[i].clone()
+    i += 1
+    if i < argv.len() && argv[i] == "--daemon" { daemon = true; i += 1 }
+    if i < argv.len() && argv[i] == "--" { i += 1 }
     let rest: Vec<str> = []
-    let i: u64 = hi + 1
     while i < argv.len() {
-        if argv[i] != "--" && argv[i] != "--daemon" { rest.push(move argv[i].clone()) }
+        rest.push(move argv[i].clone())
         i += 1
     }
-    let r = match action {
-        "read" => bloodpie.env.read_file(remote, rest.get_cloned(0) ?? ""),
-        "ls" => bloodpie.env.list_files(remote, rest.get_cloned(0) ?? "."),
-        "grep" => bloodpie.env.daemon_search(remote, "grep", rest.get_cloned(0) ?? "", rest.get_cloned(1) ?? "."),
-        "find" => bloodpie.env.daemon_search(remote, "find", rest.get_cloned(0) ?? "", rest.get_cloned(1) ?? "."),
-        "complete" => bloodpie.env.daemon_complete(remote, rest.get_cloned(0) ?? "", rest.get_cloned(1) ?? "."),
-        _ => if use_daemon { bloodpie.env.daemon_exec(remote, std.text.join(rest, " ")) } else { bloodpie.env.exec(remote, std.text.join(rest, " ")) },
+    .Some(EnvPlan { action, host, daemon, rest })
+}
+
+priv fn env_failed(text: str) -> bloodpie.tools.Result {
+    bloodpie.tools.Result { text: "$text\n", is_error: true }
+}
+
+/// The keys `remote` presents now, asked for with a scan file of a fresh name beside the known-hosts file.
+fn env_scan_keys(remote: bloodpie.env.Remote) -> Vec<bloodpie.env.HostKey> needs { std.sys.Process, std.sys.Fs, std.sys.Random } fails { bloodpie.env.BadTarget } {
+    let raw = std.sys.Random.bytes(6) catch { std.os.Errno { .. } => fail bloodpie.env.BadTarget { message: "Cannot name a temporary file" } }
+    bloodpie.env.scan_host_key(remote, "${remote.known_hosts}.scan.${std.enc.hex_str(raw.view_of())}")?
+}
+
+/// `bloodpie env scan`: shows the keys the host presents now. Nothing is trusted by it.
+fn env_scan(remote: bloodpie.env.Remote) -> bloodpie.tools.Result needs { std.sys.Process, std.sys.Fs, std.sys.Random } {
+    let keys = env_scan_keys(remote) catch { e => return env_failed(e.message.clone()) }
+    let name = bloodpie.env.target(remote)
+    let out = "Host keys ${remote.host} presents now:\n"
+    for k in keys { out.push("  ${k.kind} ${k.fingerprint}\n") }
+    out.push("This is not proof of who the host is. Compare a fingerprint with one obtained another way\n(on the host: ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub), then run:\n  bloodpie env accept $name <fingerprint>\n")
+    bloodpie.tools.Result { text: out }
+}
+
+/// `bloodpie env accept`: trusts the keys whose fingerprints the owner names, if the host presents them now.
+fn env_accept(remote: bloodpie.env.Remote, wanted: Vec<str>) -> bloodpie.tools.Result needs { std.sys.Process, std.sys.Fs, std.sys.Random } {
+    if wanted.is_empty() { return env_failed("usage: bloodpie env accept [user@]host <fingerprint>...\nRun bloodpie env scan first to see the fingerprints.") }
+    let keys = env_scan_keys(remote) catch { e => return env_failed(e.message.clone()) }
+    let chosen = bloodpie.env.choose_keys(remote, keys, wanted) catch { e => return env_failed(e.message.clone()) }
+    bloodpie.env.accept_host_key(remote, chosen.clone()) catch {
+        bloodpie.env.BadTarget { message } => return env_failed(message),
+        std.sys.IoError { .. } => return env_failed("Cannot write ${remote.known_hosts}"),
+    }
+    let out = ""
+    for k in chosen { out.push("Trusted the ${k.kind} host key of ${remote.host} (${k.fingerprint})\n") }
+    bloodpie.tools.Result { text: out }
+}
+
+fn env_forget(remote: bloodpie.env.Remote) -> bloodpie.tools.Result needs { std.sys.Fs } {
+    bloodpie.env.forget_host_key(remote) catch { std.sys.IoError { .. } => return env_failed("Cannot write ${remote.known_hosts}") }
+    bloodpie.tools.Result { text: "Forgot the host keys of ${remote.host}\n" }
+}
+
+/// The largest content `bloodpie env write` takes from standard input.
+priv const ENV_WRITE_MAX: u64 = 67_108_864
+
+pub fn env_cmd(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random } fails { std.sys.IoError } {
+    let action = if argv.len() > 1 { argv[1].clone() } else { "" }
+    if action == "serve" { return bloodpie.env.daemon_serve()? }
+    let .Some(plan) = env_plan(argv) else {
+        std.sys.Stdio.eprintln(ENV_USAGE)
+        return 1
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.is_empty() {
+        std.sys.Stdio.eprintln("bloodpie env: HOME is not set")
+        return 1
+    }
+    let remote = bloodpie.env.parse_target(plan.host.clone())
+    // Host keys are trusted from the application's own file only; the shared
+    // connection's socket lives in the same folder.
+    remote.known_hosts = "$home/.bloodpie/known_hosts"
+    let _ = try std.sys.Fs.make_dir_all("$home/.bloodpie")
+    let rest = plan.rest.clone()
+    let first = rest.get_cloned(0) ?? ""
+    let needs_arg = plan.action == "exec" || plan.action == "read" || plan.action == "write" || plan.action == "grep" || plan.action == "find"
+    if needs_arg && first.is_empty() {
+        std.sys.Stdio.eprintln(ENV_USAGE)
+        return 1
+    }
+    let r = match plan.action {
+        "exec" => if plan.daemon { bloodpie.env.daemon_exec(remote, std.text.join(rest, " ")) } else { bloodpie.env.exec(remote, std.text.join(rest, " ")) },
+        "read" => bloodpie.env.read_file(remote, first),
+        "write" => {
+            if rest.len() > 1 {
+                let words: Vec<str> = []
+                for i in 1..rest.len() { words.push(move rest[i].clone()) }
+                let content = std.bytes.of_str(std.text.join(words, " "))
+                bloodpie.env.write_file(remote, first, content.view_of())
+            } else {
+                let content = std.sys.Stdio.read_all_bytes(ENV_WRITE_MAX)?
+                bloodpie.env.write_file(remote, first, content.view_range(0, content.len()))
+            }
+        },
+        "ls" => bloodpie.env.list_files(remote, if first.is_empty() { "." } else { first }),
+        "grep" => bloodpie.env.daemon_search(remote, "grep", first, rest.get_cloned(1) ?? "."),
+        "find" => bloodpie.env.daemon_search(remote, "find", first, rest.get_cloned(1) ?? "."),
+        "complete" => bloodpie.env.daemon_complete(remote, first, rest.get_cloned(1) ?? "."),
+        "scan" => env_scan(remote),
+        "accept" => env_accept(remote, rest),
+        "forget" => env_forget(remote),
+        _ => env_failed(ENV_USAGE),
     }
     std.sys.Stdio.write_out(r.text.clone())?
     if r.is_error { 1 } else { 0 }
+}
+
+test "env: the command line names an action and a host; the rest is passed on untouched" {
+    let plan = env_plan(["env", "exec", "gosh@box", "ls", "-la"]) ?? EnvPlan { action: "", host: "", daemon: false, rest: [] }
+    assert plan.action == "exec" && plan.host == "gosh@box" && !plan.daemon && plan.rest == ["ls", "-la"]
+    // --daemon belongs to bloodpie before or directly after the host.
+    let before = env_plan(["env", "exec", "--daemon", "box", "ls"]) ?? EnvPlan { action: "", host: "", daemon: false, rest: [] }
+    assert before.daemon && before.host == "box" && before.rest == ["ls"]
+    let after = env_plan(["env", "exec", "box", "--daemon", "ls"]) ?? EnvPlan { action: "", host: "", daemon: false, rest: [] }
+    assert after.daemon && after.rest == ["ls"]
+    // Further on, -- and --daemon are the remote command's own words.
+    let own = env_plan(["env", "exec", "box", "--", "git", "log", "--", "--daemon"]) ?? EnvPlan { action: "", host: "", daemon: false, rest: [] }
+    assert !own.daemon && own.rest == ["git", "log", "--", "--daemon"]
+    let later = env_plan(["env", "exec", "box", "docker", "run", "--daemon"]) ?? EnvPlan { action: "", host: "", daemon: false, rest: [] }
+    assert !later.daemon && later.rest == ["docker", "run", "--daemon"]
+    let write = env_plan(["env", "write", "box", "/tmp/x", "hello", "there"]) ?? EnvPlan { action: "", host: "", daemon: false, rest: [] }
+    assert write.action == "write" && write.rest == ["/tmp/x", "hello", "there"]
+    // An unknown action is not a remote command, and a host is required.
+    assert env_plan(["env", "frobnicate", "box", "rm", "-rf", "/"]) is .None
+    assert env_plan(["env", "box", "ls"]) is .None
+    assert env_plan(["env", "exec"]) is .None
+    assert env_plan(["env", "exec", "--daemon"]) is .None
+    assert env_plan(["env"]) is .None
+    // An option where the host belongs is kept as the host, which ssh is never started for.
+    let odd = env_plan(["env", "exec", "-oProxyCommand=id", "ls"]) ?? EnvPlan { action: "", host: "", daemon: false, rest: [] }
+    assert odd.host == "-oProxyCommand=id"
+}
+
+test "env: only known actions reach a remote host, and a host that looks like an option reaches none" {
+    provide { std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.MemFs, std.sys.Env.Test, std.sys.Random.Fixed } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        // Before, any other word was run on the host as a command, `write` included.
+        assert env_cmd(["env", "frobnicate", "box", "touch", "/tmp/x"])? == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("usage: bloodpie env <exec|read|write|ls|grep|find|complete>")
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        std.sys.Stdio.Capture.clear_stderr()
+        assert env_cmd(["env", "exec", "box"])? == 1
+        assert env_cmd(["env", "read", "box"])? == 1
+        assert env_cmd(["env", "write", "box"])? == 1
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        // A host that ssh would read as an option: refused, with ssh never started.
+        assert env_cmd(["env", "exec", "-oProxyCommand=touch /tmp/x", "ls"])? == 1
+        assert std.sys.Stdio.Capture.stdout_text()?.starts_with("Invalid host: ")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert env_cmd(["env", "read", "--", "/etc/passwd"])? == 1
+        assert std.sys.Stdio.Capture.stdout_text()? == "Invalid host: \"--\"\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        // The ordinary commands still run (the test process layer answers every run with success).
+        assert env_cmd(["env", "exec", "gosh@box", "ls", "-la"])? == 0
+        assert env_cmd(["env", "read", "box", "/etc/hostname"])? == 0
+        assert env_cmd(["env", "ls", "box"])? == 0
+        // `write` sends its content down a pipe to ssh. The test process layer
+        // has no pipes, so here it can only fail; what matters is that it did
+        // not take the exec path, which would have answered 0.
+        assert env_cmd(["env", "write", "box", "/tmp/x", "hello"])? == 1
+        assert std.sys.Stdio.Capture.stdout_text()? == "ssh: failed to run"
+        std.sys.Stdio.Capture.clear_stdout()
+        // Trust is given by fingerprint only.
+        assert env_cmd(["env", "accept", "box"])? == 1
+        assert std.sys.Stdio.Capture.stdout_text()?.starts_with("usage: bloodpie env accept")
+        std.sys.Stdio.Capture.clear_stdout()
+        // No key came back from the (absent) host: nothing to show, nothing trusted.
+        assert env_cmd(["env", "scan", "box"])? == 1
+        assert env_cmd(["env", "accept", "box", "SHA256:kmYcvdi2GkPeWxB6XLjrZB8JHsy2Hm8luHMFp9GMvqk"])? == 1
+        assert !std.sys.Fs.exists("/home/u/.bloodpie/known_hosts")?
+        assert env_cmd(["env", "forget", "box"])? == 0
+        assert std.sys.Fs.read_text("/home/u/.bloodpie/known_hosts")? == ""
+    }
 }
 
 test "parse args" {
