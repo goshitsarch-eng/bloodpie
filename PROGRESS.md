@@ -1,6 +1,6 @@
 # Bloodpie engineering progress
 
-Work happens on `claude/mission` and is fast-forwarded into `main` (which another agent also edits) once verified; the owner approved that. Last updated 2026-12-28.
+Work happens on `claude/mission` and is fast-forwarded into `main` (which another agent also edits) once verified; the owner approved that. Last updated 2026-12-29.
 
 ## How to work on this
 
@@ -30,25 +30,27 @@ Still read from a project without trust, judged low risk: `AGENTS.md`/`CLAUDE.md
 
 ## Measurements (cold build, 4 vCPU)
 
+`9a9ba71` and `29024b9` built the same way on the same day, with the compile cache set aside and `blood check` run first.
+
 | Target | Peak memory, before → after | Time, before → after | Size, before → after |
 |---|---|---|---|
-| `bloodpie` | 20.49 → 10.34 GiB | 162 → 102 s | 13.14 → 10.27 MB |
-| `bloodpie-tui` | 2.45 → 2.09 GiB | 42 → 41 s | 9.17 → 8.68 MB |
-| `bloodpie-chord` | 0.74 GiB | 14 s | 2.60 MB |
+| `bloodpie` | 20.50 → 10.46 GiB | 127 → 46 s | 13.12 → 10.32 MB |
+| `bloodpie-tui` | 2.53 → 2.03 GiB | 12 → 9 s | 9.15 → 8.85 MB |
+| `bloodpie-chord` | 0.74 → 0.73 GiB | 4 → 4 s | 2.58 → 2.58 MB |
 
-Type check 14 s / 1.6 GiB. Tests 114/114 before and after. End-to-end (before and after): session contracts, 24 offline scenarios, model picker, login, 1,003-turn terminal session: all pass.
+Type check 14 s / 1.6 GiB. Unit tests: 114 at the baseline, 124 now, plus 15 for the desktop app. Session contracts, provider scenarios, 24 offline scenarios, model picker, login and a 1,003-turn terminal session all pass.
 
-Compiler memory can be capped further: `BLOOD_JOBS=1 BLOOD_THREADS=1 BLOOD_WORKERS=1` builds `bloodpie` in 226 s with a 5.8 GiB peak (default settings: 96 s, 10.7 GiB). What is left is inherent size: 26k functions, with only `agent.run_tools` and `agent.run_hosted_traced` still compiled twice.
+`BLOOD_JOBS=1 BLOOD_THREADS=1 BLOOD_WORKERS=1` builds `bloodpie` with a 5.8 GiB peak, at more than twice the time. What is left is inherent size: 26k functions, with only `agent.run_tools` and `agent.run_hosted_traced` still compiled twice.
 
 ### Runtime (offline provider, full model catalog), before → after
 
 | Measure | Result |
 |---|---|
 | `--version` | 0.5 ms |
-| One print-mode turn | 13.5 → 13.2 ms |
-| RPC idle memory | 17.4 → 17.0 MiB; 0 ms CPU over 10 s; `get_state` median 0.03 ms |
-| RPC after 500 turns | 19.3 → 18.0 MiB |
-| TUI idle | 17.5 → 17.4 MiB, no CPU, nothing written |
+| One print-mode turn | 13.5 → 13.5 ms |
+| RPC idle memory | 17.4 → 16.8 MiB; 0 ms CPU over 10 s; `get_state` median 0.03 ms |
+| RPC after 500 turns | 19.3 → 17.4 MiB |
+| TUI idle | 17.5 → 16.6 MiB, no CPU, nothing written |
 
 ## Desktop app (`gui/`)
 
@@ -136,6 +138,7 @@ pkg/ui draws no title bar. GNOME's compositor (checked on Mutter 50.1, headless)
 | Desktop, first frame with 40 sessions of 4 MB | 0.94 s |
 | Terminal UI, list 41 such sessions / open one of 1,000 turns | 478 ms / 38 ms, 29 MB |
 | CLI, `--continue` into a 4 MB session and run a turn | 30 ms, 40 MB |
+| Terminal UI, a turn in a 5,000-message, 3.9 MB session | 34–64 ms, peak 78 MB (rewriting the file took 24–54 ms but lost records) |
 
 ## Next
 
