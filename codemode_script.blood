@@ -58,6 +58,8 @@ local host_batch, host_store, host_load, host_encode, host_decode = __cm_batch, 
 __cm_batch, __cm_store, __cm_load, __cm_encode, __cm_decode = nil, nil, nil, nil, nil
 local host_api, host_search, host_describe_tool, host_describe_namespace = __cm_api, __cm_search, __cm_describe_tool, __cm_describe_namespace
 __cm_api, __cm_search, __cm_describe_tool, __cm_describe_namespace = nil, nil, nil, nil
+local host_models, host_classify, host_images = __cm_models, __cm_classify, __cm_images
+__cm_models, __cm_classify, __cm_images = nil, nil, nil
 
 local function comparable(name)
   return (string.gsub(string.lower(name), "[^a-z0-9]", ""))
@@ -206,12 +208,20 @@ console = {}
 for _, level in ipairs({ "log", "info", "warn", "error", "debug" }) do
   console[level] = function(...) host_console(...) end
 end
-models = { classifiers = models_classifiers, classify = models_classify, images = models_images, generateImages = models_generate_images }
+if host_models("enabled") then
+  models = guard({
+    getModelsOfType = function(kind, provider) return host_models("list", kind, provider) end,
+    getAvailableOfType = function(kind, provider) return host_models("available", kind, provider) end,
+    getModelOfType = function(kind, provider, id) return host_models("get", kind, provider, id) end,
+    classify = function(model, context) return host_classify(model, context) end,
+    generateImages = function(model, context, options) return host_images(model, context, options) end,
+  }, "models", { "getModelsOfType", "getAvailableOfType", "getModelOfType", "classify", "generateImages" })
+end
 "##
 
 /// The host functions of a script run, each a global until the prelude takes it.
 priv fn script_fns() -> Vec<str> {
-    ["__cm_tools", "__cm_call", "__cm_text", "__cm_console", "__cm_print", "__cm_image", "__cm_exit", "__cm_batch", "__cm_store", "__cm_load", "__cm_encode", "__cm_decode", "__cm_api", "__cm_search", "__cm_describe_tool", "__cm_describe_namespace", "models_classifiers", "models_classify", "models_images", "models_generate_images"]
+    ["__cm_tools", "__cm_call", "__cm_text", "__cm_console", "__cm_print", "__cm_image", "__cm_exit", "__cm_batch", "__cm_store", "__cm_load", "__cm_encode", "__cm_decode", "__cm_api", "__cm_search", "__cm_describe_tool", "__cm_describe_namespace", "__cm_models", "__cm_classify", "__cm_images"]
 }
 
 /// Makes `vm` the sandbox of a model-written script.
@@ -908,6 +918,9 @@ priv fn script_host(name: str, args: Vec<lua.Value>, bridge: std.sync.Shared<std
         "__cm_search" => [search_tools_value(catalog_of(bridge), args)?],
         "__cm_describe_tool" => [describe_tool_value(catalog_of(bridge), args.get_cloned(0) ?? lua.Value.Nil)?],
         "__cm_describe_namespace" => [describe_namespace_value(catalog_of(bridge), args.get_cloned(0) ?? lua.Value.Nil)?],
+        "__cm_models" => [models_host(bridge, ui, args)?],
+        "__cm_classify" => [model_call(bridge, "models.classify", "classifier", args)?],
+        "__cm_images" => [model_call(bridge, "models.generateImages", "image", args)?],
         "__cm_store" => {
             open_store(bridge, store, ui)
             store_value(bridge, store, args.get_cloned(0) ?? lua.Value.Nil, args.get_cloned(1) ?? lua.Value.Nil)?
@@ -969,11 +982,11 @@ pub fn script_tools(offered: Vec<bloodpie.ai.ToolDecl>, searchable: Vec<bloodpie
 /// The bridge of one `codemode` call: `call_id` is the call's id, `tools`
 /// what its script may call (`script_tools`), and `session_env` the session's
 /// environment lines (`PI_SESSION_FILE=…`).
-pub fn script_bridge(call_id: str, code: str, cwd: str, home: str, tools: Vec<bloodpie.ai.ToolDecl>, session_env: Vec<str> = [], namespaces: Vec<ScriptNamespace> = []) -> ToolBridge {
+pub fn script_bridge(call_id: str, code: str, cwd: str, home: str, tools: Vec<bloodpie.ai.ToolDecl>, session_env: Vec<str> = [], namespaces: Vec<ScriptNamespace> = [], models: bool = true) -> ToolBridge {
     // The session file's entries hold what earlier scripts stored.
     let session_file = ""
     for line in session_env { if line.starts_with("PI_SESSION_FILE=") { session_file = line["PI_SESSION_FILE=".len()..line.len()].clone() } }
-    ToolBridge { active: true, code: code.clone(), cwd: cwd.clone(), agent_root: home.clone(), call_id: call_id.clone(), catalog: tools.clone(), session_file, namespaces: namespaces.clone() }
+    ToolBridge { active: true, code: code.clone(), cwd: cwd.clone(), agent_root: home.clone(), call_id: call_id.clone(), catalog: tools.clone(), session_file, namespaces: namespaces.clone(), models }
 }
 
 /// Tells the script the turn was aborted; true once it was. The script ends at
@@ -1499,7 +1512,9 @@ pub fn run_script(code: str, cwd: str, move ui: std.sync.Shared<std.sync.Mutex<U
     let stop = ""
     let session_file = ""
     let writes = ""
+    let generated: u64 = 0
     std.sync.Shared.with_mutex<ToolBridge, ()>(bridge, { mut b =>
+        generated = b.generated_images
         session_file = b.session_file.clone()
         writes = store_entry_data(b.store_writes)
         items = b.items.clone()
@@ -1544,6 +1559,8 @@ pub fn run_script(code: str, cwd: str, move ui: std.sync.Shared<std.sync.Mutex<U
     }
     let pieces = format_output(items, images)
     if !ok { pieces.push(move text_piece("Script error:\n$problem\n\n${call_summary(calls)}")) }
+    let note = unshown_images_note(generated, pieces)
+    if !note.is_empty() { pieces.push(move text_piece(note)) }
     let cut = truncate_output(join_text(pieces), source.max_output_tokens)
     // Images are saved after the cut, which moves them behind the text, so
     // each path stays next to its image and is never cut.
@@ -1644,6 +1661,48 @@ test "a script cannot call a tool that is not active" {
         assert answer.text.starts_with("[{\"ok\":false,\"error\":\"Unknown tool \\\"write\\\"\"},{\"ok\":false,\"error\":\"Unknown tool \\\"codemode\\\"\"},")
         std.sync.Shared.release_mutex(move ui)
         std.sync.Shared.release_mutex(move bridge)
+    }
+}
+
+test "codemode.mode only keeps tools for scripts and refuses their direct calls" {
+    provide { bloodpie.ai.Faux, bloodpie.ai.NoDeltas, std.sys.MemFs, std.sys.Process.Test, std.sys.Dns.Memory, std.sys.Poll.Test, std.sys.TlsRoots.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), std.sys.SystemStdio, std.sys.SystemEnv, bloodpie.ai.FauxClassifier, bloodpie.ai.FauxImageGen } {
+        std.sys.write_text("/a.txt", "readable")?
+        // What `select_tools` gives in that mode: requests declare `codemode`, scripts reach `read`.
+        let only: Vec<str> = ["codemode", "script:read"]
+        let reply = script_turn("return tools.read({ path = '/a.txt' })", [], only)?
+        assert !reply.is_error && bloodpie.ai.message_text(reply).ends_with("Output:\nreadable")
+        // A tool the selection left out stays out of scripts.
+        let refused = script_turn("return tools.write({ path = '/b.txt', content = 'x' })", [], only)?
+        assert refused.is_error && bloodpie.ai.message_text(refused).contains("tools.write does not exist. Available: read.")
+        assert !std.sys.Fs.exists("/b.txt")?
+        // The model's own call of a tool only scripts reach says how to make it.
+        let call = bloodpie.ai.Message { role: .Assistant, content: [bloodpie.ai.Content.ToolCall { id: "d1", name: "read", arguments: "{\"path\":\"/a.txt\"}" }] }
+        let pool = bloodpie.mcp.Pool.empty()
+        defer bloodpie.mcp.Pool.close(move pool)
+        let ran = bloodpie.agent.run_tools(call, "/", mut pool, [], "sh", only)?
+        let direct = ran.0[0].clone()
+        assert direct.is_error
+        assert bloodpie.ai.message_text(direct) == "Tool read is not available as a direct tool call: call it from a codemode script, as `tools.read(args)`"
+    }
+}
+
+test "a script looks up the tools it may call" {
+    provide { bloodpie.ai.Faux, bloodpie.ai.NoDeltas, std.sys.MemFs, std.sys.Process.Test, std.sys.Dns.Memory, std.sys.Poll.Test, std.sys.TlsRoots.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), std.sys.SystemStdio, std.sys.SystemEnv, bloodpie.ai.FauxClassifier, bloodpie.ai.FauxImageGen } {
+        let reply = script_turn("text(api('bash'))\nlocal hits = searchTools('read a file', { limit = 2 })\ntext('hits:' .. #hits .. ' ' .. hits[1].name .. ' ' .. tostring(string.find(hits[1].description, 'tools.read(args:', 1, true) ~= nil))\ntext('sample:' .. tostring(describeTool('read') == ALL_TOOLS[1].description) .. ' ' .. tostring(describeTool('nope')) .. ' ' .. tostring(describeNamespace('nope')))\nfor _, bad in ipairs({ function() return searchTools(5) end, function() return describeTool() end, function() return describeNamespace({}) end, function() return tools.raed end, function() return tools.mcp__x.y end }) do\n  local ok, why = pcall(bad)\n  text(tostring(ok) .. ' ' .. tostring(why))\nend\ntext(api({ query = 'no such thing anywhere zzz' }))\ntext(api('zzz'))")?
+        let said = bloodpie.ai.message_text(reply)
+        assert !reply.is_error
+        // bash gives scripts a table: its fields come with their notes.
+        assert said.contains("tools.bash(args: { command: string")
+        assert said.contains(" -> { output: string --[[ Combined stdout and stderr, possibly truncated ]], truncated: boolean, full_output_path?: string --[[ Full output, when truncated ]], full_output_error?: string --[[ Why the full output could not be saved, when truncated and saving failed ]], exit_code: number, wall_time_seconds: number }")
+        assert said.contains("hits:2 read true")
+        assert said.contains("sample:true nil nil")
+        assert said.contains("false searchTools() expects a query string")
+        assert said.contains("false describeTool() expects a tool name")
+        assert said.contains("false describeNamespace() expects a namespace name")
+        assert said.contains("false tools.raed does not exist. Available: read, write, edit, bash, grep, find, ls. api(\"raed\") shows the APIs it may mean. Check for a member with \"raed\" in tools.")
+        assert said.contains("false tools.mcp__x does not exist. Available: read, write, edit, bash, grep, find, ls. api(\"mcp__x\") shows the APIs it may mean.")
+        assert said.contains("-- nothing matches \"no such thing anywhere zzz\"")
+        assert said.contains("-- no namespace or tool named \"zzz\"; searching instead\n\n-- nothing matches \"zzz\"")
     }
 }
 
