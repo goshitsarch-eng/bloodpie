@@ -119,7 +119,8 @@ class Contracts(unittest.TestCase):
         replies = self.rpc({'type': 'prompt', 'message': 'before'},
                            {'type': 'clone'}, {'type': 'get_state'},
                            {'type': 'prompt', 'message': 'after-clone'},
-                           {'type': 'clone'}, {'type': 'get_state'}, flags=('--session-dir', root))
+                           {'type': 'clone'}, {'type': 'get_state'},
+                           {'type': 'prompt', 'message': 'after-second'}, flags=('--session-dir', root))
         self.assertTrue(all(r['success'] for r in replies))
         first, second = replies[2]['data'], replies[5]['data']
         self.assertNotEqual(first['sessionId'], second['sessionId'])
@@ -131,8 +132,13 @@ class Contracts(unittest.TestCase):
             self.assertEqual(header['id'], state['sessionId'])
             self.assertEqual(header['cwd'], str(self.home))
         self.assertEqual(header['parentSession'], first['sessionFile'])
-        self.assertNotIn('after-clone', Path(first['sessionFile']).read_text())
-        self.assertIn('after-clone', Path(second['sessionFile']).read_text())
+        # As in Pi, the clone becomes the open session, so turns go to the newest one.
+        earlier = Path(first['sessionFile']).read_text()
+        later = Path(second['sessionFile']).read_text()
+        self.assertIn('after-clone', earlier)
+        self.assertNotIn('after-second', earlier)
+        self.assertIn('after-clone', later)
+        self.assertIn('after-second', later)
 
     def test_failed_clone_keeps_active_session(self):
         blocked = self.home / 'regular-file'
