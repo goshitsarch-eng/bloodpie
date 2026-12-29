@@ -1933,6 +1933,21 @@ fn late_archive(history: Vec<bloodpie.ai.Message>, prompt: str, turn: bloodpie.a
     gone
 }
 
+// A move in the tree that attaches no summary still asks the extensions
+// first (Pi navigateTree): false when one of them refuses it. A move that
+// leaves nothing behind is no move and asks nobody.
+fn may_navigate(exts: Vec<bloodpie.ext.Extension>, entries: Vec<bloodpie.session.Entry>, upto: u64, ui_box: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, bloodpie.ai.Deltas, std.sys.Clock } {
+    let parts = bloodpie.agent.branch_at(entries, upto)
+    if parts.1.is_empty() { return true }
+    !bloodpie.agent.before_tree(exts, ".", ui_box, parts.2, parts.3, parts.2, parts.1, false).cancelled
+}
+
+// Tells the extensions that such a move is done.
+fn navigated(exts: Vec<bloodpie.ext.Extension>, entries: Vec<bloodpie.session.Entry>, upto: u64, ui_box: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, bloodpie.ai.Deltas, std.sys.Clock } {
+    let parts = bloodpie.agent.branch_at(entries, upto)
+    if !parts.1.is_empty() { bloodpie.agent.tree_changed(exts, ".", ui_box, parts.2, parts.2, parts.3) }
+}
+
 // Mirror the agent's actual context, including tool exchanges and steering.
 fn finish_turn(mut history: Vec<bloodpie.ai.Message>, prompt: str, turn: bloodpie.agent.Turn) {
     bloodpie.cli.compact_history(mut history, turn.compacted, turn.summary, turn.compact_details, turn.tokens_before)
@@ -2147,46 +2162,33 @@ fn worker(work: std.sync.Channel<Work>, inbox: std.sync.Shared<std.sync.Mutex<st
                     continue(guard + 1)
                 }
                 if kind == "navigate" {
-                    if bloodpie.ext.hook_cancelled(bloodpie.ext.load_extensions_in(agent_root.clone(), home.clone(), ".", trusted), "on_session_before_tree", "{\"upto\":$nav_upto}", ".", .Some(ui.share())) {
+                    // Branch navigation with summary (Pi navigateTree): the
+                    // extensions are asked, the entries past the target are
+                    // summarised, tool calls included, a BranchSummary entry
+                    // becomes the new leaf, and the result is reported back.
+                    let nav_exts = bloodpie.ext.load_extensions_in(agent_root.clone(), home.clone(), ".", trusted)
+                    let parts = bloodpie.agent.branch_at(nav_entries, nav_upto)
+                    let kept_entries = parts.0.clone()
+                    let target_id = parts.2.clone()
+                    let leaf_id = parts.3.clone()
+                    let left = bloodpie.agent.leave_branch(model.clone(), parts.1.clone(), target_id, leaf_id, target_id, true, "", false, "", if branch_reserve > 0 { branch_reserve } else { 16384 }, bloodpie.ai.Options { thinking, abort: .Some(cancel.token()), thinking_budgets: budgets, session_id: bloodpie.session.session_id_of_file(session_file.clone()) }, nav_exts, ".", ui)
+                    if left.cancelled || !left.error.is_empty() {
+                        // Refused, stopped or failed: the session stays where it was.
                         std.sync.Shared.release_mutex(move ui)
                         std.tasks.CancelSource.close(move cancel)
                         std.sync.Shared.release_mutex(move steer)
-                        send_msg(inbox, move Msg.Failed("navigation cancelled by extension"))
+                        send_msg(inbox, move Msg.Failed(if left.aborted { "aborted" } else if left.cancelled { "navigation cancelled by extension" } else { left.error.clone() }))
                         let _woke2x = waker.wake()
                         continue(guard + 1)
                     }
-                    // Branch navigation with summary (Pi navigateTree):
-                    // summarize entries past the target, persist a
-                    // BranchSummary entry as the new leaf, report back.
-                    let abandoned: Vec<bloodpie.ai.Message> = []
-                    let kept_entries: Vec<bloodpie.session.Entry> = []
-                    let n2: u64 = 0
-                    let target_id = ""
-                    let leaf_id = ""
-                    for e in nav_entries {
-                        match e {
-                            .Message { id, role, text, .. } => {
-                                leaf_id = id.clone()
-                                n2 += 1
-                                if n2 <= nav_upto {
-                                    target_id = id.clone()
-                                    kept_entries.push(move e.clone())
-                                } else {
-                                    abandoned.push(move bloodpie.ai.Message { role: if role == "assistant" { .Assistant } else { .User }, content: [bloodpie.ai.Content.Text(text.clone())] })
-                                }
-                            },
-                            _ => { if n2 <= nav_upto { kept_entries.push(move e.clone()) } },
-                        }
-                    }
-                    let summary_pair: (str, bloodpie.ai.Usage, str) = if abandoned.is_empty() { ("".clone(), bloodpie.ai.Usage {}, "".clone()) } else {
-                        match try bloodpie.agent.summarize_branch(model.clone(), abandoned, if branch_reserve > 0 { branch_reserve } else { 16384 }) { .Ok(pr) => pr, .Err(_) => ("".clone(), bloodpie.ai.Usage {}, "".clone()) }
-                    }
-                    let summary = summary_pair.0.clone()
-                    if !summary.is_empty() {
-                        kept_entries.push(move bloodpie.session.Entry.BranchSummary { id: "bs-$n2", parent: target_id.clone(), summary: summary.clone(), usage_input: summary_pair.1.input, usage_output: summary_pair.1.output, from_id: leaf_id.clone(), details: summary_pair.2.clone() })
-                    }
+                    let summary = left.summary.clone()
+                    // An id no kept entry has: an earlier move may have left a summary behind.
+                    let note_id = "bs-${kept_entries.len()}"
+                    for e in kept_entries { if bloodpie.session.entry_id(e.clone()) == note_id { note_id = "bs-${kept_entries.len()}-${bloodpie.cli.now_ms()}" } }
+                    let note = bloodpie.session.Entry.BranchSummary { id: note_id, parent: target_id.clone(), summary: summary.clone(), usage_input: left.usage.input, usage_output: left.usage.output, from_id: leaf_id.clone(), details: left.details.clone(), from_hook: left.from_hook }
+                    if !summary.is_empty() { kept_entries.push(move note.clone()) }
                     let nav_file = if !session_file.is_empty() { session_file.clone() } else { "${bloodpie.config.session_root_in(agent_root.clone(), home.clone())}/${bloodpie.session.session_dir_name(".")}/session.jsonl" }
-                    if (!abandoned.is_empty() && summary.is_empty()) || (try bloodpie.session.commit(nav_file, bloodpie.session.stamp_entries(kept_entries, bloodpie.cli.now_ms()), mut revision)) is .Err(_) {
+                    if (try bloodpie.session.commit(nav_file, bloodpie.session.stamp_entries(kept_entries, bloodpie.cli.now_ms()), mut revision)) is .Err(_) {
                         std.sync.Shared.release_mutex(move ui)
                         std.tasks.CancelSource.close(move cancel)
                         std.sync.Shared.release_mutex(move steer)
@@ -2194,7 +2196,8 @@ fn worker(work: std.sync.Channel<Work>, inbox: std.sync.Shared<std.sync.Mutex<st
                         let _retry = waker.wake()
                         continue(guard + 1)
                     }
-                    bloodpie.ext.emit(bloodpie.ext.load_extensions_in(agent_root.clone(), home.clone(), ".", trusted), "session_tree", "{\"targetId\":\"${bloodpie.rpc.esc(target_id.clone())}\"}", ".", .Some(ui.share()))
+                    if summary.is_empty() { bloodpie.agent.tree_changed(nav_exts, ".", ui, target_id, target_id, leaf_id) }
+                    else { bloodpie.agent.tree_changed(nav_exts, ".", ui, target_id, bloodpie.session.entry_id(note.clone()), leaf_id, .Some(note), left.from_hook) }
                     std.sync.Shared.release_mutex(move ui)
                     std.tasks.CancelSource.close(move cancel)
                     std.sync.Shared.release_mutex(move steer)
@@ -3060,11 +3063,14 @@ fn handle_event(mut s: State, ev: terminal.Event, rx: [u8], work_sink: std.sync.
                         s.revision = ""; s.session_file = bloodpie.session.new_session_file(bloodpie.config.session_root(s.home.clone()), bloodpie.config.work_dir(), bloodpie.cli.fresh_session_id() catch { std.os.Errno { .. } => "s-fork" }, bloodpie.cli.now_ms())
                         if !fork_text2.is_empty() { s.input.set_text(move fork_text2) }
                         s.lines.push(move "(forked into a new session; message restored to editor)".clone())
+                    } else if !may_navigate(s.exts, entries, upto, ui_box) {
+                        s.lines.push(move "(navigation cancelled by extension)")
                     } else {
                         s.revision = ""
                         s.session_file = bloodpie.session.new_session_file(s.session_root, bloodpie.config.work_dir(), bloodpie.cli.fresh_session_id() catch { _ => "s-nav" }, bloodpie.cli.now_ms())
                         apply_entries(mut s, entries, upto)
                         s.lines.push(move "(navigated to message $upto; new prompts branch from here)".clone())
+                        navigated(s.exts, entries, upto, ui_box)
                     }
                 }
                 }
@@ -3077,7 +3083,7 @@ fn handle_event(mut s: State, ev: terminal.Event, rx: [u8], work_sink: std.sync.
                 s.busy = true
                 s.lines.push(move "(summarizing abandoned branch...)".clone())
                 let cfg3 = bloodpie.config.load_settings(s.home.clone())
-                let shared_cancel3 = std.tasks.CancelSource.new()
+                let shared_cancel3 = reset_cancel(cancel_box)
                 let steer3: Vec<str> = []
                 let steer_box3 = std.sync.Shared.new_mutex(move steer3)
                 let wrk = Work { prompt: "", model: s.model.clone(), system: s.system.clone(), history: [], thinking: s.thinking, cancel: shared_cancel3, steer: steer_box3.share(), shell: bloodpie.tools.shell_for_bash(), home: s.home.clone(), agent_root: s.agent_root.clone(), session_file: s.pending_nav_path.clone(), session_name: s.session_name.clone(), trusted: s.trusted, kind: "navigate", nav_entries: s.pending_nav_entries.clone(), nav_upto: s.pending_nav_upto, branch_reserve: cfg3.branch_reserve_tokens, ui: ui_box.share() }
@@ -3095,11 +3101,14 @@ fn handle_event(mut s: State, ev: terminal.Event, rx: [u8], work_sink: std.sync.
                     s.revision = ""; s.session_file = bloodpie.session.new_session_file(bloodpie.config.session_root(s.home.clone()), bloodpie.config.work_dir(), bloodpie.cli.fresh_session_id() catch { std.os.Errno { .. } => "s-fork" }, bloodpie.cli.now_ms())
                     if !fork_text4.is_empty() { s.input.set_text(move fork_text4) }
                     s.lines.push(move "(forked into a new session; message restored to editor)".clone())
+                } else if !may_navigate(s.exts, s.pending_nav_entries, s.pending_nav_upto, ui_box) {
+                    s.lines.push(move "(navigation cancelled by extension)")
                 } else {
                     s.session_file = s.pending_nav_path.clone()
                     s.revision = ""
                     apply_entries(mut s, s.pending_nav_entries.clone(), s.pending_nav_upto)
                     s.lines.push(move "(navigated to message ${s.pending_nav_upto}; new prompts branch from here)".clone())
+                    navigated(s.exts, s.pending_nav_entries, s.pending_nav_upto, ui_box)
                 }
                 s.pending_nav_entries.clear()
             }
