@@ -67,7 +67,7 @@ pub fn keep_for(settings: bloodpie.config.Settings, model: bloodpie.ai.Model) ->
 /// Append extension-drafted entries with sequence ids (Pi
 /// appendEntry/appendUsage/boundary drafts); fills usage costs from
 /// the catalog. Returns the next free sequence number.
-fn append_drafts(mut entries: Vec<bloodpie.session.Entry>, drafts: Vec<bloodpie.session.Entry>, seq: u64, prefix: str, models: Vec<bloodpie.ai.Model>) -> u64 needs { bloodpie.ai.Deltas } {
+fn append_drafts(mut entries: Vec<bloodpie.session.Entry>, drafts: Vec<bloodpie.session.Entry>, seq: u64, prefix: str, models: Vec<bloodpie.ai.Model>) -> u64 needs { bloodpie.ai.Deltas, std.sys.Clock } {
     let n = seq
     for d in drafts {
         let parent = last_entry_id(entries.clone())
@@ -82,14 +82,23 @@ fn append_drafts(mut entries: Vec<bloodpie.session.Entry>, drafts: Vec<bloodpie.
             },
             _ => e0.clone(),
         }
-        if e is .Custom { .. } { bloodpie.ai.Deltas.event("entry_appended", "{\"entry\":${bloodpie.session.entry_to_pi_json(e.clone())}}") }
-        entries.push(move e)
+        entries.push(move announced(e))
         n += 1
     }
     n
 }
 
-pub fn append_warm_usages(w: std.sync.Shared<std.sync.Mutex<bloodpie.warming.State>>, mut entries: Vec<bloodpie.session.Entry>, parent: str, seq: u64, models: Vec<bloodpie.ai.Model> = []) -> u64 {
+/// `entry` with the time it joined the session, after telling JSON and RPC
+/// clients about it (Pi `entry_appended`): extension entries, usage records,
+/// context edits and router state alike.
+fn announced(entry: bloodpie.session.Entry) -> bloodpie.session.Entry needs { bloodpie.ai.Deltas, std.sys.Clock } {
+    let stamped = bloodpie.session.stamp_entries([entry.clone()], now_ms()).get_cloned(0) ?? entry.clone()
+    let payload = bloodpie.rpc.entry_appended_json(stamped.clone())
+    if !payload.is_empty() { bloodpie.ai.Deltas.event("entry_appended", payload) }
+    stamped
+}
+
+pub fn append_warm_usages(w: std.sync.Shared<std.sync.Mutex<bloodpie.warming.State>>, mut entries: Vec<bloodpie.session.Entry>, parent: str, seq: u64, models: Vec<bloodpie.ai.Model> = []) -> u64 needs { bloodpie.ai.Deltas, std.sys.Clock } {
     let n = seq
     for u in bloodpie.warming.take_usages(w) {
         let slash = u.0.find("/") ?? 0
@@ -97,7 +106,7 @@ pub fn append_warm_usages(w: std.sync.Shared<std.sync.Mutex<bloodpie.warming.Sta
         let mid = if slash + 1 <= u.0.len() { u.0[slash + 1..u.0.len()].clone() } else { "".clone() }
         let rates: (u64, u64, u64, u64) = (0, 0, 0, 0)
         for m in models { if m.provider == prov && m.id == mid { rates = bloodpie.ai.cost_rates(m.clone(), u.1 + u.3 + u.4) } }
-        entries.push(move bloodpie.session.Entry.Usage { id: "w$n", parent: parent.clone(), kind: "cache_warm", provider: prov, model: mid, input_tokens: u.1, output_tokens: u.2, cache_read: u.3, cache_write: u.4, timestamp: u.5, cost_in_micro: u.1 * rates.0 / 1000000, cost_out_micro: u.2 * rates.1 / 1000000, cost_cr_micro: u.3 * rates.2 / 1000000, cost_cw_micro: u.4 * rates.3 / 1000000 })
+        entries.push(move announced(bloodpie.session.Entry.Usage { id: "w$n", parent: parent.clone(), kind: "cache_warm", provider: prov, model: mid, input_tokens: u.1, output_tokens: u.2, cache_read: u.3, cache_write: u.4, timestamp: u.5, cost_in_micro: u.1 * rates.0 / 1000000, cost_out_micro: u.2 * rates.1 / 1000000, cost_cr_micro: u.3 * rates.2 / 1000000, cost_cw_micro: u.4 * rates.3 / 1000000 }))
         n += 1
     }
     n
@@ -444,7 +453,7 @@ pub fn export_theme_hexes(home: str, trusted: bool) -> (str, str, str) needs { s
     ("", "", "")
 }
 
-pub fn run(options: Args) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Tty, std.sys.Random, std.sys.Clock, http.Client, std.tasks.Tasks, bloodpie.ai.Transport, std.sys.Net, bloodpie.ai.Deltas, bloodpie.ai.Classifier, bloodpie.ai.ImageGen } {
+pub fn run(options: Args) -> u8 needs { std.sys.Signals, std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Tty, std.sys.Random, std.sys.Clock, http.Client, std.tasks.Tasks, bloodpie.ai.Transport, std.sys.Net, bloodpie.ai.Deltas, bloodpie.ai.Classifier, bloodpie.ai.ImageGen } {
     try {
         let a = options.clone()
         if a.help { std.sys.Stdio.write_out(help_text())?; return 0 }
@@ -665,7 +674,10 @@ pub fn run(options: Args) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio,
             model = requested
         }
         let vstate_in = latest_virtual_state(prior.clone())
-        if a.mode is .Json { std.sys.Stdio.write_out("{\"type\":\"session\",\"version\":3,\"id\":\"${bloodpie.rpc.esc(bloodpie.session.session_id_of_file(path.clone()))}\",\"timestamp\":\"${bloodpie.session.iso_from_ms(now_ms())}\",\"cwd\":\"${bloodpie.rpc.esc(std.sys.Env.var("PWD") ?? cwd.clone())}\"}\n")? }
+        // JSON mode starts with the session's header as it is stored (Pi print mode).
+        let unsaved_id = if a.no_session { fresh_session_id() catch { std.os.Errno { .. } => "s-new" } } else { "" }
+        let head = run_header(prior.clone(), if a.no_session { unsaved_id } else { target.1.clone() }, target.2.clone(), std.sys.Env.var("PWD") ?? cwd.clone(), now_ms())
+        if a.mode is .Json { std.sys.Stdio.write_out("${bloodpie.session.entry_to_pi_json(head.clone())}\n")? }
         let request = bloodpie.turn.Request {
             prompt: prompt.clone(), thinking: thinking_for(settings.clone(), model.clone(), a.thinking), cwd: cwd.clone(),
             agent_root: bloodpie.config.agent_root(home.clone()), shell: bloodpie.tools.shell_for_bash(), prefix: bloodpie.tools.shell_prefix(),
@@ -688,10 +700,10 @@ pub fn run(options: Args) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio,
             let entries = prior.clone()
             if !target.2.is_empty() && !entries.is_empty() && (entries[0] is .Header { .. }) {
                 // Fork: new file gets its own header pointing at the source.
-                entries[0] = bloodpie.session.Entry.Header { id: if target.1.is_empty() { "h".clone() } else { target.1.clone() }, cwd: std.sys.Env.var("PWD") ?? cwd.clone(), timestamp: now_ms(), parent: target.2.clone() }
+                entries[0] = head.clone()
             }
             if entries.is_empty() {
-                entries.push(move bloodpie.session.Entry.Header { id: if target.1.is_empty() { "h".clone() } else { target.1.clone() }, cwd: std.sys.Env.var("PWD") ?? cwd.clone(), timestamp: now_ms(), parent: target.2.clone() })
+                entries.push(move head.clone())
                 if !a.name.is_empty() { entries.push(move bloodpie.session.Entry.Custom { id: "name-0", parent: last_entry_id(entries.clone()), kind: "session_name", data: a.name.clone() }) }
             }
             append_turn(mut entries, turn.clone(), prompt.clone(), history_len, "${model.provider}/${model.id}", vstate_in.clone(), models.clone())
@@ -710,7 +722,11 @@ pub fn run(options: Args) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio,
             }
         }
         match a.mode {
-            .Json => std.sys.Stdio.write_out(if unsaved { "{\"type\":\"agent_settled\",\"aborted\":false,\"error\":\"session_save_failed\"}\n" } else { "{\"type\":\"agent_settled\",\"aborted\":false}\n" })?,
+            .Json => {
+                // The same notice RPC mode gives; `agent_settled` keeps Pi's shape.
+                if unsaved { std.sys.Stdio.write_out("{\"type\":\"session_save_failed\",\"sessionFile\":\"${bloodpie.rpc.esc(path.clone())}\"}\n")? }
+                std.sys.Stdio.write_out("${settled_json(reply.stop == .Aborted)}\n")?
+            },
             _ => {
                 let text = bloodpie.ai.message_text(reply.clone())
                 if !text.is_empty() {
@@ -727,14 +743,29 @@ pub fn run(options: Args) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio,
     }
 }
 
+/// The header of the session a print run works in: the stored one of a session
+/// that is continued, a new one otherwise. A fork (`parent` names its source)
+/// gets its own header that points at the source.
+fn run_header(prior: Vec<bloodpie.session.Entry>, id: str, parent: str, cwd: str, now: u64) -> bloodpie.session.Entry {
+    if parent.is_empty() && !prior.is_empty() && (prior[0] is .Header { .. }) { return prior[0].clone() }
+    bloodpie.session.Entry.Header { id: if id.is_empty() { "h" } else { id.clone() }, cwd: cwd.clone(), timestamp: now, parent: parent.clone() }
+}
+
+/// Pi `agent_settled`: the run has no automatic work left; `aborted` says
+/// whether it ended because it was stopped.
+pub fn settled_json(aborted: bool) -> str {
+    "{\"type\":\"agent_settled\",\"aborted\":$aborted}"
+}
+
 /// Text deltas as JSONL `message_update` events (JSON + RPC modes).
 /// Live output for print, REPL, JSON and RPC modes. One layer with a runtime switch:
 /// each distinct `provide` of `cli.run` is compiled as a separate copy of the agent.
 pub layer HostDeltas(json: bool, held: bool): bloodpie.ai.Deltas needs { std.sys.Stdio } {
     fn delta(text: str) {
-        if held { return }
-        let line = if json { "{\"type\":\"message_update\",\"assistantMessageEvent\":{\"type\":\"text_delta\",\"contentIndex\":0,\"delta\":\"${bloodpie.rpc.esc(text.clone())}\"}}\n" } else { text.clone() }
-        let _sent: Option<()> = try std.sys.Stdio.write_out(line)
+        // JSON and RPC clients get the reply as `message_update` events, which
+        // say which block each piece belongs to; the plain text is for people.
+        if held || json { return }
+        let _sent: Option<()> = try std.sys.Stdio.write_out(text.clone())
     }
     fn event(kind: str, text: str) {
         if json {
@@ -894,7 +925,7 @@ pub fn append_turn(mut entries: Vec<bloodpie.session.Entry>, turn: bloodpie.agen
     for te in transcript_entries(turn.clone(), seq, "", par.clone(), if turn.routed_model.is_empty() { model_key.clone() } else { turn.routed_model.clone() }, turn.reply.clone()) { entries.push(move te.clone()); seq += 1 }
     seq = append_drafts(mut entries, turn.appended_entries.clone(), seq, "", models.clone())
     if !turn.virtual_state.is_empty() && turn.virtual_state != vstate_in {
-        entries.push(move bloodpie.session.Entry.Custom { id: "vs-${now_ms()}", parent: last_entry_id(entries), kind: "virtual_state", data: turn.virtual_state.clone() })
+        entries.push(move announced(bloodpie.session.Entry.Custom { id: "vs-${now_ms()}", parent: last_entry_id(entries), kind: "virtual_state", data: turn.virtual_state.clone() }))
     }
 }
 
@@ -921,11 +952,11 @@ fn transcript_entries(turn: bloodpie.agent.Turn, first_seq: u64, prefix: str, fi
     for m in msgs {
         let id = "$prefix$seq"
         if m.role is .Assistant {
-            out.push(move bloodpie.session.Entry.Message { id: id.clone(), parent: par.clone(), role: "assistant", text: bloodpie.ai.message_text(m.clone()), input_tokens: m.usage.input, output_tokens: m.usage.output, cache_read: m.usage.cache_read, cache_write: m.usage.cache_write, model_key: model_key.clone(), blocks: bloodpie.session.blocks_json(m.content.clone()), api: m.api.clone(), stop_reason: bloodpie.ai.stop_name(m.stop), thinking_level: m.thinking_level.clone(), cost_in_micro: m.usage.cost_in_micro, cost_out_micro: m.usage.cost_out_micro, cost_cr_micro: m.usage.cost_cr_micro, cost_cw_micro: m.usage.cost_cw_micro, cache_write_1h: m.usage.cache_write_1h, reasoning: m.usage.reasoning, response_model: m.response_model.clone(), response_id: m.response_id.clone() })
+            out.push(move bloodpie.session.Entry.Message { id: id.clone(), parent: par.clone(), role: "assistant", text: bloodpie.ai.message_text(m.clone()), timestamp: m.timestamp, input_tokens: m.usage.input, output_tokens: m.usage.output, cache_read: m.usage.cache_read, cache_write: m.usage.cache_write, model_key: model_key.clone(), blocks: bloodpie.session.blocks_json(m.content.clone()), api: m.api.clone(), stop_reason: bloodpie.ai.stop_name(m.stop), thinking_level: m.thinking_level.clone(), cost_in_micro: m.usage.cost_in_micro, cost_out_micro: m.usage.cost_out_micro, cost_cr_micro: m.usage.cost_cr_micro, cost_cw_micro: m.usage.cost_cw_micro, cache_write_1h: m.usage.cache_write_1h, reasoning: m.usage.reasoning, response_model: m.response_model.clone(), response_id: m.response_id.clone() })
         } else if m.role is .ToolResult {
-            out.push(move bloodpie.session.Entry.Message { id: id.clone(), parent: par.clone(), role: "toolResult", text: bloodpie.ai.message_text(m.clone()), tool_call_id: m.tool_call_id.clone(), tool_name: m.tool_name.clone(), is_error: m.is_error, nested_calls: m.nested_calls.clone(), details: m.details.clone(), input_tokens: m.usage.input, output_tokens: m.usage.output, cache_read: m.usage.cache_read, cache_write: m.usage.cache_write, cost_in_micro: m.usage.cost_in_micro, cost_out_micro: m.usage.cost_out_micro, cost_cr_micro: m.usage.cost_cr_micro, cost_cw_micro: m.usage.cost_cw_micro, blocks: bloodpie.session.blocks_json(m.content.clone()) })
+            out.push(move bloodpie.session.Entry.Message { id: id.clone(), parent: par.clone(), role: "toolResult", text: bloodpie.ai.message_text(m.clone()), timestamp: m.timestamp, tool_call_id: m.tool_call_id.clone(), tool_name: m.tool_name.clone(), is_error: m.is_error, nested_calls: m.nested_calls.clone(), details: m.details.clone(), input_tokens: m.usage.input, output_tokens: m.usage.output, cache_read: m.usage.cache_read, cache_write: m.usage.cache_write, cost_in_micro: m.usage.cost_in_micro, cost_out_micro: m.usage.cost_out_micro, cost_cr_micro: m.usage.cost_cr_micro, cost_cw_micro: m.usage.cost_cw_micro, blocks: bloodpie.session.blocks_json(m.content.clone()) })
         } else {
-            out.push(move bloodpie.session.Entry.Message { id: id.clone(), parent: par.clone(), role: "user", text: bloodpie.ai.message_text(m.clone()), blocks: bloodpie.session.blocks_json(m.content.clone()) })
+            out.push(move bloodpie.session.Entry.Message { id: id.clone(), parent: par.clone(), role: "user", text: bloodpie.ai.message_text(m.clone()), timestamp: m.timestamp, blocks: bloodpie.session.blocks_json(m.content.clone()) })
         }
         par = id
         seq += 1
@@ -2672,4 +2703,44 @@ test "command line mistakes are reported, not sent to the model" {
     assert after.problems.is_empty() && after.prompt == "--mode"
     assert parse_args(["-"]).prompt == "-"
     assert parse_args(["--thinking", "high", "--mode", "text", "hi"]).problems.is_empty()
+}
+
+test "agent_settled says whether the run was stopped" {
+    assert settled_json(false) == "{\"type\":\"agent_settled\",\"aborted\":false}"
+    assert settled_json(true) == "{\"type\":\"agent_settled\",\"aborted\":true}"
+}
+
+test "JSON mode shows the stored session header, and a fork names its source" {
+    let stored: Vec<bloodpie.session.Entry> = [bloodpie.session.Entry.Header { id: "abc", cwd: "/work \"a\"", timestamp: 1000, parent: "/s/old.jsonl" }, bloodpie.session.Entry.Message { id: "1", parent: "abc", role: "user", text: "hi" }]
+    let kept = bloodpie.session.entry_to_pi_json(run_header(stored.clone(), "", "", "/elsewhere", 5000))
+    let cur = std.json.Cursor.new(std.bytes.of_str(kept).view_of())
+    assert (cur.opt_str("type")? ?? "") == "session" && (cur.opt_u64("version")? ?? 0) == 3 && (cur.opt_str("id")? ?? "") == "abc"
+    assert (cur.opt_str("cwd")? ?? "") == "/work \"a\"" && (cur.opt_str("timestamp")? ?? "") == "1970-01-01T00:00:01.000Z" && (cur.opt_str("parentSession")? ?? "") == "/s/old.jsonl"
+    let forked = bloodpie.session.entry_to_pi_json(run_header(stored, "new-id", "/s/src.jsonl", "/here", 5000))
+    let fork = std.json.Cursor.new(std.bytes.of_str(forked).view_of())
+    assert (fork.opt_str("id")? ?? "") == "new-id" && (fork.opt_str("parentSession")? ?? "") == "/s/src.jsonl" && (fork.opt_str("cwd")? ?? "") == "/here"
+    let fresh = bloodpie.session.entry_to_pi_json(run_header([], "n1", "", "/here", 5000))
+    assert !fresh.contains("parentSession") && fresh.contains("\"id\":\"n1\"") && fresh.contains("\"timestamp\":\"1970-01-01T00:00:05.000Z\"")
+}
+
+test "usage records, context edits and router state are announced like extension entries" {
+    provide { std.sys.Stdio.Capture, HostDeltas(true, false), std.sys.Clock.Fixed } {
+        let entries: Vec<bloodpie.session.Entry> = [bloodpie.session.Entry.Header { id: "h", cwd: ".", timestamp: 1 }]
+        let drafts: Vec<bloodpie.session.Entry> = [
+            bloodpie.session.Entry.Custom { id: "", parent: "", kind: "note", data: "{\"a\":1}" },
+            bloodpie.session.Entry.Usage { id: "", parent: "", kind: "extension", provider: "p", model: "m", input_tokens: 3, output_tokens: 4 },
+            bloodpie.session.Entry.ContextEdit { id: "", parent: "", target: "h", omit: true },
+        ]
+        let next = append_drafts(mut entries, drafts, 1, "e", [])
+        entries.push(move announced(bloodpie.session.Entry.Custom { id: "vs-1", parent: last_entry_id(entries.clone()), kind: "virtual_state", data: "sticky" }))
+        assert next == 4 && entries.len() == 5
+        let kinds: Vec<str> = []
+        for line in std.sys.Stdio.Capture.stdout_text()?.lines() {
+            if line.is_empty() { continue }
+            let event = std.json.Cursor.new(std.bytes.of_str(line.clone()).view_of())
+            assert (event.opt_str("type")? ?? "") == "entry_appended"
+            kinds.push(move "${event.field("entry")?.opt_str("type")? ?? ""}:${event.field("entry")?.opt_str("id")? ?? ""}".clone())
+        }
+        assert std.text.join(kinds, " ") == "custom:e1 usage:e2 context_edit:e3 custom:vs-1"
+    }
 }
