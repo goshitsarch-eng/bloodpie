@@ -708,12 +708,19 @@ fn page(status: str, heading: str, details: str) -> str {
 /// What the redirect listener answers to one request: (HTTP reply, the
 /// request target to hand to `finish` or "", failure text or ""). Pure, so
 /// it is tested without a socket (Pi callback-server.ts).
-pub fn callback_reply(flow: Flow, request_line: str) -> (str, str, str) {
-    let parts = request_line.split(" ")
-    let target = if request_line.starts_with("GET ") { parts.get_cloned(1) ?? "" } else { "".clone() }
+pub fn callback_reply(flow: Flow, request_head: str) -> (str, str, str) {
+    let line = request_head[0..(request_head.find("\r\n") ?? request_head.len())].clone()
+    let parts = line.split(" ")
+    let target = if line.starts_with("GET ") { parts.get_cloned(1) ?? "" } else { "".clone() }
     let path = target[0..(target.find("?") ?? target.len())].clone()
-    if target.is_empty() || path != flow.listen_path { return (page("404 Not Found", "Callback route not found.", ""), "", "") }
-    if !flow.state.is_empty() && param(target.clone(), "state") != flow.state { return (page("400 Bad Request", "State mismatch.", ""), "", "") }
+    // Only a request addressed to this listener by a loopback name counts:
+    // a page on another site cannot aim its own name at this port.
+    if !bloodpie.oauth.loopback_host(request_head.clone(), flow.listen_port) { return (page("400 Bad Request", "Callback host not recognised.", ""), "", "") }
+    if target.is_empty() || !bloodpie.oauth.same_secret(path, flow.listen_path.clone()) { return (page("404 Not Found", "Callback route not found.", ""), "", "") }
+    // Every flow is bound to its request: by a state, or (OpenRouter has
+    // none) by a path nobody can guess. A flow with neither accepts nothing.
+    if flow.state.is_empty() && flow.listen_path.len() < 32 { return (page("400 Bad Request", "State mismatch.", ""), "", "") }
+    if !flow.state.is_empty() && !bloodpie.oauth.same_secret(param(target.clone(), "state"), flow.state.clone()) { return (page("400 Bad Request", "State mismatch.", ""), "", "") }
     let err = param(target.clone(), "error")
     if !err.is_empty() {
         let said = { let d = param(target.clone(), "error_description"); if d.is_empty() { err.clone() } else { d } }
@@ -747,10 +754,9 @@ pub fn wait_callback(flow: Flow, timeout_s: u64, cancel: Option<std.tasks.Cancel
                         _ => break,
                     }
                     req = std.bytes.to_str(buf.view_of()) catch { std.Malformed { .. } => "" }
-                    if n == 0 || req.contains("\r\n") || buf.len() >= 8192 { break }
+                    if n == 0 || req.contains("\r\n\r\n") || buf.len() >= 8192 { break }
                 }
-                let line = req[0..(req.find("\r\n") ?? req.len())].clone()
-                let verdict = callback_reply(flow.clone(), line)
+                let verdict = callback_reply(flow.clone(), req)
                 let _sent = try std.sys.Net.send(fd, std.bytes.of_str(verdict.0.clone()).view_of())
                 std.sys.Net.close_quiet(move fd)
                 if !verdict.2.is_empty() { fail SigninError { message: verdict.2.clone() } }
@@ -798,7 +804,7 @@ pub fn finish(root: str, flow: Flow, input: str) -> Credential needs { http.Clie
     }
     let cred = match flow.provider {
         "anthropic" => {
-            if !got.1.is_empty() && got.1 != flow.state { fail SigninError { message: "OAuth state mismatch" } }
+            if !got.1.is_empty() && !bloodpie.oauth.same_secret(got.1.clone(), flow.state.clone()) { fail SigninError { message: "OAuth state mismatch" } }
             if got.0.is_empty() { fail SigninError { message: "Missing authorization code" } }
             let body = "{\"grant_type\":\"authorization_code\",\"client_id\":\"$ANTHROPIC_CLIENT\",\"code\":\"${esc(got.0.clone())}\",\"state\":\"${esc(if got.1.is_empty() { flow.state.clone() } else { got.1.clone() })}\",\"redirect_uri\":\"${esc(flow.redirect.clone())}\",\"code_verifier\":\"${esc(flow.verifier.clone())}\"}"
             let r = post_json(ANTHROPIC_TOKEN, body, "", "Token exchange request")?
@@ -806,7 +812,7 @@ pub fn finish(root: str, flow: Flow, input: str) -> Credential needs { http.Clie
             anthropic_credential(r.body.clone(), "Token exchange")?
         },
         "openai-codex" => {
-            if !got.1.is_empty() && got.1 != flow.state { fail SigninError { message: "State mismatch" } }
+            if !got.1.is_empty() && !bloodpie.oauth.same_secret(got.1.clone(), flow.state.clone()) { fail SigninError { message: "State mismatch" } }
             if got.0.is_empty() { fail SigninError { message: "Missing authorization code" } }
             codex_exchange(got.0.clone(), flow.verifier.clone(), CODEX_REDIRECT)?
         },
@@ -817,7 +823,7 @@ pub fn finish(root: str, flow: Flow, input: str) -> Credential needs { http.Clie
             if address.contains("://") && !address.starts_with(CHATGPT_REDIRECT) { fail SigninError { message: "The pasted callback URL must start with $CHATGPT_REDIRECT" } }
             if got.0.is_empty() { fail SigninError { message: "Missing authorization code" } }
             if got.1.is_empty() { fail SigninError { message: "Missing OAuth state" } }
-            if got.1 != flow.state { fail SigninError { message: "OAuth state mismatch" } }
+            if !bloodpie.oauth.same_secret(got.1.clone(), flow.state.clone()) { fail SigninError { message: "OAuth state mismatch" } }
             let client = param(address, "client_id").trim().clone()
             if client.is_empty() { fail SigninError { message: "OpenAI OAuth registration callback did not contain an issued client ID" } }
             let r = post_form(CHATGPT_TOKEN, [("grant_type", "authorization_code"), ("client_id", client.clone()), ("code", got.0.clone()), ("code_verifier", flow.verifier.clone()), ("redirect_uri", CHATGPT_REDIRECT), ("resource", CHATGPT_RESOURCE)], "OpenAI OAuth token request")?
@@ -839,12 +845,12 @@ pub fn finish(root: str, flow: Flow, input: str) -> Credential needs { http.Clie
         },
         "radius" => {
             if !whole_address { fail SigninError { message: "Expected the full address from the browser's address bar" } }
-            if !flow.state.is_empty() && got.1 != flow.state { fail SigninError { message: "State mismatch" } }
+            if !flow.state.is_empty() && !bloodpie.oauth.same_secret(got.1.clone(), flow.state.clone()) { fail SigninError { message: "State mismatch" } }
             if got.0.is_empty() { fail SigninError { message: "Missing authorization code" } }
             radius_token(extra(flow.clone(), "gateway"), [("grant_type", "authorization_code"), ("client_id", RADIUS_CLIENT), ("redirect_uri", flow.redirect.clone()), ("code", got.0.clone()), ("code_verifier", flow.verifier.clone())])?
         },
         "google-ai-ultra" => {
-            if !got.1.is_empty() && got.1 != flow.state { fail SigninError { message: "State mismatch" } }
+            if !got.1.is_empty() && !bloodpie.oauth.same_secret(got.1.clone(), flow.state.clone()) { fail SigninError { message: "State mismatch" } }
             if got.0.is_empty() { fail SigninError { message: "Missing authorization code" } }
             let client_id = extra(flow.clone(), "client_id")
             let client_secret = std.sys.Env.var("BLOODPIE_GOOGLE_ULTRA_CLIENT_SECRET") ?? ""
@@ -1588,6 +1594,8 @@ pub fn device_wait(root: str, mut flow: Flow, cancel: Option<std.tasks.CancelTok
 
 // ------------------------------------------------------------------ tests
 
+priv fn head(line: str) -> str { "$line\r\nHost: localhost:4567\r\n\r\n" }
+
 priv fn sent_body(req: http.ClientRequest) -> str {
     match req.body { .Text { data } => data.clone(), .Json { data } => data.clone(), _ => "".clone() }
 }
@@ -1617,15 +1625,28 @@ test "sign-in table, addresses and pasted answers" {
     assert copilot_base("tid=1", "company.ghe.com") == "https://copilot-api.company.ghe.com" && copilot_base("tid=1", "") == COPILOT_DEFAULT_BASE
     assert parse_input("http://localhost:1455/auth/callback?code=a%2Bb&state=s1") == ("a+b", "s1")
     assert parse_input("  thecode#thestate ") == ("thecode", "thestate") && parse_input("code=c1&state=s2") == ("c1", "s2") && parse_input("bare") == ("bare", "") && parse_input("") == ("", "")
-    let flow = Flow { provider: "radius", name: "Radius", listen_path: "/oauth/callback", state: "st" }
-    let good = callback_reply(flow.clone(), "GET /oauth/callback?code=c9&state=st HTTP/1.1")
+    let flow = Flow { provider: "radius", name: "Radius", listen_port: 4567, listen_path: "/oauth/callback", state: "st" }
+    let good = callback_reply(flow.clone(), head("GET /oauth/callback?code=c9&state=st HTTP/1.1"))
     assert good.0.starts_with("HTTP/1.1 200 OK") && good.0.contains("Signed in to Radius. You may now close this page.") && good.1 == "/oauth/callback?code=c9&state=st" && good.2.is_empty()
-    assert callback_reply(flow.clone(), "GET /other?code=c9&state=st HTTP/1.1").0.starts_with("HTTP/1.1 404") && callback_reply(flow.clone(), "POST /oauth/callback?code=c9&state=st HTTP/1.1").1.is_empty()
-    let wrong = callback_reply(flow.clone(), "GET /oauth/callback?code=c9&state=other HTTP/1.1")
+    assert callback_reply(flow.clone(), head("GET /other?code=c9&state=st HTTP/1.1")).0.starts_with("HTTP/1.1 404") && callback_reply(flow.clone(), head("POST /oauth/callback?code=c9&state=st HTTP/1.1")).1.is_empty()
+    let wrong = callback_reply(flow.clone(), head("GET /oauth/callback?code=c9&state=other HTTP/1.1"))
     assert wrong.0.contains("State mismatch.") && wrong.1.is_empty() && wrong.2.is_empty()
-    let denied = callback_reply(flow.clone(), "GET /oauth/callback?error=access_denied&error_description=No%20thanks&state=st HTTP/1.1")
-    assert denied.2 == "Radius authorization failed: No thanks" && denied.1.is_empty() && denied.0.starts_with("HTTP/1.1 400")
-    assert callback_reply(flow, "GET /oauth/callback?state=st HTTP/1.1").0.contains("Missing authorization code.")
+    let denied = callback_reply(flow.clone(), head("GET /oauth/callback?error=access_denied&error_description=No%20thanks&state=st HTTP/1.1"))
+    assert denied.0.starts_with("HTTP/1.1 400") && denied.2 == "Radius authorization failed: No thanks"
+    assert callback_reply(flow.clone(), head("GET /oauth/callback?state=st HTTP/1.1")).0.contains("Missing authorization code.")
+    // A request that does not name this listener is refused, whatever it carries:
+    // another site's name aimed at this machine, another port, or no Host at all.
+    for other in ["GET /oauth/callback?code=c9&state=st HTTP/1.1\r\nHost: attacker.example:4567\r\n\r\n", "GET /oauth/callback?code=c9&state=st HTTP/1.1\r\nHost: localhost:4568\r\n\r\n", "GET /oauth/callback?code=c9&state=st HTTP/1.1\r\n\r\n", "GET /oauth/callback?code=c9&state=st HTTP/1.1"] {
+        let refused = callback_reply(flow.clone(), other)
+        assert refused.0.starts_with("HTTP/1.1 400") && refused.0.contains("Callback host not recognised.") && refused.1.is_empty() && refused.2.is_empty()
+    }
+    assert !callback_reply(flow.clone(), "GET /oauth/callback?code=c9&state=st HTTP/1.1\r\nHost: 127.0.0.1:4567\r\n\r\n").1.is_empty()
+    // No flow takes a code unchecked: without a state the path must be one nobody can guess.
+    let bare = Flow { provider: "openrouter", name: "OpenRouter", listen_port: 4567, listen_path: "/oauth/callback" }
+    assert callback_reply(bare, head("GET /oauth/callback?code=c9 HTTP/1.1")).0.contains("State mismatch.")
+    let secret_path = Flow { provider: "openrouter", name: "OpenRouter", listen_port: 4567, listen_path: "/oauth/callback/0123456789abcdefghijklmnopqrstuvwxyzABCDEFG" }
+    assert callback_reply(secret_path.clone(), head("GET /oauth/callback/0123456789abcdefghijklmnopqrstuvwxyzABCDEFG?code=c9 HTTP/1.1")).1.ends_with("?code=c9")
+    assert callback_reply(secret_path, head("GET /oauth/callback/0123456789abcdefghijklmnopqrstuvwxyzABCDEFX?code=c9 HTTP/1.1")).0.starts_with("HTTP/1.1 404")
     assert expiry(0, 60, 300000) == 1 && expiry(1000, 3600, 300000) == 3301000
 }
 
