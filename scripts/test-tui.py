@@ -130,6 +130,15 @@ def run(binary, home, count, track_mouse=False):
         ran = [json.loads(line)["message"] for line in copies() if '"bashExecution"' in line]
         assert [m["output"].strip() for m in ran] == ["shell-42"], ran
         assert not any('faux(faux-1): !sleep' in line for line in copies())
+        # Escape stops a running command instead of waiting it out.
+        os.write(master, b"!sleep 40; echo outlived-escape\r")
+        for _ in range(100):
+            if select.select([master], [], [], .01)[0]:
+                os.read(master, 65536)
+        os.write(master, b"\x1b")
+        wait_for_reply(master, sessions, b'bash: cancelled')
+        os.write(master, b"after escape\r")
+        wait_for_reply(master, sessions, b'faux(faux-1): after escape"')
         os.write(master, b"\x04")
         assert proc.wait(timeout=5) == 0
     finally:
