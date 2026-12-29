@@ -39,17 +39,54 @@ pub fn spill_ex(text: str) -> (str, bool, str) needs { std.sys.Fs } {
     let digest = std.crypto.sha256(std.bytes.of_str(text.clone()).view_of())
     let name = "/tmp/pi-bash-${std.enc.base64_str(digest, .UrlNoPad)[0..12]}.log"
     std.sys.write_text(name.clone(), text.clone()) catch {
-        std.sys.IoError { .. } => return ("${truncate(text, 2000)}\n[could not save full output]".clone(), true, "".clone()),
+        std.sys.IoError { .. } => return ("${truncate_tail(text, 2000)}\n[could not save full output]".clone(), true, "".clone()),
     }
-    ("${truncate(text, 2000)}\n[full output: $name]".clone(), true, name.clone())
+    ("${truncate_tail(text, 2000)}\n[full output: $name]".clone(), true, name.clone())
 }
 
+/// The most text one tool result carries, beside its line limit (Pi: 50 KB).
+const MAX_BYTES: u64 = 51200
+
+/// Keep the start of `text`: what a file read shows.
 pub fn truncate(text: str, max_lines: u64) -> str {
     let lines = text.lines()
-    if lines.len() <= max_lines { return text.clone() }
+    if lines.len() <= max_lines && text.len() <= MAX_BYTES { return text.clone() }
     let out = ""
-    for i in 0..max_lines { out.push(lines[i].clone()); out.push("\n") }
-    out.push("[truncated: ${lines.len() - max_lines} more lines]")
+    let kept: u64 = 0
+    while kept < lines.len() && kept < max_lines && out.len() + lines[kept].len() < MAX_BYTES {
+        out.push(lines[kept].clone())
+        out.push("\n")
+        kept += 1
+    }
+    if kept == 0 {
+        let line = lines[0].clone()
+        let cut = line.floor_char_boundary(MAX_BYTES)
+        return "${line[0..cut]}\n[truncated: this line is ${line.len()} bytes; use bash to read the rest]"
+    }
+    out.push("[truncated: ${lines.len() - kept} more lines]")
+    out
+}
+
+/// Keep the end of `text`: shell commands report their errors last.
+pub fn truncate_tail(text: str, max_lines: u64) -> str {
+    let lines = text.lines()
+    if lines.len() <= max_lines && text.len() <= MAX_BYTES { return text.clone() }
+    let from = lines.len()
+    let size: u64 = 0
+    while from > 0 && lines.len() - from < max_lines && size + lines[from - 1].len() < MAX_BYTES {
+        size += lines[from - 1].len() + 1
+        from -= 1
+    }
+    if from == lines.len() {
+        let line = lines[from - 1].clone()
+        let cut = line.floor_char_boundary(line.len() - MAX_BYTES)
+        return "[truncated: the end of a ${line.len()}-byte line]\n${line[cut..line.len()]}"
+    }
+    let out = if from == 0 { "" } else { "[truncated: $from earlier lines]\n" }
+    for i in from..lines.len() {
+        out.push(lines[i].clone())
+        out.push("\n")
+    }
     out
 }
 
@@ -69,8 +106,14 @@ pub fn count_occurrences(text: str, needle: str) -> u64 {
 
 /// Exact-text edit core (Pi `edit`: exactly one match required).
 pub fn apply_edit(text: str, old_text: str, new_text: str) -> Option<str> {
-    if count_occurrences(text.clone(), old_text.clone()) != 1 { return .None }
-    .Some(text.replace(old_text, new_text))
+    let windows = text.contains("\r\n") && !old_text.contains("\r") && !new_text.contains("\r")
+    let replacement = if windows { new_text.replace("\n", "\r\n") } else { new_text.clone() }
+    if count_occurrences(text.clone(), old_text.clone()) == 1 { return .Some(text.replace(old_text, replacement)) }
+    // Models send "\n" for a file that ends its lines with "\r\n".
+    if !windows { return .None }
+    let wanted = old_text.replace("\n", "\r\n")
+    if count_occurrences(text.clone(), wanted.clone()) != 1 { return .None }
+    .Some(text.replace(wanted, replacement))
 }
 
 /// String field from JSON tool args via Cursor (full JSON string semantics).
@@ -215,6 +258,39 @@ pub fn resolve_path(cwd: str, path: str) -> str {
     if cwd.ends_with("/") { "$cwd$path" } else { "$cwd/$path" }
 }
 
+/// `~` and `~/…` name the home directory; tools get no shell to expand them.
+fn expand_home(path: str, home: str) -> str {
+    if home.is_empty() { return path.clone() }
+    if path == "~" { return home.clone() }
+    if path.starts_with("~/") { "$home/${path[2..path.len()]}" } else { path.clone() }
+}
+
+/// Where a chain of symlinks ends.
+priv fn link_target(path: str) -> str needs { std.sys.Fs } {
+    loop (at: str = path.clone(), hops: u64 = 0) {
+        if hops >= 16 { break at }
+        let next: Option<str> = try std.sys.Fs.read_link(at.clone())
+        let .Some(to) = next else { break at }
+        let slash = at.rfind("/") ?? std.u64.MAX
+        continue(if to.starts_with("/") || slash == std.u64.MAX { to } else { "${at[0..slash]}/$to" }, hops + 1)
+    }
+}
+
+/// Write a file for a tool: missing folders are created, and a symlink keeps
+/// pointing at its file (an atomic replace would turn the link into a copy).
+priv fn write_file(path: str, text: str) -> Option<str> needs { std.sys.Fs } {
+    if path.starts_with("~") { return .Some("~ is not expanded here; give the full path") }
+    let target = link_target(path.clone())
+    try {
+        let slash = target.rfind("/") ?? 0
+        if slash > 0 { std.sys.Fs.make_dir_all(target[0..slash].clone())? }
+        std.sys.write_text(target.clone(), text)?
+        .None
+    } catch {
+        std.sys.IoError { kind, .. } => .Some("${kind.message()}: $path"),
+    }
+}
+
 /// `export K='v'; ` prefix for session env lines ("K=V"), single-quote
 /// escaped. Blood std snapshots the process env, so Pi's process
 /// markers + session variables are injected at the shell instead.
@@ -231,49 +307,58 @@ fn export_prefix(env: Vec<str>) -> str {
     if parts.is_empty() { "".clone() } else { "export ${std.text.join(parts, " ")}; ".clone() }
 }
 
-pub fn execute_with_shell(name: str, args_json: str, cwd: str, shell: str, cmd_prefix: str = "", session_env: Vec<str> = []) -> Result needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+pub fn execute_with_shell(name: str, args_json: str, cwd: str, shell: str, cmd_prefix: str = "", session_env: Vec<str> = [], home: str = "") -> Result needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     match name {
         "read" => {
-            let path = resolve_path(cwd.clone(), arg_str(args_json.clone(), "path"))
+            let path = resolve_path(cwd.clone(), expand_home(arg_str(args_json.clone(), "path"), home.clone()))
             let mime = image_mime(path.clone())
             if !mime.is_empty() {
                 let bytes = std.sys.Fs.read_regular_bounded(path, 8388608) catch { std.sys.IoError { .. } => return Result { text: "image read failed (regular files up to 8 MiB only)", is_error: true } }
                 return Result { text: "image: $path", image_data: std.enc.base64_str(bytes.view_of(), .Standard), image_mime: mime }
             }
-            let bytes = std.sys.Fs.read_regular_bounded(path, 4194304) catch { _ => return Result { text: "read failed (regular files up to 4 MiB only)", is_error: true } }
+            let bytes = std.sys.Fs.read_regular_bounded(path.clone(), 4194304) catch {
+                std.sys.IoError { kind, .. } => {
+                    let why = if kind is .NotFound { "no such file" } else { "${kind.message()} (regular files up to 4 MiB only)" }
+                    return Result { text: "read failed: $why: $path", is_error: true }
+                },
+            }
             let text = bytes.to_str() catch { std.Malformed { .. } => return Result { text: "read: not utf8", is_error: true } }
             let offset = arg_u64(args_json.clone(), "offset")
             let limit = arg_u64(args_json.clone(), "limit")
             if offset > 0 || limit > 0 {
                 let lines = text.lines()
                 let from = if offset == 0 { 0 } else { offset - 1 }
+                if from > 0 && from >= lines.len() { return Result { text: "read: offset $offset is past the end of the file (${lines.len()} lines)", is_error: true } }
                 let out = ""
                 let i = from
                 let take = if limit == 0 { 2000 } else { limit }
                 while i < lines.len() && i - from < take { out.push(lines[i].clone()); out.push("\n"); i += 1 }
-                return Result { text: out }
+                return Result { text: truncate(out, 2000) }
             }
             Result { text: truncate(text, 2000) }
         },
         "write" => {
-            let path = resolve_path(cwd.clone(), arg_str(args_json.clone(), "path"))
-            let content = arg_str(args_json.clone(), "content")
-            std.sys.write_text(path.clone(), content)?
+            let path = resolve_path(cwd.clone(), expand_home(arg_str(args_json.clone(), "path"), home.clone()))
+            if write_file(path.clone(), arg_str(args_json.clone(), "content")) is .Some(why) { return Result { text: "write failed: $why", is_error: true } }
             Result { text: "wrote $path" }
         },
         "edit" => {
-            let path = resolve_path(cwd.clone(), arg_str(args_json.clone(), "path"))
+            let path = resolve_path(cwd.clone(), expand_home(arg_str(args_json.clone(), "path"), home.clone()))
             let old_t = arg_str(args_json.clone(), "oldText")
             let new_t = arg_str(args_json.clone(), "newText")
             let text = std.sys.Fs.read_text(path.clone()) catch { std.sys.IoError { .. } => return Result { text: "edit: cannot read", is_error: true }, std.Malformed { .. } => return Result { text: "edit: not utf8", is_error: true } }
             let old_all = text.clone()
             let multi = multi_edit(text.clone(), args_json.clone())
             if multi is .Some(done) {
-                std.sys.write_text(path.clone(), done.clone())?
+                if write_file(path.clone(), done.clone()) is .Some(why) { return Result { text: "edit failed: $why", is_error: true } }
                 return Result { text: "edited $path\n${unified_diff(path.clone(), old_all, done)}" }
             }
             match apply_edit(text.clone(), old_t.clone(), new_t.clone()) {
-                .Some(next) => { std.sys.write_text(path.clone(), next.clone())?; Result { text: "edited $path\n${unified_diff(path.clone(), old_all, next)}" } },
+                .Some(next) => if write_file(path.clone(), next.clone()) is .Some(why) {
+                    Result { text: "edit failed: $why", is_error: true }
+                } else {
+                    Result { text: "edited $path\n${unified_diff(path.clone(), old_all, next)}" }
+                },
                 .None => {
                     let n = count_occurrences(text, old_t)
                     Result { text: if n == 0 { "edit: oldText not found" } else { "edit: oldText found $n times (must be unique)" }, is_error: true }
@@ -282,7 +367,7 @@ pub fn execute_with_shell(name: str, args_json: str, cwd: str, shell: str, cmd_p
         },
         "ls" => {
             let path = arg_str(args_json.clone(), "path")
-            let dir = if path.is_empty() { cwd.clone() } else { resolve_path(cwd.clone(), path) }
+            let dir = if path.is_empty() { cwd.clone() } else { resolve_path(cwd.clone(), expand_home(path, home.clone())) }
             let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return Result { text: "ls failed", is_error: true } }
             let out = ""
             for e in entries { out.push("${e.name}\n") }
@@ -428,6 +513,25 @@ test "cwd relative tool paths" {
         assert resolve_path("/proj", "/abs.txt") == "/abs.txt"
         assert resolve_path(".", "a.txt") == "a.txt"
         assert resolve_path("/proj/", "a.txt") == "/proj/a.txt"
+    }
+}
+
+test "file tools: folders, links, home, Windows lines, limits" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/proj")?
+        let deep = execute("write", "{\"path\":\"a/b/c.txt\",\"content\":\"hi\"}", "/proj")?
+        assert !deep.is_error && std.sys.Fs.read_text("/proj/a/b/c.txt")? == "hi"
+        std.sys.Fs.symlink("a/b/c.txt", "/proj/link")?
+        let linked = execute("edit", "{\"path\":\"link\",\"oldText\":\"hi\",\"newText\":\"yo\"}", "/proj")?
+        assert !linked.is_error && std.sys.Fs.read_text("/proj/a/b/c.txt")? == "yo"
+        assert std.sys.Fs.read_link("/proj/link")? == "a/b/c.txt"
+        let tilde = execute_with_shell("read", "{\"path\":\"~/a/b/c.txt\"}", "/", "sh", home: "/proj")?
+        assert tilde.text == "yo"
+        assert apply_edit("a\r\nb\r\nc\r\n", "a\nb", "x\ny") == .Some("x\r\ny\r\nc\r\n")
+        let long = std.text.repeat("z", 200000)
+        assert truncate(long.clone(), 2000).len() < 52000 && truncate_tail("first\n$long\nlast", 2000).ends_with("last\n")
+        let gone = execute("read", "{\"path\":\"nope\"}", "/proj")?
+        assert gone.is_error && gone.text.contains("no such file")
     }
 }
 
