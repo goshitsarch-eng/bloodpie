@@ -9,6 +9,8 @@ MODES is a comma-separated list (use "plain" for none):
   stateless  reject initialize; speak the 2026-07-28 revision (server/discover)
   notools    declare no tools capability
   stubborn   keep running for 30 s after standard input closes (leave on SIGTERM)
+  resources  list resources in two pages, with templates, an MCP App entry and
+             icons, and read them by address
 Every message received is appended to RECORD_FILE as one JSON line.
 """
 import json
@@ -115,6 +117,36 @@ def call_tool(rid, params):
     return {"content": [{"type": "text", "text": "unknown tool " + name}], "isError": True}
 
 
+PIXEL = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+
+
+def resources_reply(method, params):
+    """The result of a resource request in the "resources" mode, or an error object."""
+    if method == "resources/templates/list":
+        return {"resourceTemplates": [
+            {"uriTemplate": "fixture://{name}", "name": "by name", "_meta": {"internal": True}},
+            {"uriTemplate": "ui://panel/{id}", "name": "panel"}]}
+    if method == "resources/list":
+        if params.get("cursor") is None:
+            return {"resources": [{"uri": "fixture://hello", "name": "hello", "mimeType": "text/plain",
+                                   "_meta": {"internal": True}, "icons": [{"src": "https://example.test/i.png"}]}],
+                    "nextCursor": "r2"}
+        return {"resources": [
+            {"uri": "fixture://picture", "name": "picture", "mimeType": "image/png"},
+            {"uri": "ui://panel", "name": "panel", "mimeType": "text/html;profile=mcp-app"},
+            {"uri": "fixture://pair", "name": "pair"}]}
+    uri = params.get("uri", "")
+    if uri == "fixture://picture":
+        return {"contents": [{"uri": uri, "mimeType": "image/png", "blob": PIXEL}]}
+    if uri == "fixture://pair":
+        return {"contents": [{"uri": uri + "/a", "text": "alpha"}, {"uri": uri + "/b", "text": "beta"}]}
+    if uri == "fixture://empty":
+        return {"contents": []}
+    if uri == "fixture://nothing":
+        return {"code": -32002, "message": "Resource not found"}
+    return {"contents": [{"uri": uri, "text": "an \"error\" is only a word here"}]}
+
+
 def answer(req):
     method = req.get("method", "")
     rid = req.get("id")
@@ -141,6 +173,11 @@ def answer(req):
         return send({"jsonrpc": "2.0", "id": rid, "result": {}})
     if method == "tools/list":
         return send({"jsonrpc": "2.0", "id": rid, "result": tools_page(params.get("cursor"))})
+    if "resources" in MODES and method in ("resources/list", "resources/templates/list", "resources/read"):
+        result = resources_reply(method, params)
+        if "code" in result:
+            return send({"jsonrpc": "2.0", "id": rid, "error": result})
+        return send({"jsonrpc": "2.0", "id": rid, "result": result})
     if method == "resources/list":
         return send({"jsonrpc": "2.0", "id": rid, "result": {"resources": [{"uri": "fixture://hello", "name": "hello", "mimeType": "text/plain"}]}})
     if method == "resources/read":
