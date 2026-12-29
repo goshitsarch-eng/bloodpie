@@ -25,8 +25,9 @@ import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 CLI = ["bloodpie", "bloodpie-tui", "bloodpie-chord"]
+RPC_LINK = "bloodpie-rpc"
 DATA = ["catalog.json", "bloodpie-goal.py", "bloodpie_memory.py"]
-DOCS = ["README.md", "GUIDE.md", "CHANGELOG.md", "LICENSE", "NOTICE.md"]
+DOCS = ["README.md", "GUIDE.md", "CHANGELOG.md", "EXTENSIONS.md", "LICENSE", "NOTICE.md"]
 DEB_ARCH = {"x86_64": "amd64", "aarch64": "arm64"}
 
 
@@ -73,12 +74,11 @@ def reset_owner(member):
     return member
 
 
-def tarball(out, name, files):
+def tarball(out, name, files, links=()):
     path = out / f"{name}.tar.gz"
     with tempfile.TemporaryDirectory() as temp:
         stage = pathlib.Path(temp) / name
-        for source, relative, mode in files:
-            put(source, stage / relative, mode)
+        install_tree(stage, files, links)
         with tarfile.open(path, "w:gz") as archive:
             archive.add(stage, arcname=name, filter=reset_owner)
     return path
@@ -211,14 +211,19 @@ def main():
     cli_glibc = newest(CLI)
 
     system = "usr/lib/bloodpie"
+    examples = sorted((ROOT / "examples/extensions").glob("*.lua"))
     plain = [(build_dir / n, n, 0o755) for n in CLI]
     plain += [(ROOT / n, n, 0o644) for n in DATA + DOCS]
-    cli_files = [(s, f"{system}/{r}", m) for s, r, m in plain if r not in DOCS]
+    plain += [(f, f"examples/extensions/{f.name}", 0o644) for f in examples]
+    plain_links = [(RPC_LINK, "bloodpie")]
+    cli_files = [(s, f"{system}/{r}", m) for s, r, m in plain if r not in DOCS and not r.startswith("examples/")]
     cli_files += [(ROOT / n, f"usr/share/doc/bloodpie/{n}", 0o644) for n in DOCS]
+    cli_files += [(f, f"usr/share/doc/bloodpie/examples/extensions/{f.name}", 0o644) for f in examples]
     cli_links = [(f"usr/bin/{n}", f"../lib/bloodpie/{n}") for n in CLI]
+    cli_links.append((f"usr/bin/{RPC_LINK}", "../lib/bloodpie/bloodpie"))
     summary = "Native coding agent for the terminal"
 
-    artifacts = [tarball(out, f"bloodpie-{upstream}-linux-{arch}", plain)]
+    artifacts = [tarball(out, f"bloodpie-{upstream}-linux-{arch}", plain, plain_links)]
     artifacts.append(deb(out, "bloodpie", upstream, build, arch, cli_files, cli_links,
                          [f"libc6 (>= {cli_glibc})"], ["git", "python3", "ripgrep"], summary))
     artifacts.append(rpm(out, "bloodpie", upstream, build, arch, cli_files, cli_links,
