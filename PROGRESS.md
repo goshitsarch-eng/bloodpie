@@ -16,8 +16,10 @@ Work happens on `claude/mission` and is fast-forwarded into `main` (which anothe
 - AWS build machine with idle shutdown (30 min), 12 h per-boot limit and a CloudWatch stop alarm.
 - Baseline at `9a9ba71` (table below).
 - One compiled copy of the agent per entry point instead of one per provider setup.
-- Linux ARM64 cross-compile from x86-64 with `--target linux-arm64`; `--version` ran under QEMU. Not yet run on ARM hardware.
+- Linux ARM64 cross-compiled from x86-64, command line and desktop. On real ARM hardware (Fedora, aarch64) the command-line build passed the session, provider and terminal tests, and a trial desktop build rendered a reply with software rendering (the GPU driver was not picked up).
 - Desktop toolchain on the build machine: Clang 21, wgpu-native 29.0.1.1, software Vulkan, IBM Plex.
+- Transcript, both apps: each tool call shows whether it worked, a summary, an edit's diff or the end of a command's output, and Ctrl+O shows all of it (`toolview.blood`); a resumed session shows the same. Text written before a tool call and the partial reply after Esc stay on screen. A provider's refusal reads as a sentence.
+- `@` lists project files as it is typed. Code blocks are highlighted (`syntax.blood`), the desktop shows inline code and bold, and both show the git branch and how full the context is.
 
 ## Security fixes
 
@@ -142,8 +144,9 @@ pkg/ui draws no title bar. GNOME's compositor (checked on Mutter 50.1, headless)
 
 ## Next
 
-1. Desktop on a real GPU and a physical desktop session (only software rendering on headless X11 and Wayland servers has run).
-2. Desktop memory: about 175 MB resident with software rendering, 219 MB after listing a 4 MB session.
+1. Keep an interrupted turn in the conversation: after Esc the screen shows the prompt and any finished tool calls, but the model and the session file do not have them.
+2. Desktop on a real GPU and a physical desktop session (only software rendering on headless X11 and Wayland servers has run).
+3. Desktop memory: about 175 MB resident with software rendering, 219 MB after listing a 4 MB session.
 
 ## Platform status
 
@@ -151,8 +154,8 @@ pkg/ui draws no title bar. GNOME's compositor (checked on Mutter 50.1, headless)
 |---|---|---|---|---|---|
 | Linux x86-64, command line | yes | yes (Ubuntu 22.04 and 26.04) | containers: Ubuntu 22.04 and 24.04, Debian 12, Fedora, Rocky 9 | tar.gz, deb, rpm | no |
 | Linux x86-64, desktop | yes | yes | X11 (Xvfb) and Wayland (Weston, Mutter) with software rendering; one frame in Ubuntu 22.04 and Fedora containers. Not yet on a real GPU | tar.gz, deb, rpm | no |
-| Linux ARM64, command line | yes (cross) | no | QEMU emulation only, same distributions | tar.gz, deb, rpm | no |
-| Linux ARM64, desktop | no (needs ARM64 windowing libraries) | | | | |
+| Linux ARM64, command line | yes (cross) | session, provider and terminal tests on ARM hardware; no unit tests | ARM hardware; same distributions under QEMU | tar.gz, deb, rpm | no |
+| Linux ARM64, desktop | yes (cross) | no | one frame on ARM hardware (trial build) and in Ubuntu 22.04 and Fedora under QEMU | tar.gz, deb, rpm | no |
 | macOS arm64 / Intel | not tried (needs a rented Mac) | | | | |
 | Windows x64 / ARM64 | not tried (experimental in Blood) | | | | |
 

@@ -52,7 +52,8 @@ in the project to decide.
 | Alt+Enter | Steer the running reply (new line when idle) |
 | Esc | Stop the reply, close a picker, or (twice) open the session tree |
 | Up, Down | Recall earlier prompts; move in a multi-line draft |
-| Tab | Complete a command or `@file` |
+| Tab | Complete a command or `@file`; matches show as you type `@` |
+| Ctrl+O | Show or hide all of every tool call's output |
 | Ctrl+A, C, X, V | Select all, copy, cut, paste in the composer |
 | Ctrl+L | Choose a model |
 | Ctrl+P, Ctrl+Shift+P | Cycle models |
@@ -66,7 +67,8 @@ Shortcuts follow your `keybindings.json`, as in the terminal UI.
 
 The desktop app needs native libraries that the command-line programs do not.
 
-Linux (tested on Ubuntu 26.04 x86-64):
+Linux (tested on Ubuntu 26.04 x86-64; the release container cross-compiles
+ARM64 with `scripts/build-gui.py --target linux-arm64`):
 
 - Blood 0.0.25 and Clang 19 or newer
 - `libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev

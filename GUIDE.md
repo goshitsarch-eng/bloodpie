@@ -6,7 +6,7 @@
 
 ### Linux packages
 
-`scripts/release-linux.sh` builds `tar.gz`, `deb` and `rpm` packages for x86-64, and for the command-line programs on ARM64. It needs podman, not a Blood compiler. They run with glibc 2.34 or newer and are not signed, so check them against `SHA256SUMS`.
+`scripts/release-linux.sh` builds `tar.gz`, `deb` and `rpm` packages for x86-64 and ARM64. It needs podman, not a Blood compiler. They run with glibc 2.34 or newer and are not signed, so check them against `SHA256SUMS`.
 
 ```sh
 sudo apt install ./bloodpie_*_amd64.deb          # Ubuntu, Debian
@@ -52,7 +52,11 @@ If the footer shows `faux/faux-1`, the offline test provider is active. Check th
 
 ## Work in chat
 
-**Enter** sends a message or queues your next message. **Esc** interrupts a running turn. **Up** and **Down** recall prompts, **Tab** completes commands and **Page Up** and **Page Down** scroll the transcript.
+**Enter** sends a message or queues your next message. **Esc** interrupts a running turn; what had already arrived stays on screen. **Up** and **Down** recall prompts, **Tab** completes commands and **Page Up** and **Page Down** scroll the transcript.
+
+**What the model did:** each tool call shows whether it worked and, where it helps, what came of it: the changed lines of an edit, or the last lines of a command's output. **Ctrl+O** shows all of every call's output and hides it again (`expand-tools` in `keybindings.json`).
+
+**Point at a file:** type `@` and part of a name. **Enter** or **Tab** fills in the highlighted file without sending your message.
 
 **Slash shortcuts:** Type `/mode` or `/mo` and press **Enter** to open the model picker. Enter runs the highlighted suggestion, including the first one. Use **↑/↓** to change the selection or **Tab** to fill the command without running it.
 
