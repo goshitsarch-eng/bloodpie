@@ -80,6 +80,9 @@ ARM64 with `scripts/build-gui.py --target linux-arm64`):
   `/usr/local/include/webgpu/`, `libwgpu_native.so` in `/usr/local/lib`, then
   `sudo ldconfig`. Blood rejects headers outside the package for a fetched
   dependency, so a directory under `/opt` does not work.
+- A Vulkan driver. One that does not report itself certified (seen with an Apple
+  M5) is not used, and the window draws in software with Mesa's `lvp` driver
+  (`mesa-vulkan-drivers`), which must then be installed.
 - IBM Plex fonts for a source build (Debian and Ubuntu: `fonts-ibm-plex`). The
   release packages carry their own copy in `fonts/` beside the program; without
   either, the system font is used and some marks may not draw.
