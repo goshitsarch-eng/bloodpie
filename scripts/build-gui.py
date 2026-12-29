@@ -59,6 +59,7 @@ def assemble():
     manifest, grants = split_grants((ROOT / "package.blood").read_text())
     (STAGE / "core" / "package.blood").write_text(manifest)
     mirror(list((ROOT / "gui").glob("*.blood")), STAGE / "desktop")
+    shutil.copytree(ROOT / "gui" / "native", STAGE / "desktop" / "native", dirs_exist_ok=True)
     grants = drop_direct(grants, (ROOT / "gui" / "package.blood").read_text())
     (STAGE / "workspace.blood").write_text(
         'Workspace {\n    members: ["core", "desktop"]\n' + grants + "}\n"

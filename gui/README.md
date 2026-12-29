@@ -67,6 +67,20 @@ in the project to decide.
 
 Shortcuts follow your `keybindings.json`, as in the terminal UI.
 
+## Using the GPU anyway
+
+wgpu hides a GPU whose Vulkan driver reports no conformance version. To allow it:
+
+```sh
+WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER=1 bloodpie-desktop
+```
+
+For the launcher, put `env WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER=1` in front
+of the command on the `Exec=` line of a copy of `bloodpie.desktop` in
+`~/.local/share/applications/`. It is off by default because such a driver is
+untested by its own account and may draw wrongly. On an Apple M5 under Fedora the
+GPU drew the same picture as the software renderer, to within one colour step.
+
 ## Build
 
 The desktop app needs native libraries that the command-line programs do not.
@@ -83,8 +97,8 @@ ARM64 with `scripts/build-gui.py --target linux-arm64`):
   `sudo ldconfig`. Blood rejects headers outside the package for a fetched
   dependency, so a directory under `/opt` does not work.
 - A Vulkan driver. One that does not report itself certified (seen with an Apple
-  M5) is not used, and the window draws in software with Mesa's `lvp` driver
-  (`mesa-vulkan-drivers`), which must then be installed.
+  M5) is skipped, and the window draws in software with Mesa's `lvp` driver
+  (`mesa-vulkan-drivers`). See [Using the GPU anyway](#using-the-gpu-anyway).
 - IBM Plex fonts for a source build (Debian and Ubuntu: `fonts-ibm-plex`). The
   release packages carry their own copy in `fonts/` beside the program; without
   either, the system font is used and some marks may not draw.
