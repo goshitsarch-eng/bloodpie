@@ -1,0 +1,760 @@
+/// Coercion (Pi `packages/schema` `coerce.ts`): turns a loosely typed value (a
+/// model's tool call arguments) into the value a schema most likely meant,
+/// before it is checked. Three passes, in this order:
+/// 1. Optional nulls: a `null` in an optional property whose schema rejects
+///    null is dropped, as if omitted.
+/// 2. The conversion rules upstream ported from TypeBox's Value.Convert:
+///    `null` becomes "null" for a string, `"3.5"` becomes 3 for an integer, a
+///    single value becomes a one-item array, and a union takes the first
+///    branch whose conversion passes.
+/// 3. Primitive coercion by `type` (also type lists), as Ajv's `coerceTypes`.
+/// A value that cannot be coerced is left as it is; the check then reports it.
+/// Every pass is copy-on-write: an unchanged value comes back as the same node.
+namespace bloodpie.schema
+
+/// Whether `v` passes the schema `node`: 1 when it does, 0 when it does not, 2
+/// when the schema cannot be checked (which neither accepts nor rejects).
+priv fn verdict(mut c: Ctx, node: u64, base: u64, v: u64) -> u64 {
+    let clean = c.fault.is_empty()
+    let ok = check(mut c, node, base, v)
+    if clean && !c.fault.is_empty() {
+        c.fault = ""
+        return 2
+    }
+    if ok { 1 } else { 0 }
+}
+
+/// `resolve` that never fails the schema: a reference that names nothing has
+/// the node NONE.
+priv fn resolve_quiet(mut c: Ctx, r: u64, base: u64) -> Target {
+    let clean = c.fault.is_empty()
+    let t = resolve(mut c, r, base)
+    if clean && !c.fault.is_empty() { c.fault = "" }
+    if t.missing { missing(base) } else { t }
+}
+
+/// Sets item or member `i` of the copy `vals` (made from the values `v` holds
+/// on the first change).
+priv fn set_val(c: Ctx, v: u64, mut vals: Vec<u64>, i: u64, x: u64) {
+    if vals.is_empty() {
+        let object = c.nodes[v].kind == K_OBJ
+        for j in 0..len_of(c, v) { vals.push(if object { mval(c, v, j) } else { item(c, v, j) }) }
+    }
+    vals[i] = x
+}
+
+/// The object `obj` with the member values `vals`, without the members
+/// marked in `dropped`.
+priv fn rebuild_obj(mut c: Ctx, obj: u64, vals: Vec<u64>, dropped: Vec<bool>) -> u64 {
+    let keys: Vec<u64> = []
+    let kept: Vec<u64> = []
+    for i in 0..len_of(c, obj) {
+        if !(i < dropped.len() && dropped[i]) {
+            keys.push(mkey(c, obj, i))
+            kept.push(if vals.is_empty() { mval(c, obj, i) } else { vals[i] })
+        }
+    }
+    make_obj(mut c, mut keys, mut kept, false)
+}
+
+/// The schema of an array's item at `index`: a tuple's (`prefixItems`, or a
+/// draft-7 `items` list) for its prefix, `items` after `prefixItems`, or
+/// `items` for every item. NONE when nothing applies.
+priv fn item_schema_at(c: Ctx, schema: u64, index: u64) -> u64 {
+    let items = kw(c, schema, KW_ITEMS)
+    if is_kind(c, items, K_ARR) { return if index < len_of(c, items) { item(c, items, index) } else { NONE } }
+    let prefix = kw_of(c, schema, KW_PREFIX, 0, K_ARR)
+    if prefix != NONE && index < len_of(c, prefix) { return item(c, prefix, index) }
+    items
+}
+
+// ---------------------------------------------------------------------------
+// Pass 1: optional nulls
+// ---------------------------------------------------------------------------
+
+priv fn drop_nulls(mut c: Ctx, v: u64, schema: u64, base: u64) -> u64 {
+    if c.nodes[schema].kind != K_OBJ { return v }
+    let b = base_for(mut c, schema, base)
+    let vk = c.nodes[v].kind
+    let n = len_of(c, v)
+    let vals: Vec<u64> = []
+    if vk == K_ARR {
+        for i in 0..n {
+            let s = item_schema_at(c, schema, i)
+            if s != NONE {
+                let x = item(c, v, i)
+                let y = drop_nulls(mut c, x, s, b)
+                if y != x { set_val(c, v, mut vals, i, y) }
+            }
+        }
+        return if vals.is_empty() { v } else { make_arr(mut c, vals) }
+    }
+    if vk != K_OBJ { return v }
+    let props = kw_of(c, schema, KW_PROPS, 0, K_OBJ)
+    let pats = kw_of(c, schema, KW_PATPROPS, 0, K_OBJ)
+    if pats != NONE && len_of(c, pats) == 0 { pats = NONE }
+    let add = kw_of(c, schema, KW_ADDPROPS, 0, K_OBJ)
+    if props == NONE && pats == NONE && add == NONE { return v }
+    let req = kw_of(c, schema, KW_REQUIRED, 0, K_ARR)
+    let dropped: Vec<bool> = []
+    for i in 0..n {
+        let ks = mkey(c, v, i)
+        let x = mval(c, v, i)
+        let cur = x
+        let gone = false
+        let s = if props == NONE { NONE } else { get_si(c, props, ks) }
+        if s != NONE {
+            let optional_null = c.nodes[x].kind == K_NULL && !names(c, req, ks) && kw_of(c, s, KW_REF, 0, K_STR) == NONE
+            let null_node = c.null_node
+            if optional_null && verdict(mut c, s, b, null_node) == 0 {
+                gone = true
+            } else {
+                cur = drop_nulls(mut c, x, s, b)
+            }
+        }
+        // Values of pattern and additional properties are walked for their
+        // own optional nulls; the keys themselves are not optional
+        // properties, so they stay.
+        if !gone {
+            let matched = s != NONE
+            if pats != NONE {
+                for j in 0..len_of(c, pats) {
+                    let pk = mkey(c, pats, j)
+                    if pattern_ok(mut c, pk, ks) {
+                        matched = true
+                        let ps = mval(c, pats, j)
+                        cur = drop_nulls(mut c, cur, ps, b)
+                    }
+                }
+            }
+            if !matched && add != NONE { cur = drop_nulls(mut c, x, add, b) }
+        }
+        if gone {
+            if dropped.is_empty() {
+                for _ in 0..n { dropped.push(false) }
+            }
+            dropped[i] = true
+        } else if cur != x {
+            set_val(c, v, mut vals, i, cur)
+        }
+    }
+    if vals.is_empty() && dropped.is_empty() { v } else { rebuild_obj(mut c, v, vals, dropped) }
+}
+
+// ---------------------------------------------------------------------------
+// TypeBox's conversions of one value: what it converts to, or that it does not
+// ---------------------------------------------------------------------------
+
+/// Whether a decimal integer (optionally signed) is a safe integer: at most
+/// 9007199254740991 in size.
+priv fn safe_digits(digits: str) -> bool {
+    let from: u64 = if digits.starts_with("-") { 1 } else { 0 }
+    let n = digits.len() - from
+    if n != 16 { return n < 16 }
+    let limit = "9007199254740991"
+    for i in 0..16 {
+        let d = digits.byte(from + i)
+        let m = limit.byte(i)
+        if d != m { return d < m }
+    }
+    true
+}
+
+/// `text` without JavaScript white space at both ends.
+priv fn js_trim(text: str) -> str {
+    let n = text.len()
+    let first = n
+    let last: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let ch = text.byte(i)
+        let width = std.text.scalar_len(ch)
+        let step = if width == 0 { 1 } else { width }
+        let space = false
+        if ch < 128 {
+            space = ch == ' ' || (ch >= 9 && ch <= 13)
+        } else if i + step <= n {
+            let code = std.text.scalar_at(text, i)
+            space = code == 0xA0 || code == 0xFEFF || code == 0x1680 || (code >= 0x2000 && code <= 0x200A) || code == 0x2028 || code == 0x2029 || code == 0x202F || code == 0x205F || code == 0x3000
+        }
+        if !space {
+            if first == n { first = i }
+            last = i + step
+        }
+        i += step
+    }
+    if first == n { return "" }
+    sub(text, first, last)
+}
+
+priv fn digit_of(ch: u8, radix: u64) -> u64 {
+    let d = hex_val(ch)
+    if d < radix { d } else { NONE }
+}
+
+/// JavaScript's `Number(text)`: NaN when the text is no number. An empty or
+/// blank text is 0; hexadecimal, octal and binary literals are read.
+priv fn js_to_number(text: str) -> f64 {
+    let s = js_trim(text)
+    let n = s.len()
+    if n == 0 { return 0.0 }
+    if n > 2 && s.byte(0) == '0' {
+        let p = s.byte(1)
+        let radix: u64 = if p == 'x' || p == 'X' { 16 } else if p == 'o' || p == 'O' { 8 } else if p == 'b' || p == 'B' { 2 } else { 0 }
+        if radix != 0 {
+            let x: f64 = 0.0
+            for i in 2..n {
+                let d = digit_of(s.byte(i), radix)
+                if d == NONE { return nan() }
+                x = x * radix.to_f64() + d.to_f64()
+            }
+            return x
+        }
+    }
+    let i: u64 = 0
+    let neg = false
+    if s.byte(0) == '-' || s.byte(0) == '+' {
+        neg = s.byte(0) == '-'
+        i = 1
+    }
+    if s[i..] == "Infinity" { return std.f64.from_bits(if neg { 0xFFF0_0000_0000_0000 } else { 0x7FF0_0000_0000_0000 }) }
+    let norm = if neg { "-" } else { "" }
+    let int_start = i
+    while i < n && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1 }
+    let int_len = i - int_start
+    if int_len == 0 { norm.push("0") } else { norm.push(s[int_start..i]) }
+    let frac_len: u64 = 0
+    if i < n && s.byte(i) == '.' {
+        let frac_start = i + 1
+        i = frac_start
+        while i < n && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1 }
+        frac_len = i - frac_start
+        if frac_len > 0 {
+            norm.push(".")
+            norm.push(s[frac_start..i])
+        }
+    }
+    if int_len + frac_len == 0 { return nan() }
+    if i < n && (s.byte(i) == 'e' || s.byte(i) == 'E') {
+        i += 1
+        norm.push("e")
+        if i < n && (s.byte(i) == '-' || s.byte(i) == '+') {
+            if s.byte(i) == '-' { norm.push("-") }
+            i += 1
+        }
+        let exp_start = i
+        while i < n && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1 }
+        if i == exp_start { return nan() }
+        norm.push(s[exp_start..i])
+    }
+    if i != n { return nan() }
+    std.num.parse_f64(norm) catch { std.Malformed { .. } => nan() }
+}
+
+/// TypeBox's TryBigInt of a string, as decimal digits: `12n`, `12.5`
+/// (truncated) or `12`. "" when the text is none of them.
+priv fn bigint_of_string(s: str) -> str {
+    let n = s.len()
+    let i: u64 = 0
+    let neg = n > 0 && s.byte(0) == '-'
+    if neg { i = 1 }
+    let start = i
+    if i < n && s.byte(i) == '0' {
+        i += 1
+    } else {
+        while i < n && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1 }
+    }
+    if i == start { return "" }
+    let end = i
+    if i < n && s.byte(i) == 'n' {
+        i += 1
+    } else if i < n && s.byte(i) == '.' {
+        let frac = i + 1
+        i = frac
+        while i < n && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1 }
+        if i == frac { return "" }
+    }
+    if i != n { return "" }
+    let digits = sub(s, start, end)
+    if neg && digits != "0" { "-$digits" } else { digits }
+}
+
+/// TryString: (whether the value converts, the text).
+priv fn try_string(c: Ctx, v: u64) -> (bool, str) {
+    let nd = c.nodes[v]
+    if nd.kind == K_STR || nd.kind == K_BIG { return (true, own(c.strs[nd.a])) }
+    if nd.kind == K_TRUE { return (true, "true") }
+    if nd.kind == K_FALSE { return (true, "false") }
+    if nd.kind == K_NUM && nd.num.is_finite() { return (true, js_num(nd.num)) }
+    if nd.kind == K_NULL { return (true, "null") }
+    if nd.kind == K_UNDEF { return (true, "") }
+    (false, "")
+}
+
+/// TryNumber: the number the value converts to, NaN when it does not.
+priv fn try_number(c: Ctx, v: u64) -> f64 {
+    let nd = c.nodes[v]
+    if nd.kind == K_BIG { return if safe_digits(c.strs[nd.a]) { nd.num } else { nan() } }
+    if nd.kind == K_TRUE { return 1.0 }
+    if nd.kind == K_FALSE || nd.kind == K_NULL || nd.kind == K_UNDEF { return 0.0 }
+    if nd.kind == K_NUM { return if nd.num.is_finite() { nd.num } else { nan() } }
+    if nd.kind != K_STR { return nan() }
+    let coerced = js_to_number(c.strs[nd.a])
+    if coerced.is_finite() { return coerced }
+    if std.text.eq_ignore_ascii_case(c.strs[nd.a], "false") { return 0.0 }
+    if std.text.eq_ignore_ascii_case(c.strs[nd.a], "true") { return 1.0 }
+    let big = bigint_of_string(c.strs[nd.a])
+    if big.is_empty() || !safe_digits(big) { return nan() }
+    std.num.parse_f64(big) catch { std.Malformed { .. } => nan() }
+}
+
+/// TryBoolean: 1 for true, 0 for false, 2 when the value does not convert.
+priv fn try_boolean(c: Ctx, v: u64) -> u64 {
+    let nd = c.nodes[v]
+    if nd.kind == K_TRUE { return 1 }
+    if nd.kind == K_FALSE || nd.kind == K_NULL || nd.kind == K_UNDEF { return 0 }
+    if nd.kind == K_BIG { return if c.strs[nd.a] == "0" { 0 } else if c.strs[nd.a] == "1" { 1 } else { 2 } }
+    if nd.kind == K_NUM { return if nd.num == 0.0 { 0 } else if nd.num == 1.0 { 1 } else { 2 } }
+    if nd.kind != K_STR { return 2 }
+    if std.text.eq_ignore_ascii_case(c.strs[nd.a], "false") || c.strs[nd.a] == "0" { return 0 }
+    if std.text.eq_ignore_ascii_case(c.strs[nd.a], "true") || c.strs[nd.a] == "1" { return 1 }
+    2
+}
+
+/// Whether a text is one TypeBox takes for nothing: `undefined`, `null`
+/// (whatever their case), "" and "0".
+priv fn empty_text(s: str) -> bool {
+    s.is_empty() || s == "0" || std.text.eq_ignore_ascii_case(s, "undefined") || std.text.eq_ignore_ascii_case(s, "null")
+}
+
+/// TryNull (and TryUndefined, which converts the same values).
+priv fn try_null(c: Ctx, v: u64) -> bool {
+    let nd = c.nodes[v]
+    if nd.kind == K_NULL || nd.kind == K_UNDEF || nd.kind == K_FALSE { return true }
+    if nd.kind == K_BIG { return c.strs[nd.a] == "0" }
+    if nd.kind == K_NUM { return nd.num == 0.0 }
+    nd.kind == K_STR && empty_text(c.strs[nd.a])
+}
+
+/// TryBigInt, as decimal digits; "" when the value does not convert.
+priv fn try_bigint(c: Ctx, v: u64) -> str {
+    let nd = c.nodes[v]
+    if nd.kind == K_BIG { return own(c.strs[nd.a]) }
+    if nd.kind == K_TRUE { return "1" }
+    if nd.kind == K_FALSE || nd.kind == K_NULL || nd.kind == K_UNDEF { return "0" }
+    if nd.kind == K_NUM {
+        if !nd.num.is_finite() { return "" }
+        let whole = nd.num.trunc()
+        if whole.abs() < 9.0e18 {
+            let out = ""
+            out.push_i64(whole.to_i64())
+            return out
+        }
+        return js_num(whole)
+    }
+    if nd.kind != K_STR { return "" }
+    let big = bigint_of_string(c.strs[nd.a])
+    if !big.is_empty() { return big }
+    if std.text.eq_ignore_ascii_case(c.strs[nd.a], "false") { return "0" }
+    if std.text.eq_ignore_ascii_case(c.strs[nd.a], "true") { return "1" }
+    ""
+}
+
+priv fn to_string_node(mut c: Ctx, v: u64) -> u64 {
+    if c.nodes[v].kind == K_STR { return v }
+    let r = try_string(c, v)
+    if r.0 { add_str(mut c, own(r.1)) } else { v }
+}
+
+priv fn to_number_node(mut c: Ctx, v: u64, integer: bool) -> u64 {
+    let x = try_number(c, v)
+    if x.is_nan() { return v }
+    let y = if integer { x.trunc() } else { x }
+    if c.nodes[v].kind == K_NUM && c.nodes[v].num == y { return v }
+    add_num(mut c, y)
+}
+
+priv fn to_boolean_node(mut c: Ctx, v: u64) -> u64 {
+    let kind = c.nodes[v].kind
+    if kind == K_TRUE || kind == K_FALSE { return v }
+    let r = try_boolean(c, v)
+    if r == 2 { v } else { add_bool(mut c, r == 1) }
+}
+
+priv fn to_bigint_node(mut c: Ctx, v: u64) -> u64 {
+    if c.nodes[v].kind == K_BIG { return v }
+    let digits = try_bigint(c, v)
+    if digits.is_empty() { return v }
+    let x = std.num.parse_f64(digits) catch { std.Malformed { .. } => 0.0 }
+    let si = add_text(mut c, move digits)
+    add_node(mut c, K_BIG, si, 0, x)
+}
+
+/// A literal (`const`, an enum value) taken from a value of another type that
+/// converts to exactly it.
+priv fn convert_literal(c: Ctx, literal: u64, v: u64) -> u64 {
+    if prim_eq(c, literal, v) { return v }
+    let nd = c.nodes[literal]
+    if nd.kind == K_STR {
+        let r = try_string(c, v)
+        return if r.0 && r.1 == c.strs[nd.a] { literal } else { v }
+    }
+    if nd.kind == K_NUM { return if try_number(c, v) == nd.num { literal } else { v } }
+    if nd.kind == K_TRUE { return if try_boolean(c, v) == 1 { literal } else { v } }
+    if nd.kind == K_FALSE { return if try_boolean(c, v) == 0 { literal } else { v } }
+    v
+}
+
+// ---------------------------------------------------------------------------
+// Pass 2: TypeBox's conversion rules
+// ---------------------------------------------------------------------------
+
+/// `node` converted for `v` at a re-entry point (a `$ref` target, or the item
+/// schema of a single value wrapped into an array): unchanged when that pair
+/// is already being converted, or a recursive schema that meets a value no
+/// branch accepts would convert it without end.
+priv fn reenter(mut c: Ctx, node: u64, base: u64, v: u64, memoize: bool) -> u64 {
+    let n = c.entered.len()
+    let i: u64 = 0
+    while i < n {
+        if c.entered[i] == node && prim_eq(c, c.entered[i + 1], v) {
+            c.cuts += 1
+            return v
+        }
+        i += 2
+    }
+    let key = node * 4294967296 + v
+    if memoize {
+        if c.cmemo.lookup(key) is .Some(hit) { return hit }
+    }
+    let cuts = c.cuts
+    c.entered.push(node)
+    c.entered.push(v)
+    let result = convert(mut c, node, base, v)
+    c.entered.truncate(n)
+    if memoize && c.cuts == cuts { c.cmemo.insert(key, result) }
+    result
+}
+
+priv fn convert(mut c: Ctx, node: u64, base: u64, v: u64) -> u64 {
+    if c.nodes[node].kind != K_OBJ { return v }
+    let b = base_for(mut c, node, base)
+    let r = kw_of(c, node, KW_REF, 0, K_STR)
+    if r != NONE {
+        let t = resolve_quiet(mut c, r, b)
+        if t.node == NONE || c.nodes[t.node].kind != K_OBJ { return v }
+        return reenter(mut c, t.node, t.base, v, true)
+    }
+    convert_node(mut c, node, b, v)
+}
+
+/// One schema node's conversion: its first keyword among `const`, `enum`, the
+/// unions, `allOf` and `type`.
+priv fn convert_node(mut c: Ctx, node: u64, b: u64, v: u64) -> u64 {
+    let k = kw(c, node, KW_CONST)
+    if k != NONE { return convert_literal(c, k, v) }
+    let e = kw_of(c, node, KW_ENUM, 0, K_ARR)
+    if e != NONE { return convert_enum(mut c, node, e, b, v) }
+    // A union or intersection node may also declare members: they convert
+    // after the branches.
+    let any_of = kw_of(c, node, KW_ANYOF, 0, K_ARR)
+    if any_of != NONE { return convert_union(mut c, node, any_of, b, v) }
+    let one_of = kw_of(c, node, KW_ONEOF, 0, K_ARR)
+    if one_of != NONE { return convert_union(mut c, node, one_of, b, v) }
+    let all_of = kw_of(c, node, KW_ALLOF, 0, K_ARR)
+    if all_of != NONE {
+        let next = v
+        for i in 0..len_of(c, all_of) {
+            let member = item(c, all_of, i)
+            next = convert(mut c, member, b, next)
+        }
+        return convert_members(mut c, node, b, next)
+    }
+    let mask = c.nodes[node].mask
+    let t = kw(c, node, KW_TYPE)
+    if t == NONE {
+        if (mask & (bit(KW_PROPS) | bit(KW_PATPROPS))) != 0 { return convert_object(mut c, node, b, v) }
+        if (mask & (bit(KW_ITEMS) | bit(KW_PREFIX))) != 0 { return convert_array(mut c, node, b, v) }
+        return v
+    }
+    if c.nodes[t].kind != K_STR { return v }
+    let tb = type_bit(c.strs[c.nodes[t].a])
+    if tb == 1 { return to_string_node(mut c, v) }
+    if tb == 2 { return to_number_node(mut c, v, false) }
+    if tb == 4 { return to_number_node(mut c, v, true) }
+    if tb == 8 { return to_boolean_node(mut c, v) }
+    if tb == 16 { return if c.nodes[v].kind != K_NULL && try_null(c, v) { c.null_node } else { v } }
+    if tb == 256 { return to_bigint_node(mut c, v) }
+    if tb == 512 { return if c.nodes[v].kind != K_UNDEF && try_null(c, v) { c.undef_node } else { v } }
+    if tb == 32 { return convert_array(mut c, node, b, v) }
+    if tb == 64 { return convert_object(mut c, node, b, v) }
+    v
+}
+
+/// An enum is a union of its values: a member stays, else the first value the
+/// input converts to.
+priv fn convert_enum(mut c: Ctx, node: u64, values: u64, b: u64, v: u64) -> u64 {
+    let n = len_of(c, values)
+    for i in 0..n {
+        if prim_eq(c, item(c, values, i), v) { return v }
+    }
+    for i in 0..n {
+        let candidate = convert_literal(c, item(c, values, i), v)
+        if candidate != v {
+            if verdict(mut c, node, b, candidate) == 1 { return candidate }
+        }
+    }
+    v
+}
+
+/// A value one branch accepts stays; else the first branch's conversion that
+/// the whole union accepts. A node that also declares members converts them
+/// into each candidate before it is checked.
+priv fn convert_union(mut c: Ctx, node: u64, branches: u64, b: u64, v: u64) -> u64 {
+    let n = len_of(c, branches)
+    for i in 0..n {
+        let branch = item(c, branches, i)
+        if verdict(mut c, branch, b, v) == 1 { return convert_members(mut c, node, b, v) }
+    }
+    for i in 0..n {
+        let branch = item(c, branches, i)
+        let converted = convert(mut c, branch, b, v)
+        let candidate = convert_members(mut c, node, b, converted)
+        if verdict(mut c, node, b, candidate) == 1 { return candidate }
+    }
+    convert_members(mut c, node, b, v)
+}
+
+/// The object members of a union or intersection node, when it declares any.
+priv fn convert_members(mut c: Ctx, node: u64, b: u64, v: u64) -> u64 {
+    let declares = (c.nodes[node].mask & (bit(KW_PROPS) | bit(KW_PATPROPS) | bit(KW_ADDPROPS))) != 0
+    if declares { convert_object(mut c, node, b, v) } else { v }
+}
+
+priv fn convert_array(mut c: Ctx, node: u64, b: u64, v: u64) -> u64 {
+    let items = kw(c, node, KW_ITEMS)
+    let prefix = if is_kind(c, items, K_ARR) { items } else { kw_of(c, node, KW_PREFIX, 0, K_ARR) }
+    let is_array = c.nodes[v].kind == K_ARR
+    let vals: Vec<u64> = []
+    if prefix != NONE {
+        // A tuple converts its items and never wraps a single value.
+        if !is_array { return v }
+        let rest = if is_kind(c, items, K_ARR) { NONE } else { items }
+        let pn = len_of(c, prefix)
+        for i in 0..len_of(c, v) {
+            let s = if i < pn { item(c, prefix, i) } else { rest }
+            if s != NONE {
+                let x = item(c, v, i)
+                let y = convert(mut c, s, b, x)
+                if !prim_eq(c, y, x) { set_val(c, v, mut vals, i, y) }
+            }
+        }
+        return if vals.is_empty() { v } else { make_arr(mut c, vals) }
+    }
+    if is_array {
+        if items == NONE { return v }
+        for i in 0..len_of(c, v) {
+            let x = item(c, v, i)
+            let y = convert(mut c, items, b, x)
+            if !prim_eq(c, y, x) { set_val(c, v, mut vals, i, y) }
+        }
+        return if vals.is_empty() { v } else { make_arr(mut c, vals) }
+    }
+    // The wrapped single value is converted by the item schema with the same
+    // value: a re-entry point.
+    let inner = if is_kind(c, items, K_OBJ) { reenter(mut c, items, b, v, false) } else { v }
+    vals.push(inner)
+    make_arr(mut c, vals)
+}
+
+priv fn convert_object(mut c: Ctx, node: u64, b: u64, v: u64) -> u64 {
+    if c.nodes[v].kind != K_OBJ { return v }
+    let props = kw_of(c, node, KW_PROPS, 0, K_OBJ)
+    let pats = kw_of(c, node, KW_PATPROPS, 0, K_OBJ)
+    let add = kw_of(c, node, KW_ADDPROPS, 0, K_OBJ)
+    let vals: Vec<u64> = []
+    for i in 0..len_of(c, v) {
+        let ks = mkey(c, v, i)
+        let x = mval(c, v, i)
+        // An undefined property counts as absent.
+        if c.nodes[x].kind != K_UNDEF {
+            let next = x
+            let s = if props == NONE { NONE } else { get_si(c, props, ks) }
+            let matched = s != NONE
+            if matched { next = convert(mut c, s, b, next) }
+            if pats != NONE {
+                for j in 0..len_of(c, pats) {
+                    let pk = mkey(c, pats, j)
+                    if pattern_ok(mut c, pk, ks) {
+                        matched = true
+                        let ps = mval(c, pats, j)
+                        next = convert(mut c, ps, b, next)
+                    }
+                }
+            }
+            if !matched && add != NONE { next = convert(mut c, add, b, next) }
+            if !prim_eq(c, next, x) { set_val(c, v, mut vals, i, next) }
+        }
+    }
+    if vals.is_empty() { v } else { rebuild_obj(mut c, v, vals, []) }
+}
+
+/// Pass 2 alone, as TypeBox's `Value.Convert`.
+priv fn convert_only(mut c: Ctx, v: u64) -> u64 {
+    let root = c.root
+    let out = convert(mut c, root, 0, v)
+    c.cmemo.clear()
+    c.cuts = 0
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Pass 3: primitive coercion by type
+// ---------------------------------------------------------------------------
+
+/// Ajv-like coercion of one value to the type with the bit `tb`.
+priv fn coerce_primitive(mut c: Ctx, v: u64, tb: u64) -> u64 {
+    let nd = c.nodes[v]
+    if tb == 2 || tb == 4 {
+        if nd.kind == K_NULL { return add_num(mut c, 0.0) }
+        if nd.kind == K_STR && !js_trim(c.strs[nd.a]).is_empty() {
+            let parsed = js_to_number(c.strs[nd.a])
+            if (tb == 2 && parsed.is_finite()) || (tb == 4 && is_int(parsed)) { return add_num(mut c, parsed) }
+        }
+        if nd.kind == K_TRUE { return add_num(mut c, 1.0) }
+        if nd.kind == K_FALSE { return add_num(mut c, 0.0) }
+        return v
+    }
+    if tb == 8 {
+        if nd.kind == K_NULL { return add_bool(mut c, false) }
+        if nd.kind == K_STR {
+            if c.strs[nd.a] == "true" { return add_bool(mut c, true) }
+            if c.strs[nd.a] == "false" { return add_bool(mut c, false) }
+        }
+        if nd.kind == K_NUM {
+            if nd.num == 1.0 { return add_bool(mut c, true) }
+            if nd.num == 0.0 { return add_bool(mut c, false) }
+        }
+        return v
+    }
+    if tb == 1 {
+        if nd.kind == K_NULL { return add_str(mut c, "") }
+        if nd.kind == K_NUM { return add_str(mut c, js_num(nd.num)) }
+        if nd.kind == K_TRUE { return add_str(mut c, "true") }
+        if nd.kind == K_FALSE { return add_str(mut c, "false") }
+        return v
+    }
+    if tb == 16 {
+        let nothing = (nd.kind == K_STR && c.strs[nd.a].is_empty()) || (nd.kind == K_NUM && nd.num == 0.0) || nd.kind == K_FALSE
+        return if nothing { c.null_node } else { v }
+    }
+    v
+}
+
+priv fn coerce_union(mut c: Ctx, v: u64, branches: u64, b: u64) -> u64 {
+    let n = len_of(c, branches)
+    for i in 0..n {
+        let branch = item(c, branches, i)
+        if verdict(mut c, branch, b, v) == 1 { return v }
+    }
+    for i in 0..n {
+        let branch = item(c, branches, i)
+        let coerced = coerce_types(mut c, v, branch, b)
+        if verdict(mut c, branch, b, coerced) == 1 { return coerced }
+    }
+    v
+}
+
+priv fn coerce_properties(mut c: Ctx, v: u64, schema: u64, b: u64) -> u64 {
+    let props = kw_of(c, schema, KW_PROPS, 0, K_OBJ)
+    let pats = kw_of(c, schema, KW_PATPROPS, 0, K_OBJ)
+    let add = kw_of(c, schema, KW_ADDPROPS, 0, K_OBJ)
+    if props == NONE && pats == NONE && add == NONE { return v }
+    let vals: Vec<u64> = []
+    for i in 0..len_of(c, v) {
+        let ks = mkey(c, v, i)
+        let x = mval(c, v, i)
+        let cur = x
+        let s = if props == NONE { NONE } else { get_si(c, props, ks) }
+        let matched = s != NONE
+        if matched { cur = coerce_types(mut c, cur, s, b) }
+        if pats != NONE {
+            for j in 0..len_of(c, pats) {
+                let pk = mkey(c, pats, j)
+                if pattern_ok(mut c, pk, ks) {
+                    matched = true
+                    let ps = mval(c, pats, j)
+                    cur = coerce_types(mut c, cur, ps, b)
+                }
+            }
+        }
+        if !matched && add != NONE { cur = coerce_types(mut c, x, add, b) }
+        if !prim_eq(c, cur, x) { set_val(c, v, mut vals, i, cur) }
+    }
+    if vals.is_empty() { v } else { rebuild_obj(mut c, v, vals, []) }
+}
+
+priv fn coerce_items(mut c: Ctx, v: u64, schema: u64, b: u64) -> u64 {
+    let vals: Vec<u64> = []
+    for i in 0..len_of(c, v) {
+        let s = item_schema_at(c, schema, i)
+        if is_kind(c, s, K_OBJ) {
+            let x = item(c, v, i)
+            let y = coerce_types(mut c, x, s, b)
+            if !prim_eq(c, y, x) { set_val(c, v, mut vals, i, y) }
+        }
+    }
+    if vals.is_empty() { v } else { make_arr(mut c, vals) }
+}
+
+priv fn coerce_types(mut c: Ctx, v: u64, schema: u64, base: u64) -> u64 {
+    if c.nodes[schema].kind != K_OBJ { return v }
+    let b = base_for(mut c, schema, base)
+    let next = v
+    let all_of = kw_of(c, schema, KW_ALLOF, 0, K_ARR)
+    if all_of != NONE {
+        for i in 0..len_of(c, all_of) {
+            let member = item(c, all_of, i)
+            next = coerce_types(mut c, next, member, b)
+        }
+    }
+    let any_of = kw_of(c, schema, KW_ANYOF, 0, K_ARR)
+    if any_of != NONE { next = coerce_union(mut c, next, any_of, b) }
+    let one_of = kw_of(c, schema, KW_ONEOF, 0, K_ARR)
+    if one_of != NONE { next = coerce_union(mut c, next, one_of, b) }
+    // The types of the schema, in order, as type bits.
+    let types: Vec<u64> = []
+    let t = kw(c, schema, KW_TYPE)
+    if is_kind(c, t, K_STR) {
+        types.push(type_bit(c.strs[c.nodes[t].a]))
+    } else if is_kind(c, t, K_ARR) {
+        for i in 0..len_of(c, t) {
+            let e = item(c, t, i)
+            if c.nodes[e].kind == K_STR { types.push(type_bit(c.strs[c.nodes[e].a])) }
+        }
+    }
+    let all_bits: u64 = 0
+    for tb in types { all_bits = all_bits | tb }
+    let matches_member = types.len() > 1 && (type_bits(c, next) & all_bits) != 0
+    if !types.is_empty() && !matches_member {
+        for tb in types {
+            let candidate = coerce_primitive(mut c, next, tb)
+            if candidate != next {
+                next = candidate
+                break
+            }
+        }
+    }
+    if (all_bits & 64) != 0 && c.nodes[next].kind == K_OBJ { next = coerce_properties(mut c, next, schema, b) }
+    if (all_bits & 32) != 0 && c.nodes[next].kind == K_ARR { next = coerce_items(mut c, next, schema, b) }
+    next
+}
+
+/// `v` coerced for the root schema: a copy along the changed paths only, or
+/// `v` itself when nothing changes.
+priv fn coerce(mut c: Ctx, v: u64) -> u64 {
+    let root = c.root
+    let without_nulls = drop_nulls(mut c, v, root, 0)
+    let converted = convert_only(mut c, without_nulls)
+    coerce_types(mut c, converted, root, 0)
+}
