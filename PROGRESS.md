@@ -80,6 +80,15 @@ Every earlier test used the offline echo provider, so the real wire formats had 
 
 Not exercised against the real services, and Bedrock's and Google Interactions' framing have unit tests only.
 
+## File and shell tools
+
+Probed with a scripted model making awkward calls. Fixed:
+
+- Writing into a folder that did not exist ended the run with `bloodpie: io error`.
+- Editing through a symlink replaced the link with a plain file and left the real file unchanged.
+- A single long line was sent to the model whole (3 MB in the probe), and shell output was limited by lines only. Both now stop at 50 KB; shell output keeps its end, where errors are.
+- Edits failed on files with Windows line endings, and `~` paths failed.
+
 ## MCP
 
 The stdio client treated its own 50 ms read timeout as a broken connection, so a server that took longer than that to start or to run a tool failed (anything launched with `npx` or `uvx`). The fixture answered instantly, so the test passed. Also fixed: a server that exited was reported as a timeout, a late reply could answer the next request, and server logging accumulated in memory. Tool calls now get 5 minutes and other requests 30 s.
