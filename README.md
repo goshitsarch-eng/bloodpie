@@ -26,7 +26,7 @@ On Linux with systemd, preview a Markdown checklist with `./bloodpie goal start 
 
 ## Learn more
 
-The [user guide](GUIDE.md) covers installation, provider setup, terminal shortcuts, scripting and Roam.
+The [user guide](GUIDE.md) covers installation, provider setup, terminal shortcuts, scripting and Roam. The [extension reference](EXTENSIONS.md) describes the Lua API for extensions.
 
 ## Licence
 

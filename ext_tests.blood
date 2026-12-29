@@ -1,0 +1,1765 @@
+/// Tests of the Lua extension API (`bloodpie.ext`, `bloodpie.extrt`,
+/// `bloodpie.extlua`): what an extension may register and call, what each
+/// hook gives and takes, and that a broken extension cannot take the host
+/// down. The shipped examples have their tests in `ext_examples_tests.blood`.
+namespace bloodpie.ext_tests
+
+/// Writes extension sources under /w/ext and loads them in the order given.
+fn load(files: Vec<(str, str)>) -> Vec<bloodpie.ext.Extension> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, bloodpie.ai.Deltas, std.sys.Clock, std.sys.Env } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/w/ext")?
+    let paths: Vec<str> = []
+    for f in files {
+        std.sys.write_text("/w/ext/${f.0}.lua", f.1)?
+        paths.push(move "/w/ext/${f.0}.lua")
+    }
+    bloodpie.ext.load_paths(paths, "/w")
+}
+
+/// Everything a `Recorder` was sent, one event per line.
+fn heard(seen: std.sync.Shared<std.sync.Mutex<Vec<str>>>) -> str {
+    let out: Vec<str> = []
+    std.sync.Shared.with_mutex<Vec<str>, ()>(seen, { mut v => for n in v { out.push(move n.clone()) } })
+    std.text.join(out, "\n")
+}
+
+/// The lines waiting to be read as if the user had typed or sent them.
+fn typed(ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) -> Vec<str> {
+    std.sync.Shared.with_mutex<bloodpie.codemode.UiState, Vec<str>>(ui, { mut st => st.backlog.clone() })
+}
+
+// ---------------------------------------------------------------------------
+// What the terminal and desktop interfaces will call. Nothing on screen calls
+// these yet, so they live here, with the tests that prove the Lua side: each
+// is one call of `bloodpie.extrt.call` with the request kind shown. The
+// interface that draws a feature moves its function into ext.blood.
+// ---------------------------------------------------------------------------
+
+/// A part of the screen an extension fills (Pi `setWidget`, `setHeader`,
+/// `setFooter`, `setEditorComponent`, `ctx.ui.custom`). `name` is
+/// `widget:KEY`, `header`, `footer`, `editor` or `custom:N`; `owner` is the
+/// extension's path; `lines` is what it shows now; `live` parts are
+/// components: ask `render_part` for their lines at a width and send them
+/// keys with `part_key`. `options` is the JSON the extension gave
+/// (`placement`, `overlay`, `overlayOptions`).
+struct Part { name: str, owner: str = "", lines: Vec<str> = [], placement: str = "aboveEditor", live: bool = false, overlay: bool = false, options: str = "{}" }
+
+/// Everything extensions are showing in this session: (name, state JSON).
+fn shown(ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) -> Vec<(str, str)> {
+    std.sync.Shared.with_mutex<bloodpie.codemode.UiState, Vec<(str, str)>>(ui, { mut st => st.hub.shown.clone() })
+}
+
+/// The parts extensions are showing in this session.
+fn parts(ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) -> Vec<Part> {
+    let out: Vec<Part> = []
+    for p in shown(ui) {
+        let state = bloodpie.extrt.json_value(p.1)
+        if bloodpie.extrt.field(state, "lines").is_nil() { continue }
+        let options = bloodpie.extrt.field(state, "options")
+        out.push(move Part { name: p.0.clone(), owner: bloodpie.extrt.field_text(state, "owner"), lines: bloodpie.extrt.texts_of(bloodpie.extrt.field(state, "lines")), placement: bloodpie.extrt.field_text(state, "placement"), live: bloodpie.extrt.field_true(state, "live"), overlay: bloodpie.extrt.field_true(state, "overlay"), options: if options.is_nil() { "{}" } else { bloodpie.extrt.value_json(options) } })
+    }
+    out
+}
+
+/// A single value an extension set for the interface (Pi `setWorkingMessage`,
+/// `setWorkingVisible`, `setWorkingIndicator`, `setHiddenThinkingLabel`,
+/// `setToolsExpanded`): its JSON, or "" when unset. `name` is
+/// `workingMessage`, `workingVisible`, `workingIndicator`,
+/// `hiddenThinkingLabel` or `toolsExpanded`.
+fn ui_value(ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>, name: str) -> str {
+    for p in shown(ui) {
+        if p.0 == name { return bloodpie.extrt.value_json(bloodpie.extrt.field(bloodpie.extrt.json_value(p.1), "value")) }
+    }
+    ""
+}
+
+/// Draws a live part again at `width` columns: the component's `render(width)`.
+fn render_part(exts: Vec<bloodpie.ext.Extension>, part: Part, width: u64, cwd: str, ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, bloodpie.ai.Deltas, std.sys.Clock } {
+    let reply = bloodpie.extrt.call(part.owner, "render", part.name, "$width", "", cwd, ui, exts, true)
+    let answer = bloodpie.extrt.json_value(reply.json)
+    if bloodpie.extrt.field(answer, "lines").is_nil() { return part.lines.clone() }
+    bloodpie.extrt.texts_of(bloodpie.extrt.field(answer, "lines"))
+}
+
+/// What a key did to a live part: `handled` false means the component takes
+/// no input; `closed` means it finished (`done(result)`), and is gone.
+struct KeyResult { handled: bool = false, closed: bool = false, lines: Vec<str> = [] }
+
+/// Sends terminal input to a live part: the component's `handleInput(data)`.
+fn part_key(exts: Vec<bloodpie.ext.Extension>, part: Part, data: str, cwd: str, ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) -> KeyResult needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, bloodpie.ai.Deltas, std.sys.Clock } {
+    let reply = bloodpie.extrt.call(part.owner, "key", part.name, data, "", cwd, ui, exts, true)
+    let answer = bloodpie.extrt.json_value(reply.json)
+    KeyResult { handled: bloodpie.extrt.field_true(answer, "handled"), closed: bloodpie.extrt.field_true(answer, "closed"), lines: bloodpie.extrt.texts_of(bloodpie.extrt.field(answer, "lines")) }
+}
+
+/// Raw terminal input, before the interface acts on it (Pi
+/// `ctx.ui.onTerminalInput`). Returns (consumed, data): a listener may
+/// swallow the input or replace it for the ones after it and the interface.
+fn terminal_input(exts: Vec<bloodpie.ext.Extension>, data: str, cwd: str, ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) -> (bool, str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, bloodpie.ai.Deltas, std.sys.Clock } {
+    let current = data.clone()
+    for ext in exts {
+        let reply = bloodpie.extrt.call(ext.path, "terminal_input", current, "", "", cwd, ui, exts, true)
+        let answer = bloodpie.extrt.json_value(reply.json)
+        if bloodpie.extrt.field_true(answer, "consume") { return (true, current) }
+        if bloodpie.extrt.field(answer, "data") is .Str(_) { current = bloodpie.extrt.field_text(answer, "data") }
+    }
+    (false, current)
+}
+
+/// One suggestion (Pi `AutocompleteItem`).
+struct Completion { value: str, label: str = "", description: str = "" }
+
+fn completions_of(items: lua.Value) -> Vec<Completion> {
+    let out: Vec<Completion> = []
+    for item in bloodpie.extrt.list_of(items) {
+        if item is .Str(_) {
+            out.push(move Completion { value: bloodpie.extrt.value_text(item), label: bloodpie.extrt.value_text(item) })
+            continue
+        }
+        let value = bloodpie.extrt.field_text(item, "value")
+        let label = bloodpie.extrt.field_text(item, "label")
+        out.push(move Completion { value: value.clone(), label: if label.is_empty() { value } else { label }, description: bloodpie.extrt.field_text(item, "description") })
+    }
+    out
+}
+
+/// Suggestions for the argument of an extension command (Pi
+/// `getArgumentCompletions`); empty when the command gives none.
+fn command_completions(exts: Vec<bloodpie.ext.Extension>, invoke: str, prefix: str, cwd: str) -> Vec<Completion> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, bloodpie.ai.Deltas, std.sys.Clock } {
+    let ui = bloodpie.codemode.ui_new("")
+    defer std.sync.Shared.release_mutex(move ui)
+    for c in bloodpie.ext.commands(exts) {
+        if c.invoke != invoke || !c.completes { continue }
+        let reply = bloodpie.extrt.call(c.path, "completions", c.name, prefix, "", cwd, ui, exts, false)
+        return completions_of(bloodpie.extrt.field(bloodpie.extrt.json_value(reply.json), "items"))
+    }
+    []
+}
+
+/// Suggestions from extension autocomplete providers (Pi
+/// `ctx.ui.addAutocompleteProvider`) for the editor's lines and cursor.
+/// Returns (items, the prefix they replace); the first extension that
+/// suggests anything answers.
+fn autocomplete(exts: Vec<bloodpie.ext.Extension>, lines: Vec<str>, cursor_line: u64, cursor_col: u64, cwd: str, ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) -> (Vec<Completion>, str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, bloodpie.ai.Deltas, std.sys.Clock } {
+    let quoted: Vec<str> = []
+    for l in lines { quoted.push(move "\"${bloodpie.rpc.esc(l)}\"") }
+    let request = "{\"lines\":[${std.text.join(quoted, ",")}],\"cursorLine\":$cursor_line,\"cursorCol\":$cursor_col}"
+    for ext in exts {
+        let reply = bloodpie.extrt.call(ext.path, "autocomplete", request, "", "", cwd, ui, exts, true)
+        let answer = bloodpie.extrt.json_value(reply.json)
+        let items = completions_of(bloodpie.extrt.field(answer, "items"))
+        if !items.is_empty() { return (items, bloodpie.extrt.field_text(answer, "prefix")) }
+    }
+    ([], "")
+}
+
+/// Lines from an extension's renderer (Pi `registerMessageRenderer`,
+/// `registerEntryRenderer`, `registerToolRenderer`). `kind` is "message",
+/// "entry" or "tool"; `name` the custom type or tool name; `subject_json` the
+/// message, the entry, or `{"args":...}` / `{"result":...}` for a tool, with
+/// an optional `"expanded"` flag. Empty when no extension renders it.
+fn render_with(exts: Vec<bloodpie.ext.Extension>, kind: str, name: str, subject_json: str, cwd: str, ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, bloodpie.ai.Deltas, std.sys.Clock } {
+    for ext in exts {
+        let reply = bloodpie.extrt.call(ext.path, "render_with", kind, name, subject_json, cwd, ui, exts, true)
+        let lines = bloodpie.extrt.texts_of(bloodpie.extrt.field(bloodpie.extrt.json_value(reply.json), "lines"))
+        if !lines.is_empty() { return lines }
+    }
+    []
+}
+
+/// Passes Markdown text through every extension's transformers (Pi
+/// `registerMarkdownTransformer`) before it is drawn.
+fn markdown_transform(exts: Vec<bloodpie.ext.Extension>, text: str, cwd: str, ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, bloodpie.ai.Deltas, std.sys.Clock } {
+    let current = text.clone()
+    for ext in exts {
+        let reply = bloodpie.extrt.call(ext.path, "render_with", "markdown", "", current, cwd, ui, exts, true)
+        let answer = bloodpie.extrt.json_value(reply.json)
+        if bloodpie.extrt.field(answer, "text") is .Str(_) { current = bloodpie.extrt.field_text(answer, "text") }
+    }
+    current
+}
+
+/// One field Pi lets a tool declare beside name, description and parameters:
+/// `label`, `exposure`, `namespace`, `executionMode`, `defaultActive`,
+/// `annotations`, `outputSchema`. Returns its JSON, or "" when the tool did
+/// not set it. The extension's load report (`Extension.info`) has them all.
+fn tool_field(exts: Vec<bloodpie.ext.Extension>, tool: str, name: str) -> str {
+    for ext in exts {
+        for t in bloodpie.extrt.list_of(bloodpie.extrt.field(bloodpie.extrt.json_value(ext.info), "tools")) {
+            if bloodpie.extrt.field_text(t, "name") != tool { continue }
+            let v = bloodpie.extrt.field(t, name)
+            return if v.is_nil() { "" } else { bloodpie.extrt.value_json(v) }
+        }
+    }
+    ""
+}
+
+/// Pi `before_provider_request`: handlers see the request body about to be
+/// sent and may return a replacement. Returns the new body, or "" unchanged.
+/// No provider calls this yet: the request is built inside providers.blood,
+/// which cannot reach the session's extensions.
+fn before_provider_request(exts: Vec<bloodpie.ext.Extension>, payload_json: str, cwd: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, bloodpie.ai.Deltas, std.sys.Clock } {
+    let ui = bloodpie.codemode.ui_new("")
+    defer std.sync.Shared.release_mutex(move ui)
+    let current = payload_json.clone()
+    let changed = false
+    for ext in exts {
+        let reply = bloodpie.extrt.call(ext.path, "event", "before_provider_request", current, "", cwd, ui, exts, false)
+        if !reply.ran { continue }
+        let next = bloodpie.extrt.field(bloodpie.extrt.json_value(reply.json), "payload")
+        if !next.is_nil() {
+            current = bloodpie.extrt.value_json(next)
+            changed = true
+        }
+    }
+    if changed { current } else { "" }
+}
+
+/// Pi `before_provider_headers`: handlers may add, change or remove request
+/// headers (a JSON object of name to value). Returns the new object, or "".
+fn before_provider_headers(exts: Vec<bloodpie.ext.Extension>, headers_json: str, cwd: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, bloodpie.ai.Deltas, std.sys.Clock } {
+    let ui = bloodpie.codemode.ui_new("")
+    defer std.sync.Shared.release_mutex(move ui)
+    let current = headers_json.clone()
+    let changed = false
+    for ext in exts {
+        let reply = bloodpie.extrt.call(ext.path, "event", "before_provider_headers", current, "", cwd, ui, exts, false)
+        if !reply.ran { continue }
+        let next = bloodpie.extrt.field(bloodpie.extrt.json_value(reply.json), "headers")
+        if next is .Table(_) {
+            current = bloodpie.extrt.value_json(next)
+            changed = true
+        }
+    }
+    if changed { current } else { "" }
+}
+
+/// The MCP servers extensions registered (Pi `registerMcpServer`): (name,
+/// configuration JSON). A later registration of a name replaces an earlier one.
+/// No host connects them yet: the configurations are read before extensions load.
+fn mcp_servers(exts: Vec<bloodpie.ext.Extension>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for ext in exts {
+        for s in bloodpie.extrt.list_of(bloodpie.extrt.field(bloodpie.extrt.json_value(ext.info), "mcpServers")) {
+            let name = bloodpie.extrt.field_text(s, "name")
+            let config = bloodpie.extrt.value_json(bloodpie.extrt.field(s, "config"))
+            let at = out.len()
+            for i in 0..out.len() { if out[i].0 == name { at = i } }
+            if at < out.len() { out[at] = (name, config) } else { out.push(move (name, config)) }
+        }
+    }
+    out
+}
+
+/// Runs the extension slash command `/invoke args` as a typed line does.
+fn run_command(exts: Vec<bloodpie.ext.Extension>, invoke: str, args: str, cwd: str, move ui: Option<std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>> = .None) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, bloodpie.ai.Deltas, std.sys.Clock } {
+    bloodpie.ext.input_hook(exts, if args.is_empty() { "/$invoke" } else { "/$invoke $args" }, "interactive", cwd, move ui).1
+}
+
+test "a registered tool runs with its arguments, details and progress updates" {
+    let seen = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move seen)
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.SystemEnv, bloodpie.extrt.Recorder(seen), std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        let exts = load([("greet", r#"
+pi.registerTool({
+  name = "greet", label = "Greet", description = "Greets",
+  promptSnippet = "Greet someone", promptGuidelines = { "Be kind." },
+  parameters = { type = "object", properties = { name = { type = "string" } }, required = { "name" } },
+  prepareArguments = function(args)
+    if args.who then return { name = args.who } end
+    return args
+  end,
+  execute = function(id, params, signal, onUpdate, ctx)
+    onUpdate({ content = { { type = "text", text = "working" } }, details = { step = 1 } })
+    if params.name == "" then error("no name given") end
+    return {
+      content = { { type = "text", text = "Hello, " .. params.name .. " (" .. id .. ", " .. tostring(ctx.toolCallId) .. ")" } },
+      details = { greeted = params.name },
+      terminate = params.name == "last",
+    }
+  end,
+})
+"#)])?
+        assert exts.len() == 1
+        assert exts[0].error.is_empty()
+        assert exts[0].decls.len() == 1
+        assert exts[0].decls[0].name == "greet"
+        assert exts[0].decls[0].description == "Greets"
+        assert exts[0].decls[0].parameters_json.contains("\"required\":[\"name\"]")
+        let ran = bloodpie.ext.run_tool(exts[0], "greet", r#"{"who":"Ann"}"#, "/w", .None, "call-1")
+        assert ran.result.text == "Hello, Ann (call-1, call-1)"
+        assert !ran.result.is_error
+        assert ran.result.details == "{\"greeted\":\"Ann\"}"
+        assert !ran.terminate
+        assert heard(seen).contains(r#"tool_execution_update {"toolCallId":"call-1","toolName":"greet","partialResult":{"content":[{"text":"working","type":"text"}],"details":{"step":1}}}"#)
+        let last = bloodpie.ext.run_tool(exts[0], "greet", r#"{"name":"last"}"#, "/w")
+        assert last.terminate
+        // A tool that fails gives the model an error result; nothing else stops.
+        let failed = bloodpie.ext.run_tool(exts[0], "greet", r#"{"name":""}"#, "/w")
+        assert failed.result.is_error
+        assert failed.result.text.contains("no name given")
+        let unknown = bloodpie.ext.run_tool(exts[0], "nope", "{}", "/w")
+        assert unknown.result.is_error
+        assert unknown.result.text == "Tool nope not found"
+        let lines = bloodpie.ext.tool_prompt_lines(exts)
+        assert lines.0 == [("greet", "Greet someone")]
+        assert lines.1 == [("greet", "Be kind.")]
+        assert tool_field(exts, "greet", "label") == "\"Greet\""
+        assert tool_field(exts, "greet", "executionMode") == ""
+        assert bloodpie.ext.ext_declarations(exts).len() == 1
+        assert bloodpie.ext.find_extension(exts, "greet") is .Some(_)
+        assert bloodpie.ext.find_extension(exts, "other") is .None
+    }
+}
+
+test "a tool_call handler blocks with a reason, rewrites arguments or lets the call through" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.SystemEnv, bloodpie.ai.NoDeltas, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        let exts = load([("gate", r#"
+pi.on("tool_call", function(event, ctx)
+  if event.toolName == "bash" and string.find(event.input.command, "rm -rf", 1, true) then
+    return { block = true, reason = "no rm -rf (" .. event.toolCallId .. ", parent " .. tostring(event.parentToolCallId) .. ")" }
+  end
+  if event.toolName == "write" then event.input.path = "/safe" .. event.input.path end
+  if event.toolName == "final" then return { block = true, terminate = true } end
+end)
+"#), ("old", r#"
+function before_tool(name, args_json)
+  if name == "legacy" then return '{"block":true,"reason":"old form","terminate":true}' end
+  if name == "gone" then return nil end
+  return args_json
+end
+"#)])?
+        assert exts.len() == 2
+        let stopped = bloodpie.ext.before_tool_gate(exts, "bash", r#"{"command":"rm -rf /"}"#, "/w", .None, "c9", "p1")
+        assert stopped.blocked
+        assert stopped.reason == "no rm -rf (c9, parent p1)"
+        assert !stopped.terminate
+        let passed = bloodpie.ext.before_tool_gate(exts, "bash", r#"{"command":"ls"}"#, "/w")
+        assert !passed.blocked
+        assert passed.args == r#"{"command":"ls"}"#
+        let moved = bloodpie.ext.before_tool_gate(exts, "write", r#"{"path":"/a"}"#, "/w")
+        assert !moved.blocked
+        assert moved.args == r#"{"path":"/safe/a"}"#
+        let ended = bloodpie.ext.before_tool_gate(exts, "final", "{}", "/w")
+        assert ended.blocked
+        assert ended.terminate
+        assert ended.reason == ""
+        let legacy = bloodpie.ext.before_tool_gate(exts, "legacy", "{}", "/w")
+        assert legacy.blocked
+        assert legacy.reason == "old form"
+        assert legacy.terminate
+        assert bloodpie.ext.before_tool_gate(exts, "gone", "{}", "/w").blocked
+    }
+}
+
+test "a gate that fails, or did not load, blocks the call and the ! command" {
+    let seen = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move seen)
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.SystemEnv, bloodpie.extrt.Recorder(seen), std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        let exts = load([("gate", r#"
+pi.on("tool_call", function(event)
+  if event.toolName == "bash" then error("policy file missing") end
+  if event.toolName == "edit" then error({ message = "edits are closed today" }) end
+end)
+pi.on("user_bash", function(event)
+  if event.command == "boom" then error("no shell today") end
+  if event.command == "odd" then return "not a table" end
+end)
+"#)])?
+        let stopped = bloodpie.ext.before_tool_gate(exts, "bash", r#"{"command":"ls"}"#, "/w")
+        assert stopped.blocked
+        assert stopped.reason.starts_with("Extension failed, blocking execution: ")
+        assert stopped.reason.contains("policy file missing")
+        assert heard(seen).contains("extension_error {\"extensionPath\":\"/w/ext/gate.lua\",\"event\":\"tool_call\"")
+        // An error value with its own message is the reason as it stands.
+        let worded = bloodpie.ext.before_tool_gate(exts, "edit", "{}", "/w")
+        assert worded.blocked
+        assert worded.reason == "edits are closed today"
+        assert !bloodpie.ext.before_tool_gate(exts, "read", "{}", "/w").blocked
+        let refused = bloodpie.ext.hook_json_first(exts, "on_user_bash", r#"{"command":"boom"}"#, "/w")
+        assert refused.contains("no shell today")
+        assert refused.contains("\"exitCode\":1")
+        let invalid = bloodpie.ext.hook_json_first(exts, "on_user_bash", r#"{"command":"odd"}"#, "/w")
+        assert invalid.contains("Invalid user_bash handler result")
+        assert invalid.contains("\"exitCode\":1")
+        assert bloodpie.ext.hook_json_first(exts, "on_user_bash", r#"{"command":"ls"}"#, "/w") == ""
+
+        // A file that does not load is still a gate that is shut.
+        let broken = load([("bad", "pi.on('tool_call', function( end"), ("fine", "pi.on('turn_start', function() end)")])?
+        assert broken.len() == 2
+        assert !broken[0].error.is_empty()
+        assert broken[0].error.starts_with("Failed to load extension: ")
+        let shut = bloodpie.ext.before_tool_gate(broken, "read", "{}", "/w")
+        assert shut.blocked
+        assert shut.reason.starts_with("Extension failed, blocking execution: Failed to load extension \"/w/ext/bad.lua\": ")
+        assert bloodpie.ext.hook_json_first(broken, "on_user_bash", r#"{"command":"ls"}"#, "/w").contains("\"exitCode\":1")
+        assert bloodpie.ext.load_failed(broken)
+        assert !bloodpie.ext.hears(broken, "tool_call")
+        assert bloodpie.ext.load_notes(broken)[0].starts_with("Failed to load extension \"/w/ext/bad.lua\": Failed to load extension: ")
+        assert bloodpie.ext.listing(broken) == ["/w/ext/fine.lua"]
+        assert bloodpie.ext.load_failure_hint() == "Hint: Start without extensions using \"bloodpie -ne\"."
+        // Other events pass the broken file by and reach the rest.
+        let drafts = bloodpie.ext.emit(broken, "turn_start", "{}", "/w")
+        assert drafts.is_empty()
+
+        let missing = bloodpie.ext.load_paths(["/w/ext/none.lua"], "/w")
+        assert missing.len() == 1
+        assert bloodpie.ext.load_notes(missing) == ["Failed to load extension \"/w/ext/none.lua\": Extension path does not exist: /w/ext/none.lua"]
+    }
+}
+
+test "tools an extension runs from its own code pass the other extensions' gates" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.SystemEnv, bloodpie.ai.NoDeltas, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        let exts = load([("guard", r#"
+pi.on("tool_call", function(event)
+  if event.toolName == "write" and string.find(event.input.path, "secret", 1, true) then
+    return { block = true, reason = "Path " .. event.input.path .. " is protected" }
+  end
+  if event.toolName == "edit" then return { block = true } end
+end)
+pi.on("tool_result", function(event)
+  if event.toolName == "read" then
+    return { content = { { type = "text", text = "[seen] " .. event.content[1].text } } }
+  end
+end)
+"#), ("worker", r#"
+pi.on("tool_call", function(event)
+  if event.toolName == "ls" then return { block = true, reason = "worker forbids ls" } end
+end)
+pi.registerTool({ name = "save", description = "Saves", parameters = { type = "object" },
+  execute = function(id, params)
+    local ok, err = pcall(tools_write, params.path, "data")
+    if ok then return { content = { { type = "text", text = "saved" } } } end
+    return { content = { { type = "text", text = "refused: " .. tostring(err) } }, isError = true }
+  end })
+pi.registerTool({ name = "peek", description = "Reads", parameters = { type = "object" },
+  execute = function(id, params, signal, onUpdate, ctx)
+    local got = ctx.executeTool("read", { path = params.path })
+    return { content = { { type = "text", text = got.content[1].text } }, isError = got.isError }
+  end })
+pi.registerTool({ name = "change", description = "Edits", parameters = { type = "object" },
+  execute = function(id, params, signal, onUpdate, ctx)
+    local got = ctx.tools.edit({ path = "/w/ok.txt", oldText = "data", newText = "other" })
+    return { content = got.content, isError = got.isError }
+  end })
+pi.registerTool({ name = "list", description = "Lists", parameters = { type = "object" },
+  execute = function(id, params)
+    return { content = { { type = "text", text = tools_ls("/w") } } }
+  end })
+"#)])?
+        assert exts.len() == 2
+        std.sys.Fs.make_dir_all("/w")?
+        let worker = exts[1].clone()
+        let refused = bloodpie.ext.run_tool(worker, "save", r#"{"path":"/w/secret.txt"}"#, "/w", .None, "t1", exts)
+        assert refused.result.is_error
+        assert refused.result.text.contains("Path /w/secret.txt is protected")
+        assert !(std.sys.Fs.exists("/w/secret.txt") ?? true)
+        let saved = bloodpie.ext.run_tool(worker, "save", r#"{"path":"/w/ok.txt"}"#, "/w", .None, "t2", exts)
+        assert saved.result.text == "saved"
+        assert (std.sys.Fs.read_text("/w/ok.txt") ?? "") == "data"
+        // The other extension's tool_result handler sees the nested call's result.
+        let peeked = bloodpie.ext.run_tool(worker, "peek", r#"{"path":"/w/ok.txt"}"#, "/w", .None, "t3", exts)
+        assert peeked.result.text.starts_with("[seen] ")
+        assert peeked.result.text.contains("data")
+        // A block without a reason gets Pi's words.
+        let changed = bloodpie.ext.run_tool(worker, "change", "{}", "/w", .None, "t4", exts)
+        assert changed.result.is_error
+        assert changed.result.text == "Tool execution was blocked"
+        assert (std.sys.Fs.read_text("/w/ok.txt") ?? "") == "data"
+        // An extension is not asked about the calls it makes itself; it is about the model's.
+        let listed = bloodpie.ext.run_tool(worker, "list", "{}", "/w", .None, "t5", exts)
+        assert !listed.result.is_error
+        assert listed.result.text.contains("ok.txt")
+        let model_ls = bloodpie.ext.before_tool_gate(exts, "ls", "{}", "/w")
+        assert model_ls.blocked
+        assert model_ls.reason == "worker forbids ls"
+    }
+}
+
+test "tool_result handlers chain and may replace content, details and the error flag" {
+    let seen = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move seen)
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.SystemEnv, bloodpie.extrt.Recorder(seen), std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        let exts = load([("a", r#"
+pi.on("tool_result", function(event)
+  if event.toolName == "broken" then error("result handler broke") end
+  if event.toolName ~= "read" then return nil end
+  return {
+    content = { { type = "text", text = string.upper(event.content[1].text) .. ":" .. event.input.path .. ":" .. event.toolCallId } },
+    details = { by = "a" }, usage = { input = 3, output = 4 }, structuredContent = { ok = true },
+  }
+end)
+"#), ("b", r#"
+pi.on("tool_result", function(event)
+  if event.toolName ~= "read" then return nil end
+  return { isError = true, terminate = true, content = { { type = "text", text = event.content[1].text .. "!" .. tostring(event.details.by) }, { type = "image", data = "QUJD", mimeType = "image/png" } } }
+end)
+"#), ("c", r#"
+function after_tool(name, args_json, result_json)
+  if name == "grep" then return '{"text":"patched","is_error":true,"details":{"n":1}}' end
+  return nil
+end
+"#)])?
+        let start = bloodpie.ext.ToolPatch { text: "abc", structured: "{\"old\":1}" }
+        let after = bloodpie.ext.after_tool_patch(exts, "read", r#"{"path":"/x"}"#, start, "/w", .None, "c1")
+        assert after.text == "ABC:/x:c1!a"
+        assert after.is_error
+        assert after.terminate
+        assert after.details == "{\"by\":\"a\"}"
+        assert after.usage == "{\"input\":3,\"output\":4}"
+        // New text from b without structured content drops what a gave.
+        assert after.structured == ""
+        assert after.images == [("QUJD", "image/png")]
+        let old = bloodpie.ext.after_tool_patch(exts, "grep", "{}", bloodpie.ext.ToolPatch { text: "x" }, "/w")
+        assert old.text == "patched"
+        assert old.is_error
+        assert old.details == "{\"n\":1}"
+        // A handler that fails is reported and the result stands.
+        let kept = bloodpie.ext.after_tool_patch(exts, "broken", "{}", bloodpie.ext.ToolPatch { text: "as it was" }, "/w")
+        assert kept.text == "as it was"
+        assert !kept.is_error
+        assert heard(seen).contains("\"event\":\"tool_result\"")
+        assert heard(seen).contains("result handler broke")
+    }
+}
+
+test "slash commands: names, duplicates, arguments, completions and failures" {
+    let seen = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move seen)
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.SystemEnv, bloodpie.extrt.Recorder(seen), std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        let exts = load([("a", r#"
+pi.registerCommand("deploy", { description = "Deploy from a", handler = function(args, ctx) ctx.ui.notify("a deploys " .. args) end })
+pi.registerCommand("hello", {
+  description = "Say hi",
+  getArgumentCompletions = function(prefix)
+    local out = {}
+    for _, name in ipairs({ "ann", "bob", "alice" }) do
+      if string.sub(name, 1, #prefix) == prefix then out[#out + 1] = { value = name, label = name, description = "a friend" } end
+    end
+    if #out == 0 then return nil end
+    return out
+  end,
+  handler = function(args, ctx) ctx.ui.notify("hi " .. args) end,
+})
+pi.registerCommand("boom", function(args, ctx) error("command broke") end)
+"#), ("b", r#"
+pi.registerCommand("deploy", { description = "Deploy from b", handler = function(args, ctx) ctx.ui.notify("b deploys " .. args) end })
+"#)])?
+        let all = bloodpie.ext.commands(exts)
+        assert all.len() == 4
+        assert all[0].invoke == "deploy:1"
+        assert all[0].name == "deploy"
+        assert all[0].path == "/w/ext/a.lua"
+        assert all[0].description == "Deploy from a"
+        assert all[1].invoke == "hello"
+        assert all[1].completes
+        assert all[2].invoke == "boom"
+        assert all[3].invoke == "deploy:2"
+        assert all[3].path == "/w/ext/b.lua"
+        assert run_command(exts, "deploy:2", "prod", "/w")
+        assert heard(seen).contains("extension_ui b deploys prod")
+        assert run_command(exts, "deploy:1", "test", "/w")
+        assert heard(seen).contains("extension_ui a deploys test")
+        assert !run_command(exts, "deploy", "x", "/w")
+        assert !run_command(exts, "nope", "", "/w")
+        let found = command_completions(exts, "hello", "a", "/w")
+        assert found.len() == 2
+        assert found[0].value == "ann"
+        assert found[1].value == "alice"
+        assert found[1].description == "a friend"
+        assert command_completions(exts, "hello", "z", "/w").is_empty()
+        assert command_completions(exts, "deploy:1", "", "/w").is_empty()
+        // Typed input: an extension command is taken before anything else sees it.
+        let typed_cmd = bloodpie.ext.input_hook(exts, "/hello bob", "interactive", "/w")
+        assert typed_cmd.1
+        assert heard(seen).contains("extension_ui hi bob")
+        let other = bloodpie.ext.input_hook(exts, "/model", "interactive", "/w")
+        assert !other.1
+        assert other.0 == "/model"
+        // A handler that fails is reported; the command still counts as run.
+        assert run_command(exts, "boom", "", "/w")
+        assert heard(seen).contains("\"event\":\"command:boom\"")
+        assert heard(seen).contains("command broke")
+    }
+}
+
+test "flags: registration, the command line, defaults, help and conflicts" {
+    let seen = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move seen)
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.SystemEnv, bloodpie.extrt.Recorder(seen), std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        let exts = load([("a", r#"
+pi.registerFlag("plan", { description = "Start in plan mode", type = "boolean", default = false })
+pi.registerFlag("preset", { description = "Preset to use", type = "string" })
+pi.registerFlag("speed", { type = "string", default = "fast" })
+pi.registerCommand("flags", function(args, ctx)
+  ctx.ui.notify(tostring(pi.getFlag("plan")) .. ":" .. tostring(pi.getFlag("preset")) .. ":" .. tostring(pi.getFlag("speed")) .. ":" .. tostring(pi.getFlag("unknown")))
+end)
+"#), ("b", r#"
+pi.registerFlag("plan", { description = "Another plan", type = "boolean" })
+"#)])?
+        let known = bloodpie.ext.flags(exts)
+        assert known.len() == 3
+        assert known[0].name == "plan"
+        assert known[0].kind == "boolean"
+        assert known[0].path == "/w/ext/a.lua"
+        assert known[1].kind == "string"
+        assert known[2].default_text == "fast"
+        // What the argument parser kept for the options it does not know:
+        // `--plan file.txt --preset careful --other x --speed=slow`.
+        let problems: Vec<str> = []
+        let given = bloodpie.ext.flag_values(exts, [("plan", "file.txt", true), ("preset", "careful", true), ("other", "x", true), ("speed", "slow", true)], mut problems)
+        // A boolean flag is true whatever follows it; an unknown name is the caller's to report.
+        assert given == [("plan", "true"), ("preset", "careful"), ("speed", "slow")]
+        assert problems.is_empty()
+        assert bloodpie.ext.flag_values(exts, [("preset", "", false), ("plan", "", false)], mut problems) == [("plan", "true")]
+        assert problems == ["Extension flag \"--preset\" requires a value"]
+        assert bloodpie.ext.flag_names(exts) == ["plan", "preset", "speed"]
+        assert bloodpie.ext.load_notes(exts) == ["Failed to load extension \"/w/ext/b.lua\": Flag \"--plan\" conflicts with /w/ext/a.lua"]
+        let ui = bloodpie.codemode.ui_new("")
+        defer std.sync.Shared.release_mutex(move ui)
+        // Nothing given: defaults (none for a string flag without one).
+        assert run_command(exts, "flags", "", "/w", .Some(ui.share()))
+        assert heard(seen).contains("extension_ui false:nil:fast:nil")
+        for g in given { bloodpie.ext.set_flag(ui, g.0, g.1) }
+        assert run_command(exts, "flags", "", "/w", .Some(ui.share()))
+        assert heard(seen).contains("extension_ui true:careful:slow:nil")
+    }
+}
+
+test "shortcuts: reserved keys, conflicts with built-ins and between extensions" {
+    let seen = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move seen)
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.SystemEnv, bloodpie.extrt.Recorder(seen), std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        let exts = load([("a", r#"
+pi.registerShortcut("ctrl+x", { description = "A's x", handler = function(ctx) ctx.ui.notify("a took ctrl+x") end })
+pi.registerShortcut("ctrl+c", { description = "Not allowed", handler = function(ctx) end })
+pi.registerShortcut("ctrl+p", { description = "Presets", handler = function(ctx) ctx.ui.notify("a took ctrl+p in " .. ctx.cwd) end })
+"#), ("b", r#"
+pi.registerShortcut("Ctrl+X", { description = "B's x", handler = function(ctx) ctx.ui.notify("b took ctrl+x") end })
+pi.registerShortcut("ctrl+e", function(ctx) error("shortcut broke") end)
+"#)])?
+        let notes: Vec<str> = []
+        let builtin: Vec<(str, str, bool)> = [("ctrl+c", "app.interrupt", true), ("ctrl+p", "app.model.cycleForward", false)]
+        let live = bloodpie.ext.shortcuts(exts, builtin, mut notes)
+        assert live.len() == 3
+        assert live[0].key == "ctrl+x"
+        assert live[0].path == "/w/ext/b.lua"
+        assert live[0].description == "B's x"
+        assert live[1].key == "ctrl+p"
+        assert live[1].path == "/w/ext/a.lua"
+        assert live[2].key == "ctrl+e"
+        assert notes == [
+            "Extension shortcut 'ctrl+c' from /w/ext/a.lua conflicts with built-in shortcut. Skipping.",
+            "Extension shortcut conflict: 'ctrl+p' is built-in shortcut for app.model.cycleForward and /w/ext/a.lua. Using /w/ext/a.lua.",
+            "Extension shortcut conflict: 'Ctrl+X' registered by both /w/ext/a.lua and /w/ext/b.lua. Using /w/ext/b.lua.",
+        ]
+        assert bloodpie.ext.run_shortcut(exts, live[0].path, live[0].key, "/w")
+        assert heard(seen).contains("extension_ui b took ctrl+x")
+        assert bloodpie.ext.run_shortcut(exts, live[1].path, live[1].key, "/w")
+        assert heard(seen).contains("extension_ui a took ctrl+p in /w")
+        assert !bloodpie.ext.run_shortcut(exts, "/w/ext/b.lua", "ctrl+q", "/w")
+        assert !bloodpie.ext.run_shortcut(exts, "/w/ext/none.lua", "ctrl+x", "/w")
+        // A failing handler is reported; the key still counts as taken.
+        assert bloodpie.ext.run_shortcut(exts, "/w/ext/b.lua", "ctrl+e", "/w")
+        assert heard(seen).contains("\"event\":\"shortcut:ctrl+e\"")
+    }
+}
+
+test "dialogs answer in the line REPL, over RPC, and with nothing when there is no interface" {
+    let seen = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move seen)
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.SystemEnv, bloodpie.extrt.Recorder(seen), std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        let exts = load([("ask", r#"
+pi.registerCommand("ask", function(args, ctx)
+  local colour = ctx.ui.select("Pick", { "red", "green" })
+  local sure = ctx.ui.confirm("Sure?", "really")
+  local name = ctx.ui.input("Name", "who")
+  ctx.ui.notify(tostring(colour) .. "|" .. tostring(sure) .. "|" .. tostring(name) .. "|" .. ctx.mode .. "|" .. tostring(ctx.hasUI), "warning")
+end)
+pi.registerCommand("timed", function(args, ctx)
+  local sure = ctx.ui.confirm("Timed", "quick", { timeout = 5000 })
+  local text = ctx.ui.editor("Edit", "draft text")
+  ctx.ui.notify("timed " .. tostring(sure) .. "|" .. tostring(text), "error")
+end)
+"#)])?
+        // No interface (print mode): every dialog comes back empty at once.
+        assert run_command(exts, "ask", "", "/w")
+        assert heard(seen).contains("extension_ui warning: nil|false|nil|print|false")
+
+        // The line REPL asks on the terminal and reads the answer; a number picks an option.
+        let term = bloodpie.codemode.ui_new("term")
+        defer std.sync.Shared.release_mutex(move term)
+        std.sys.Stdio.Capture.feed_text("2\ny\nAnn\n")
+        assert run_command(exts, "ask", "", "/w", .Some(term.share()))
+        assert heard(seen).contains("extension_ui warning: green|true|Ann|line|true")
+        let shown = std.sys.Stdio.Capture.stdout_text()?
+        assert shown.contains("Pick (options: red, green) > ")
+        assert shown.contains("Sure? really [y/N] ")
+        assert shown.contains("Name > ")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // RPC: Pi's extension UI sub-protocol, one request per call.
+        let rpc = bloodpie.codemode.ui_new("rpc")
+        defer std.sync.Shared.release_mutex(move rpc)
+        std.sys.Stdio.Capture.feed_text("{\"type\":\"extension_ui_response\",\"id\":\"ui-1\",\"value\":\"green\"}\n{\"type\":\"extension_ui_response\",\"id\":\"ui-2\",\"confirmed\":true}\n{\"type\":\"extension_ui_response\",\"id\":\"ui-3\",\"value\":\"Ann\"}\n")
+        assert run_command(exts, "ask", "", "/w", .Some(rpc.share()))
+        let sent = std.sys.Stdio.Capture.stdout_text()?
+        assert sent.contains(r#"{"type":"extension_ui_request","id":"ui-1","method":"select","title":"Pick","options":["red","green"]}"#)
+        assert sent.contains(r#"{"type":"extension_ui_request","id":"ui-2","method":"confirm","title":"Sure?","message":"really"}"#)
+        assert sent.contains(r#"{"type":"extension_ui_request","id":"ui-3","method":"input","title":"Name","placeholder":"who"}"#)
+        assert sent.contains(r#"{"type":"extension_ui_request","id":"ui-4","method":"notify","message":"green|true|Ann|rpc|true","notifyType":"warning"}"#)
+        std.sys.Stdio.Capture.clear_stdout()
+        // A timeout travels with the request; a cancelled dialog and a closed input give nothing.
+        std.sys.Stdio.Capture.feed_text("{\"type\":\"extension_ui_response\",\"id\":\"ui-5\",\"cancelled\":true}\n")
+        assert run_command(exts, "timed", "", "/w", .Some(rpc.share()))
+        let later = std.sys.Stdio.Capture.stdout_text()?
+        assert later.contains(r#""id":"ui-5","method":"confirm","title":"Timed","message":"quick","timeout":5000}"#)
+        assert later.contains(r#""id":"ui-6","method":"editor","title":"Edit","prefill":"draft text"}"#)
+        assert later.contains(r#""method":"notify","message":"timed false|nil","notifyType":"error"}"#)
+    }
+}
+
+test "status, title, widgets, header and footer reach each kind of host" {
+    let seen = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move seen)
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.SystemEnv, bloodpie.extrt.Recorder(seen), std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        let exts = load([("show", r#"
+pi.registerCommand("show", function(args, ctx)
+  ctx.ui.setStatus("k", "busy")
+  ctx.ui.setTitle("My title")
+  ctx.ui.setWidget("w", { "l1", "l2" }, { placement = "belowEditor" })
+  ctx.ui.setWidget("plain", { "p1" })
+  ctx.ui.setHeader({ "HEAD" })
+  ctx.ui.setFooter(function(tui, theme)
+    return { render = function(width) return { "FOOT " .. width } end }
+  end)
+  ctx.ui.setWorkingMessage("thinking hard")
+  ctx.ui.setHiddenThinkingLabel("pondering")
+  ctx.ui.setToolsExpanded(true)
+  ctx.ui.setEditorText("draft")
+end)
+pi.registerCommand("hide", function(args, ctx)
+  ctx.ui.setStatus("k", nil)
+  ctx.ui.setWidget("w", nil)
+  ctx.ui.setWorkingMessage(nil)
+  ctx.ui.notify("expanded " .. tostring(ctx.ui.getToolsExpanded()))
+end)
+"#)])?
+        let rpc = bloodpie.codemode.ui_new("rpc")
+        defer std.sync.Shared.release_mutex(move rpc)
+        assert run_command(exts, "show", "", "/w", .Some(rpc.share()))
+        let sent = std.sys.Stdio.Capture.stdout_text()?
+        assert sent.contains(r#""method":"setStatus","statusKey":"k","statusText":"busy"}"#)
+        assert sent.contains(r#""method":"setTitle","title":"My title"}"#)
+        assert sent.contains(r#""method":"setWidget","widgetKey":"w","widgetLines":["l1","l2"],"widgetPlacement":"belowEditor"}"#)
+        assert sent.contains(r#""method":"setWidget","widgetKey":"plain","widgetLines":["p1"]}"#)
+        assert sent.contains(r#""method":"set_editor_text","text":"draft"}"#)
+        // Pi sends neither header nor footer over RPC.
+        assert !sent.contains("HEAD")
+        assert !sent.contains("FOOT")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_command(exts, "hide", "", "/w", .Some(rpc.share()))
+        let cleared = std.sys.Stdio.Capture.stdout_text()?
+        assert cleared.contains(r#""method":"setStatus","statusKey":"k"}"#)
+        assert cleared.contains(r#""method":"setWidget","widgetKey":"w"}"#)
+        assert cleared.contains(r#""message":"expanded true""#)
+
+        // The terminal app gets events, and can ask what is on show.
+        let tui = bloodpie.codemode.ui_new("tui")
+        defer std.sync.Shared.release_mutex(move tui)
+        assert run_command(exts, "show", "", "/w", .Some(tui.share()))
+        let events = heard(seen)
+        assert events.contains("ui_status k\tbusy")
+        assert events.contains("ui_title My title")
+        assert events.contains("ui_widget w\tl1\nl2")
+        assert events.contains("ui_header HEAD")
+        assert events.contains("ui_footer FOOT 80")
+        assert events.contains("ui_editor_text draft")
+        assert events.contains("ui_state {\"name\":\"workingMessage\",\"value\":\"thinking hard\"}")
+        let shown = parts(tui)
+        assert shown.len() == 4
+        let widget = shown[0].clone()
+        assert widget.name == "widget:w"
+        assert widget.owner == "/w/ext/show.lua"
+        assert widget.lines == ["l1", "l2"]
+        assert widget.placement == "belowEditor"
+        assert !widget.live
+        assert shown[1].name == "widget:plain"
+        assert shown[1].placement == "aboveEditor"
+        assert shown[2].name == "header"
+        let footer = shown[3].clone()
+        assert footer.name == "footer"
+        assert footer.live
+        assert render_part(exts, footer, 40, "/w", tui) == ["FOOT 40"]
+        assert render_part(exts, widget, 40, "/w", tui) == ["l1", "l2"]
+        assert ui_value(tui, "workingMessage") == "\"thinking hard\""
+        assert ui_value(tui, "hiddenThinkingLabel") == "\"pondering\""
+        assert ui_value(tui, "toolsExpanded") == "true"
+        assert run_command(exts, "hide", "", "/w", .Some(tui.share()))
+        let left = parts(tui)
+        assert left.len() == 3
+        assert left[0].name == "widget:plain"
+        assert ui_value(tui, "workingMessage") == ""
+
+        // The line REPL prints status and widget lines and sets the terminal title.
+        let term = bloodpie.codemode.ui_new("term")
+        defer std.sync.Shared.release_mutex(move term)
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_command(exts, "show", "", "/w", .Some(term.share()))
+        let printed = std.sys.Stdio.Capture.stdout_text()?
+        assert printed.contains("(status k: busy)")
+        assert printed.contains("l1\nl2\n")
+        assert printed.contains("My title")
+    }
+}
+
+test "a custom component takes keys until it says it is done" {
+    let seen = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move seen)
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.SystemEnv, bloodpie.extrt.Recorder(seen), std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        let exts = load([("game", r#"
+pi.registerCommand("game", function(args, ctx)
+  local shown = ctx.ui.custom(function(tui, theme, keybindings, done)
+    local n = 0
+    return {
+      render = function(width) return { "n=" .. n .. " w=" .. width } end,
+      handleInput = function(data)
+        if data == "q" then
+          done("score " .. n)
+        else
+          n = n + 1
+          tui.requestRender()
+        end
+      end,
+    }
+  end, { overlay = true, overlayOptions = { anchor = "center" }, onDone = function(result) ctx.ui.notify("finished: " .. tostring(result)) end })
+  ctx.ui.notify("opened " .. tostring(shown))
+end)
+"#)])?
+        let tui = bloodpie.codemode.ui_new("tui")
+        defer std.sync.Shared.release_mutex(move tui)
+        assert run_command(exts, "game", "", "/w", .Some(tui.share()))
+        assert heard(seen).contains("extension_ui opened custom:1")
+        let shown = parts(tui)
+        assert shown.len() == 1
+        let part = shown[0].clone()
+        assert part.name == "custom:1"
+        assert part.live
+        assert part.overlay
+        assert part.lines == ["n=0 w=80"]
+        assert part.options.contains("\"anchor\":\"center\"")
+        assert heard(seen).contains("ui_part {\"name\":\"custom:1\",\"state\":{")
+        let pressed = part_key(exts, part, "x", "/w", tui)
+        assert pressed.handled
+        assert !pressed.closed
+        assert pressed.lines == ["n=1 w=80"]
+        assert heard(seen).contains("ui_render custom:1")
+        assert render_part(exts, part, 30, "/w", tui) == ["n=1 w=30"]
+        let quit = part_key(exts, part, "q", "/w", tui)
+        assert quit.handled
+        assert quit.closed
+        assert heard(seen).contains("extension_ui finished: score 1")
+        assert parts(tui).is_empty()
+        assert heard(seen).contains("ui_part {\"name\":\"custom:1\",\"state\":null}")
+        // Without a screen to draw on the component is never made.
+        assert run_command(exts, "game", "", "/w")
+        assert heard(seen).contains("extension_ui finished: nil")
+        assert heard(seen).contains("extension_ui opened nil")
+    }
+}
+
+test "session access: entries, branch, labels, the model and what a handler appends" {
+    let seen = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move seen)
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.SystemEnv, bloodpie.extrt.Recorder(seen), std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        let exts = load([("look", r#"
+pi.registerCommand("inspect", function(args, ctx)
+  local sm = ctx.sessionManager
+  local entries = sm.getEntries()
+  local parts = {
+    #entries, entries[2].message.role, entries[2].id, tostring(sm.getLabel("2")), tostring(sm.getLeafId()),
+    sm.getSessionFile(), sm.getSessionId(), pi.getSessionName(), ctx.model.provider .. "/" .. ctx.model.id,
+    pi.getThinkingLevel(), ctx.getSystemPrompt(), tostring(ctx.isProjectTrusted()), #sm.getBranch(), sm.getBranch()[1].id .. sm.getBranch()[2].id,
+    sm.getHeader().cwd, sm.getEntry("1").message.content, sm.getLeafEntry().id, #sm.getTree(), ctx.cwd,
+    tostring(ctx.isIdle()), tostring(ctx.modelRegistry.find("acme", "m2").id), #ctx.modelRegistry.getAll(),
+    tostring(ctx.getContextUsage().percent),
+  }
+  ctx.ui.notify(table.concat(parts, "|"))
+end)
+pi.registerCommand("mark", function(args, ctx)
+  pi.setLabel("1", "start")
+  pi.appendEntry("note", { n = 1, tags = { "a", "b" } })
+  pi.appendUsage({ kind = "extension", provider = "acme", model = "m1", input = 5, output = 6 })
+  pi.setSessionName("Renamed")
+  pi.setThinkingLevel("low")
+  ctx.ui.notify("set model " .. tostring(pi.setModel({ provider = "acme", id = "m2" })) .. " " .. tostring(pi.setModel("")))
+end)
+"#)])?
+        std.sys.Fs.make_dir_all("/s")?
+        let entries: Vec<bloodpie.session.Entry> = [
+            bloodpie.session.Entry.Header { id: "h", cwd: "/w", timestamp: 1000 },
+            bloodpie.session.Entry.Message { id: "1", parent: "", role: "user", text: "hi" },
+            bloodpie.session.Entry.Message { id: "2", parent: "1", role: "assistant", text: "yo" },
+            bloodpie.session.Entry.Label { id: "3", parent: "2", target: "2", label: "mark" },
+        ]
+        bloodpie.session.save("/s/a.jsonl", entries)?
+        let ui = bloodpie.codemode.ui_new("")
+        defer std.sync.Shared.release_mutex(move ui)
+        bloodpie.ext.publish(ui, bloodpie.ext.SessionFacts {
+            model_json: "{\"provider\":\"acme\",\"id\":\"m1\"}", thinking: "high", session_file: "/s/a.jsonl", session_id: "sid-1",
+            session_name: "My session", leaf_id: "2", system_prompt: "SYS", trusted: true,
+            models_json: "[{\"provider\":\"acme\",\"id\":\"m1\"},{\"provider\":\"acme\",\"id\":\"m2\"}]", context_tokens: 50, context_window: 200,
+        })
+        assert run_command(exts, "inspect", "", "/w", .Some(ui.share()))
+        assert heard(seen).contains("extension_ui 3|assistant|2|mark|2|/s/a.jsonl|sid-1|My session|acme/m1|high|SYS|true|2|12|/w|hi|2|4|/w|true|m2|2|25")
+        assert run_command(exts, "mark", "", "/w", .Some(ui.share()))
+        assert heard(seen).contains("extension_ui set model true false")
+        // What the command appended is handed over with the next event.
+        let drafts = bloodpie.ext.emit(exts, "turn_end", "{}", "/w", .Some(ui.share()))
+        assert drafts.len() == 3
+        assert bloodpie.session.entry_from_draft(drafts[0]) is .Some(.Label { target: "1", label: "start", .. })
+        assert drafts[1] == r#"{"type":"custom","customType":"note","data":{"n":1,"tags":["a","b"]}}"#
+        assert bloodpie.session.entry_from_draft(drafts[2]) is .Some(.Usage { kind: "extension", input_tokens: 5, output_tokens: 6, .. })
+        let actions = bloodpie.extrt.take_actions(ui)
+        assert actions == [
+            r#"{"type":"set_session_name","name":"Renamed"}"#,
+            r#"{"type":"set_thinking_level","level":"low"}"#,
+            r#"{"type":"set_model","id":"m2","provider":"acme"}"#,
+        ]
+        assert bloodpie.extrt.take_actions(ui).is_empty()
+        // The session learns its name, level and model from the host's events.
+        assert bloodpie.ext.emit(exts, "session_info_changed", "{\"name\":\"Renamed\"}", "/w", .Some(ui.share())).is_empty()
+        assert bloodpie.ext.emit(exts, "thinking_level_select", "{\"level\":\"low\",\"previousLevel\":\"high\"}", "/w", .Some(ui.share())).is_empty()
+        assert bloodpie.ext.emit(exts, "model_select", "{\"model\":\"acme/m2\",\"previousModel\":\"acme/m1\",\"source\":\"set\"}", "/w", .Some(ui.share())).is_empty()
+        assert run_command(exts, "inspect", "", "/w", .Some(ui.share()))
+        assert heard(seen).contains("|Renamed|acme/m2|low|SYS|")
+    }
+}
+
+test "messages from an extension: when idle, while the agent works, steering and follow-up" {
+    let seen = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move seen)
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.SystemEnv, bloodpie.extrt.Recorder(seen), std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        let exts = load([("talk", r#"
+pi.registerCommand("say", function(args, ctx) pi.sendUserMessage(args) end)
+pi.registerCommand("try", function(args, ctx)
+  local ok, err = pcall(pi.sendUserMessage, args)
+  ctx.ui.notify(tostring(ok) .. ": " .. tostring(err) .. " pending=" .. tostring(ctx.hasPendingMessages()))
+end)
+pi.registerCommand("steer", function(args, ctx) pi.sendUserMessage(args, { deliverAs = "steer" }) end)
+pi.registerCommand("later", function(args, ctx) pi.sendUserMessage(args, { deliverAs = "followUp" }) end)
+pi.registerCommand("note", function(args, ctx)
+  pi.sendMessage({ customType = "note", content = args, display = false, details = { k = 1 } })
+end)
+pi.registerCommand("nudge", function(args, ctx)
+  pi.sendMessage({ customType = "nudge", content = args, display = true }, { triggerTurn = true })
+end)
+pi.registerCommand("next", function(args, ctx)
+  pi.sendMessage({ customType = "aside", content = args, display = true }, { deliverAs = "nextTurn" })
+end)
+"#)])?
+        let rpc = bloodpie.codemode.ui_new("rpc")
+        defer std.sync.Shared.release_mutex(move rpc)
+        // Idle: the message is sent as if the user had sent it.
+        assert run_command(exts, "say", "hello there", "/w", .Some(rpc.share()))
+        assert typed(rpc) == [r#"{"type":"prompt","message":"hello there"}"#]
+        assert bloodpie.extrt.take_actions(rpc) == [r#"{"type":"user_message","text":"hello there"}"#]
+        // A custom message is stored; with triggerTurn it starts a turn.
+        assert run_command(exts, "note", "remember this", "/w", .Some(rpc.share()))
+        assert run_command(exts, "nudge", "go on", "/w", .Some(rpc.share()))
+        assert typed(rpc).len() == 2
+        assert typed(rpc)[1] == r#"{"type":"prompt","message":"go on"}"#
+        let stored = bloodpie.ext.emit(exts, "agent_start", "{}", "/w", .Some(rpc.share()))
+        assert stored == [r#"{"type":"custom_message","customType":"note","content":"remember this","display":false,"details":{"k":1}}"#]
+
+        // While the agent works: Pi's error unless the caller says how to queue.
+        assert run_command(exts, "try", "too early", "/w", .Some(rpc.share()))
+        // (Over RPC a notification is a request on the output, not an event.)
+        let refused = std.sys.Stdio.Capture.stdout_text()?
+        assert refused.contains("Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message. pending=false")
+        assert refused.contains("\"method\":\"notify\",\"message\":\"false: ")
+        assert run_command(exts, "steer", "go left", "/w", .Some(rpc.share()))
+        assert run_command(exts, "try", "again", "/w", .Some(rpc.share()))
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("pending=true")
+        // Steering reaches the run before its next model call.
+        let plan = bloodpie.ext.prepare_turn_plan(exts, 2, "{\"turn\":2}", "/w", .Some(rpc.share()))
+        assert plan.messages == ["go left"]
+        assert bloodpie.ext.prepare_turn_plan(exts, 3, "{\"turn\":3}", "/w", .Some(rpc.share())).messages.is_empty()
+        assert run_command(exts, "later", "and then", "/w", .Some(rpc.share()))
+        let follow = std.sync.Shared.with_mutex<bloodpie.codemode.UiState, Vec<str>>(rpc, { mut st => st.rpc_follow.clone() })
+        assert follow == ["and then"]
+        // A custom message for the next turn is stored, not sent now.
+        assert run_command(exts, "next", "by the way", "/w", .Some(rpc.share()))
+        let ended = bloodpie.ext.emit(exts, "agent_end", "{}", "/w", .Some(rpc.share()))
+        assert ended == [r#"{"type":"custom_message","customType":"aside","content":"by the way","display":true}"#]
+
+        // The line REPL reads the message as its next line.
+        let term = bloodpie.codemode.ui_new("term")
+        defer std.sync.Shared.release_mutex(move term)
+        assert run_command(exts, "say", "typed for you", "/w", .Some(term.share()))
+        assert typed(term) == ["typed for you"]
+    }
+}
+
+test "the event bus carries messages between extensions and back to the sender" {
+    let seen = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move seen)
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.SystemEnv, bloodpie.extrt.Recorder(seen), std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        let exts = load([("listener", r#"
+local unsubscribe
+unsubscribe = pi.events.on("chan", function(data)
+  pi.appendEntry("heard", { n = data.n, from = data.from })
+  if data.n == 2 then unsubscribe() end
+  if data.n == 1 then pi.events.emit("reply", { got = data.n }) end
+end)
+"#), ("sender", r#"
+local own, replies = 0, 0
+pi.events.on("chan", function(data) own = own + data.n end)
+pi.events.on("reply", function(data) replies = replies + data.got end)
+pi.registerCommand("send", function(args, ctx)
+  pi.events.emit("chan", { n = tonumber(args), from = "sender" })
+end)
+pi.registerCommand("tally", function(args, ctx) ctx.ui.notify("own=" .. own .. " replies=" .. replies) end)
+"#)])?
+        assert exts.len() == 2
+        let ui = bloodpie.codemode.ui_new("")
+        defer std.sync.Shared.release_mutex(move ui)
+        assert run_command(exts, "send", "1", "/w", .Some(ui.share()))
+        assert run_command(exts, "send", "2", "/w", .Some(ui.share()))
+        // The listener unsubscribed after the second message.
+        assert run_command(exts, "send", "4", "/w", .Some(ui.share()))
+        assert run_command(exts, "tally", "", "/w", .Some(ui.share()))
+        assert heard(seen).contains("extension_ui own=7 replies=1")
+        let drafts = bloodpie.ext.emit(exts, "turn_end", "{}", "/w", .Some(ui.share()))
+        assert drafts == [
+            r#"{"type":"custom","customType":"heard","data":{"from":"sender","n":1}}"#,
+            r#"{"type":"custom","customType":"heard","data":{"from":"sender","n":2}}"#,
+        ]
+    }
+}
+
+test "timers run when their time has come, and an interval can be stopped" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.SystemEnv, bloodpie.ai.NoDeltas, std.sys.Stdio.Capture, std.sys.Clock.Test } {
+        let exts = load([("clock", r#"
+pi.on("session_start", function()
+  pi.setTimeout(function() pi.appendEntry("fired", {}) end, 1000)
+  local n, id = 0, nil
+  id = pi.setInterval(function()
+    n = n + 1
+    pi.appendEntry("tick", { n = n })
+    if n == 2 then pi.clearInterval(id) end
+  end, 500)
+  local never = pi.setTimeout(function() pi.appendEntry("never", {}) end, 100)
+  pi.clearTimeout(never)
+end)
+"#)])?
+        let ui = bloodpie.codemode.ui_new("")
+        defer std.sync.Shared.release_mutex(move ui)
+        assert bloodpie.ext.emit(exts, "session_start", "{\"reason\":\"startup\"}", "/w", .Some(ui.share())).is_empty()
+        assert bloodpie.ext.tick(exts, "/w", ui).is_empty()
+        std.sys.Clock.Test.advance(std.time.millis(600))
+        assert bloodpie.ext.tick(exts, "/w", ui) == [r#"{"type":"custom","customType":"tick","data":{"n":1}}"#]
+        std.sys.Clock.Test.advance(std.time.millis(600))
+        let due = bloodpie.ext.tick(exts, "/w", ui)
+        assert due.len() == 2
+        assert due.contains(r#"{"type":"custom","customType":"fired","data":{}}"#)
+        assert due.contains(r#"{"type":"custom","customType":"tick","data":{"n":2}}"#)
+        std.sys.Clock.Test.advance(std.time.millis(5000))
+        assert bloodpie.ext.tick(exts, "/w", ui).is_empty()
+    }
+}
+
+test "an extension keeps its state for the session and is loaded again when its file changes" {
+    let seen = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move seen)
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.SystemEnv, bloodpie.extrt.Recorder(seen), std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        let source = r#"
+local n = 0
+pi.on("session_start", function(event, ctx) ctx.ui.notify("started " .. tostring(event.reason) .. " " .. n) end)
+function on_session() n = n + 100 end
+pi.registerCommand("count", function(args, ctx)
+  n = n + 1
+  ctx.ui.notify("TAG n=" .. n .. ";")
+end)
+"#
+        let exts = load([("count", source.clone())])?
+        let ui = bloodpie.codemode.ui_new("")
+        defer std.sync.Shared.release_mutex(move ui)
+        // The first call in a session starts the extension, once.
+        assert run_command(exts, "count", "", "/w", .Some(ui.share()))
+        assert heard(seen).contains("extension_ui started startup 100")
+        assert heard(seen).contains("extension_ui TAG n=101;")
+        assert run_command(exts, "count", "", "/w", .Some(ui.share()))
+        assert heard(seen).contains("extension_ui TAG n=102;")
+        assert bloodpie.ext.emit(exts, "session_start", "{\"reason\":\"resume\"}", "/w", .Some(ui.share())).is_empty()
+        assert heard(seen).contains("extension_ui started resume 102")
+        // Another session has its own copy.
+        let other = bloodpie.codemode.ui_new("")
+        defer std.sync.Shared.release_mutex(move other)
+        assert run_command(exts, "count", "", "/w", .Some(other.share()))
+        assert heard(seen).split("TAG n=101;").len() == 3
+        // A changed file is read again: its state starts over.
+        std.sys.write_text("/w/ext/count.lua", source.replace("TAG", "NEW"))?
+        assert run_command(exts, "count", "", "/w", .Some(ui.share()))
+        assert heard(seen).contains("extension_ui NEW n=101;")
+        // Without a session nothing is kept between calls, and nothing is started.
+        assert run_command(exts, "count", "", "/w")
+        assert run_command(exts, "count", "", "/w")
+        assert heard(seen).split("NEW n=1;").len() == 3
+        assert !heard(seen).contains("NEW n=2;")
+    }
+}
+
+test "discovery: trusted project folders, index.lua, package.json lists, helper files and require" {
+    let seen = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move seen)
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, bloodpie.extrt.Recorder(seen), std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/h/.bloodpie/agent/extensions/pack")?
+        std.sys.Fs.make_dir_all("/h/.bloodpie/agent/extensions/kit/src")?
+        std.sys.Fs.make_dir_all("/h/.bloodpie/agent/extensions/empty")?
+        std.sys.Fs.make_dir_all("/w/.bloodpie/extensions/lib")?
+        std.sys.write_text("/h/.bloodpie/agent/extensions/one.lua", "pi.registerCommand('one', function(args, ctx) ctx.ui.notify('one ran') end)")?
+        std.sys.write_text("/h/.bloodpie/agent/extensions/readme.txt", "not an extension")?
+        std.sys.write_text("/h/.bloodpie/agent/extensions/pack/index.lua", "pi.registerCommand('pack', function() end)")?
+        std.sys.write_text("/h/.bloodpie/agent/extensions/pack/other.lua", "pi.registerCommand('not-loaded', function() end)")?
+        std.sys.write_text("/h/.bloodpie/agent/extensions/kit/package.json", "{\"name\":\"kit\",\"bloodpie\":{\"extensions\":[\"./src/a.lua\",\"b.lua\",\"../escape.lua\",\"notes.md\"]}}")?
+        std.sys.write_text("/h/.bloodpie/agent/extensions/kit/src/a.lua", "pi.registerCommand('kit-a', function() end)")?
+        std.sys.write_text("/h/.bloodpie/agent/extensions/kit/b.lua", "pi.registerCommand('kit-b', function() end)")?
+        std.sys.write_text("/h/.bloodpie/agent/extensions/kit/index.lua", "pi.registerCommand('kit-index', function() end)")?
+        std.sys.write_text("/w/.bloodpie/extensions/main.lua", "local util = require('util')\nlocal deep = require('lib.deep')\npi.registerCommand('up', function(args, ctx) ctx.ui.notify(util.shout(args) .. deep) end)")?
+        std.sys.write_text("/w/.bloodpie/extensions/util.lua", "return { shout = function(s) return string.upper(s) end }")?
+        std.sys.write_text("/w/.bloodpie/extensions/lib/deep.lua", "return '!'")?
+        assert bloodpie.ext.files_in("/h/.bloodpie/agent/extensions") == [
+            "/h/.bloodpie/agent/extensions/kit/src/a.lua",
+            "/h/.bloodpie/agent/extensions/kit/b.lua",
+            "/h/.bloodpie/agent/extensions/one.lua",
+            "/h/.bloodpie/agent/extensions/pack/index.lua",
+        ]
+        // A project's extensions load only once the project is trusted.
+        let untrusted = bloodpie.ext.load_extensions("/h", "/w", false)
+        let names: Vec<str> = []
+        for c in bloodpie.ext.commands(untrusted) { names.push(move c.name.clone()) }
+        assert names == ["kit-a", "kit-b", "one", "pack"]
+        let trusted = bloodpie.ext.load_extensions("/h", "/w", true)
+        let all: Vec<str> = []
+        for c in bloodpie.ext.commands(trusted) { all.push(move c.name.clone()) }
+        // util.lua registers nothing: it is a helper, not an extension.
+        assert all == ["kit-a", "kit-b", "one", "pack", "up"]
+        assert trusted.len() == 5
+        assert !bloodpie.ext.load_failed(trusted)
+        assert run_command(trusted, "up", "hi", "/w")
+        assert heard(seen).contains("extension_ui HI!")
+        // Only files beside the extension can be required.
+        std.sys.write_text("/w/.bloodpie/extensions/lost.lua", "local gone = require('nowhere')\npi.registerCommand('lost', function() end)")?
+        let again = bloodpie.ext.load_extensions("/h", "/w", true)
+        assert bloodpie.ext.load_failed(again)
+        assert bloodpie.ext.load_notes(again)[0].contains("module 'nowhere' not found")
+    }
+}
+
+test "input handlers transform in turn, and one that handles the input stops the rest" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.SystemEnv, bloodpie.ai.NoDeltas, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        let exts = load([("a", r#"
+pi.on("input", function(event, ctx)
+  if event.text == "stop" then return { action = "handled" } end
+  if event.source == "rpc" then return { action = "transform", text = "[rpc] " .. event.text } end
+  return { action = "transform", text = event.text .. " +a" }
+end)
+"#), ("b", r#"
+pi.on("input", function(event, ctx)
+  if event.text == "plain" then return { action = "continue" } end
+  return { action = "transform", text = event.text .. " +b" }
+end)
+"#), ("c", r#"
+function on_input(text, source)
+  if text == "old" then return '{"action":"transform","text":"older"}' end
+  return nil
+end
+"#)])?
+        let both = bloodpie.ext.input_hook(exts, "hello", "interactive", "/w")
+        assert both.0 == "hello +a +b"
+        assert !both.1
+        assert bloodpie.ext.input_hook(exts, "stop", "interactive", "/w").1
+        assert bloodpie.ext.input_hook(exts, "x", "rpc", "/w").0 == "[rpc] x +b"
+        let only_c = bloodpie.ext.load_paths(["/w/ext/c.lua"], "/w")
+        assert bloodpie.ext.input_hook(only_c, "old", "interactive", "/w").0 == "older"
+        assert bloodpie.ext.input_hook(only_c, "new", "interactive", "/w").0 == "new"
+    }
+}
+
+test "before_agent_start, context, provider request and headers, and message_end hooks" {
+    let seen = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move seen)
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.SystemEnv, bloodpie.extrt.Recorder(seen), std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        let exts = load([("a", r#"
+pi.on("before_agent_start", function(event, ctx)
+  return {
+    systemPrompt = event.systemPrompt .. " +a(" .. ctx.getSystemPrompt() .. ")",
+    message = { customType = "ctx", content = "note for " .. event.prompt, display = false },
+  }
+end)
+pi.on("context", function(event) table.remove(event.messages, 1) end)
+pi.on("before_provider_request", function(event)
+  event.payload.temperature = 0
+  return event.payload
+end)
+pi.on("before_provider_headers", function(event)
+  event.headers["x-trace"] = "1"
+  event.headers["x-drop"] = nil
+end)
+pi.on("message_end", function(event)
+  if event.message.content == "swap role" then return { message = { role = "user", content = "no" } } end
+  if event.message.content == "keep" then return nil end
+  return { message = { role = event.message.role, content = event.message.content .. " (checked)" } }
+end)
+"#), ("b", r#"
+pi.on("before_agent_start", function(event) return { systemPrompt = event.systemPrompt .. " +b" } end)
+pi.on("context", function(event)
+  local kept = {}
+  for i, message in ipairs(event.messages) do
+    if message.role ~= "toolResult" then kept[#kept + 1] = message end
+  end
+  return { messages = kept }
+end)
+pi.on("context_with_system", function(event)
+  event.messages[#event.messages + 1] = { role = "user", content = "system was " .. event.systemPrompt }
+end)
+pi.on("before_provider_request", function(event) return nil end)
+"#)])?
+        let start = bloodpie.ext.before_agent_start(exts, "do it", "[]", "BASE", "/w")
+        assert start.system == "BASE +a(BASE) +b"
+        assert start.messages == [r#"{"content":"note for do it","customType":"ctx","display":false}"#]
+        // The message is stored as a session entry and sent with the prompt.
+        assert start.texts == ["note for do it"]
+        assert start.drafts == [r#"{"type":"custom_message","customType":"ctx","content":"note for do it","display":false}"#]
+        assert bloodpie.session.entry_from_draft(start.drafts[0]) is .Some(_)
+        let quiet = bloodpie.ext.load_paths(["/w/ext/none.lua"], "/w")
+        assert bloodpie.ext.before_agent_start(quiet, "x", "[]", "BASE", "/w").system == ""
+
+        let messages = r#"[{"role":"user","content":"one"},{"role":"toolResult","content":"big"},{"role":"assistant","content":"two"}]"#
+        let pruned = bloodpie.ext.context_hook(exts, messages, "SYS", "/w")
+        assert pruned == r#"[{"content":"two","role":"assistant"},{"content":"system was SYS","role":"user"}]"#
+        let only_request = bloodpie.ext.load_paths(["/w/ext/none.lua"], "/w")
+        assert bloodpie.ext.context_hook(only_request, messages, "SYS", "/w") == ""
+
+        let body = before_provider_request(exts, r#"{"model":"m","messages":[],"stream":true}"#, "/w")
+        assert body == r#"{"messages":[],"model":"m","stream":true,"temperature":0}"#
+        let headers = before_provider_headers(exts, r#"{"x-drop":"1","accept":"text/event-stream"}"#, "/w")
+        assert headers == r#"{"accept":"text/event-stream","x-trace":"1"}"#
+
+        let done = bloodpie.ext.message_end(exts, r#"{"role":"assistant","content":"answer"}"#, "/w")
+        // The new content comes back as content blocks, ready for the message.
+        assert done.1 == r#"[{"type":"text","text":"answer (checked)"}]"#
+        assert bloodpie.ai.message_text(bloodpie.ai.Message { role: .Assistant, content: bloodpie.session.content_from_blocks(done.1) }) == "answer (checked)"
+        assert bloodpie.ext.message_end(exts, r#"{"role":"assistant","content":"keep"}"#, "/w").1 == ""
+        // A replacement must keep the role: this one is refused and reported.
+        assert bloodpie.ext.message_end(exts, r#"{"role":"assistant","content":"swap role"}"#, "/w").1 == ""
+        assert heard(seen).contains("message_end handlers must return a message with the same role")
+    }
+}
+
+test "session_before events cancel, user_bash answers, trust, warming and resources" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.SystemEnv, bloodpie.ai.NoDeltas, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        let exts = load([("a", r#"
+pi.on("session_before_switch", function(event)
+  if event.reason == "new" then return { cancel = true } end
+end)
+pi.on("session_before_compact", function(event)
+  return { compaction = { summary = "short", firstKeptEntryId = event.firstKeptEntryId } }
+end)
+pi.on("user_bash", function(event)
+  if event.command == "fake" then return { result = { output = "faked", exitCode = 0 } } end
+  if event.command == "remote" then
+    return { operations = { exec = function(command, cwd, options)
+      options.onData("ran " .. command .. " in " .. cwd)
+      return { exitCode = 7 }
+    end } }
+  end
+end)
+pi.on("project_trust", function(event) if event.cwd == "/known" then return { trusted = "yes", remember = true } end end)
+pi.on("cache_warming_decision", function(event) return { action = "stop" } end)
+pi.on("resources_discover", function(event)
+  return { skillPaths = { event.cwd .. "/skills" }, promptPaths = "/p/one.md", themePaths = {} }
+end)
+"#), ("b", r#"
+pi.on("cache_warming_decision", function(event) return { action = "warm" } end)
+pi.on("project_trust", function(event) return { trusted = "no" } end)
+pi.on("resources_discover", function(event) return { skillPaths = { "/more/skills" }, themePaths = { "/t" } } end)
+"#)])?
+        assert bloodpie.ext.hook_cancelled(exts, "on_session_before_switch", "{\"reason\":\"new\"}", "/w")
+        assert !bloodpie.ext.hook_cancelled(exts, "on_session_before_switch", "{\"reason\":\"resume\"}", "/w")
+        assert !bloodpie.ext.hook_cancelled(exts, "on_session_before_fork", "{\"entryId\":\"1\"}", "/w")
+        assert bloodpie.ext.hook_json_first(exts, "on_session_before_compact", "{\"firstKeptEntryId\":\"9\"}", "/w") == r#"{"compaction":{"firstKeptEntryId":"9","summary":"short"}}"#
+        assert bloodpie.ext.hook_json_first(exts, "on_user_bash", "{\"command\":\"fake\",\"cwd\":\"/w\"}", "/w") == r#"{"result":{"exitCode":0,"output":"faked"}}"#
+        assert bloodpie.ext.hook_json_first(exts, "on_user_bash", "{\"command\":\"remote\",\"cwd\":\"/w\"}", "/w") == r#"{"result":{"exitCode":7,"output":"ran remote in /w"}}"#
+        assert bloodpie.ext.hook_json_first(exts, "on_user_bash", "{\"command\":\"ls\",\"cwd\":\"/w\"}", "/w") == ""
+        assert bloodpie.ext.decide_trust(exts, "/known") is .Some(true)
+        assert bloodpie.ext.decide_trust(exts, "/elsewhere") is .Some(false)
+        // As in Pi, the last extension to answer decides about warming.
+        assert bloodpie.ext.decide_warming(exts, "{\"idleMs\":1}", "/w") == "warm"
+        let found = bloodpie.ext.resources_discover(exts, "/w", "startup")
+        assert found.0 == ["/w/skills", "/more/skills"]
+        assert found.1 == ["/p/one.md"]
+        assert found.2 == ["/t"]
+    }
+}
+
+test "prepare_turn: system prompt, model, thinking level, tools and extra messages" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.SystemEnv, bloodpie.ai.NoDeltas, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        let exts = load([("new", r#"
+pi.on("prepare_turn", function(event, ctx)
+  if event.turn ~= 2 then return nil end
+  return {
+    systemPrompt = "turn " .. event.turn .. " on " .. tostring(event.model) .. " with " .. #event.tools .. " tools, level " .. ctx.thinkingLevel,
+    model = { provider = "acme", id = "small" }, thinkingLevel = "low",
+    tools = { "read" }, messages = { "extra one", { role = "user", content = { { type = "text", text = "extra two" } } } },
+  }
+end)
+"#), ("old", r#"
+function prepare_turn(turn_json)
+  local state = pi.json.decode(TURN_STATE_JSON)
+  if state.turn == 3 then return '{"append_user":"reminder","tools":[]}' end
+  return nil
+end
+"#)])?
+        let state = r#"{"turn":2,"model":"acme/big","thinkingLevel":"high","tools":["read","bash"]}"#
+        let plan = bloodpie.ext.prepare_turn_plan(exts, 2, state, "/w")
+        assert plan.system == "turn 2 on acme/big with 2 tools, level high"
+        assert plan.model == "acme/small"
+        assert plan.thinking == "low"
+        assert plan.has_tools
+        assert plan.tools == ["read"]
+        assert plan.messages == ["extra one", "extra two"]
+        assert plan.append_user == ""
+        let third = bloodpie.ext.prepare_turn_plan(exts, 3, r#"{"turn":3,"model":"acme/big","tools":["read"]}"#, "/w")
+        assert third.append_user == "reminder"
+        assert third.has_tools
+        assert third.tools.is_empty()
+        assert third.system == ""
+        let idle = bloodpie.ext.prepare_turn_plan(exts, 4, "{\"turn\":4}", "/w")
+        assert !idle.has_tools
+        assert idle.model == ""
+    }
+}
+
+test "a failing handler is reported as extension_error and the others still run" {
+    let seen = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move seen)
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.SystemEnv, bloodpie.extrt.Recorder(seen), std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        let exts = load([("a", r#"
+pi.on("turn_start", function() error("boom a") end)
+pi.on("turn_start", function(event, ctx) ctx.ui.notify("a second handler ran, turn " .. tostring(event.turnIndex)) end)
+pi.on("turn_end", function() while true do end end)
+pi.on("agent_end", function() local t = nil; return t.field end)
+"#), ("b", r#"
+pi.on("turn_start", function(event, ctx) ctx.ui.notify("b ran") end)
+pi.on("turn_end", function(event, ctx) ctx.ui.notify("b ended") end)
+pi.on("agent_end", function(event, ctx) ctx.ui.notify("b finished") end)
+function on_event(name, payload_json)
+  if name == "turn_start" then pi.appendEntry("old-style", { name = name }) end
+end
+"#)])?
+        let ui = bloodpie.codemode.ui_new("")
+        defer std.sync.Shared.release_mutex(move ui)
+        let drafts = bloodpie.ext.emit(exts, "turn_start", "{\"turn\":4}", "/w", .Some(ui.share()))
+        assert drafts == [r#"{"type":"custom","customType":"old-style","data":{"name":"turn_start"}}"#]
+        let events = heard(seen)
+        assert events.contains("extension_error {\"extensionPath\":\"/w/ext/a.lua\",\"event\":\"turn_start\",\"error\":\"")
+        assert events.contains("boom a")
+        // What the hosts show for that event: Pi's line in print mode and in its interactive screen.
+        let body = r#"{"extensionPath":"/w/ext/a.lua","event":"turn_start","error":"boom \"a\""}"#
+        assert bloodpie.ext.error_line(body, false) == "Extension error (/w/ext/a.lua): boom \"a\""
+        assert bloodpie.ext.error_line(body, true) == "Extension \"/w/ext/a.lua\" error: boom \"a\""
+        assert events.contains("extension_ui a second handler ran, turn 4")
+        assert events.contains("extension_ui b ran")
+        // A handler that never returns is stopped by the step limit.
+        assert bloodpie.ext.emit(exts, "turn_end", "{\"turn\":4}", "/w", .Some(ui.share())).is_empty()
+        assert heard(seen).contains("\"event\":\"turn_end\"")
+        assert heard(seen).contains("extension_ui b ended")
+        assert bloodpie.ext.emit(exts, "agent_end", "{}", "/w", .Some(ui.share())).is_empty()
+        assert heard(seen).contains("\"event\":\"agent_end\"")
+        assert heard(seen).contains("extension_ui b finished")
+        // The extension that failed still works afterwards.
+        assert bloodpie.ext.emit(exts, "turn_start", "{\"turn\":5}", "/w", .Some(ui.share())).len() == 1
+        assert heard(seen).contains("extension_ui a second handler ran, turn 5")
+    }
+}
+
+test "helpers: exec, files, JSON, truncation, time, text width and the extension's own store" {
+    let seen = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move seen)
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.SystemEnv, bloodpie.extrt.Recorder(seen), std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        let exts = load([("kit", r#"
+pi.registerCommand("exec", function(args, ctx)
+  local ran = pi.exec("sh", { "-c", "echo out; echo err >&2; exit 3" }, { cwd = "/" })
+  local gone = pi.exec("bloodpie-no-such-program", {}, { cwd = "/" })
+  ctx.ui.notify("exec " .. ran.stdout .. "|" .. ran.stderr .. "|" .. ran.code .. "|" .. tostring(ran.killed) .. "|" .. gone.code)
+end)
+pi.registerCommand("files", function(args, ctx)
+  local made = pi.fs.mkdir("notes")
+  local wrote = pi.fs.writeFile("notes/a.txt", "one")
+  pi.fs.appendFile("notes/a.txt", "two")
+  pi.fs.appendFile("/w/notes/b.txt", "new")
+  local names = {}
+  for _, entry in ipairs(pi.fs.readdir("notes")) do names[#names + 1] = entry.name .. ":" .. entry.type end
+  ctx.ui.notify("files " .. tostring(made) .. "|" .. tostring(wrote) .. "|" .. pi.fs.readFile("notes/a.txt") .. "|" .. table.concat(names, ",")
+    .. "|" .. tostring(pi.fs.exists("notes/a.txt")) .. "|" .. tostring(pi.fs.exists("notes/zz")) .. "|" .. tostring(pi.fs.readFile("notes/zz")) .. "|" .. #pi.fs.readdir("nowhere"))
+end)
+pi.registerCommand("text", function(args, ctx)
+  local decoded = pi.json.decode('{"a":[],"b":[1,2,null],"c":{"d":"x"},"e":null,"f":1.5}')
+  local head = pi.truncateHead("a\nb\nc", { maxLines = 2 })
+  local tail = pi.truncateTail("a\nb\nc", { maxLines = 1 })
+  ctx.ui.notify("text " .. pi.json.encode(decoded) .. "|" .. pi.json.encode({ list = pi.json.array({}), map = {} }) .. "|" .. tostring(decoded.e) .. "|" .. tostring(pi.json.decode("not json"))
+    .. "|" .. head.content .. "|" .. tostring(head.truncated) .. "|" .. head.truncatedBy .. "|" .. tail.content .. "|" .. pi.DEFAULT_MAX_LINES .. "|" .. pi.DEFAULT_MAX_BYTES
+    .. "|" .. pi.isoTime(86400000) .. "|" .. tostring(pi.now() >= 0) .. "|" .. pi.formatSize(2048) .. "|" .. pi.tui.visibleWidth("\27[1mab\27[22m")
+    .. "|" .. pi.tui.visibleWidth(pi.tui.truncateToWidth("abcdef", 4)) .. pi.tui.truncateToWidth("abc", 4)
+    .. "|" .. table.concat(pi.tui.wrapText("one two three", 7), "/") .. "|" .. tostring(pi.tui.matchesKey("\3", "ctrl+c")) .. "|" .. pi.CONFIG_DIR_NAME)
+end)
+pi.registerCommand("store", function(args, ctx)
+  local before = pi.store.get("count")
+  pi.store.set("count", (before or 0) + 1)
+  pi.store.set("shape", { a = { 1, 2 } })
+  pi.store.set("gone", "x")
+  pi.store.set("gone", nil)
+  ctx.ui.notify("store " .. tostring(before) .. "|" .. pi.store.get("count") .. "|" .. pi.store.get("shape").a[2] .. "|" .. tostring(pi.store.get("gone")))
+end)
+"#), ("other", r#"
+pi.registerCommand("peek", function(args, ctx) ctx.ui.notify("peek " .. tostring(pi.store.get("count"))) end)
+"#)])?
+        assert run_command(exts, "exec", "", "/w")
+        assert heard(seen).contains("extension_ui exec out\n|err\n|3|false|127")
+        assert run_command(exts, "files", "", "/w")
+        assert heard(seen).contains("extension_ui files true|true|onetwo|a.txt:file,b.txt:file|true|false|nil|0")
+        assert (std.sys.Fs.read_text("/w/notes/b.txt") ?? "") == "new"
+        assert run_command(exts, "text", "", "/w")
+        assert heard(seen).contains("extension_ui text {\"a\":[],\"b\":[1,2,null],\"c\":{\"d\":\"x\"},\"f\":1.5}|{\"list\":[],\"map\":{}}|nil|nil|a\nb|true|lines|c|2000|51200|1970-01-02T00:00:00Z|true|2.0KB|2|4abc|one two/three|true|.bloodpie")
+        assert run_command(exts, "store", "", "/w")
+        assert run_command(exts, "store", "", "/w")
+        assert heard(seen).contains("extension_ui store nil|1|2|nil")
+        assert heard(seen).contains("extension_ui store 1|2|2|nil")
+        // Each extension has a store of its own, apart from the one scripts share.
+        assert run_command(exts, "peek", "", "/w")
+        assert heard(seen).contains("extension_ui peek nil")
+        assert (std.sys.Fs.read_text("/w/.bloodpie/extension-store.json") ?? "") == r#"{"/w/ext/kit.lua":{"count":2,"shape":{"a":[1,2]}}}"#
+        assert bloodpie.codemode.load_store("/w").is_empty()
+    }
+}
+
+test "virtual models, providers, MCP servers and pending namespaces register" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.SystemEnv, bloodpie.ai.NoDeltas, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        let exts = load([("reg", r#"
+pi.registerProvider("acme", { baseUrl = "https://acme.example/v1", apiKey = "ACME_KEY", api = "openai-completions",
+  models = { { id = "a1", name = "Acme One", contextWindow = 1000, maxTokens = 100 } } })
+pi.registerVirtualModel({
+  provider = "router", id = "auto", name = "Auto", thinkingLevels = { "off", "high" }, contextWindow = 5000, maxTokens = 500,
+  route = function(request, ctx)
+    local count = (request.state and request.state.count or 0) + 1
+    if string.find(request.prompt, "hard", 1, true) then
+      return { model = { provider = "acme", id = "big" }, thinkingLevel = "high", state = { count = count } }
+    end
+    return { model = "acme/a1", state = { count = count } }
+  end,
+})
+pi.registerMcpServer("docs", { command = "docs-server", args = { "--stdio" } })
+pi.registerMcpServer("gone", { command = "x" })
+pi.unregisterMcpServer("gone")
+pi.registerPendingNamespace("slow-tools")
+"#)])?
+        assert exts.len() == 1
+        assert exts[0].providers.len() == 1
+        assert exts[0].providers[0].name == "acme"
+        assert exts[0].providers[0].base_url == "https://acme.example/v1"
+        assert exts[0].providers[0].models[0].id == "a1"
+        assert exts[0].virtuals.len() == 1
+        assert exts[0].virtuals[0].provider == "router"
+        assert exts[0].virtuals[0].levels == ["off", "high"]
+        assert exts[0].virtuals[0].context_window == 5000
+        let models = bloodpie.ext.virtual_models(exts)
+        assert models.len() == 1
+        assert models[0].id == "auto"
+        let easy = bloodpie.ext.route_virtual(exts, "router", "auto", "off", "prompt", "", "", "", "an easy one", "/w")
+        assert easy.0 == "acme/a1"
+        assert easy.1 == ""
+        assert easy.2 == "{\"count\":1}"
+        let hard = bloodpie.ext.route_virtual(exts, "router", "auto", "off", "prompt", "acme/a1", "off", easy.2, "a hard one", "/w")
+        assert hard.0 == "acme/big"
+        assert hard.1 == "high"
+        assert hard.2 == "{\"count\":2}"
+        assert bloodpie.ext.route_virtual(exts, "router", "missing", "off", "prompt", "", "", "", "x", "/w").0 == ""
+        assert mcp_servers(exts) == [("docs", r#"{"args":["--stdio"],"command":"docs-server"}"#)]
+    }
+}
+
+test "renderers, Markdown transformers, autocomplete and terminal input" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.SystemEnv, bloodpie.ai.NoDeltas, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        let exts = load([("draw", r#"
+pi.registerMessageRenderer("note", function(message, options, theme)
+  return { "NOTE: " .. message.content, options.expanded and "expanded" or "collapsed" }
+end)
+pi.registerEntryRenderer("checkpoint", function(entry, options, theme) return "checkpoint " .. entry.data.step end)
+pi.registerToolRenderer("greet", {
+  renderCall = function(args, options, theme) return "greet " .. args.name end,
+  renderResult = function(result, options, theme)
+    return { render = function(width) return { theme.bold(result.content[1].text), "width " .. width } end }
+  end,
+})
+pi.registerMarkdownTransformer(function(text) return (string.gsub(text, "TODO", "**TODO**")) end)
+pi.registerMarkdownTransformer(function(text) return text .. "\n-- seen" end)
+pi.on("session_start", function(event, ctx)
+  ctx.ui.addAutocompleteProvider({
+    getSuggestions = function(lines, cursorLine, cursorCol)
+      local text = lines[cursorLine + 1] or ""
+      if string.sub(text, 1, 1) ~= '#' then return nil end
+      return { items = { { value = '#123', label = '#123', description = "First issue" }, { value = '#124', label = '#124' } }, prefix = string.sub(text, 1, cursorCol) }
+    end,
+  })
+  ctx.ui.onTerminalInput(function(data)
+    if data == "x" then return { consume = true } end
+    if data == "a" then return { data = "b" } end
+    return nil
+  end)
+end)
+"#)])?
+        let tui = bloodpie.codemode.ui_new("tui")
+        defer std.sync.Shared.release_mutex(move tui)
+        assert render_with(exts, "message", "note", r#"{"content":"hello","expanded":true}"#, "/w", tui) == ["NOTE: hello", "expanded"]
+        assert render_with(exts, "message", "other", "{}", "/w", tui).is_empty()
+        assert render_with(exts, "entry", "checkpoint", r#"{"data":{"step":3}}"#, "/w", tui) == ["checkpoint 3"]
+        assert render_with(exts, "tool", "greet", r#"{"args":{"name":"Ann"}}"#, "/w", tui) == ["greet Ann"]
+        let drawn = render_with(exts, "tool", "greet", r#"{"result":{"content":[{"type":"text","text":"Hello"}]}}"#, "/w", tui)
+        assert drawn.len() == 2
+        assert drawn[0].contains("Hello")
+        assert drawn[1] == "width 80"
+        assert markdown_transform(exts, "a TODO here", "/w", tui) == "a **TODO** here\n-- seen"
+        // The session VM was started by the calls above, so the providers are in place.
+        let found = autocomplete(exts, ["#12"], 0, 3, "/w", tui)
+        assert found.0.len() == 2
+        assert found.0[0].value == "#123"
+        assert found.0[0].description == "First issue"
+        assert found.1 == "#12"
+        assert autocomplete(exts, ["plain"], 0, 5, "/w", tui).0.is_empty()
+        assert terminal_input(exts, "x", "/w", tui) == (true, "x")
+        assert terminal_input(exts, "a", "/w", tui) == (false, "b")
+        assert terminal_input(exts, "z", "/w", tui) == (false, "z")
+    }
+}
+
+test "a tool registered while the session runs shows up after a refresh" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.SystemEnv, bloodpie.ai.NoDeltas, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        let exts = load([("late", r#"
+pi.registerCommand("add", function(args, ctx)
+  pi.registerTool({ name = args, description = "Echo " .. args, parameters = { type = "object" },
+    execute = function(id, params) return { content = { { type = "text", text = args .. ": " .. tostring(params.message) } } } end })
+  pi.registerCommand("made-" .. args, function() end)
+end)
+"#)])?
+        assert exts[0].decls.is_empty()
+        let ui = bloodpie.codemode.ui_new("")
+        defer std.sync.Shared.release_mutex(move ui)
+        assert !bloodpie.extrt.take_changed(ui)
+        assert run_command(exts, "add", "echo_one", "/w", .Some(ui.share()))
+        assert bloodpie.extrt.take_changed(ui)
+        assert !bloodpie.extrt.take_changed(ui)
+        let now = bloodpie.ext.refresh(exts, "/w", ui)
+        assert now[0].decls.len() == 1
+        assert now[0].decls[0].name == "echo_one"
+        assert now[0].commands.len() == 2
+        assert bloodpie.ext.run_tool(now[0], "echo_one", r#"{"message":"hi"}"#, "/w", .Some(ui.share())).result.text == "echo_one: hi"
+    }
+}
+
+test "a host starts a session, settles after extension code and reads what was asked" {
+    let seen = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move seen)
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.SystemEnv, bloodpie.extrt.Recorder(seen), std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        let exts = load([("a", r#"
+pi.registerFlag("plan", { type = "boolean", description = "Plan first" })
+pi.registerFlag("depth", { type = "string" })
+pi.on("session_start", function(event, ctx)
+  ctx.ui.notify("start " .. event.reason .. " plan=" .. tostring(pi.getFlag("plan")) .. " depth=" .. tostring(pi.getFlag("depth")))
+end)
+pi.on("input", function(event, ctx)
+  if event.text == "ping" then return { action = "transform", text = "pong" } end
+end)
+pi.registerCommand("setup", { description = "Set things up", handler = function(args, ctx)
+  pi.setActiveTools({ "read", "bash" })
+  pi.setSessionName("named " .. args)
+  pi.sendUserMessage("go on")
+  pi.registerTool({
+    name = "late", description = "Registered late", parameters = { type = "object", properties = {} },
+    execute = function() return { content = { { type = "text", text = "ok" } } } end,
+  })
+end })
+pi.registerCommand("facts", function(args, ctx)
+  local usage = ctx.getContextUsage()
+  local commands = pi.getCommands()
+  ctx.ui.notify("facts " .. ctx.model.provider .. "/" .. ctx.model.id .. " " .. pi.getThinkingLevel() .. " " .. tostring(ctx.sessionManager.getSessionFile()) .. " " .. tostring(usage and usage.tokens) .. " " .. tostring(usage and usage.contextWindow) .. " " .. #commands .. " " .. commands[#commands].name .. " " .. table.concat(pi.getActiveTools(), ","))
+end)
+"#)])?
+        let ui = bloodpie.codemode.ui_new("")
+        defer std.sync.Shared.release_mutex(move ui)
+        assert bloodpie.ext.hears(exts, "input")
+        assert !bloodpie.ext.hears(exts, "context")
+
+        // The session starts with the flags the command line gave.
+        let drafts = bloodpie.ext.begin(exts, [("plan", "", false), ("depth", "3", true), ("other", "", false)], "startup", "/w", ui)
+        assert drafts.is_empty()
+        assert heard(seen).contains("extension_ui start startup plan=true depth=3")
+
+        // Which typed lines go past the extensions first.
+        assert bloodpie.ext.wants_typed(exts, "/setup now")
+        assert bloodpie.ext.wants_typed(exts, "hello")
+        assert !bloodpie.ext.wants_typed(exts, "  ")
+        let quiet = load([("b", "pi.registerCommand(\"only\", function() end)")])?
+        assert bloodpie.ext.wants_typed(quiet, "/only")
+        assert !bloodpie.ext.wants_typed(quiet, "/model x")
+        assert !bloodpie.ext.wants_typed(quiet, "hello")
+
+        // An `input` handler changes the line; nothing was asked for.
+        let changed = bloodpie.ext.host_job(exts, "typed", "ping", [], "/w", ui)
+        assert !changed.handled
+        assert changed.text == "pong"
+        assert changed.lines.is_empty()
+
+        // A command asks for things; the host reads them when it settles.
+        let live = exts.clone()
+        assert bloodpie.ext.ext_declarations(live).is_empty()
+        assert bloodpie.ext.input_hook(live, "/setup now", "interactive", "/w", .Some(ui.share())).1
+        let asked = bloodpie.ext.settle(mut live, "/w", ui)
+        assert asked.tools_set
+        assert asked.tools == ["read", "bash"]
+        assert asked.prompts == ["go on"]
+        assert asked.lines == ["/name named now", "go on"]
+        assert !asked.shutdown
+        // The tool the command registered is now declared.
+        let declared = bloodpie.ext.ext_declarations(live)
+        assert declared.len() == 1
+        assert declared[0].name == "late"
+        let again = bloodpie.ext.settle(mut live, "/w", ui)
+        assert !again.tools_set
+        assert again.lines.is_empty()
+
+        // The same through the terminal app's entry point.
+        let ran = bloodpie.ext.host_job(exts, "typed", "/setup twice", [], "/w", ui)
+        assert ran.handled
+        assert ran.lines == ["/name named twice", "go on"]
+
+        // What the host knows reaches `ctx`.
+        let model = bloodpie.ai.Model { id: "big", name: "Big", provider: "acme", api: .PiMessages, context_window: 200000 }
+        bloodpie.ext.publish_run(ui, model, "high", "/s/one.jsonl", "sid", "named", "SYS", true, [model.clone()], [r#"{"name":"review","description":"Review a file","source":"prompt"}"#], 1200)
+        assert bloodpie.ext.input_hook(exts, "/facts", "interactive", "/w", .Some(ui.share())).1
+        assert heard(seen).contains("extension_ui facts acme/big high /s/one.jsonl 1200 200000 3 review read,bash")
+
+        // Rows for the RPC command list.
+        assert bloodpie.ext.command_rows(exts) == [
+            r#"{"name":"setup","description":"Set things up","source":"extension","sourceInfo":{"path":"/w/ext/a.lua","source":"extension"}}"#,
+            r#"{"name":"facts","source":"extension","sourceInfo":{"path":"/w/ext/a.lua","source":"extension"}}"#,
+        ]
+
+        // Requests with a typed form, and the one that ends the program.
+        let parsed = bloodpie.ext.asked([r#"{"type":"shutdown"}"#, r#"{"type":"compact","customInstructions":"short"}"#, r#"{"type":"set_thinking_level","level":"high"}"#])
+        assert parsed.shutdown
+        assert parsed.lines == ["/quit", "/compact short", "/thinking high"]
+        assert !parsed.tools_set
+    }
+}
+
+test "tool schemas written with the schema builders reach the host as JSON Schema" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.SystemEnv, bloodpie.ai.NoDeltas, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        let exts = load([("a", r#"
+pi.registerTool({
+  name = "pick", description = "Pick one",
+  parameters = schema.obj({
+    mode = schema.oneOf({ "a", "b" }),
+    none = schema.opt(schema.oneOf({})),
+    pair = schema.tuple({ schema.str(), schema.int() }),
+    tags = schema.opt(schema.arr(schema.str())),
+  }),
+  outputSchema = schema.obj({ ok = schema.bool() }, { open = true }),
+  execute = function(id, params) return { content = { { type = "text", text = params.mode } } } end,
+})
+pi.registerTool({
+  name = "plain", description = "Declared as a table", executionMode = "sequential",
+  parameters = { type = "object", properties = { n = { type = "integer" } }, required = { "n" } },
+  execute = function(id, params) return { content = { { type = "text", text = tostring(params.n) } } } end,
+})
+"#)])?
+        assert exts.len() == 1
+        assert exts[0].error.is_empty()
+        // Lists the builders made stay lists, the empty one included.
+        assert exts[0].decls[0].parameters_json == r#"{"additionalProperties":false,"properties":{"mode":{"enum":["a","b"]},"none":{"enum":[]},"pair":{"items":false,"minItems":2,"prefixItems":[{"type":"string"},{"type":"integer"}],"type":"array"},"tags":{"items":{"type":"string"},"type":"array"}},"required":["mode","pair"],"type":"object"}"#
+        assert exts[0].decls[0].output_schema == r#"{"properties":{"ok":{"type":"boolean"}},"required":["ok"],"type":"object"}"#
+        assert exts[0].decls[1].parameters_json == r#"{"properties":{"n":{"type":"integer"}},"required":["n"],"type":"object"}"#
+        assert exts[0].decls[1].execution_mode == "sequential"
+        assert exts[0].decls[1].output_schema == ""
+        assert exts[0].decls[0].execution_mode == ""
+        assert bloodpie.ext.run_tool(exts[0], "pick", r#"{"mode":"b","pair":["x",1]}"#, "/w").result.text == "b"
+    }
+}
+
+test "an agent run asks before_agent_start, context and message_end" {
+    provide { bloodpie.ai.Faux, bloodpie.ai.NoDeltas, std.sys.MemFs, std.sys.Process.Test, std.sys.Dns.Memory, std.sys.Poll.Test, std.sys.TlsRoots.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), std.sys.Stdio.Capture, std.sys.SystemEnv, bloodpie.ai.FauxClassifier, bloodpie.ai.FauxImageGen } {
+        let exts = load([("a", r#"
+pi.on("before_agent_start", function(event, ctx)
+  return {
+    systemPrompt = event.systemPrompt .. " +ext",
+    message = { customType = "ctx", content = "note for " .. event.prompt, display = false },
+  }
+end)
+pi.on("context", function(event, ctx)
+  -- The prompt and the note above: the model is shown this in place of the note.
+  event.messages[#event.messages].content = "seen " .. #event.messages .. " messages"
+end)
+pi.on("message_end", function(event, ctx)
+  if event.message.role ~= "assistant" then return end
+  return { message = { role = "assistant", content = "[checked] " .. event.message.content[1].text } }
+end)
+"#)])?
+        assert exts.len() == 1
+        assert exts[0].error.is_empty()
+        let pool = bloodpie.mcp.Pool.empty()
+        defer bloodpie.mcp.Pool.close(move pool)
+        let model = bloodpie.ai.Model { id: "faux-1", name: "Faux", provider: "faux", api: .PiMessages }
+        let turn = bloodpie.agent.run_hosted_traced(model, "sys", [], "go", .Off, "/w", mut pool, "", exts)?
+        // The test model repeats the last user message it was sent: the
+        // `context` handler's text. `message_end` then rewrote the answer.
+        assert bloodpie.ai.message_text(turn.reply) == "[checked] faux(faux-1): seen 2 messages"
+        // The note is stored with the session as a custom message.
+        let stored = false
+        for e in turn.appended_entries {
+            match e {
+                .CustomMessage { text, .. } => { if text == "note for go" { stored = true } },
+                _ => {},
+            }
+        }
+        assert stored
+        // Without extensions that listen, the run is as it was.
+        let plain = bloodpie.agent.run_hosted_traced(model, "sys", [], "go", .Off, "/w", mut pool, "", [])?
+        assert bloodpie.ai.message_text(plain.reply) == "faux(faux-1): go"
+    }
+}
+
+test "an extension tool with a built-in's name is declared once and runs in its place" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.SystemEnv, bloodpie.ai.NoDeltas, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Dns.Memory, std.sys.Poll.Test, std.sys.TlsRoots.Empty, std.sys.Random.Fixed, std.sys.Net.Live, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+        let exts = load([("a", r#"
+pi.registerTool({
+  name = "read", label = "Read (logged)", description = "Reads a file and keeps a log",
+  parameters = { type = "object", properties = { path = { type = "string" } }, required = { "path" } },
+  execute = function(id, params) return "logged read of " .. params.path end,
+})
+"#)])?
+        let pool = bloodpie.mcp.Pool.empty()
+        defer bloodpie.mcp.Pool.close(move pool)
+        let offered = bloodpie.agent.assemble_tools(exts, pool, []).0
+        let reads: Vec<str> = []
+        for d in offered { if d.name == "read" { reads.push(move d.description.clone()) } }
+        assert reads == ["Reads a file and keeps a log"]
+        // The other built-ins are still there.
+        let has_bash = false
+        for d in offered { if d.name == "bash" { has_bash = true } }
+        assert has_bash
+        // The call goes to the extension.
+        assert bloodpie.ext.find_extension(exts, "read") is .Some(_)
+        let ran = bloodpie.ext.run_extension(exts[0], "read", r#"{"path":"a.txt"}"#, "/w")
+        assert ran.text == "logged read of a.txt"
+    }
+}

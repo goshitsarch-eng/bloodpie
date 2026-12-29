@@ -1,0 +1,1779 @@
+/// The Lua side of the extension runtime: the `pi` object, the `ctx` given to
+/// handlers, `require`, and the dispatcher the host calls. `bloodpie.extrt`
+/// evaluates this once in each extension's VM, before the extension file.
+/// Keep it free of a double quote followed by a hash: that ends the raw string.
+namespace bloodpie.extlua
+
+pub fn prelude() -> str {
+    r#"-- Bloodpie extension runtime, Lua side. Runs once in each extension's VM,
+-- before the extension file. Everything an extension sees (`pi`, `ctx`,
+-- `require`) is defined here; `__pi_host` is the one door to the host.
+local host = __pi_host
+__pi = {
+  handlers = {}, tools = {}, tool_order = {}, commands = {}, command_order = {},
+  shortcuts = {}, shortcut_order = {}, flags = {}, flag_order = {},
+  renderers = { message = {}, entry = {}, tool = {}, markdown = {} },
+  providers = {}, provider_order = {}, virtuals = {}, virtual_order = {},
+  mcp = {}, mcp_order = {}, namespaces = {}, bus = {}, timers = {}, timer_seq = 0,
+  components = {}, component_seq = 0, autocomplete = {}, terminal_input = {},
+  modules = {}, loaded = {}, errors = {}, facts = {}, after_session = {}, compacting = {},
+}
+local P = __pi
+
+local function isfn(v) return type(v) == "function" end
+local function istable(v) return type(v) == "table" end
+
+local function list_remove(list, entry)
+  for i = 1, #list do
+    if list[i] == entry then
+      table.remove(list, i)
+      return
+    end
+  end
+end
+
+local function remember(order, map, key, value)
+  if map[key] == nil then order[#order + 1] = key end
+  map[key] = value
+end
+
+local function forget(order, map, key)
+  if map[key] == nil then return end
+  map[key] = nil
+  for i = 1, #order do
+    if order[i] == key then
+      table.remove(order, i)
+      return
+    end
+  end
+end
+
+local function fail_text(err)
+  if type(err) == "string" then return err end
+  if istable(err) and type(err.message) == "string" then return err.message end
+  return tostring(err)
+end
+
+-- Tells the host that what this extension registers changed after it loaded.
+local function changed(kind, name)
+  if P.ready then host("registered", kind, name) end
+end
+
+local function note_error(event, err)
+  P.errors[#P.errors + 1] = { event = event, error = fail_text(err) }
+end
+
+pi = {}
+
+-- JSON: objects and arrays are tables; null is nil (inside arrays it is
+-- pi.json.null so the positions stay). An empty table encodes as {} unless
+-- it came from pi.json.array.
+pi.json = {
+  null = { __null = true },
+  encode = function(value) return host("json_encode", value) end,
+  decode = function(text) return host("json_decode", text) end,
+  array = function(list)
+    list = list or {}
+    if #list == 0 then return { __array = true } end
+    return list
+  end,
+}
+
+local function decode(text)
+  if type(text) ~= "string" or text == "" then return nil end
+  return host("json_decode", text)
+end
+
+-- Sibling Lua files: require("name") loads name.lua or name/init.lua from
+-- the extension's directory (bundled by the host when the extension loads).
+function require(name)
+  local loaded = P.loaded[name]
+  if loaded ~= nil then return loaded end
+  local loader = P.modules[name]
+  if not loader then
+    error("module '" .. tostring(name) .. "' not found: only Lua files beside the extension can be required")
+  end
+  local value = loader(name)
+  if value == nil then value = true end
+  P.loaded[name] = value
+  return value
+end
+
+-- Events ---------------------------------------------------------------
+
+function pi.on(event, handler)
+  if type(event) ~= "string" or not isfn(handler) then
+    error("pi.on(event, handler) needs an event name and a function")
+  end
+  local list = P.handlers[event]
+  if not list then
+    list = {}
+    P.handlers[event] = list
+  end
+  local entry = { fn = handler }
+  list[#list + 1] = entry
+  return function() list_remove(list, entry) end
+end
+
+-- Tools, commands, shortcuts, flags ------------------------------------
+
+function pi.registerTool(def)
+  if not istable(def) or type(def.name) ~= "string" or def.name == "" then
+    error("pi.registerTool needs a table with a name")
+  end
+  if not isfn(def.execute) then
+    error("pi.registerTool: tool " .. def.name .. " needs an execute function")
+  end
+  remember(P.tool_order, P.tools, def.name, def)
+  changed("tool", def.name)
+end
+
+function pi.registerCommand(name, options)
+  if type(name) ~= "string" or name == "" then error("pi.registerCommand needs a name") end
+  if isfn(options) then options = { handler = options } end
+  if not istable(options) or not isfn(options.handler) then
+    error("pi.registerCommand: command " .. name .. " needs a handler function")
+  end
+  remember(P.command_order, P.commands, name, {
+    name = name, description = options.description, handler = options.handler,
+    getArgumentCompletions = options.getArgumentCompletions,
+  })
+  changed("command", name)
+end
+
+function pi.registerShortcut(key, options)
+  if type(key) ~= "string" or key == "" then error("pi.registerShortcut needs a key") end
+  if isfn(options) then options = { handler = options } end
+  if not istable(options) or not isfn(options.handler) then
+    error("pi.registerShortcut: shortcut " .. key .. " needs a handler function")
+  end
+  remember(P.shortcut_order, P.shortcuts, string.lower(key), {
+    key = key, description = options.description, handler = options.handler,
+  })
+end
+
+function pi.registerFlag(name, options)
+  if type(name) ~= "string" or name == "" then error("pi.registerFlag needs a name") end
+  options = options or {}
+  local kind = options.type or "boolean"
+  if kind ~= "boolean" and kind ~= "string" then
+    error("pi.registerFlag: type must be \"boolean\" or \"string\"")
+  end
+  remember(P.flag_order, P.flags, name, {
+    name = name, type = kind, default = options.default, description = options.description,
+  })
+end
+
+function pi.getFlag(name)
+  local flag = P.flags[name]
+  if not flag then return nil end
+  local given = host("flag", name)
+  if given == nil then return flag.default end
+  if flag.type == "boolean" then return given == true or given == "true" end
+  return given
+end
+
+-- Renderers (text in, lines out; the interface draws them) -------------
+
+function pi.registerMessageRenderer(customType, renderer)
+  if type(customType) ~= "string" or not isfn(renderer) then
+    error("pi.registerMessageRenderer(customType, renderer) needs a type name and a function")
+  end
+  P.renderers.message[customType] = renderer
+end
+
+function pi.registerEntryRenderer(customType, renderer)
+  if type(customType) ~= "string" or not isfn(renderer) then
+    error("pi.registerEntryRenderer(customType, renderer) needs a type name and a function")
+  end
+  P.renderers.entry[customType] = renderer
+end
+
+function pi.registerToolRenderer(toolName, renderer)
+  if type(toolName) ~= "string" or not istable(renderer) then
+    error("pi.registerToolRenderer(toolName, renderer) needs a tool name and a table")
+  end
+  P.renderers.tool[toolName] = renderer
+end
+
+function pi.registerMarkdownTransformer(transformer)
+  if not isfn(transformer) then error("pi.registerMarkdownTransformer needs a function") end
+  local list = P.renderers.markdown
+  list[#list + 1] = transformer
+end
+
+-- Session, messages, model ---------------------------------------------
+
+function pi.sendMessage(message, options)
+  if type(message) == "string" then message = { customType = "message", content = message, display = true } end
+  if not istable(message) then error("pi.sendMessage needs a message table") end
+  host("send_message", message, options or {})
+end
+
+function pi.sendUserMessage(content, options)
+  host("send_user_message", content, options or {})
+end
+
+function pi.appendEntry(customType, data)
+  if type(customType) ~= "string" or customType == "" then error("pi.appendEntry needs a custom type") end
+  host("append_entry", customType, data)
+end
+
+function pi.appendUsage(usage)
+  if not istable(usage) then error("pi.appendUsage needs a usage table") end
+  host("append_usage", usage)
+end
+
+function pi.setSessionName(name) host("action", "set_session_name", { name = tostring(name or "") }) end
+function pi.getSessionName() return host("fact", "sessionName") end
+function pi.setLabel(entryId, label) host("set_label", tostring(entryId or ""), label) end
+function pi.exec(command, args, options) return host("exec", tostring(command or ""), args or {}, options or {}) end
+function pi.getActiveTools() return host("tools", "active") or {} end
+function pi.getAllTools() return host("tools", "all") or {} end
+function pi.setActiveTools(names) host("action", "set_active_tools", { tools = pi.json.array(names) }) end
+function pi.getSettings() return host("fact", "settings") or {} end
+function pi.getCommands() return host("commands") or {} end
+function pi.setModel(model) return host("set_model", model) == true end
+function pi.getThinkingLevel() return host("fact", "thinkingLevel") or "off" end
+function pi.setThinkingLevel(level) host("action", "set_thinking_level", { level = tostring(level or "") }) end
+
+-- Providers, virtual models, MCP servers -------------------------------
+
+function pi.registerProvider(name, config)
+  if type(name) ~= "string" or name == "" then error("pi.registerProvider needs a provider name") end
+  config = config or {}
+  remember(P.provider_order, P.providers, name, config)
+  register_provider(name, pi.json.encode(config))
+  changed("provider", name)
+end
+
+function pi.unregisterProvider(name)
+  forget(P.provider_order, P.providers, name)
+  changed("provider", name)
+end
+
+function pi.registerVirtualModel(model)
+  if not istable(model) or type(model.provider) ~= "string" or type(model.id) ~= "string" then
+    error("pi.registerVirtualModel needs a table with provider and id")
+  end
+  if not isfn(model.route) then error("pi.registerVirtualModel: the model needs a route function") end
+  remember(P.virtual_order, P.virtuals, model.provider .. "/" .. model.id, model)
+  changed("virtual_model", model.provider .. "/" .. model.id)
+end
+
+function pi.unregisterVirtualModel(provider, id)
+  forget(P.virtual_order, P.virtuals, tostring(provider) .. "/" .. tostring(id))
+  changed("virtual_model", tostring(provider) .. "/" .. tostring(id))
+end
+
+function pi.registerMcpServer(name, config)
+  if type(name) ~= "string" or name == "" then error("pi.registerMcpServer needs a server name") end
+  remember(P.mcp_order, P.mcp, name, config or {})
+  changed("mcp_server", name)
+end
+
+function pi.unregisterMcpServer(name)
+  forget(P.mcp_order, P.mcp, name)
+  changed("mcp_server", name)
+end
+
+function pi.getMcpServers()
+  local out = {}
+  for i = 1, #P.mcp_order do
+    local name = P.mcp_order[i]
+    out[#out + 1] = { name = name, config = P.mcp[name] }
+  end
+  return out
+end
+
+-- A namespace whose tools arrive later. `ready` is a function the host
+-- polls (return true when the tools are registered) or nil; call the
+-- returned function to mark the namespace ready.
+function pi.registerPendingNamespace(namespace, ready)
+  local name = namespace
+  if istable(namespace) then name = namespace.name end
+  if type(name) ~= "string" or name == "" then error("pi.registerPendingNamespace needs a namespace name") end
+  local entry = { namespace = namespace, ready = ready }
+  P.namespaces[name] = entry
+  return function() P.namespaces[name] = nil end
+end
+
+function pi.getPendingNamespaces()
+  local out = {}
+  for name, entry in pairs(P.namespaces) do
+    if isfn(entry.ready) then
+      local ok, done = pcall(entry.ready)
+      if ok and done then P.namespaces[name] = nil end
+    end
+    if P.namespaces[name] then out[#out + 1] = { name = name, namespace = entry.namespace } end
+  end
+  table.sort(out, function(a, b) return a.name < b.name end)
+  return out
+end
+
+-- Event bus between extensions -----------------------------------------
+
+pi.events = {}
+
+function pi.events.on(channel, handler)
+  if type(channel) ~= "string" or not isfn(handler) then
+    error("pi.events.on(channel, handler) needs a channel name and a function")
+  end
+  local list = P.bus[channel]
+  if not list then
+    list = {}
+    P.bus[channel] = list
+  end
+  local entry = { fn = handler }
+  list[#list + 1] = entry
+  return function() list_remove(list, entry) end
+end
+
+local function bus_deliver(channel, data)
+  local list = P.bus[channel]
+  if not list then return end
+  local snapshot = {}
+  for i = 1, #list do snapshot[i] = list[i] end
+  for i = 1, #snapshot do
+    local ok, err = pcall(snapshot[i].fn, data)
+    if not ok then note_error("events:" .. channel, err) end
+  end
+end
+
+function pi.events.emit(channel, data)
+  if type(channel) ~= "string" then error("pi.events.emit needs a channel name") end
+  bus_deliver(channel, data)
+  host("bus_emit", channel, data)
+end
+
+-- Timers: run when the host next calls into this extension (any event,
+-- or its idle tick), never in the middle of a handler. They count on the
+-- steady clock, so a change of the wall clock does not move them.
+
+local function add_timer(fn, ms, every)
+  if not isfn(fn) then error("a timer needs a function") end
+  P.timer_seq = P.timer_seq + 1
+  local delay = tonumber(ms) or 0
+  P.timers[P.timer_seq] = { fn = fn, due = host("mono") + delay, every = every and delay or nil }
+  return P.timer_seq
+end
+
+function pi.setTimeout(fn, ms) return add_timer(fn, ms, false) end
+function pi.setInterval(fn, ms) return add_timer(fn, ms, true) end
+function pi.clearTimeout(id) if id ~= nil then P.timers[id] = nil end end
+pi.clearInterval = pi.clearTimeout
+
+local function run_timers()
+  if next(P.timers) == nil then return end
+  local now = host("mono")
+  local due = {}
+  for id, timer in pairs(P.timers) do
+    if timer.due <= now then due[#due + 1] = id end
+  end
+  table.sort(due)
+  for i = 1, #due do
+    local timer = P.timers[due[i]]
+    if timer then
+      if timer.every then
+        timer.due = now + (timer.every > 0 and timer.every or 1)
+      else
+        P.timers[due[i]] = nil
+      end
+      local ok, err = pcall(timer.fn)
+      if not ok then note_error("timer", err) end
+    end
+  end
+end
+
+-- Helpers Pi exports to extensions --------------------------------------
+
+pi.DEFAULT_MAX_LINES = 2000
+pi.DEFAULT_MAX_BYTES = 51200
+
+function pi.truncateHead(text, options) return host("truncate", tostring(text or ""), options or {}, false) end
+function pi.truncateTail(text, options) return host("truncate", tostring(text or ""), options or {}, true) end
+
+function pi.formatSize(bytes)
+  bytes = tonumber(bytes) or 0
+  if bytes < 1024 then return string.format("%dB", bytes) end
+  if bytes < 1024 * 1024 then return string.format("%.1fKB", bytes / 1024) end
+  return string.format("%.1fMB", bytes / (1024 * 1024))
+end
+
+-- Extension tools run one at a time, so writes to one file never overlap.
+function pi.withFileMutationQueue(path, fn) return fn() end
+
+-- A store of the extension's own, kept in the project between sessions.
+pi.store = {
+  get = function(key) return host("store_get", tostring(key)) end,
+  set = function(key, value) host("store_set", tostring(key), value) end,
+}
+
+-- Time: milliseconds since 1970, and the same as an ISO 8601 UTC text.
+function pi.now() return host("now") end
+
+function pi.isoTime(ms)
+  ms = tonumber(ms) or host("now")
+  local secs = math.floor(ms / 1000)
+  local days = math.floor(secs / 86400)
+  local rest = secs - days * 86400
+  -- Days since 1970-01-01 to a calendar date (proleptic Gregorian).
+  local z = days + 719468
+  local era = math.floor(z / 146097)
+  local doe = z - era * 146097
+  local yoe = math.floor((doe - math.floor(doe / 1460) + math.floor(doe / 36524) - math.floor(doe / 146096)) / 365)
+  local doy = doe - (365 * yoe + math.floor(yoe / 4) - math.floor(yoe / 100))
+  local mp = math.floor((5 * doy + 2) / 153)
+  local day = doy - math.floor((153 * mp + 2) / 5) + 1
+  local month = mp < 10 and mp + 3 or mp - 9
+  local year = yoe + era * 400 + (month <= 2 and 1 or 0)
+  return string.format("%04d-%02d-%02dT%02d:%02d:%02dZ", year, month, day,
+    math.floor(rest / 3600), math.floor(rest / 60) % 60, rest % 60)
+end
+
+-- Files, with the user's rights (Pi extensions use Node's fs). Paths are
+-- relative to the working directory unless they start with /.
+pi.fs = {
+  readFile = function(path) return host("fs", "read", tostring(path)) end,
+  writeFile = function(path, text) return host("fs", "write", tostring(path), tostring(text or "")) == true end,
+  appendFile = function(path, text) return host("fs", "append", tostring(path), tostring(text or "")) == true end,
+  exists = function(path) return host("fs", "exists", tostring(path)) == true end,
+  readdir = function(path) return host("fs", "list", tostring(path)) or {} end,
+  mkdir = function(path) return host("fs", "mkdir", tostring(path)) == true end,
+}
+
+pi.CONFIG_DIR_NAME = ".bloodpie"
+function pi.getAgentDir() return host("fact", "agentDir") end
+
+-- Text measured as the terminal shows it: colour codes take no room.
+pi.tui = {}
+
+local function visible_chars(text)
+  -- Each item: the text of one visible character, or an escape sequence.
+  local items = {}
+  local i, n = 1, #text
+  while i <= n do
+    local byte = string.byte(text, i)
+    if byte == 27 then
+      local stop = string.find(text, "[A-Za-z\7]", i + 1)
+      if not stop then stop = n end
+      items[#items + 1] = { text = string.sub(text, i, stop), width = 0 }
+      i = stop + 1
+    else
+      local len = 1
+      if byte >= 240 then len = 4 elseif byte >= 224 then len = 3 elseif byte >= 192 then len = 2 end
+      items[#items + 1] = { text = string.sub(text, i, i + len - 1), width = 1 }
+      i = i + len
+    end
+  end
+  return items
+end
+
+function pi.tui.visibleWidth(text)
+  local total = 0
+  local items = visible_chars(tostring(text or ""))
+  for i = 1, #items do total = total + items[i].width end
+  return total
+end
+
+function pi.tui.truncateToWidth(text, width, ellipsis)
+  text = tostring(text or "")
+  width = tonumber(width) or 0
+  if pi.tui.visibleWidth(text) <= width then return text end
+  ellipsis = ellipsis or "..."
+  local room = width - pi.tui.visibleWidth(ellipsis)
+  if room < 0 then room = 0 end
+  local out, used = {}, 0
+  local items = visible_chars(text)
+  for i = 1, #items do
+    if items[i].width == 0 then
+      out[#out + 1] = items[i].text
+    elseif used < room then
+      out[#out + 1] = items[i].text
+      used = used + 1
+    end
+  end
+  return table.concat(out) .. "\27[0m" .. ellipsis
+end
+
+-- Splits text into lines no wider than `width`, breaking at spaces.
+function pi.tui.wrapText(text, width)
+  width = tonumber(width) or 80
+  if width < 1 then width = 1 end
+  local lines = {}
+  for paragraph in string.gmatch(tostring(text or "") .. "\n", "(.-)\n") do
+    local line = ""
+    for word in string.gmatch(paragraph, "%S+") do
+      while pi.tui.visibleWidth(word) > width do
+        if line ~= "" then lines[#lines + 1] = line; line = "" end
+        local items = visible_chars(word)
+        local head, tail, used = {}, {}, 0
+        for i = 1, #items do
+          if used < width then head[#head + 1] = items[i].text; used = used + items[i].width
+          else tail[#tail + 1] = items[i].text end
+        end
+        lines[#lines + 1] = table.concat(head)
+        word = table.concat(tail)
+      end
+      if line == "" then
+        line = word
+      elseif pi.tui.visibleWidth(line) + 1 + pi.tui.visibleWidth(word) <= width then
+        line = line .. " " .. word
+      else
+        lines[#lines + 1] = line
+        line = word
+      end
+    end
+    lines[#lines + 1] = line
+  end
+  return lines
+end
+
+-- Whether terminal input `data` is the named key: "enter", "escape", "tab",
+-- "backspace", "space", "up", "down", "left", "right", "home", "end",
+-- "ctrl+c" and the like, or a single character.
+local KEYS = {
+  enter = { "\r", "\n" }, ["return"] = { "\r", "\n" }, escape = { "\27" }, esc = { "\27" },
+  tab = { "\t" }, backspace = { "\127", "\8" }, space = { " " },
+  up = { "\27[A", "\27OA" }, down = { "\27[B", "\27OB" },
+  right = { "\27[C", "\27OC" }, left = { "\27[D", "\27OD" },
+  home = { "\27[H", "\27[1~" }, ["end"] = { "\27[F", "\27[4~" },
+  delete = { "\27[3~" }, pageup = { "\27[5~" }, pagedown = { "\27[6~" },
+  ["shift+tab"] = { "\27[Z" },
+}
+function pi.tui.matchesKey(data, key)
+  if type(data) ~= "string" or type(key) ~= "string" then return false end
+  key = string.lower(key)
+  local known = KEYS[key]
+  if known then
+    for i = 1, #known do
+      if data == known[i] then return true end
+    end
+    return false
+  end
+  local letter = string.match(key, "^ctrl%+(%a)$")
+  if letter then return data == string.char(string.byte(letter) - 96) end
+  return data == key
+end
+
+-- ctx.ui ------------------------------------------------------------------
+
+local ui = {}
+
+local function dialog(method, title, message, options, opts)
+  opts = opts or {}
+  if istable(opts.signal) and opts.signal.aborted then return nil end
+  return host("dialog", method, tostring(title or ""), tostring(message or ""), options or {}, tonumber(opts.timeout) or 0)
+end
+
+function ui.select(title, options, opts) return dialog("select", title, "", options, opts) end
+function ui.confirm(title, message, opts) return dialog("confirm", title, message, nil, opts) == true end
+function ui.input(title, placeholder, opts) return dialog("input", title, placeholder, nil, opts) end
+function ui.editor(title, prefill) return dialog("editor", title, prefill, nil, nil) end
+function ui.notify(message, kind) host("ui", "notify", tostring(message), kind or "info") end
+function ui.setStatus(key, text) host("ui", "setStatus", tostring(key), text) end
+function ui.setWorkingMessage(message) host("ui", "setWorkingMessage", message) end
+function ui.setWorkingVisible(visible) host("ui", "setWorkingVisible", visible ~= false) end
+function ui.setWorkingIndicator(options) host("ui", "setWorkingIndicator", options) end
+function ui.setHiddenThinkingLabel(label) host("ui", "setHiddenThinkingLabel", label) end
+function ui.setTitle(title) host("ui", "setTitle", tostring(title or "")) end
+function ui.pasteToEditor(text) host("ui", "pasteToEditor", tostring(text or "")) end
+function ui.setEditorText(text) host("ui", "setEditorText", tostring(text or "")) end
+function ui.getEditorText() return host("fact", "editorText") or "" end
+function ui.setToolsExpanded(expanded) host("ui", "setToolsExpanded", expanded == true) end
+function ui.getToolsExpanded() return host("ui", "getToolsExpanded") == true end
+
+-- Theme: colour names come from the interface's current theme.
+local HEX = "0123456789abcdef"
+local function hex_pair(text)
+  local hi = string.find(HEX, string.sub(text, 1, 1), 1, true)
+  local lo = string.find(HEX, string.sub(text, 2, 2), 1, true)
+  if not hi or not lo then return nil end
+  return (hi - 1) * 16 + (lo - 1)
+end
+
+local function colour_code(value, background)
+  local lead = background and "48" or "38"
+  if type(value) == "number" then return "\27[" .. lead .. ";5;" .. value .. "m" end
+  if type(value) == "string" and #value == 7 and string.sub(value, 1, 1) == '#' then
+    local low = string.lower(value)
+    local r, g, b = hex_pair(string.sub(low, 2, 3)), hex_pair(string.sub(low, 4, 5)), hex_pair(string.sub(low, 6, 7))
+    if r and g and b then return "\27[" .. lead .. ";2;" .. r .. ";" .. g .. ";" .. b .. "m" end
+  end
+  return nil
+end
+
+local theme = {}
+local function wrap(open, close)
+  return function(text) return open .. tostring(text) .. close end
+end
+function theme.fg(colour, text)
+  local colours = P.facts.themeColors
+  local code = istable(colours) and colour_code(colours[colour], false)
+  if not code then return tostring(text) end
+  return code .. tostring(text) .. "\27[39m"
+end
+function theme.bg(colour, text)
+  local colours = P.facts.themeColors
+  local code = istable(colours) and colour_code(colours[colour], true)
+  if not code then return tostring(text) end
+  return code .. tostring(text) .. "\27[49m"
+end
+theme.bold = wrap("\27[1m", "\27[22m")
+theme.dim = wrap("\27[2m", "\27[22m")
+theme.italic = wrap("\27[3m", "\27[23m")
+theme.underline = wrap("\27[4m", "\27[24m")
+theme.inverse = wrap("\27[7m", "\27[27m")
+theme.strikethrough = wrap("\27[9m", "\27[29m")
+ui.theme = theme
+
+function ui.getAllThemes() return host("fact", "themes") or {} end
+function ui.getTheme(name)
+  local all = ui.getAllThemes()
+  for i = 1, #all do
+    if all[i] == name or (istable(all[i]) and all[i].name == name) then return all[i] end
+  end
+  return nil
+end
+function ui.setTheme(name)
+  if istable(name) then name = name.name end
+  if not P.facts.hasUI then return { success = false, error = "no interface to restyle in this mode" } end
+  host("action", "set_theme", { theme = tostring(name or "") })
+  return { success = true }
+end
+
+-- Parts of the screen an extension fills: a list of lines, or a component
+-- (a table with render(width) -> lines, and optionally handleInput(data)
+-- and invalidate()), or a function (tui, theme) returning a component.
+local function part_width() return tonumber(P.facts.width) or 80 end
+
+local function render_lines(slot, component)
+  local ok, lines = pcall(component.render, part_width())
+  if not ok then
+    note_error("render:" .. slot, lines)
+    return {}
+  end
+  if type(lines) == "string" then return { lines } end
+  if not istable(lines) then return {} end
+  return lines
+end
+
+local function set_part(slot, content, options)
+  if content == nil then
+    P.components[slot] = nil
+    host("ui", "part", slot, nil, options)
+    return
+  end
+  if isfn(content) then
+    local tui = { requestRender = function() host("ui", "requestRender", slot) end }
+    local ok, made = pcall(content, tui, theme, P.facts)
+    if not ok then error(made, 0) end
+    content = made
+  end
+  if type(content) == "string" then content = { content } end
+  if istable(content) and isfn(content.render) then
+    P.components[slot] = content
+    host("ui", "part", slot, pi.json.array(render_lines(slot, content)), options, true)
+    return
+  end
+  if not istable(content) then error("expected a list of lines, a component or a function that returns one") end
+  P.components[slot] = nil
+  host("ui", "part", slot, pi.json.array(content), options, false)
+end
+
+function ui.setWidget(key, content, options) set_part("widget:" .. tostring(key), content, options) end
+function ui.setHeader(content) set_part("header", content) end
+function ui.setFooter(content) set_part("footer", content) end
+function ui.setEditorComponent(content) set_part("editor", content) end
+function ui.getEditorComponent() return P.components["editor"] end
+
+-- A component that takes over the screen (or floats over it with
+-- options.overlay) until it calls done(result). The call returns at once;
+-- options.onDone(result) runs when the component finishes.
+function ui.custom(factory, options)
+  options = options or {}
+  if not isfn(factory) then error("ctx.ui.custom needs a function that returns a component") end
+  if P.facts.mode ~= "tui" then
+    if isfn(options.onDone) then options.onDone(nil) end
+    return nil
+  end
+  P.component_seq = P.component_seq + 1
+  local slot = "custom:" .. P.component_seq
+  local finished = false
+  local function done(result)
+    if finished then return end
+    finished = true
+    P.components[slot] = nil
+    host("ui", "part", slot, nil, nil)
+    if isfn(options.onDone) then options.onDone(result) end
+  end
+  local tui = { requestRender = function() host("ui", "requestRender", slot) end }
+  local component = factory(tui, theme, P.facts.keybindings or {}, done)
+  if finished then return nil end
+  if not istable(component) or not isfn(component.render) then
+    error("ctx.ui.custom: the function must return a component with a render function")
+  end
+  P.components[slot] = component
+  host("ui", "part", slot, pi.json.array(render_lines(slot, component)), { overlay = options.overlay == true, overlayOptions = options.overlayOptions }, true)
+  return slot
+end
+
+function ui.onTerminalInput(handler)
+  if not isfn(handler) then error("ctx.ui.onTerminalInput needs a function") end
+  local entry = { fn = handler }
+  P.terminal_input[#P.terminal_input + 1] = entry
+  changed("terminal_input", "")
+  return function() list_remove(P.terminal_input, entry) end
+end
+
+-- provider: a table with getSuggestions(lines, cursorLine, cursorCol)
+-- returning { items = { { value =, label =, description = } }, prefix = } or nil.
+function ui.addAutocompleteProvider(provider)
+  if isfn(provider) then provider = provider(nil) end
+  if not istable(provider) or not isfn(provider.getSuggestions) then
+    error("ctx.ui.addAutocompleteProvider needs a table with a getSuggestions function")
+  end
+  P.autocomplete[#P.autocomplete + 1] = provider
+  changed("autocomplete", "")
+end
+
+-- ctx.sessionManager (read only) and ctx.modelRegistry ------------------
+
+local session = {}
+function session.getEntries() return host("session", "entries") or {} end
+function session.getBranch(fromId) return host("session", "branch", fromId) or {} end
+function session.getLeafId() return host("session", "leafId") end
+function session.getLeafEntry() return host("session", "leafEntry") end
+function session.getEntry(id) return host("session", "entry", tostring(id or "")) end
+function session.getLabel(id) return host("session", "label", tostring(id or "")) end
+function session.getHeader() return host("session", "header") end
+function session.getTree() return host("session", "tree") or {} end
+function session.getSessionFile() return host("fact", "sessionFile") end
+function session.getSessionId() return host("fact", "sessionId") end
+function session.getSessionName() return host("fact", "sessionName") end
+function session.getSessionDir() return host("fact", "sessionDir") end
+function session.getCwd() return host("fact", "cwd") end
+
+local registry = {}
+function registry.getAll() return host("fact", "models") or {} end
+function registry.getAvailable() return host("fact", "availableModels") or registry.getAll() end
+function registry.find(provider, id)
+  local all = registry.getAll()
+  for i = 1, #all do
+    if all[i].provider == provider and all[i].id == id then return all[i] end
+  end
+  return nil
+end
+
+local function session_action(kind, args, options)
+  options = options or {}
+  if isfn(options.withSession) then P.after_session[#P.after_session + 1] = options.withSession end
+  host("action", kind, args)
+  return { cancelled = false }
+end
+
+local function make_ctx(extra)
+  local facts = host("facts") or {}
+  P.facts = facts
+  extra = extra or {}
+  local ctx = {
+    ui = ui,
+    mode = facts.mode or "print",
+    hasUI = facts.hasUI == true,
+    cwd = facts.cwd or ".",
+    sessionManager = session,
+    modelRegistry = registry,
+    model = facts.model,
+    scopedModels = facts.scopedModels or {},
+    thinkingLevel = facts.thinkingLevel or "off",
+    signal = { aborted = false },
+    toolCallId = extra.toolCallId,
+  }
+  function ctx.isIdle() return host("fact", "idle") ~= false end
+  function ctx.isProjectTrusted() return host("fact", "trusted") == true end
+  function ctx.abort() host("action", "abort", {}) end
+  function ctx.hasPendingMessages() return host("pending") == true end
+  function ctx.shutdown() host("action", "shutdown", {}) end
+  function ctx.getContextUsage() return host("fact", "contextUsage") end
+  function ctx.getSystemPrompt() return host("fact", "systemPrompt") or "" end
+  function ctx.getSystemPromptOptions() return host("fact", "systemPromptOptions") or {} end
+  function ctx.compact(options)
+    options = options or {}
+    if isfn(options.onComplete) or isfn(options.onError) then
+      P.compacting[#P.compacting + 1] = { onComplete = options.onComplete, onError = options.onError }
+    end
+    host("action", "compact", { customInstructions = options.customInstructions })
+  end
+  -- Run a tool from inside a tool or a handler: other extensions' tool_call
+  -- and tool_result handlers see the call.
+  function ctx.executeTool(name, args, options)
+    return host("execute_tool", tostring(name or ""), args or {}, extra.toolCallId or "")
+  end
+  ctx.tools = setmetatable({}, { __index = function(_, key)
+    return function(args) return ctx.executeTool(key, args) end
+  end })
+  -- Command handlers: these take effect when the handler has returned.
+  function ctx.waitForIdle() end
+  function ctx.newSession(options)
+    options = options or {}
+    return session_action("new_session", { parentSession = options.parentSession }, options)
+  end
+  function ctx.fork(entryId, options)
+    options = options or {}
+    return session_action("fork", { entryId = entryId, position = options.position }, options)
+  end
+  function ctx.navigateTree(targetId, options)
+    options = options or {}
+    return session_action("navigate_tree", {
+      targetId = targetId, summarize = options.summarize == true,
+      customInstructions = options.customInstructions, replaceInstructions = options.replaceInstructions,
+      label = options.label,
+    }, options)
+  end
+  function ctx.switchSession(sessionPath, options)
+    return session_action("switch_session", { sessionPath = sessionPath }, options)
+  end
+  function ctx.reload() host("action", "reload", {}) end
+  return ctx
+end
+
+-- Dispatch ------------------------------------------------------------------
+
+-- Names the host has always used, beside Pi's.
+local PI_NAME = { tool_start = "tool_execution_start", tool_end = "tool_execution_end" }
+
+local function model_of(key)
+  if type(key) ~= "string" then return key end
+  if key == "" then return nil end
+  local slash = string.find(key, "/", 1, true)
+  if not slash then return { provider = "", id = key, name = key } end
+  return { provider = string.sub(key, 1, slash - 1), id = string.sub(key, slash + 1), name = string.sub(key, slash + 1) }
+end
+
+local function pi_event(name, payload)
+  local event = payload
+  if not istable(event) then event = {} end
+  event.type = name
+  if name == "model_select" then
+    event.model = model_of(event.model)
+    event.previousModel = model_of(event.previousModel)
+  end
+  if event.toolName == nil and event.tool ~= nil then event.toolName = event.tool end
+  if event.toolCallId == nil and event.id ~= nil and string.sub(name, 1, 5) == "tool_" then event.toolCallId = event.id end
+  if event.isError == nil and event.is_error ~= nil then event.isError = event.is_error end
+  if event.turnIndex == nil and event.turn ~= nil then event.turnIndex = event.turn end
+  return event
+end
+
+-- Calls every handler of `name`; `each(result)` returning true stops.
+-- With `strict`, the first failing handler stops the walk and what it
+-- raised is returned.
+local function run_handlers(name, event, ctx, each, strict)
+  local list = P.handlers[name]
+  if not list then return nil end
+  local snapshot = {}
+  for i = 1, #list do snapshot[i] = list[i] end
+  for i = 1, #snapshot do
+    local ok, result = pcall(snapshot[i].fn, event, ctx)
+    if not ok then
+      note_error(name, result)
+      if strict then return result or "error" end
+    elseif each and each(result) then
+      return nil
+    end
+  end
+  return nil
+end
+
+local function has_handlers(name)
+  local list = P.handlers[name]
+  return list ~= nil and #list > 0
+end
+
+local function legacy(name)
+  local fn = rawget(_G, name)
+  if isfn(fn) then return fn end
+  return nil
+end
+
+local function text_of(content)
+  if type(content) == "string" then return content end
+  if not istable(content) then return "" end
+  local parts = {}
+  for i = 1, #content do
+    local block = content[i]
+    if type(block) == "string" then
+      parts[#parts + 1] = block
+    elseif istable(block) and block.type == "text" and type(block.text) == "string" then
+      parts[#parts + 1] = block.text
+    end
+  end
+  return table.concat(parts, "\n")
+end
+
+local function images_of(content)
+  local out = {}
+  if not istable(content) then return out end
+  for i = 1, #content do
+    local block = content[i]
+    if istable(block) and block.type == "image" and type(block.data) == "string" then
+      out[#out + 1] = { data = block.data, mimeType = block.mimeType or "image/png" }
+    end
+  end
+  return out
+end
+
+-- A before_tool answer that blocks with a reason: a JSON object holding
+-- "block": true and nothing beside it but "reason" and "terminate".
+local function block_verdict(got)
+  if type(got) ~= "string" or string.sub(got, 1, 1) ~= "{" then return nil end
+  local answer = decode(got)
+  if not istable(answer) or answer.block ~= true then return nil end
+  for key in pairs(answer) do
+    if key ~= "block" and key ~= "reason" and key ~= "terminate" then return nil end
+  end
+  return { block = true, reason = answer.reason, terminate = answer.terminate == true or nil }
+end
+
+-- What the model is told when a gate fails (Pi: an Error's own message, and
+-- "Extension failed, blocking execution: ..." for anything else raised).
+local function block_text(err)
+  if istable(err) and type(err.message) == "string" then return err.message end
+  return "Extension failed, blocking execution: " .. tostring(err)
+end
+
+-- tool_call: a handler may block, or change event.input in place. A handler
+-- that fails blocks the call.
+local function on_tool_call(name, args_json, extra)
+  local reply = {}
+  local before = legacy("before_tool")
+  if before then
+    local ok, got = pcall(before, name, args_json)
+    if not ok then
+      note_error("tool_call", got)
+      return { block = true, reason = block_text(got) }
+    end
+    if got == nil or got == false or got == "" or got == "false" then
+      return { block = true }
+    end
+    local verdict = block_verdict(got)
+    if verdict then return verdict end
+    if type(got) == "string" and got ~= args_json then
+      args_json = got
+      reply.input = got
+    end
+  end
+  if not has_handlers("tool_call") then return reply end
+  local input = decode(args_json)
+  if not istable(input) then input = {} end
+  local shown = pi.json.encode(input)
+  local event = { type = "tool_call", toolName = name, toolCallId = extra.toolCallId or "", parentToolCallId = extra.parentToolCallId, input = input }
+  local last = nil
+  local failed = run_handlers("tool_call", event, make_ctx(extra), function(result)
+    if istable(result) then
+      last = result
+      return result.block == true
+    end
+    return false
+  end, true)
+  if failed then return { block = true, reason = block_text(failed) } end
+  if last and last.block == true then
+    return { block = true, reason = last.reason, terminate = last.terminate == true or nil }
+  end
+  local after = pi.json.encode(event.input)
+  if after ~= shown then reply.input = after end
+  return reply
+end
+
+-- tool_result: handlers chain; each may replace content, details, isError,
+-- usage, structuredContent and terminate. `raw_args` is the call's
+-- arguments as the host has them (text), for the older after_tool form.
+local function on_tool_result(name, payload, raw_args)
+  local event = pi_event("tool_result", payload)
+  event.toolName = name
+  if event.content == nil then event.content = { { type = "text", text = event.text or "" } } end
+  if event.isError == nil then event.isError = false end
+  local reply = {}
+  local function take(patch, text_given, clears)
+    if patch.details ~= nil then
+      event.details = patch.details
+      reply.details = patch.details
+    end
+    if patch.usage ~= nil then
+      event.usage = patch.usage
+      reply.usage = patch.usage
+    end
+    if patch.structuredContent ~= nil then
+      event.structuredContent = patch.structuredContent
+      reply.structuredContent = patch.structuredContent
+      reply.clearStructured = nil
+    elseif clears or text_given then
+      -- New text without new structured content: the old one may no longer match.
+      event.structuredContent = nil
+      reply.structuredContent = nil
+      reply.clearStructured = true
+    end
+    if patch.terminate ~= nil then
+      event.terminate = patch.terminate == true
+      reply.terminate = patch.terminate == true
+    end
+  end
+  local after = legacy("after_tool")
+  if after then
+    local shown = pi.json.encode({
+      text = text_of(event.content), is_error = event.isError, details = event.details,
+      usage = event.usage, structuredContent = event.structuredContent,
+      terminate = event.terminate == true or nil,
+    })
+    local ok, got = pcall(after, name, raw_args or pi.json.encode(event.input or {}), shown)
+    if not ok then
+      note_error("tool_result", got)
+    elseif type(got) == "string" and got ~= "" then
+      local patch = decode(got)
+      if istable(patch) then
+        if patch.text ~= nil then
+          event.content = { { type = "text", text = tostring(patch.text) } }
+          reply.text = tostring(patch.text)
+        end
+        local flag = patch.is_error
+        if flag == nil then flag = patch.isError end
+        if flag ~= nil then
+          event.isError = flag == true
+          reply.isError = flag == true
+        end
+        take(patch, patch.text ~= nil, string.find(got, '"structuredContent"', 1, true) ~= nil)
+      end
+    end
+  end
+  run_handlers("tool_result", event, make_ctx({ toolCallId = event.toolCallId }), function(result)
+    if not istable(result) then return false end
+    if result.content ~= nil then
+      event.content = result.content
+      reply.text = text_of(result.content)
+      local images = images_of(result.content)
+      reply.images = #images > 0 and images or nil
+    end
+    if result.isError ~= nil then
+      event.isError = result.isError == true
+      reply.isError = result.isError == true
+    end
+    take(result, result.content ~= nil, false)
+    return false
+  end)
+  return reply
+end
+
+-- input: transforms chain, "handled" stops.
+local function on_input(text, source, extra)
+  local current = text
+  local images = extra.images
+  local old = legacy("on_input")
+  if old then
+    local ok, got = pcall(old, current, source)
+    if not ok then
+      note_error("input", got)
+    elseif type(got) == "string" and got ~= "" then
+      local answer = decode(got)
+      if istable(answer) then
+        if answer.action == "handled" then return { action = "handled" } end
+        if answer.action == "transform" and type(answer.text) == "string" then current = answer.text end
+      end
+    end
+  end
+  local handled = false
+  local ctx = make_ctx(extra)
+  local list = P.handlers["input"]
+  if list then
+    local snapshot = {}
+    for i = 1, #list do snapshot[i] = list[i] end
+    for i = 1, #snapshot do
+      local event = { type = "input", text = current, images = images, source = source, streamingBehavior = extra.streamingBehavior }
+      local ok, result = pcall(snapshot[i].fn, event, ctx)
+      if not ok then
+        note_error("input", result)
+      elseif istable(result) then
+        if result.action == "handled" then
+          handled = true
+          break
+        end
+        if result.action == "transform" then
+          if type(result.text) == "string" then current = result.text end
+          if result.images ~= nil then images = result.images end
+        end
+      end
+    end
+  end
+  if handled then return { action = "handled" } end
+  if current ~= text then return { action = "transform", text = current } end
+  return { action = "continue" }
+end
+
+-- user_bash: the first handler that answers decides; a failing or invalid
+-- answer stops the command.
+local function on_user_bash(payload_json, payload)
+  local old = legacy("on_user_bash")
+  if old then
+    local ok, got = pcall(old, payload_json)
+    if not ok then
+      note_error("user_bash", got)
+      return { failed = fail_text(got) }
+    end
+    if type(got) == "string" and got ~= "" and got ~= "false" then
+      local answer = decode(got)
+      if not istable(answer) then
+        return { failed = "Invalid on_user_bash result: return nil to run the command, or JSON with \"command\" or \"result\"" }
+      end
+      return { result = answer }
+    end
+  end
+  local event = pi_event("user_bash", payload)
+  local answer = nil
+  local failed = run_handlers("user_bash", event, make_ctx(), function(result)
+    if result == nil then return false end
+    if not istable(result) or (result.result == nil and result.operations == nil and result.command == nil) then
+      error("Invalid user_bash handler result: return nil for local execution or exactly one valid { operations } or { result } object")
+    end
+    answer = result
+    return true
+  end, true)
+  if failed then return { failed = fail_text(failed) } end
+  if answer and answer.result == nil and answer.command == nil and istable(answer.operations) and isfn(answer.operations.exec) then
+    -- A custom back end: run the command through it now.
+    local chunks = {}
+    local ok, got = pcall(answer.operations.exec, event.command, event.cwd, {
+      onData = function(data) chunks[#chunks + 1] = tostring(data) end,
+      signal = { aborted = false },
+    })
+    if not ok then
+      note_error("user_bash", got)
+      return { failed = fail_text(got) }
+    end
+    local code = 0
+    if istable(got) and got.exitCode ~= nil then code = got.exitCode end
+    return { result = { result = { output = table.concat(chunks), exitCode = code } } }
+  end
+  if answer then return { result = answer } end
+  return {}
+end
+
+local function first_result(name, old_name, payload_json, payload)
+  local old = legacy(old_name)
+  if old then
+    local ok, got = pcall(old, payload_json)
+    if not ok then
+      note_error(name, got)
+    elseif type(got) == "string" and got ~= "" and got ~= "false" then
+      local answer = decode(got)
+      if istable(answer) then return { result = answer } end
+      return { text = got }
+    end
+  end
+  local found = nil
+  local before = string.sub(name, 1, 15) == "session_before_"
+  run_handlers(name, pi_event(name, payload), make_ctx(), function(result)
+    if result == nil then return false end
+    found = result
+    if before then return istable(result) and result.cancel == true end
+    return true
+  end)
+  if found ~= nil then return { result = found } end
+  return {}
+end
+
+local function on_before_agent_start(payload)
+  local event = pi_event("before_agent_start", payload)
+  local reply = { messages = {} }
+  local ctx = make_ctx()
+  local prompt = event.systemPrompt or host("fact", "systemPrompt") or ""
+  event.systemPrompt = prompt
+  ctx.getSystemPrompt = function() return prompt end
+  run_handlers("before_agent_start", event, ctx, function(result)
+    if istable(result) then
+      if result.message ~= nil then reply.messages[#reply.messages + 1] = result.message end
+      if result.systemPrompt ~= nil then
+        prompt = tostring(result.systemPrompt)
+        event.systemPrompt = prompt
+        reply.systemPrompt = prompt
+      end
+    end
+    return false
+  end)
+  if #reply.messages == 0 then reply.messages = nil end
+  return reply
+end
+
+local function on_context(name, payload)
+  local event = pi_event(name, payload)
+  if not istable(event.messages) then event.messages = {} end
+  local shown = pi.json.encode(event.messages)
+  run_handlers(name, event, make_ctx(), function(result)
+    if istable(result) and istable(result.messages) then event.messages = result.messages end
+    return false
+  end)
+  local after = pi.json.encode(pi.json.array(event.messages))
+  if after ~= shown then return { messages = pi.json.array(event.messages) } end
+  return {}
+end
+
+local function on_provider_request(payload)
+  local current = payload
+  local changed = false
+  run_handlers("before_provider_request", { type = "before_provider_request", payload = current }, make_ctx(), function(result)
+    if result ~= nil then
+      current = result
+      changed = true
+    end
+    return false
+  end)
+  if changed then return { payload = current } end
+  return {}
+end
+
+local function on_provider_headers(payload)
+  local headers = payload
+  if not istable(headers) then headers = {} end
+  local shown = pi.json.encode(headers)
+  run_handlers("before_provider_headers", { type = "before_provider_headers", headers = headers }, make_ctx())
+  if pi.json.encode(headers) ~= shown then return { headers = headers } end
+  return {}
+end
+
+local function on_message_end(payload)
+  local event = pi_event("message_end", payload)
+  local reply = {}
+  run_handlers("message_end", event, make_ctx(), function(result)
+    if istable(result) and istable(result.message) then
+      if istable(event.message) and result.message.role ~= event.message.role then
+        note_error("message_end", "message_end handlers must return a message with the same role")
+      else
+        event.message = result.message
+        reply.message = result.message
+      end
+    end
+    return false
+  end)
+  return reply
+end
+
+local function on_project_trust(cwd, payload_json, payload)
+  local reply = {}
+  local old = legacy("on_project_trust")
+  if old then
+    local ok, got = pcall(old, cwd)
+    if not ok then
+      note_error("project_trust", got)
+    elseif got == "yes" or got == "no" then
+      return { trusted = got }
+    end
+  end
+  run_handlers("project_trust", pi_event("project_trust", payload), make_ctx(), function(result)
+    if istable(result) and (result.trusted == "yes" or result.trusted == "no") then
+      reply.trusted = result.trusted
+      reply.remember = result.remember == true
+      return true
+    end
+    return false
+  end)
+  return reply
+end
+
+local function on_warming(payload_json, payload)
+  local reply = {}
+  local old = legacy("on_warming_decision")
+  if old then
+    local ok, got = pcall(old, payload_json)
+    if not ok then
+      note_error("cache_warming_decision", got)
+    elseif got == "warm" or got == "stop" then
+      reply.action = got
+    end
+  end
+  run_handlers("cache_warming_decision", pi_event("cache_warming_decision", payload), make_ctx(), function(result)
+    if istable(result) and result.action ~= nil then reply.action = tostring(result.action) end
+    return false
+  end)
+  return reply
+end
+
+local function add_paths(into, list)
+  if type(list) == "string" then list = { list } end
+  if not istable(list) then return end
+  for i = 1, #list do
+    if type(list[i]) == "string" and list[i] ~= "" then into[#into + 1] = list[i] end
+  end
+end
+
+local function on_resources(payload_json, payload)
+  local reply = { skillPaths = {}, promptPaths = {}, themePaths = {} }
+  local function take(result)
+    if not istable(result) then return end
+    add_paths(reply.skillPaths, result.skillPaths)
+    add_paths(reply.promptPaths, result.promptPaths)
+    add_paths(reply.themePaths, result.themePaths)
+  end
+  local old = legacy("on_resources_discover")
+  if old then
+    local ok, got = pcall(old, payload_json)
+    if not ok then
+      note_error("resources_discover", got)
+    elseif type(got) == "string" then
+      take(decode(got))
+    end
+  end
+  run_handlers("resources_discover", pi_event("resources_discover", payload), make_ctx(), function(result)
+    take(result)
+    return false
+  end)
+  reply.skillPaths = pi.json.array(reply.skillPaths)
+  reply.promptPaths = pi.json.array(reply.promptPaths)
+  reply.themePaths = pi.json.array(reply.themePaths)
+  return reply
+end
+
+-- prepare_turn: before each model request of a run. `state_json` says what
+-- the request is about to use (turn, model, thinkingLevel, tools).
+local function on_prepare_turn(turn_json, payload, state_json)
+  local reply = {}
+  local function take(answer)
+    if not istable(answer) then return end
+    local system = answer.system or answer.systemPrompt
+    if type(system) == "string" and system ~= "" then reply.system = system end
+    local append = answer.append_user or answer.appendUser
+    if type(append) == "string" and append ~= "" then reply.append_user = append end
+    if type(answer.model) == "string" and answer.model ~= "" then reply.model = answer.model end
+    if istable(answer.model) then reply.model = tostring(answer.model.provider) .. "/" .. tostring(answer.model.id) end
+    if type(answer.thinkingLevel) == "string" and answer.thinkingLevel ~= "" then reply.thinkingLevel = answer.thinkingLevel end
+    if istable(answer.tools) then reply.tools = pi.json.array(answer.tools) end
+    if istable(answer.messages) then
+      reply.messages = reply.messages or {}
+      for i = 1, #answer.messages do
+        local message = answer.messages[i]
+        local said = message
+        if istable(message) then said = text_of(message.content) end
+        if type(said) == "string" and said ~= "" then reply.messages[#reply.messages + 1] = said end
+      end
+    end
+  end
+  local old = legacy("prepare_turn")
+  if old then
+    TURN_STATE_JSON = state_json or turn_json
+    local ok, got = pcall(old, turn_json)
+    if not ok then
+      note_error("prepare_turn", got)
+    elseif type(got) == "string" and got ~= "" then
+      take(decode(got))
+    end
+  end
+  if has_handlers("prepare_turn") then
+    local event = decode(state_json or "")
+    if not istable(event) then event = payload end
+    event = pi_event("prepare_turn", event)
+    run_handlers("prepare_turn", event, make_ctx(), function(result)
+      take(result)
+      return false
+    end)
+  end
+  return reply
+end
+
+-- The older single on_event(name, payload_json) function.
+local function legacy_event(name, payload_json)
+  local old = legacy("on_event")
+  if old then
+    local ok, err = pcall(old, name, payload_json)
+    if not ok then note_error(name, err) end
+  end
+end
+
+-- The older on_session() function: once in the life of this VM.
+local function legacy_start()
+  if P.legacy_started then return end
+  P.legacy_started = true
+  local start = legacy("on_session")
+  if start then
+    local ok, err = pcall(start)
+    if not ok then note_error("session_start", err) end
+  end
+end
+
+-- An ordinary event: every handler runs, nothing comes back.
+local function on_event(name, payload_json, payload)
+  legacy_event(name, payload_json)
+  local pi_name = PI_NAME[name] or name
+  local ctx = nil
+  if pi_name == "session_start" then legacy_start() end
+  if has_handlers(pi_name) then
+    ctx = make_ctx()
+    run_handlers(pi_name, pi_event(pi_name, payload), ctx)
+  end
+  if pi_name ~= name and has_handlers(name) then
+    ctx = ctx or make_ctx()
+    run_handlers(name, pi_event(name, payload), ctx)
+  end
+  if pi_name == "session_start" and #P.after_session > 0 then
+    local waiting = P.after_session
+    P.after_session = {}
+    ctx = ctx or make_ctx()
+    for i = 1, #waiting do
+      local ok, err = pcall(waiting[i], ctx)
+      if not ok then note_error("session_start", err) end
+    end
+  end
+  if (pi_name == "session_compact" or pi_name == "session_compact_failed") and #P.compacting > 0 then
+    local waiting = P.compacting
+    P.compacting = {}
+    for i = 1, #waiting do
+      local fn = waiting[i].onComplete
+      if pi_name == "session_compact_failed" then fn = waiting[i].onError end
+      if isfn(fn) then
+        local ok, err = pcall(fn, payload)
+        if not ok then note_error(pi_name, err) end
+      end
+    end
+  end
+  return {}
+end
+
+-- Tools -----------------------------------------------------------------
+
+local function tool_reply(result)
+  if result == nil then return { text = "" } end
+  if type(result) ~= "table" then return { text = tostring(result) } end
+  local reply = { text = text_of(result.content), images = images_of(result.content) }
+  if #reply.images == 0 then reply.images = nil end
+  if result.content == nil and type(result.text) == "string" then reply.text = result.text end
+  reply.details = result.details
+  reply.isError = result.isError == true or nil
+  reply.terminate = result.terminate == true or nil
+  reply.usage = result.usage
+  reply.structuredContent = result.structuredContent
+  return reply
+end
+
+local function run_tool(name, args_json, extra)
+  local def = P.tools[name]
+  if def then
+    local args = decode(args_json)
+    if not istable(args) then args = {} end
+    if isfn(def.prepareArguments) then
+      local ok, prepared = pcall(def.prepareArguments, args)
+      if not ok then return { text = fail_text(prepared), isError = true } end
+      if prepared ~= nil then args = prepared end
+    end
+    local ctx = make_ctx(extra)
+    local id = extra.toolCallId or ""
+    local function on_update(partial)
+      if not istable(partial) then partial = { content = { { type = "text", text = tostring(partial) } } } end
+      host("tool_update", id, name, { content = partial.content, details = partial.details })
+    end
+    local ok, result = pcall(def.execute, id, args, ctx.signal, on_update, ctx)
+    if not ok then return { text = fail_text(result), isError = true } end
+    return tool_reply(result)
+  end
+  local old = rawget(_G, "handlers")
+  if istable(old) and isfn(old[name]) then
+    local ok, result = pcall(old[name], args_json)
+    if not ok then return { text = "extension " .. name .. ": " .. fail_text(result), isError = true } end
+    if result == nil then return { text = "" } end
+    return { text = tostring(result) }
+  end
+  return { text = "Tool " .. name .. " not found", isError = true }
+end
+
+-- Commands, shortcuts, screen parts --------------------------------------
+
+local function run_command(name, args)
+  local command = P.commands[name]
+  if not command then return { missing = true } end
+  local ok, err = pcall(command.handler, args or "", make_ctx())
+  if not ok then note_error("command:" .. name, err) end
+  return { handled = true }
+end
+
+local function command_completions(name, prefix)
+  local command = P.commands[name]
+  if not command or not isfn(command.getArgumentCompletions) then return {} end
+  local ok, items = pcall(command.getArgumentCompletions, prefix or "")
+  if not ok then
+    note_error("command:" .. name, items)
+    return {}
+  end
+  if not istable(items) then return {} end
+  return { items = pi.json.array(items) }
+end
+
+local function run_shortcut(key)
+  local shortcut = P.shortcuts[string.lower(key)]
+  if not shortcut then return { missing = true } end
+  local ok, err = pcall(shortcut.handler, make_ctx())
+  if not ok then note_error("shortcut:" .. key, err) end
+  return { handled = true }
+end
+
+local function render_part(slot, width)
+  local component = P.components[slot]
+  if not component then return { missing = true } end
+  P.facts.width = tonumber(width) or P.facts.width
+  return { lines = pi.json.array(render_lines(slot, component)) }
+end
+
+local function part_input(slot, data)
+  local component = P.components[slot]
+  if not component then return { missing = true } end
+  if not isfn(component.handleInput) then return { handled = false } end
+  local ok, err = pcall(component.handleInput, data)
+  if not ok then note_error("input:" .. slot, err) end
+  if P.components[slot] == nil then return { handled = true, closed = true } end
+  return { handled = true, lines = pi.json.array(render_lines(slot, component)) }
+end
+
+local function terminal_input(data)
+  local snapshot = {}
+  for i = 1, #P.terminal_input do snapshot[i] = P.terminal_input[i] end
+  local current = data
+  for i = 1, #snapshot do
+    local ok, result = pcall(snapshot[i].fn, current)
+    if not ok then
+      note_error("terminal_input", result)
+    elseif istable(result) then
+      if result.consume == true then return { consume = true } end
+      if type(result.data) == "string" then current = result.data end
+    end
+  end
+  if current ~= data then return { data = current } end
+  return {}
+end
+
+local function autocomplete(request)
+  if not istable(request) then request = {} end
+  for i = #P.autocomplete, 1, -1 do
+    local ok, result = pcall(P.autocomplete[i].getSuggestions, request.lines or {}, request.cursorLine or 0, request.cursorCol or 0)
+    if not ok then
+      note_error("autocomplete", result)
+    elseif istable(result) then
+      return { items = pi.json.array(result.items or result), prefix = result.prefix }
+    end
+  end
+  return {}
+end
+
+local function render_with(kind, name, payload)
+  if kind == "markdown" then
+    local text = payload
+    local list = P.renderers.markdown
+    for i = 1, #list do
+      local ok, got = pcall(list[i], text)
+      if not ok then
+        note_error("render:markdown", got)
+      elseif type(got) == "string" then
+        text = got
+      end
+    end
+    if text ~= payload then return { text = text } end
+    return {}
+  end
+  local renderer = P.renderers[kind] and P.renderers[kind][name]
+  if not renderer then return { missing = true } end
+  local subject = decode(payload) or {}
+  local options = { expanded = subject.expanded == true, width = part_width() }
+  if kind == "tool" then
+    local fn = renderer.renderCall
+    if subject.result ~= nil then fn = renderer.renderResult end
+    if not isfn(fn) then return { missing = true } end
+    renderer = fn
+    if subject.result ~= nil then subject = subject.result else subject = subject.args or subject end
+  end
+  local ok, got = pcall(renderer, subject, options, theme)
+  if not ok then
+    note_error("render:" .. kind, got)
+    return {}
+  end
+  if type(got) == "string" then return { lines = { got } } end
+  if istable(got) and isfn(got.render) then return { lines = pi.json.array(render_lines(kind .. ":" .. name, got)) } end
+  if istable(got) then return { lines = pi.json.array(got) } end
+  return {}
+end
+
+local function route(provider, id, request_json)
+  local model = P.virtuals[provider .. "/" .. id]
+  if model then
+    local request = decode(request_json) or {}
+    local ok, got = pcall(model.route, request, make_ctx())
+    if not ok then
+      note_error("route", got)
+      return {}
+    end
+    if not istable(got) then return {} end
+    local target = got.model
+    if istable(target) then target = tostring(target.provider) .. "/" .. tostring(target.id) end
+    local state_json = nil
+    if got.state ~= nil then state_json = pi.json.encode(got.state) end
+    return { model = target, thinkingLevel = got.thinkingLevel, stateJson = state_json }
+  end
+  local old = legacy("route_virtual")
+  if old then
+    local ok, got = pcall(old, request_json)
+    if not ok then
+      note_error("route", got)
+      return {}
+    end
+    if type(got) == "string" and got ~= "" then return { text = got } end
+  end
+  return {}
+end
+
+-- A schema built with the `schema` builders marks its lists and its null in
+-- its own way: it writes itself, and the host reads that back.
+local function plain_schema(value)
+  if type(value) == "table" and type(schema) == "table" and type(schema.json) == "function" then
+    local ok, text = pcall(schema.json, value)
+    if ok and type(text) == "string" then return decode(text) end
+  end
+  return value
+end
+
+-- What this extension registered, for the host.
+local function info()
+  legacy_start()
+  local tools = {}
+  for i = 1, #P.tool_order do
+    local def = P.tools[P.tool_order[i]]
+    local parameters = def.parameters
+    if type(parameters) == "string" then parameters = decode(parameters) end
+    parameters = plain_schema(parameters)
+    tools[#tools + 1] = {
+      name = def.name, label = def.label, description = def.description or "",
+      parameters = parameters or { type = "object", properties = {} },
+      promptSnippet = def.promptSnippet, promptGuidelines = def.promptGuidelines,
+      exposure = def.exposure, namespace = def.namespace, annotations = def.annotations,
+      defaultActive = def.defaultActive, executionMode = def.executionMode, outputSchema = plain_schema(def.outputSchema),
+    }
+  end
+  local commands = {}
+  for i = 1, #P.command_order do
+    local command = P.commands[P.command_order[i]]
+    commands[#commands + 1] = { name = command.name, description = command.description or "", completes = isfn(command.getArgumentCompletions) }
+  end
+  local flags = {}
+  for i = 1, #P.flag_order do flags[#flags + 1] = P.flags[P.flag_order[i]] end
+  local shortcuts = {}
+  for i = 1, #P.shortcut_order do
+    local shortcut = P.shortcuts[P.shortcut_order[i]]
+    shortcuts[#shortcuts + 1] = { key = shortcut.key, description = shortcut.description or "" }
+  end
+  local events = {}
+  for name, list in pairs(P.handlers) do
+    if #list > 0 then events[#events + 1] = name end
+  end
+  local OLD = {
+    on_event = "*", before_tool = "tool_call", after_tool = "tool_result", on_input = "input",
+    prepare_turn = "prepare_turn", on_user_bash = "user_bash", on_project_trust = "project_trust",
+    on_warming_decision = "cache_warming_decision", on_resources_discover = "resources_discover",
+    on_session_before_switch = "session_before_switch", on_session_before_fork = "session_before_fork",
+    on_session_before_compact = "session_before_compact", on_session_before_tree = "session_before_tree",
+    route_virtual = "route", on_session = "session_start",
+  }
+  for old, name in pairs(OLD) do
+    if legacy(old) then events[#events + 1] = name end
+  end
+  table.sort(events)
+  local virtuals = {}
+  for i = 1, #P.virtual_order do
+    local model = P.virtuals[P.virtual_order[i]]
+    virtuals[#virtuals + 1] = {
+      provider = model.provider, id = model.id, name = model.name or model.id,
+      thinkingLevels = model.thinkingLevels, contextWindow = model.contextWindow,
+      maxTokens = model.maxTokens, input = model.input,
+    }
+  end
+  local renderers = { message = {}, entry = {}, tool = {}, markdown = #P.renderers.markdown }
+  for _, kind in ipairs({ "message", "entry", "tool" }) do
+    for name in pairs(P.renderers[kind]) do renderers[kind][#renderers[kind] + 1] = name end
+    table.sort(renderers[kind])
+    renderers[kind] = pi.json.array(renderers[kind])
+  end
+  local parts = {}
+  for slot in pairs(P.components) do parts[#parts + 1] = slot end
+  table.sort(parts)
+  local decls = rawget(_G, "decls_json")
+  local old_virtuals = rawget(_G, "virtual_models_json")
+  -- Anything else that makes this file an extension and not a helper module.
+  local other = #P.renderers.markdown > 0 or #P.mcp_order > 0 or #P.provider_order > 0
+    or #P.autocomplete > 0 or #P.terminal_input > 0 or #parts > 0
+    or next(P.bus) ~= nil or next(P.timers) ~= nil or next(P.namespaces) ~= nil
+    or #renderers.message > 0 or #renderers.entry > 0 or #renderers.tool > 0
+  return {
+    other = other or nil,
+    tools = pi.json.array(tools), commands = pi.json.array(commands), flags = pi.json.array(flags),
+    shortcuts = pi.json.array(shortcuts), events = pi.json.array(events),
+    virtualModels = pi.json.array(virtuals), mcpServers = pi.json.array(pi.getMcpServers()),
+    renderers = renderers, parts = pi.json.array(parts),
+    autocomplete = #P.autocomplete, terminalInput = #P.terminal_input,
+    legacyDecls = type(decls) == "string" and decls or nil,
+    legacyVirtuals = type(old_virtuals) == "string" and old_virtuals or nil,
+  }
+end
+
+-- The one entry point the host calls. Returns JSON text.
+function __pi_dispatch(kind, a, b, c)
+  P.ready = true
+  P.errors = {}
+  run_timers()
+  local ok, reply = pcall(function()
+    if kind == "info" then return info() end
+    if kind == "tick" then return {} end
+    if kind == "tool" then return run_tool(a, b, decode(c) or {}) end
+    if kind == "tool_call" then return on_tool_call(a, b, decode(c) or {}) end
+    if kind == "tool_result" then return on_tool_result(a, decode(b) or {}, c ~= "" and c or nil) end
+    if kind == "input" then return on_input(a, b, decode(c) or {}) end
+    if kind == "command" then return run_command(a, b) end
+    if kind == "completions" then return command_completions(a, b) end
+    if kind == "shortcut" then return run_shortcut(a) end
+    if kind == "render" then return render_part(a, b) end
+    if kind == "key" then return part_input(a, b) end
+    if kind == "terminal_input" then return terminal_input(a) end
+    if kind == "autocomplete" then return autocomplete(decode(a)) end
+    if kind == "render_with" then return render_with(a, b, c) end
+    if kind == "route" then return route(a, b, c) end
+    if kind == "bus" then
+      bus_deliver(a, decode(b))
+      return {}
+    end
+    if kind == "event" then
+      local payload = decode(b)
+      if a == "user_bash" then return on_user_bash(b, payload) end
+      if a == "before_agent_start" then return on_before_agent_start(payload) end
+      if a == "context" or a == "context_with_system" then return on_context(a, payload) end
+      if a == "before_provider_request" then return on_provider_request(payload) end
+      if a == "before_provider_headers" then return on_provider_headers(payload) end
+      if a == "message_end" then
+        legacy_event(a, b)
+        return on_message_end(payload)
+      end
+      if a == "project_trust" then
+        legacy_event(a, b)
+        return on_project_trust(c, b, payload)
+      end
+      if a == "cache_warming_decision" then
+        legacy_event(a, b)
+        return on_warming(b, payload)
+      end
+      if a == "resources_discover" then return on_resources(b, payload) end
+      if a == "prepare_turn" then return on_prepare_turn(b, payload, c ~= "" and c or nil) end
+      if string.sub(c, 1, 6) == "first:" then return first_result(a, string.sub(c, 7), b, payload) end
+      return on_event(a, b, payload)
+    end
+    error("unknown dispatch " .. tostring(kind))
+  end)
+  if not ok then
+    note_error(kind == "event" and a or kind, reply)
+    reply = { failed = fail_text(reply) }
+  end
+  if not istable(reply) then reply = {} end
+  if #P.errors > 0 then reply.errors = P.errors end
+  local encoded, text = pcall(pi.json.encode, reply)
+  if encoded then return text end
+  return pi.json.encode({ failed = "the handler's result could not be converted: " .. fail_text(text), errors = { { event = tostring(kind), error = fail_text(text) } } })
+end
+"#
+}

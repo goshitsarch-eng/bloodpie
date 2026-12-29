@@ -34,6 +34,10 @@ pub enum Msg {
     Navigated { summary: str, revision: str, editor_text: str = "", leaf: str = "" },
     Compacted { summary: str, cut: u64, cost_micro: u64 = 0, details: str = "", tokens_before: u64 = 0, problem: str = "" },
     LlamaList { items: Vec<str>, note: str = "", picker: str = "llama", repo: str = "" },
+    /// Extension work ended (`bloodpie.ext.host_job`): a typed line that no
+    /// extension took goes on as `text`; `lines` are run next as if typed.
+    /// `held` says the job had made the app busy.
+    Typed { text: str, handled: bool, lines: Vec<str>, held: bool },
 }
 
 /// One unit of generation work for the worker task.
@@ -59,6 +63,11 @@ pub layer ChannelDeltas(sink: std.sync.Shared<std.sync.Mutex<std.sync.Sink<Msg>>
     fn event(kind: str, text: str) {
         if kind == "extension_ui" {
             std.sync.Shared.with_mutex<std.sync.Sink<Msg>, ()>(sink, { mut sk => { let _sent = sk.send(move Msg.Note { text: "[ui] $text" }) } })
+            let _woke = waker.wake()
+        }
+        if kind == "extension_error" {
+            // A handler of an extension failed; the run goes on.
+            std.sync.Shared.with_mutex<std.sync.Sink<Msg>, ()>(sink, { mut sk => { let _sent = sk.send(move Msg.Note { text: bloodpie.ext.error_line(text, true) }) } })
             let _woke = waker.wake()
         }
         if kind == "llama_progress" {
@@ -220,6 +229,10 @@ pub struct State {
     home: str = "",
     agent_root: str = "",
     exts: Vec<bloodpie.ext.Extension> = [],
+    /// The typed line the extensions have already seen, on its way to be sent.
+    ext_seen: str = "",
+    /// The keys of the shortcuts extensions registered.
+    ext_keys: Vec<str> = [],
     thinking: bloodpie.ai.ThinkingLevel = bloodpie.ai.ThinkingLevel.Off,
     theme_name: str = "dark",
     llama_url: str = "",
@@ -1838,7 +1851,7 @@ pub fn submit(mut s: State) needs { bloodpie.ai.Classifier, bloodpie.ai.ImageGen
     }
     if text == "/reload" {
         let found = bloodpie.ext.resources_discover(s.exts.clone(), ".", "reload")
-        s.system = bloodpie.cli.run_system_prompt(s.launch.clone(), s.home.clone(), bloodpie.config.work_dir(), s.trusted, found.0.clone())
+        s.system = bloodpie.cli.run_system_prompt(s.launch.clone(), s.home.clone(), bloodpie.config.work_dir(), s.trusted, found.0.clone(), "", "", "", s.exts)
         s.catalog = bloodpie.resources.load_catalog(bloodpie.cli.resource_query(s.launch, s.home, bloodpie.config.work_dir(), s.trusted, found.0, found.1))
         apply_keybindings(mut s, s.home.clone())
         s.lines.push(move "(reloaded system prompt, skills, prompts, keybindings; extensions reload each turn)".clone())
@@ -2014,6 +2027,7 @@ fn on(mut s: State, move msg: Msg) -> tui.Action {
             s.statuses = kept
             .Redraw
         },
+        .Typed { .. } => .Redraw,
         .Title { text } => { s.custom_title = text.clone(); .Redraw },
         .Widget { text } => {
             let tab = text.find("\t") ?? text.len()
@@ -2277,6 +2291,20 @@ fn worker(work: std.sync.Channel<Work>, inbox: std.sync.Shared<std.sync.Mutex<st
                     let _ = waker.wake()
                     continue(guard + 1)
                 }
+                if kind == "typed" || kind == "key" || kind == "start" {
+                    // Extension code runs here, where a dialog can wait for its answer.
+                    std.sync.Shared.release_mutex(move steer)
+                    std.tasks.CancelSource.close(move cancel)
+                    let own = bloodpie.cli.launch_exts(launch, agent_root.clone(), home.clone(), ".", trusted)
+                    let outcome = provide { ChannelDeltas(inbox, waker), std.sys.SystemStdio } {
+                        bloodpie.ext.publish_run(ui, model, bloodpie.rpc.thinking_name(thinking), session_file, bloodpie.session.session_id_of_file(session_file.clone()), session_name, system, trusted, route_catalog, [], bloodpie.ai.context_tokens(history))
+                        bloodpie.ext.host_job(own, kind, prompt, bloodpie.cli.given_flags(launch), ".", ui)
+                    }
+                    std.sync.Shared.release_mutex(move ui)
+                    send_msg(inbox, move Msg.Typed { text: outcome.text.clone(), handled: outcome.handled, lines: outcome.lines.clone(), held: kind != "start" })
+                    let _woke = waker.wake()
+                    continue(guard + 1)
+                }
                 if kind == "bash" {
                     std.sync.Shared.release_mutex(move ui)
                     std.sync.Shared.release_mutex(move steer)
@@ -2468,6 +2496,8 @@ fn worker(work: std.sync.Channel<Work>, inbox: std.sync.Shared<std.sync.Mutex<st
                 let was = revision.clone()
                 let reply_turn: Option<bloodpie.agent.Turn> = provide { ChannelDeltas(inbox, waker) , std.sys.SystemStdio } {
                     try {
+                        // What `ctx` says in extension handlers during this turn.
+                        if !exts.is_empty() { bloodpie.ext.publish_run(ui, model, bloodpie.rpc.thinking_name(thinking), session_file, bloodpie.session.session_id_of_file(session_file.clone()), session_name, system, trusted, route_catalog, [], bloodpie.ai.context_tokens(history)) }
                         let request = bloodpie.turn.Request {
                             prompt: prompt.clone(), thinking: thinking, cwd: ".",
                             agent_root: agent_root.clone(), shell: shell, prefix: "",
@@ -2483,6 +2513,12 @@ fn worker(work: std.sync.Channel<Work>, inbox: std.sync.Shared<std.sync.Mutex<st
                         std.sys.IoError { .. } => { problem = "I/O error during generation"; .None },
                     }
                 }
+                // What extension code asked for during the turn runs when the turn has ended.
+                let wanted = provide { ChannelDeltas(inbox, waker), std.sys.SystemStdio } {
+                    let live = exts.clone()
+                    bloodpie.ext.settle(mut live, ".", ui)
+                }
+                if !wanted.lines.is_empty() { send_msg(inbox, move Msg.Typed { text: "", handled: true, lines: wanted.lines.clone(), held: false }) }
                 let reply: Option<bloodpie.ai.Message> = match reply_turn { .Some(tn) => .Some(tn.reply.clone()), .None => .None }
                 if journaled && reply_turn is .None {
                     // What the run had finished stays in the session file, and the conversation goes on from it.
@@ -2819,6 +2855,30 @@ fn steer_text_of(mut s: State) -> str needs { std.sys.Fs } {
     if sent.0.starts_with("/") && !sent.1 { "" } else { sent.0.clone() }
 }
 
+
+/// Hands extension work to the worker, where a handler may ask a question
+/// and wait: a typed line ("typed"), a shortcut ("key") or the start of the
+/// session ("start"). False when the worker did not take it.
+fn send_ext(s: State, sink: std.sync.Sink<Work>, cancel_box: std.sync.Shared<std.sync.Mutex<std.tasks.CancelSource>>, steer_box: std.sync.Shared<std.sync.Mutex<Vec<str>>>, ui_box: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>, kind: str, text: str) -> bool needs { std.tasks.Tasks } {
+    let job = Work { kind: kind.clone(), prompt: text.clone(), model: s.model.clone(), system: s.system.clone(), history: [], thinking: s.thinking,
+        cancel: reset_cancel(cancel_box), steer: steer_box.share(), ui: ui_box.share(), home: s.home.clone(), agent_root: s.agent_root.clone(),
+        trusted: s.trusted, session_file: s.session_file.clone(), session_name: s.session_name.clone(), route_catalog: s.models.clone() }
+    match sink.try_send(move job) {
+        .Ok(_) => true,
+        .Err(.Full { item }) => { let Work { cancel: c5, steer: st5, ui: u5, .. } = item; std.tasks.CancelSource.close(move c5); std.sync.Shared.release_mutex(move st5); std.sync.Shared.release_mutex(move u5); false },
+        .Err(.Closed { item }) => { let Work { cancel: c6, steer: st6, ui: u6, .. } = item; std.tasks.CancelSource.close(move c6); std.sync.Shared.release_mutex(move st6); std.sync.Shared.release_mutex(move u6); false },
+    }
+}
+
+/// The extension shortcut this key event is, "" when it is none.
+fn ext_key(s: State, ev: terminal.Event) -> str {
+    for key in s.ext_keys {
+        let parsed = bloodpie.tui.parse_chord(key)
+        if parsed.0 != 0 && tui.matches_chord(tui.chord(parsed.0, parsed.1), ev) { return key.clone() }
+    }
+    ""
+}
+
 fn enqueue_or_submit(mut s: State, sink: std.sync.Sink<Work>, cancel_box: std.sync.Shared<std.sync.Mutex<std.tasks.CancelSource>>, steer_box: std.sync.Shared<std.sync.Mutex<Vec<str>>>, ui_box: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) -> tui.Action needs { bloodpie.ai.Classifier, bloodpie.ai.ImageGen, bloodpie.ai.Transport, std.sys.Fs, std.sys.Process , http.Client, std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Env, bloodpie.ai.Deltas, std.sys.Stdio} {
     let text = s.input.text().trim().clone()
     if !bloodpie.codemode.ui_pending(ui_box).is_empty() {
@@ -2926,6 +2986,17 @@ fn enqueue_or_submit(mut s: State, sink: std.sync.Sink<Work>, cancel_box: std.sy
         }
         return .Redraw
     }
+    // Extensions see a typed line first (Pi extension commands and `input`),
+    // but not the app's own commands.
+    let own_command = "/${bloodpie.resources.command_parts(text).0}"
+    if !s.busy && text != s.ext_seen && own_command != "/help" && !bloodpie.coding.slash_commands().contains(own_command) && bloodpie.ext.wants_typed(s.exts, text) {
+        if send_ext(s, sink, cancel_box, steer_box, ui_box, "typed", text) {
+            s.input.clear()
+            s.busy = true
+            return .Redraw
+        }
+    }
+    s.ext_seen = ""
     // A prompt template or a skill command goes on as the text it stands for.
     let sent = expand_resources(mut s, text)
     if sent.1 { text = sent.0.clone() }
@@ -3155,9 +3226,15 @@ fn boot_state(settings: bloodpie.config.Settings, theme_setting: str, theme_colo
     state.launch = launch.clone()
     state.term_env = bloodpie.env.terminal_env()
     let startup_exts = bloodpie.cli.launch_exts(launch.clone(), bloodpie.config.agent_root(home.clone()), home.clone(), ".", trusted)
-    let unclaimed = bloodpie.cli.unknown_flags_error(options.unknown_flags.clone(), [])
+    let unclaimed = bloodpie.cli.unknown_flags_error(options.unknown_flags.clone(), bloodpie.ext.flag_names(startup_exts))
     if !unclaimed.is_empty() { state.start_errors.push(move unclaimed) }
+    let _flag_values = bloodpie.ext.flag_values(startup_exts, bloodpie.cli.given_flags(options), mut state.start_errors)
+    for note in bloodpie.ext.load_notes(startup_exts) { state.start_errors.push(move note.clone()) }
     state.exts = startup_exts.clone()
+    // The app's own keys stay its own; the notes say which shortcuts lost.
+    let own_keys: Vec<str> = []
+    for binding in bloodpie.tui.default_keybindings() { own_keys.push(move binding[0..(binding.find(":") ?? binding.len())].clone()) }
+    state.ext_keys = bloodpie.ext.shortcut_keys(startup_exts, own_keys, mut state.lines)
     let startup_regs = bloodpie.ext.all_provider_regs(startup_exts.clone())
     if !startup_regs.is_empty() { state.models = bloodpie.catalog.apply_provider_regs(state.models.clone(), startup_regs) }
     for vm in bloodpie.ext.virtual_models(startup_exts.clone()) { state.models.push(move vm.clone()) }
@@ -3183,7 +3260,7 @@ fn boot_state(settings: bloodpie.config.Settings, theme_setting: str, theme_colo
         }
     }
     let tui_discovered = bloodpie.ext.resources_discover(startup_exts.clone(), ".", "startup")
-    state.system = bloodpie.cli.run_system_prompt(launch.clone(), home.clone(), bloodpie.config.work_dir(), trusted, tui_discovered.0.clone())
+    state.system = bloodpie.cli.run_system_prompt(launch.clone(), home.clone(), bloodpie.config.work_dir(), trusted, tui_discovered.0.clone(), "", "", "", startup_exts)
     state.catalog = bloodpie.resources.load_catalog(bloodpie.cli.resource_query(launch, home, bloodpie.config.work_dir(), trusted, tui_discovered.0, tui_discovered.1))
     state.home = home.clone()
     state.agent_root = bloodpie.config.agent_root(home.clone())
@@ -3235,6 +3312,23 @@ fn boot_state(settings: bloodpie.config.Settings, theme_setting: str, theme_colo
 fn step(mut s: State, move msg: Msg, work_sink: std.sync.Sink<Work>, cancel_box: std.sync.Shared<std.sync.Mutex<std.tasks.CancelSource>>, steer_box: std.sync.Shared<std.sync.Mutex<Vec<str>>>, ui_box: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) -> tui.Action needs { bloodpie.ai.Classifier, bloodpie.ai.ImageGen, bloodpie.ai.Transport, std.sys.Fs, std.sys.Process, http.Client, std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Env, bloodpie.ai.Deltas, std.sys.Stdio } {
     if msg is .Send {
         enqueue_or_submit(mut s, work_sink, cancel_box, steer_box, ui_box)
+    } else if msg is .Typed { text, handled, lines, held } {
+        // Extension work ended: the line goes on unless an extension took it,
+        // then what the extensions asked for, each as if typed.
+        if held { s.busy = false }
+        let queue: Vec<str> = []
+        if !handled { queue.push(move text.clone()) }
+        for l in lines { queue.push(move l.clone()) }
+        let draft = s.input.text().clone()
+        let act: tui.Action = .Redraw
+        for q in queue {
+            if s.busy { s.followups.push(move q.clone()); continue }
+            s.ext_seen = q.clone()
+            s.input.set_text(move q.clone())
+            act = enqueue_or_submit(mut s, work_sink, cancel_box, steer_box, ui_box)
+        }
+        s.input.set_text(move draft)
+        act
     } else {
         let success = if msg is .LoginFinished { problem } { problem.is_empty() } else { false }
         if msg is .LoginLink { url } {
@@ -3288,6 +3382,10 @@ fn step(mut s: State, move msg: Msg, work_sink: std.sync.Sink<Work>, cancel_box:
 fn handle_event(mut s: State, ev: terminal.Event, rx: [u8], work_sink: std.sync.Sink<Work>, cancel_box: std.sync.Shared<std.sync.Mutex<std.tasks.CancelSource>>, steer_box: std.sync.Shared<std.sync.Mutex<Vec<str>>>, ui_box: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) -> tui.Action needs { bloodpie.ai.Classifier, bloodpie.ai.ImageGen, bloodpie.ai.Transport, std.sys.Fs, std.sys.Process, http.Client, std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Env, bloodpie.ai.Deltas, std.sys.Stdio } {
     if ev is .Key { kind: release, .. } && release == terminal.KEY_RELEASE {
         .None
+    } else if !s.busy && !s.signing_in && s.picker_kind.is_empty() && s.pending_login.is_empty() && !ext_key(s, ev).is_empty() {
+        // A shortcut an extension registered (Pi `registerShortcut`).
+        if send_ext(s, work_sink, cancel_box, steer_box, ui_box, "key", ext_key(s, ev)) { s.busy = true }
+        .Redraw
     } else if s.signing_in {
         if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) || tui.matches_chord(tui.chord('c', terminal.MOD_CTRL), ev) {
             std.sync.Shared.with_mutex<std.tasks.CancelSource, ()>(cancel_box, { mut src => src.cancel() })
@@ -4423,6 +4521,8 @@ fn session(wake: terminal.WakeChannel, inbox: std.sync.Channel<Msg>, inbox_sink:
     let work_sink = work.sink()
     let left: Vec<str> = []
     let launch = state.launch.clone()
+    // The session starts for the extensions (Pi `session_start`), in the worker.
+    if !state.exts.is_empty() { let _started = send_ext(state, work_sink, cancel_box, steer_box, ui_box, "start", "") }
     let status = scope {
         let task = fork { worker(work, inbox_sink, waker, 100, launch.clone()) }
         let rt = tui.Runtime.new<Msg>(80, 24, theme, driver_caps, tui.RunConfig { title: window_title(bloodpie.config.work_dir()), mouse: track_mouse })
