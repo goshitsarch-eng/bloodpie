@@ -34,5 +34,21 @@ RUN set -eu; \
   rm -rf /tmp/blood.tar.gz /tmp/wgpu.zip /tmp/wgpu; \
   blood --version
 
-COPY release-cc /usr/local/bin/release-cc
-RUN chmod 755 /usr/local/bin/release-cc
+# On x86-64, the ARM64 windowing libraries and wgpu, to cross-compile the desktop app.
+RUN set -eu; [ "$(uname -m)" = x86_64 ] || exit 0; \
+  dpkg --add-architecture arm64; \
+  sed -i 's/^deb http/deb [arch=amd64] http/' /etc/apt/sources.list; \
+  for s in jammy jammy-updates jammy-security; do \
+    echo "deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports $s main universe"; \
+  done >/etc/apt/sources.list.d/arm64.list; \
+  apt-get update; \
+  apt-get install -y --no-install-recommends libc6-dev:arm64 libwayland-dev:arm64 libxkbcommon-dev:arm64 \
+    libxkbcommon-x11-dev:arm64 libxcb1-dev:arm64 libxcb-randr0-dev:arm64 libfreetype-dev:arm64 \
+    libharfbuzz-dev:arm64 libfontconfig-dev:arm64; \
+  curl -fsSLo /tmp/wgpu.zip https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-aarch64-release.zip; \
+  echo "015fcdf1dbae82e614a783cc38017e5399ae0927a889fe9b69c9b664bc61b47a  /tmp/wgpu.zip" | sha256sum -c; \
+  mkdir -p /opt/wgpu-arm64; unzip -q /tmp/wgpu.zip -d /opt/wgpu-arm64; \
+  rm -rf /var/lib/apt/lists/* /tmp/wgpu.zip
+
+COPY release-cc release-cc-arm64 /usr/local/bin/
+RUN chmod 755 /usr/local/bin/release-cc /usr/local/bin/release-cc-arm64

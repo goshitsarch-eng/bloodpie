@@ -80,6 +80,7 @@ def main():
     parser.add_argument("-o", "--out", default=str(ROOT / "dist" / "bloodpie-desktop"))
     parser.add_argument("--check", action="store_true", help="type-check only")
     parser.add_argument("--test", action="store_true", help="also run the desktop tests")
+    parser.add_argument("--target", help="cross-compile the app for this Blood target; tests still run natively")
     parser.add_argument("--lock", action="store_true", help="refresh gui/workspace.lock")
     options = parser.parse_args()
 
@@ -95,7 +96,8 @@ def main():
         # The tests draw nothing. A BLOOD_CC wrapper that adds wgpu headers from
         # outside the package is refused by `blood test`, so leave it out here.
         blood("test", "desktop", env={k: v for k, v in os.environ.items() if k != "BLOOD_CC"})
-    blood("build", "desktop.main", "-o", str(pathlib.Path(options.out).resolve()))
+    target = ["--target", options.target] if options.target else []
+    blood("build", "desktop.main", *target, "-o", str(pathlib.Path(options.out).resolve()))
 
 
 if __name__ == "__main__":
