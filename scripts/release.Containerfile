@@ -10,8 +10,9 @@ RUN apt-get update \
   && gpg --dearmor -o /usr/share/keyrings/llvm.gpg /tmp/llvm.asc \
   && echo 'deb [signed-by=/usr/share/keyrings/llvm.gpg] https://apt.llvm.org/jammy/ llvm-toolchain-jammy-19 main' >/etc/apt/sources.list.d/llvm.list \
   && apt-get update \
-  && apt-get install -y --no-install-recommends clang-19 libc6-dev make git python3 unzip binutils dpkg-dev rpm ripgrep \
+  && apt-get install -y --no-install-recommends clang-19 libc6-dev make git python3 unzip binutils binutils-multiarch dpkg-dev rpm ripgrep \
        libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-randr0-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev \
+  && if [ "$(uname -m)" = x86_64 ]; then apt-get install -y --no-install-recommends lld-19 gcc-aarch64-linux-gnu libc6-dev-arm64-cross; fi \
   && rm -rf /var/lib/apt/lists/* /tmp/llvm.asc
 
 # Pinned downloads, checked against the publishers' release checksums.

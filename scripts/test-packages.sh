@@ -5,6 +5,9 @@ set -u
 dir=$(cd "${1:-dist/release}" && pwd) || exit 1
 engine=${ENGINE:-podman}
 failed=0
+# ARM64 packages run under emulation (needs qemu-user-static registered with binfmt).
+platform=linux/amd64
+if ls "$dir"/*_arm64.deb >/dev/null 2>&1; then platform=linux/arm64; fi
 
 # Offline prompt, plus a model count that only the packaged catalog can produce.
 smoke='
@@ -26,7 +29,7 @@ echo "desktop rendered a frame"
 
 check() { # name image script
     echo "== $1"
-    if "$engine" run --rm --security-opt label=disable -v "$dir:/pkg:ro" "$2" sh -ec "$3" >"/tmp/package-test-$$.log" 2>&1; then
+    if "$engine" run --rm --platform "$platform" --security-opt label=disable -v "$dir:/pkg:ro" "$2" sh -ec "$3" >"/tmp/package-test-$$.log" 2>&1; then
         grep -E '^(bloodpie |anthropic models|desktop rendered)' "/tmp/package-test-$$.log"
         echo "PASS $1"
     else
