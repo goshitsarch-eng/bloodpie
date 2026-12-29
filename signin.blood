@@ -1,0 +1,2082 @@
+/// Account sign-in for every provider that has one (Pi
+/// `packages/ai/src/auth/oauth/*` and `auth/resolve.ts`).
+///
+/// Each sign-in is a small state machine that a host drives, so the command
+/// line, the terminal app and the desktop app share one implementation:
+///
+///   1. `methods(provider)`      the ways to sign in (a host asks when there are several)
+///   2. `questions(provider, m)` text a host asks first (GitHub Enterprise domain)
+///   3. `start(...)`             returns a `Flow`: the address to open, the device
+///                               code to show, the prompt for a pasted answer
+///   4. browser flows:           `wait_callback(flow, ...)` listens for the redirect;
+///                               `finish(root, flow, text)` takes that redirect or
+///                               what the user pasted and stores the credential
+///      device flows:            `poll(root, mut flow)` asks once; the host waits
+///                               `flow.interval_ms` between calls
+///
+/// `renew_if_due(root, provider)` renews a stored account token before it
+/// expires; the HTTP transport calls it before every request.
+///
+/// No function here logs a credential or puts one in an error text: error
+/// texts carry the status and the server's `error` and `error_description`
+/// fields only, never a response body that could hold a token.
+namespace bloodpie.signin
+
+@derive(std.Show)
+pub struct SigninError { message: str }
+
+/// One way to sign in to a provider's account.
+pub struct Method { id: str = "", label: str = "" }
+
+/// One line of text a host asks for before `start`.
+pub struct Question { id: str = "", message: str = "", placeholder: str = "" }
+
+/// A stored account credential: auth.json `{"type":"oauth", access, refresh,
+/// expires, …}`. `fields` are the other string fields (accountId,
+/// enterpriseUrl, gateway, clientId, …), `lists` the string arrays
+/// (availableModelIds, scopes, …).
+pub struct Credential { access: str = "", refresh: str = "", expires: u64 = 0, fields: Vec<(str, str)> = [], lists: Vec<(str, Vec<str>)> = [] }
+
+/// A sign-in in progress. Plain data: the host keeps it between steps.
+pub struct Flow {
+    provider: str = "", method: str = "", name: str = "",
+    /// Address to open in a browser.
+    url: str = "",
+    /// Device code to enter at `url` ("" for browser flows).
+    user_code: str = "",
+    instructions: str = "",
+    /// What to tell the user while waiting ("Listening for …").
+    progress: str = "",
+    /// Prompt for a pasted code or address ("" when nothing can be pasted).
+    paste_prompt: str = "", paste_placeholder: str = "",
+    /// Browser redirect listener: 0 means there is none.
+    listen_host: str = "", listen_port: u16 = 0, listen_path: str = "", redirect: str = "",
+    state: str = "", verifier: str = "", nonce: str = "",
+    /// Device polling: wait `interval_ms` between polls, give up at `deadline_ms`.
+    device_code: str = "", interval_ms: u64 = 5000, deadline_ms: u64 = 0, slowed: bool = false,
+    extra: Vec<(str, str)> = [],
+}
+
+pub enum Step { Pending, Done { credential: Credential }, Failed { message: str } }
+
+const ANTHROPIC_CLIENT: str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
+const ANTHROPIC_AUTHORIZE: str = "https://claude.ai/oauth/authorize"
+const ANTHROPIC_TOKEN: str = "https://platform.claude.com/v1/oauth/token"
+const ANTHROPIC_COPY_REDIRECT: str = "https://platform.claude.com/oauth/code/callback"
+const ANTHROPIC_SCOPES: str = "org:create_api_key user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload"
+const CODEX_CLIENT: str = "app_EMoamEEZ73f0CkXaXp7hrann"
+const CODEX_TOKEN: str = "https://auth.openai.com/oauth/token"
+const CODEX_REDIRECT: str = "http://localhost:1455/auth/callback"
+const CHATGPT_TOKEN: str = "https://auth.openai.com/api/accounts/oauth/token"
+const CHATGPT_REDIRECT: str = "http://127.0.0.1:1455/auth/callback"
+const CHATGPT_RESOURCE: str = "https://api.openai.com/v1"
+const CHATGPT_DIRECT_SCOPE: str = "chatgpt.tokens.use.direct"
+const XAI_CLIENT: str = "b1a00492-073a-47ea-816f-4c329264a828"
+const XAI_TOKEN: str = "https://auth.x.ai/oauth2/token"
+const KIMI_CLIENT: str = "17e5f671-d194-4dfb-9706-5516cb48c098"
+const KIMI_HOST: str = "https://auth.kimi.com"
+const META_CLIENT: str = "1031625952748946"
+const RADIUS_CLIENT: str = "pi-gateway"
+const DEVICE_GRANT: str = "urn:ietf:params:oauth:grant-type:device_code"
+/// Pi's Number.MAX_SAFE_INTEGER: a key that never expires (OpenRouter).
+pub const NEVER: u64 = 9007199254740991
+/// Pi DEFAULT_OAUTH_MINIMUM_VALIDITY_MS.
+pub const RENEW_MARGIN_MS: u64 = 300000
+pub const COPILOT_DEFAULT_BASE: str = "https://api.individual.githubcopilot.com"
+
+/// Pi's default Radius gateway and its `PI_RADIUS_GATEWAY` override,
+/// normalized as Pi does (scheme added, trailing slashes removed).
+pub fn radius_gateway(configured: str) -> str {
+    let raw = configured.trim().clone()
+    if raw.is_empty() { return "https://radius.pi.dev" }
+    let with_scheme = if raw.contains("://") { raw } else { "https://$raw".clone() }
+    strip_slashes(with_scheme)
+}
+
+fn strip_slashes(url: str) -> str {
+    let out = url.clone()
+    while out.ends_with("/") { out = out[0..out.len() - 1].clone() }
+    out
+}
+
+/// `scheme://host[:port]` of an address ("" when it is not http or https).
+pub fn origin_of(url: str) -> str {
+    let start: u64 = if url.starts_with("https://") { 8 } else if url.starts_with("http://") { 7 } else { 0 }
+    if start == 0 { return "" }
+    let rest = url[start..url.len()].clone()
+    let end = rest.len()
+    for mark in ["/", "?", "#"] {
+        let at = rest.find(mark) ?? rest.len()
+        if at < end { end = at }
+    }
+    if end == 0 { return "" }
+    "${url[0..start]}${rest[0..end].lower()}"
+}
+
+/// The provider's name as Pi shows it.
+pub fn provider_name(provider: str) -> str {
+    match provider {
+        "anthropic" => "Anthropic",
+        "openai" => "OpenAI",
+        "openai-codex" => "OpenAI Codex",
+        "github-copilot" => "GitHub Copilot",
+        "openrouter" => "OpenRouter",
+        "radius" => "Radius",
+        "xai" => "xAI",
+        "kimi-coding" => "Kimi For Coding",
+        "meta" => "Meta",
+        "google-ai-ultra" => "Google AI Ultra plan",
+        _ => provider.clone(),
+    }
+}
+
+/// The account sign-in's name in the provider list ("" when the provider
+/// has none): Pi `OAuthAuth.name`.
+pub fn account_name(provider: str) -> str {
+    match provider {
+        "anthropic" => "Anthropic (Claude Pro/Max)",
+        "openai" => "OpenAI (ChatGPT subscription)",
+        "openai-codex" => "OpenAI (ChatGPT Plus/Pro)",
+        "github-copilot" => "GitHub Copilot",
+        "openrouter" => "OpenRouter OAuth",
+        "radius" => "Radius",
+        "xai" => "xAI (Grok/X subscription)",
+        "kimi-coding" => "Kimi Code (subscription)",
+        "meta" => "Meta (Muse subscription)",
+        "google-ai-ultra" => "Google AI Ultra plan",
+        _ => "",
+    }
+}
+
+/// Label of the sign-in action (Pi `loginLabel`), "" for the default.
+pub fn login_label(provider: str) -> str {
+    match provider {
+        "openai" => "Sign in with ChatGPT",
+        "openrouter" => "Sign in with OpenRouter",
+        "xai" => "Sign in with SuperGrok or X Premium",
+        "kimi-coding" => "Sign in with Kimi Code",
+        "meta" => "Sign in with Meta",
+        "google-ai-ultra" => "Sign in with Google (AI Ultra)",
+        _ => "",
+    }
+}
+
+pub fn has_account_signin(provider: str) -> bool { !account_name(provider).is_empty() }
+
+/// Every provider id with an account sign-in.
+pub fn account_providers() -> Vec<str> {
+    ["anthropic", "github-copilot", "google-ai-ultra", "kimi-coding", "meta", "openai", "openai-codex", "openrouter", "radius", "xai"]
+}
+
+/// The question shown above `methods` when there are several.
+pub fn method_prompt(provider: str) -> str {
+    match provider {
+        "anthropic" => "Select Anthropic login method:",
+        "openai-codex" => "Select OpenAI Codex login method:",
+        "radius" => "Sign in to Radius:",
+        _ => "",
+    }
+}
+
+/// The ways to sign in, the default first. Empty when the provider has no
+/// account sign-in.
+pub fn methods(provider: str) -> Vec<Method> {
+    match provider {
+        "anthropic" => [Method { id: "browser", label: "Browser login (default)" }, Method { id: "copy_code", label: "Copy code login (headless)" }],
+        "openai-codex" => [Method { id: "browser", label: "Browser login (default)" }, Method { id: "device_code", label: "Device code login (headless)" }],
+        "radius" => [Method { id: "browser", label: "Sign in with browser (recommended)" }, Method { id: "device-code", label: "Sign in with device code (when signing in from another device)" }],
+        "openai" | "openrouter" | "google-ai-ultra" => [Method { id: "browser", label: "Browser login" }],
+        "github-copilot" | "xai" | "kimi-coding" | "meta" => [Method { id: "device", label: "Device code login" }],
+        _ => [],
+    }
+}
+
+/// Text to ask for before `start` (answers go in by `id`).
+pub fn questions(provider: str, method: str) -> Vec<Question> {
+    let _ = method
+    if provider == "github-copilot" {
+        return [Question { id: "enterprise", message: "GitHub Enterprise URL/domain (blank for github.com)", placeholder: "company.ghe.com" }]
+    }
+    []
+}
+
+/// The warning Pi shows after an Anthropic subscription sign-in (unless
+/// `warnings.anthropicExtraUsage` is false), "" for other providers.
+pub fn after_signin_warning(provider: str) -> str {
+    if provider == "anthropic" { "Anthropic subscription auth is active. Third-party usage now draws from extra usage and is billed per token, not your Claude plan limits. Manage extra usage at https://claude.ai/settings/usage." } else { "" }
+}
+
+fn answer(answers: Vec<(str, str)>, id: str) -> str {
+    for a in answers { if a.0 == id { return a.1.trim().clone() } }
+    ""
+}
+
+pub fn extra(flow: Flow, name: str) -> str {
+    for e in flow.extra { if e.0 == name { return e.1.clone() } }
+    ""
+}
+
+/// Whose sign-in a flow runs: the provider's own, or Radius's for a
+/// models.json provider declared with `oauth: "radius"`.
+fn flow_kind(flow: Flow) -> str {
+    let kind = extra(flow, "kind")
+    if kind.is_empty() { flow.provider.clone() } else { kind }
+}
+
+/// Pi `selectAuthType` for `auth login <provider> --api-key`: "" when the
+/// provider takes a key, else why it does not. Every provider with an
+/// account sign-in also takes a key, except these two.
+pub fn api_key_login_problem(provider: str) -> str {
+    if provider == "google-ai-ultra" || provider == "openai-codex" { return "${provider_name(provider)} has no API key login. Omit --api-key to sign in." }
+    ""
+}
+
+/// The gateway of a models.json provider declared with `oauth: "radius"`
+/// (Pi: such a provider signs in with Radius at its own base URL, and it
+/// may carry a built-in id, which it then replaces), "" for any other.
+pub fn models_gateway(root: str, provider: str) -> str needs { std.sys.Fs } {
+    for d in bloodpie.modelsfile.radius_providers(root) { if d.0 == provider { return d.1.clone() } }
+    ""
+}
+
+/// Start the Radius sign-in of such a provider: the same two methods as
+/// Radius ("browser", "device-code"), against `gateway`, and the
+/// credential is kept under the provider's own id with that gateway, so
+/// its token is renewed there and sent nowhere else.
+pub fn start_gateway(root: str, provider: str, gateway: str, method: str) -> Flow needs { http.Client, std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Fs } fails { SigninError } {
+    let flow = start(root, "radius", method, [("gateway", gateway.clone())])?
+    flow.provider = provider.clone()
+    flow.name = provider.clone()
+    flow.extra.push(move ("kind", "radius"))
+    flow
+}
+
+pub fn field(cred: Credential, name: str) -> str {
+    for f in cred.fields { if f.0 == name { return f.1.clone() } }
+    ""
+}
+
+pub fn list(cred: Credential, name: str) -> Vec<str> {
+    for l in cred.lists { if l.0 == name { return l.1.clone() } }
+    []
+}
+
+fn enc(v: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, v, .Component)
+    out
+}
+
+fn form(fields: Vec<(str, str)>) -> str {
+    let parts: Vec<str> = []
+    for f in fields { parts.push(move "${enc(f.0.clone())}=${enc(f.1.clone())}".clone()) }
+    std.text.join(parts, "&")
+}
+
+fn esc(s: str) -> str { bloodpie.rpc.esc(s) }
+
+fn now_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1000000).to_u64() }
+
+/// When a token that lives `lifetime_s` should be renewed: `skew_ms` early.
+fn expiry(now: u64, lifetime_s: u64, skew_ms: u64) -> u64 {
+    let end = now + lifetime_s * 1000
+    if end > skew_ms { end - skew_ms } else { 1 }
+}
+
+fn jstr(body: str, key: str) -> str {
+    let got: Option<str> = try { std.json.Cursor.new(std.bytes.of_str(body).view_of()).opt_str(key)? ?? "" }
+    got ?? ""
+}
+
+fn jnum(body: str, key: str) -> u64 {
+    try { std.json.Cursor.new(std.bytes.of_str(body).view_of()).opt_u64(key)? ?? 0 } catch { std.json.Bad { .. } => 0 }
+}
+
+/// The string member `key` of the object member `outer`, "" when absent.
+fn jnested(body: str, outer: str, key: str) -> str {
+    let got: Option<str> = try { std.json.Cursor.new(std.bytes.of_str(body).view_of()).field(outer)?.opt_str(key)? ?? "" }
+    got ?? ""
+}
+
+/// A file's text; "" when it is not there or cannot be read as text (a
+/// missing store is the usual case, not an error).
+fn file_text(path: str) -> str needs { std.sys.Fs } {
+    let text: Option<str> = try { std.sys.Fs.read_text(path)? }
+    text ?? ""
+}
+
+/// `error: description` of an OAuth error body, never the body itself.
+fn oauth_detail(body: str) -> str {
+    let code = jstr(body.clone(), "error")
+    let desc = jstr(body.clone(), "error_description")
+    let said = if desc.is_empty() { jstr(body, "message") } else { desc }
+    if code.is_empty() { said } else if said.is_empty() { code } else { "$code: $said" }
+}
+
+fn with_detail(text: str, body: str) -> str {
+    let d = oauth_detail(body)
+    if d.is_empty() { text.clone() } else { "$text: $d" }
+}
+
+/// Only http and https addresses are shown to the user or opened.
+fn trusted_url(url: str) -> str {
+    if origin_of(url.clone()).is_empty() { "" } else { url.clone() }
+}
+
+struct Reply { status: u16 = 0, body: str = "" }
+
+fn ok(r: Reply) -> bool { r.status >= 200 && r.status < 300 }
+
+fn send(req: http.ClientRequest, what: str) -> Reply needs { http.Client } fails { SigninError } {
+    let timed = req.clone().with_timeout(http.ClientTimeout { total_ms: 30000, idle_ms: 30000, headers_ms: 30000 })
+    let resp = http.Client.execute(timed) catch { e => fail SigninError { message: "$what: ${http.ClientError.describe(e)}" } }
+    let text: Option<str> = try { std.bytes.to_str(resp.body.clone())? }
+    Reply { status: resp.status, body: text ?? "" }
+}
+
+fn post_form(url: str, fields: Vec<(str, str)>, what: str) -> Reply needs { http.Client } fails { SigninError } {
+    let req = http.ClientRequest.post(url).with_text_body(form(fields))
+    let req = req.with_header("Accept", "application/json")?.with_header("Content-Type", "application/x-www-form-urlencoded") catch { _ => fail SigninError { message: "$what: invalid header" } }
+    send(req, what)?
+}
+
+fn post_json(url: str, body: str, bearer: str, what: str) -> Reply needs { http.Client } fails { SigninError } {
+    let req = http.ClientRequest.post(url).with_json_body(body)
+    let req = req.with_header("Accept", "application/json") catch { _ => fail SigninError { message: "$what: invalid header" } }
+    let req = if bearer.is_empty() { req } else { req.with_bearer(bearer) catch { _ => fail SigninError { message: "$what: invalid token" } } }
+    send(req, what)?
+}
+
+fn get_json(url: str, bearer: str, headers: Vec<(str, str)>, what: str) -> Reply needs { http.Client } fails { SigninError } {
+    let req = http.ClientRequest.get(url).with_header("Accept", "application/json") catch { _ => fail SigninError { message: "$what: invalid header" } }
+    let req = if bearer.is_empty() { req } else { req.with_bearer(bearer) catch { _ => fail SigninError { message: "$what: invalid token" } } }
+    for h in headers {
+        req = req.with_header(h.0.clone(), h.1.clone()) catch { _ => fail SigninError { message: "$what: invalid header" } }
+    }
+    send(req, what)?
+}
+
+fn random_token() -> str needs { std.sys.Random } fails { SigninError } {
+    bloodpie.oauth.new_verifier() catch { _ => fail SigninError { message: "No randomness for sign-in" } }
+}
+
+// ---------------------------------------------------------------- storage
+
+/// The auth.json member for a credential: `"provider":{"type":"oauth",…}`.
+pub fn credential_json(provider: str, cred: Credential) -> str {
+    let out = "\"${esc(provider)}\":{\"type\":\"oauth\",\"access\":\"${esc(cred.access.clone())}\",\"refresh\":\"${esc(cred.refresh.clone())}\",\"expires\":${cred.expires}"
+    for f in cred.fields {
+        if !f.1.is_empty() { out.push(",\"${esc(f.0.clone())}\":\"${esc(f.1.clone())}\"") }
+    }
+    for l in cred.lists {
+        let items: Vec<str> = []
+        for v in l.1 { items.push(move "\"${esc(v.clone())}\"".clone()) }
+        out.push(",\"${esc(l.0.clone())}\":[${std.text.join(items, ",")}]")
+    }
+    out.push("}")
+    out
+}
+
+/// Store an account credential in `<root>/auth.json` (owner-only file,
+/// other providers untouched).
+pub fn save(root: str, provider: str, cred: Credential) needs { std.sys.Fs } fails { SigninError } {
+    bloodpie.config.upsert_auth_entry_in(root.clone(), provider.clone(), credential_json(provider, cred)) catch {
+        std.sys.IoError { .. } => fail SigninError { message: "Cannot update $root/auth.json" },
+    }
+}
+
+/// The stored account credential of a provider; `.None` when there is none
+/// or the stored credential is an API key.
+pub fn load(root: str, provider: str) -> Option<Credential> needs { std.sys.Fs } {
+    let text = file_text("$root/auth.json")
+    if text.is_empty() { return .None }
+    let parsed: Option<Option<Credential>> = try {
+        let cur = std.json.Cursor.new(std.bytes.of_str(text).view_of())
+        match cur.get_field(provider.clone())? {
+            .None => .None,
+            .Some(entry) => {
+                if (entry.opt_str("type")? ?? "") != "oauth" {
+                    .None
+                } else {
+                    let cred = Credential {}
+                    let walk = entry
+                    let f = walk.next_field()?
+                    while f is .Some(member) {
+                        let name = member.key_str()?
+                        if name == "access" { cred.access = member.value.as_str()? }
+                        else if name == "refresh" { cred.refresh = member.value.as_str()? }
+                        else if name == "expires" { cred.expires = member.value.as_u64() catch { std.json.Bad { .. } => 0 } }
+                        else if name != "type" {
+                            let kind = member.value.kind()?
+                            if kind is .Str {
+                                cred.fields.push(move (name.clone(), member.value.as_str()?))
+                            } else if kind is .Array {
+                                let items: Vec<str> = []
+                                let arr = member.value
+                                let item = arr.next_elem()?
+                                while item is .Some(el) {
+                                    if el.kind()? is .Str { items.push(move el.as_str()?) }
+                                    item = arr.next_elem()?
+                                }
+                                cred.lists.push(move (name.clone(), items))
+                            }
+                        }
+                        f = walk.next_field()?
+                    }
+                    .Some(cred)
+                }
+            }
+        }
+    }
+    let found: Option<Credential> = match parsed { .Some(inner) => inner, .None => .None }
+    match found {
+        .None => .None,
+        .Some(c) => {
+            // A sign-in saved by an older build holds the GitHub token as
+            // `access`: treat it as the renewable token and exchange it.
+            if provider == "github-copilot" && c.refresh.is_empty() && !c.access.is_empty() && !c.access.contains(";") {
+                .Some(Credential { access: "", refresh: c.access.clone(), expires: 1, fields: c.fields.clone(), lists: c.lists.clone() })
+            } else {
+                .Some(c)
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ start
+
+/// A port for the browser redirect: `preferred` when it is free, else any
+/// free port, else 0 (no listener: the user pastes the address instead).
+/// The listener itself is opened by `wait_callback`.
+fn pick_port(host: str, preferred: u16) -> u16 needs { std.sys.Net } {
+    for want in [preferred, 0] {
+        let addr = listen_addr(host, want)
+        match try std.sys.Net.listen(addr, std.sys.ListenOptions {}) {
+            .Ok(fd) => {
+                let port = std.sys.Net.local_port(fd) catch { std.sys.IoError { .. } => want }
+                std.sys.Net.close_quiet(move fd)
+                if port != 0 { return port }
+            },
+            .Err(_) => {},
+        }
+    }
+    0
+}
+
+fn listen_addr(host: str, port: u16) -> std.sys.SocketAddr {
+    let parts = host.split(".")
+    let ip: u32 = 0x7f00_0001
+    if parts.len() == 4 {
+        let acc: u64 = 0
+        let good = true
+        for p in parts {
+            let n = std.num.parse_u64(p.clone()) catch { std.Malformed { .. } => 256, std.Overflow { .. } => 256 }
+            if n > 255 { good = false }
+            acc = acc * 256 + n
+        }
+        if good { ip = acc.to_u32() }
+    }
+    std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: ip }, port }
+}
+
+/// Pi `PI_OAUTH_CALLBACK_HOST`: the address the redirect listener binds.
+fn callback_host() -> str needs { std.sys.Env } {
+    let h = (std.sys.Env.var("BLOODPIE_OAUTH_CALLBACK_HOST") ?? std.sys.Env.var("PI_OAUTH_CALLBACK_HOST") ?? "").trim().clone()
+    if h.is_empty() { "127.0.0.1" } else { h }
+}
+
+fn query(fields: Vec<(str, str)>) -> str { form(fields) }
+
+/// A stable id for this installation (Pi `getOrCreateDeviceId`), kept in
+/// `<root>/device-id`.
+fn device_id(root: str) -> str needs { std.sys.Fs, std.sys.Random } fails { SigninError } {
+    let path = "$root/device-id"
+    let have = file_text(path.clone()).trim().lower()
+    if have.len() == 36 { return have }
+    let bytes = std.sys.Random.bytes(16) catch { _ => fail SigninError { message: "No randomness for sign-in" } }
+    let hex = std.enc.hex_str(bytes.view_of())
+    let id = "${hex[0..8]}-${hex[8..12]}-4${hex[13..16]}-a${hex[17..20]}-${hex[20..32]}"
+    // An id that cannot be kept still serves this sign-in; the next one makes another.
+    std.sys.Fs.make_dir_all(root) catch { std.sys.IoError { .. } => return id }
+    std.sys.write_text(path, id.clone()) catch { std.sys.IoError { .. } => return id }
+    id
+}
+
+/// Begin a sign-in. Browser methods choose the redirect port and return the
+/// address to open; device methods ask the provider for a device code.
+/// `answers` holds the replies to `questions`, plus optional `gateway`
+/// (Radius), `product` (Radius), `client_id` and `client_secret` (Google AI
+/// Ultra) and `agent_name`.
+pub fn start(root: str, provider: str, method: str, answers: Vec<(str, str)>) -> Flow needs { http.Client, std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Fs } fails { SigninError } {
+    let name = provider_name(provider.clone())
+    let pick = if method.is_empty() { let all = methods(provider.clone()); if all.is_empty() { "" } else { all[0].id.clone() } } else { method.clone() }
+    let flow = Flow { provider: provider.clone(), method: pick.clone(), name: name.clone() }
+    match provider {
+        "anthropic" => {
+            flow.verifier = random_token()?
+            flow.state = flow.verifier.clone()
+            if pick == "copy_code" {
+                flow.redirect = ANTHROPIC_COPY_REDIRECT
+                flow.instructions = "Complete login in your browser, then copy the code Anthropic shows and paste it here."
+                flow.paste_prompt = "Paste the code Anthropic shows after you sign in:"
+                flow.paste_placeholder = "code#state"
+            } else if pick == "browser" {
+                flow.listen_host = callback_host()
+                flow.listen_port = pick_port(flow.listen_host.clone(), 53692)
+                flow.listen_path = "/callback"
+                flow.redirect = "http://localhost:${if flow.listen_port == 0 { 53692 } else { flow.listen_port }}/callback"
+                flow.instructions = "Complete login in your browser. If the browser is on another machine, paste the final redirect URL here."
+                flow.paste_prompt = "Complete login in your browser, or paste the authorization code / redirect URL here:"
+                flow.paste_placeholder = flow.redirect.clone()
+            } else {
+                fail SigninError { message: "Unknown Anthropic login method: $pick" }
+            }
+            flow.url = "$ANTHROPIC_AUTHORIZE?${query([("code", "true"), ("client_id", ANTHROPIC_CLIENT), ("response_type", "code"), ("redirect_uri", flow.redirect.clone()), ("scope", ANTHROPIC_SCOPES), ("code_challenge", bloodpie.oauth.pkce_challenge(flow.verifier.clone())), ("code_challenge_method", "S256"), ("state", flow.state.clone())])}"
+        },
+        "openai-codex" => {
+            if pick == "device_code" {
+                let r = post_json("https://auth.openai.com/api/accounts/deviceauth/usercode", "{\"client_id\":\"$CODEX_CLIENT\"}", "", "OpenAI Codex device code request")?
+                if r.status == 404 { fail SigninError { message: "OpenAI Codex device code login is not enabled for this server. Use browser login or verify the server URL." } }
+                if !ok(r.clone()) { fail SigninError { message: with_detail("OpenAI Codex device code request failed with status ${r.status}", r.body.clone()) } }
+                flow.device_code = jstr(r.body.clone(), "device_auth_id")
+                flow.user_code = jstr(r.body.clone(), "user_code")
+                let interval = { let n = jnum(r.body.clone(), "interval"); if n > 0 { n } else { std.num.parse_u64(jstr(r.body.clone(), "interval").trim()) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 } } }
+                if flow.device_code.is_empty() || flow.user_code.is_empty() { fail SigninError { message: "Invalid OpenAI Codex device code response" } }
+                flow.url = "https://auth.openai.com/codex/device"
+                flow.interval_ms = if interval * 1000 < 1000 { 1000 } else { interval * 1000 }
+                flow.deadline_ms = now_ms() + 900000
+            } else if pick == "browser" {
+                flow.verifier = random_token()?
+                flow.state = random_token()?
+                flow.listen_host = callback_host()
+                // The registered redirect is fixed: no other port will do.
+                flow.listen_port = 1455
+                flow.listen_path = "/auth/callback"
+                flow.redirect = CODEX_REDIRECT
+                flow.url = "https://auth.openai.com/oauth/authorize?${query([("response_type", "code"), ("client_id", CODEX_CLIENT), ("redirect_uri", CODEX_REDIRECT), ("scope", "openid profile email offline_access"), ("code_challenge", bloodpie.oauth.pkce_challenge(flow.verifier.clone())), ("code_challenge_method", "S256"), ("state", flow.state.clone()), ("id_token_add_organizations", "true"), ("codex_cli_simplified_flow", "true"), ("originator", { let n = answer(answers.clone(), "agent_name"); if n.is_empty() { "bloodpie" } else { n } })])}"
+                flow.instructions = "A browser window should open. Complete login to finish."
+                flow.paste_prompt = "Complete login in your browser, or paste the authorization code / redirect URL here:"
+                flow.paste_placeholder = CODEX_REDIRECT
+            } else {
+                fail SigninError { message: "Unknown OpenAI Codex login method: $pick" }
+            }
+        },
+        "openai" => {
+            let given = answer(answers.clone(), "device_id")
+            let host_id = if given.is_empty() { device_id(root.clone())? } else { given.lower() }
+            if host_id.len() != 36 { fail SigninError { message: "Sign in with ChatGPT requires a device ID (UUID) for this installation" } }
+            flow.verifier = random_token()?
+            flow.state = random_token()?
+            flow.nonce = random_token()?
+            flow.listen_host = callback_host()
+            flow.listen_port = 1455
+            flow.listen_path = "/auth/callback"
+            flow.redirect = CHATGPT_REDIRECT
+            flow.url = "https://auth.openai.com/api/accounts/authorize?${query([("client_id", "dynamic_agent_client"), ("agent_name_hint", { let n = answer(answers.clone(), "agent_name"); if n.is_empty() { "Bloodpie" } else { n } }), ("ext_agent_host_id", "urn:uuid:$host_id"), ("response_type", "code"), ("redirect_uri", CHATGPT_REDIRECT), ("resource", CHATGPT_RESOURCE), ("scope", "openid profile email offline_access resource.invoke $CHATGPT_DIRECT_SCOPE"), ("state", flow.state.clone()), ("code_challenge", bloodpie.oauth.pkce_challenge(flow.verifier.clone())), ("code_challenge_method", "S256"), ("nonce", flow.nonce.clone())])}"
+            flow.instructions = "Complete sign-in in your browser. If the callback does not complete, paste the final redirect URL here."
+            flow.paste_prompt = "Complete login in your browser, or paste the final redirect URL here:"
+            flow.paste_placeholder = CHATGPT_REDIRECT
+        },
+        "openrouter" => {
+            flow.verifier = random_token()?
+            flow.listen_host = callback_host()
+            flow.listen_port = pick_port(flow.listen_host.clone(), 0)
+            if flow.listen_port == 0 { fail SigninError { message: "OAuth callback server did not bind to TCP" } }
+            flow.listen_path = "/oauth/callback/${random_token()?}"
+            flow.redirect = "http://${flow.listen_host}:${flow.listen_port}${flow.listen_path}"
+            flow.url = "https://openrouter.ai/auth?${query([("callback_url", flow.redirect.clone()), ("code_challenge", bloodpie.oauth.pkce_challenge(flow.verifier.clone())), ("code_challenge_method", "S256")])}"
+            flow.progress = "Listening for OpenRouter OAuth callback on ${flow.redirect}"
+            flow.instructions = "Complete sign-in in your browser. If the browser is on another machine, paste the final redirect URL here."
+            flow.paste_prompt = "Complete sign-in in your browser, or paste the authorization code / redirect URL here:"
+            flow.paste_placeholder = flow.redirect.clone()
+        },
+        "radius" => {
+            let gateway = radius_gateway({ let g = answer(answers.clone(), "gateway"); if g.is_empty() { std.sys.Env.var("BLOODPIE_RADIUS_GATEWAY") ?? std.sys.Env.var("PI_RADIUS_GATEWAY") ?? "" } else { g } })
+            let product = answer(answers.clone(), "product")
+            flow.extra.push(move ("gateway", gateway.clone()))
+            if pick == "device-code" {
+                let fields: Vec<(str, str)> = [("client_id", RADIUS_CLIENT), ("scope", "gateway offline_access")]
+                if !product.is_empty() { fields.push(move ("product", product.clone())) }
+                let r = post_form("$gateway/v1/oauth/device", fields, "Radius OAuth device authorization")?
+                if !ok(r.clone()) { fail SigninError { message: with_detail("Radius OAuth device authorization failed", r.body.clone()) } }
+                flow.device_code = jstr(r.body.clone(), "device_code")
+                flow.user_code = jstr(r.body.clone(), "user_code")
+                let shown = jstr(r.body.clone(), "verification_uri")
+                let whole = jstr(r.body.clone(), "verification_uri_complete")
+                let lifetime = jnum(r.body.clone(), "expires_in")
+                if flow.device_code.is_empty() || flow.user_code.is_empty() || shown.is_empty() || lifetime == 0 { fail SigninError { message: "Radius OAuth device authorization response is missing required fields" } }
+                flow.url = trusted_url(if whole.is_empty() { shown } else { whole })
+                if flow.url.is_empty() { fail SigninError { message: "Untrusted verification_uri in Radius OAuth device authorization response" } }
+                let interval = jnum(r.body.clone(), "interval")
+                flow.interval_ms = if interval == 0 { 5000 } else { interval * 1000 }
+                flow.deadline_ms = now_ms() + lifetime * 1000
+            } else if pick == "browser" {
+                let d = get_json("$gateway/v1/oauth", "", [], "Radius OAuth config")?
+                if !ok(d.clone()) { fail SigninError { message: with_detail("Could not load Radius OAuth config from $gateway: ${d.status}", d.body.clone()) } }
+                let authorize = trusted_url(jstr(d.body.clone(), "authorizationEndpoint"))
+                if authorize.is_empty() { fail SigninError { message: "Invalid Radius OAuth config from $gateway" } }
+                flow.verifier = random_token()?
+                flow.state = random_token()?
+                flow.listen_host = "127.0.0.1"
+                flow.listen_port = pick_port("127.0.0.1", 1456)
+                if flow.listen_port == 0 { fail SigninError { message: "OAuth callback server did not bind to TCP" } }
+                flow.listen_path = "/oauth/callback"
+                flow.redirect = "http://127.0.0.1:${flow.listen_port}/oauth/callback"
+                let fields: Vec<(str, str)> = [("response_type", "code"), ("client_id", RADIUS_CLIENT), ("redirect_uri", flow.redirect.clone()), ("scope", "gateway offline_access"), ("code_challenge", bloodpie.oauth.pkce_challenge(flow.verifier.clone())), ("code_challenge_method", "S256"), ("handoff", "url"), ("state", flow.state.clone())]
+                if !product.is_empty() { fields.push(move ("product", product.clone())) }
+                flow.url = "$authorize${if authorize.contains("?") { "&" } else { "?" }}${query(fields)}"
+                flow.progress = "Listening for OAuth callback on ${flow.redirect}"
+                flow.instructions = "Continue in your browser."
+                flow.paste_prompt = "Continue in your browser. If the browser is on another machine, paste the final address from its address bar here:"
+                flow.paste_placeholder = flow.redirect.clone()
+            } else {
+                fail SigninError { message: "Unknown Radius sign-in method: $pick" }
+            }
+        },
+        "github-copilot" => {
+            let typed = answer(answers.clone(), "enterprise")
+            let domain = enterprise_domain(typed.clone())
+            if !typed.is_empty() && domain.is_empty() { fail SigninError { message: "Invalid GitHub Enterprise URL/domain" } }
+            let host = if domain.is_empty() { "github.com" } else { domain.clone() }
+            flow.extra.push(move ("domain", host.clone()))
+            flow.extra.push(move ("enterprise", domain.clone()))
+            let req = http.ClientRequest.post("https://$host/login/device/code").with_text_body(form([("client_id", bloodpie.oauth.copilot_client_id()), ("scope", "read:user")]))
+            let req = req.with_header("Accept", "application/json")?.with_header("Content-Type", "application/x-www-form-urlencoded")?.with_header("User-Agent", "GitHubCopilotChat/0.35.0") catch { _ => fail SigninError { message: "GitHub device code: invalid header" } }
+            let r = send(req, "GitHub device code")?
+            if !ok(r.clone()) { fail SigninError { message: with_detail("${r.status}", r.body.clone()) } }
+            flow.device_code = jstr(r.body.clone(), "device_code")
+            flow.user_code = jstr(r.body.clone(), "user_code")
+            let lifetime = jnum(r.body.clone(), "expires_in")
+            if flow.device_code.is_empty() || flow.user_code.is_empty() || lifetime == 0 { fail SigninError { message: "Invalid device code response fields" } }
+            flow.url = trusted_url(jstr(r.body.clone(), "verification_uri"))
+            if flow.url.is_empty() { fail SigninError { message: "Untrusted verification_uri in device code response" } }
+            let interval = jnum(r.body.clone(), "interval")
+            flow.interval_ms = if interval == 0 { 5000 } else { interval * 1000 }
+            flow.deadline_ms = now_ms() + lifetime * 1000
+        },
+        "xai" => {
+            let r = post_form("https://auth.x.ai/oauth2/device/code", [("client_id", XAI_CLIENT), ("scope", "openid profile email offline_access grok-cli:access api:access"), ("referrer", "bloodpie")], "xAI OAuth device authorization")?
+            if !ok(r.clone()) { fail SigninError { message: with_detail("xAI OAuth device authorization failed (HTTP ${r.status})", r.body.clone()) } }
+            start_device(mut flow, r.body.clone(), "xAI", true)?
+        },
+        "kimi-coding" => {
+            let host = strip_slashes({ let h = std.sys.Env.var("KIMI_CODE_OAUTH_HOST") ?? std.sys.Env.var("KIMI_OAUTH_HOST") ?? ""; if h.is_empty() { KIMI_HOST.clone() } else { h } })
+            flow.extra.push(move ("oauthHost", host.clone()))
+            let r = post_form("$host/api/oauth/device_authorization", [("client_id", KIMI_CLIENT)], "Kimi Code device authorization")?
+            if !ok(r.clone()) { fail SigninError { message: with_detail("Kimi Code device authorization failed with status ${r.status}", r.body.clone()) } }
+            start_device(mut flow, r.body.clone(), "Kimi Code", false)?
+            if flow.deadline_ms == 0 { flow.deadline_ms = now_ms() + 900000 }
+        },
+        "meta" => {
+            let r = post_form("https://auth.meta.com/oidc/device/authorization/", [("client_id", META_CLIENT)], "Meta device authorization")?
+            if !ok(r.clone()) { fail SigninError { message: with_detail("Meta device authorization failed with status ${r.status}", r.body.clone()) } }
+            start_device(mut flow, r.body.clone(), "Meta", false)?
+        },
+        "google-ai-ultra" => {
+            let client_id = { let c = answer(answers.clone(), "client_id"); if c.is_empty() { std.sys.Env.var("BLOODPIE_GOOGLE_ULTRA_CLIENT_ID") ?? "" } else { c } }
+            if client_id.is_empty() { fail SigninError { message: "Google AI Ultra needs your own Google OAuth client. Register a Desktop client, then set BLOODPIE_GOOGLE_ULTRA_CLIENT_ID and BLOODPIE_GOOGLE_ULTRA_CLIENT_SECRET." } }
+            flow.extra.push(move ("client_id", client_id.clone()))
+            flow.verifier = random_token()?
+            flow.state = random_token()?
+            flow.nonce = random_token()?
+            flow.listen_host = "127.0.0.1"
+            flow.listen_port = pick_port("127.0.0.1", 0)
+            if flow.listen_port == 0 { fail SigninError { message: "OAuth callback server did not bind to TCP" } }
+            flow.listen_path = "/oauth2callback"
+            flow.redirect = "http://127.0.0.1:${flow.listen_port}/oauth2callback"
+            flow.url = bloodpie.oauth.ultra_authorize_url(client_id, enc(flow.redirect.clone()), bloodpie.oauth.pkce_challenge(flow.verifier.clone()), flow.state.clone(), flow.nonce.clone())
+            flow.instructions = "Complete sign-in in your browser. If the browser is on another machine, paste the final redirect URL here."
+            flow.paste_prompt = "Complete sign-in in your browser, or paste the redirect URL here:"
+            flow.paste_placeholder = flow.redirect.clone()
+        },
+        _ => fail SigninError { message: "${name} has no account sign-in" },
+    }
+    flow
+}
+
+/// Read an RFC 8628 device authorization reply into the flow.
+fn start_device(mut flow: Flow, body: str, who: str, https_only: bool) needs { std.sys.Clock } fails { SigninError } {
+    flow.device_code = jstr(body.clone(), "device_code")
+    flow.user_code = jstr(body.clone(), "user_code")
+    let plain = trusted_url(jstr(body.clone(), "verification_uri"))
+    let whole = trusted_url(jstr(body.clone(), "verification_uri_complete"))
+    let shown = if whole.is_empty() { plain.clone() } else { whole }
+    if flow.device_code.is_empty() || flow.user_code.is_empty() || plain.is_empty() { fail SigninError { message: "Invalid $who device authorization response" } }
+    if https_only && !shown.starts_with("https://") { fail SigninError { message: "Untrusted verification URI in $who OAuth response" } }
+    flow.url = shown
+    let interval = jnum(body.clone(), "interval")
+    flow.interval_ms = if interval == 0 { 5000 } else { interval * 1000 }
+    let lifetime = jnum(body, "expires_in")
+    flow.deadline_ms = if lifetime == 0 { 0 } else { now_ms() + lifetime * 1000 }
+}
+
+/// The host name of a GitHub Enterprise address ("" when blank or invalid).
+pub fn enterprise_domain(input: str) -> str {
+    let t = input.trim().clone()
+    if t.is_empty() { return "" }
+    let scheme = t.find("://") ?? t.len()
+    let rest = if scheme < t.len() { t[scheme + 3..t.len()].clone() } else { t }
+    let end = rest.len()
+    for mark in ["/", "?", "#", ":"] {
+        let at = rest.find(mark) ?? rest.len()
+        if at < end { end = at }
+    }
+    let host = rest[0..end].lower()
+    if host.is_empty() || host.contains(" ") || host.contains("@") { "" } else { host }
+}
+
+// --------------------------------------------------------- browser redirect
+
+fn param(target: str, key: str) -> str {
+    let q = target.find("?") ?? target.len()
+    if q == target.len() { return "" }
+    let tail = target[q + 1..target.len()].clone()
+    let stop = tail.find("#") ?? tail.len()
+    for pair in tail[0..stop].clone().split("&") {
+        if pair.starts_with("$key=") {
+            let out = ""
+            std.enc.push_percent_decode_form(mut out, pair[key.len() + 1..pair.len()]) catch { std.Malformed { .. } => return "" }
+            return out
+        }
+    }
+    ""
+}
+
+fn page(status: str, heading: str, details: str) -> str {
+    let more = if details.is_empty() { "" } else { "<p>${details.replace("&", "&amp;").replace("<", "&lt;")}</p>".clone() }
+    "HTTP/1.1 $status\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n<html><body><h1>${heading.replace("&", "&amp;").replace("<", "&lt;")}</h1>$more</body></html>"
+}
+
+/// What the redirect listener answers to one request: (HTTP reply, the
+/// request target to hand to `finish` or "", failure text or ""). Pure, so
+/// it is tested without a socket (Pi callback-server.ts).
+pub fn callback_reply(flow: Flow, request_head: str) -> (str, str, str) {
+    let line = request_head[0..(request_head.find("\r\n") ?? request_head.len())].clone()
+    let parts = line.split(" ")
+    let target = if line.starts_with("GET ") { parts.get_cloned(1) ?? "" } else { "" }
+    let path = target[0..(target.find("?") ?? target.len())].clone()
+    // Only a request addressed to this listener by a loopback name counts:
+    // a page on another site cannot aim its own name at this port.
+    if !bloodpie.oauth.loopback_host(request_head.clone(), flow.listen_port) { return (page("400 Bad Request", "Callback host not recognised.", ""), "", "") }
+    if target.is_empty() || !bloodpie.oauth.same_secret(path, flow.listen_path.clone()) { return (page("404 Not Found", "Callback route not found.", ""), "", "") }
+    // Every flow is bound to its request: by a state, or (OpenRouter has
+    // none) by a path nobody can guess. A flow with neither accepts nothing.
+    if flow.state.is_empty() && flow.listen_path.len() < 32 { return (page("400 Bad Request", "State mismatch.", ""), "", "") }
+    if !flow.state.is_empty() && !bloodpie.oauth.same_secret(param(target.clone(), "state"), flow.state.clone()) { return (page("400 Bad Request", "State mismatch.", ""), "", "") }
+    let err = param(target.clone(), "error")
+    if !err.is_empty() {
+        let said = { let d = param(target.clone(), "error_description"); if d.is_empty() { err.clone() } else { d } }
+        return (page("400 Bad Request", "${flow.name} authorization failed.", said.clone()), "", "${flow.name} authorization failed: $said")
+    }
+    if param(target.clone(), "code").is_empty() { return (page("400 Bad Request", "Missing authorization code.", ""), "", "") }
+    (page("200 OK", "Signed in to ${flow.name}. You may now close this page.", ""), target, "")
+}
+
+/// Listen for the browser redirect of a browser flow. Returns the request
+/// target to hand to `finish`, or "" when `cancel` fired, the time ran out,
+/// or the flow has no listener. Run it in a task beside the paste field:
+/// whichever answers first wins, and the host cancels the other.
+pub fn wait_callback(flow: Flow, timeout_s: u64, cancel: Option<std.tasks.CancelToken> = .None) -> str needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { SigninError } {
+    if flow.listen_port == 0 { return "" }
+    let listener = std.sys.Net.listen(listen_addr(flow.listen_host.clone(), flow.listen_port), std.sys.ListenOptions {}) catch {
+        std.sys.IoError { .. } => fail SigninError { message: if flow.provider == "openai" { "Port ${flow.listen_port} is in use, probably by an unfinished login in another session or by the Codex CLI. Cancel that login and try again.".clone() } else { "Cannot listen on ${flow.listen_host}:${flow.listen_port} for the sign-in redirect. Paste the final address instead.".clone() } },
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true) catch { std.sys.IoError { .. } => fail SigninError { message: "OAuth callback server did not bind to TCP" } }
+    let waited: u64 = 0
+    while waited < timeout_s * 10 {
+        if cancel is .Some(tok) && tok.is_cancelled() { return "" }
+        match try std.sys.Net.accept_nonblocking(listener) {
+            .Ok(fd) => {
+                let buf = std.bytes.Bytes.new()
+                let req = ""
+                for _ in 0..80 {
+                    let n = std.sys.Net.recv_upto(fd, mut buf, 8192) catch {
+                        std.sys.IoError { kind: .WouldBlock, .. } => { std.sys.Clock.sleep(std.time.millis(25)); continue },
+                        std.sys.IoError { .. } => break,
+                    }
+                    let seen: Option<str> = try { std.bytes.to_str(buf.view_of())? }
+                    req = seen ?? ""
+                    if n == 0 || req.contains("\r\n\r\n") || buf.len() >= 8192 { break }
+                }
+                let verdict = callback_reply(flow, req)
+                let _sent = try std.sys.Net.send(fd, std.bytes.of_str(verdict.0.clone()).view_of())
+                std.sys.Net.close_quiet(move fd)
+                if !verdict.2.is_empty() { fail SigninError { message: verdict.2.clone() } }
+                if !verdict.1.is_empty() { return verdict.1.clone() }
+            },
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is .WouldBlock {
+                    std.sys.Clock.sleep(std.time.millis(100))
+                    waited += 1
+                } else {
+                    fail SigninError { message: "OAuth callback server closed" }
+                }
+            }
+        }
+    }
+    ""
+}
+
+/// (code, state) from what came back: a redirect target or address, a
+/// `code#state` pair, a query string, or the bare code.
+pub fn parse_input(input: str) -> (str, str) {
+    let v = input.trim().clone()
+    if v.is_empty() { return ("", "") }
+    if v.contains("://") || v.starts_with("/") { return (param(v.clone(), "code"), param(v, "state")) }
+    if v.contains("#") {
+        let at = v.find("#") ?? v.len()
+        return (v[0..at].clone(), v[at + 1..v.len()].clone())
+    }
+    if v.contains("code=") { return (param("?$v".clone(), "code"), param("?$v".clone(), "state")) }
+    (v, "")
+}
+
+/// Finish a browser flow with the redirect the listener caught or with what
+/// the user pasted: checks the state, exchanges the code, stores the
+/// credential in `<root>/auth.json` and returns it.
+pub fn finish(root: str, flow: Flow, input: str) -> Credential needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { SigninError } {
+    let got = parse_input(input.clone())
+    let whole_address = input.trim().contains("://") || input.trim().starts_with("/")
+    if whole_address {
+        let err = param(input.trim().clone(), "error")
+        if !err.is_empty() {
+            let said = { let d = param(input.trim().clone(), "error_description"); if d.is_empty() { err.clone() } else { d } }
+            fail SigninError { message: "${flow.name} authorization failed: $said" }
+        }
+    }
+    let cred = match flow_kind(flow) {
+        "anthropic" => {
+            if !got.1.is_empty() && !bloodpie.oauth.same_secret(got.1.clone(), flow.state.clone()) { fail SigninError { message: "OAuth state mismatch" } }
+            if got.0.is_empty() { fail SigninError { message: "Missing authorization code" } }
+            let body = "{\"grant_type\":\"authorization_code\",\"client_id\":\"$ANTHROPIC_CLIENT\",\"code\":\"${esc(got.0.clone())}\",\"state\":\"${esc(if got.1.is_empty() { flow.state.clone() } else { got.1.clone() })}\",\"redirect_uri\":\"${esc(flow.redirect.clone())}\",\"code_verifier\":\"${esc(flow.verifier.clone())}\"}"
+            let r = post_json(ANTHROPIC_TOKEN, body, "", "Token exchange request")?
+            if !ok(r.clone()) { fail SigninError { message: with_detail("Token exchange request failed. url=$ANTHROPIC_TOKEN; redirect_uri=${flow.redirect}; response_type=authorization_code; status=${r.status}", r.body.clone()) } }
+            anthropic_credential(r.body.clone(), "Token exchange")?
+        },
+        "openai-codex" => {
+            if !got.1.is_empty() && !bloodpie.oauth.same_secret(got.1.clone(), flow.state.clone()) { fail SigninError { message: "State mismatch" } }
+            if got.0.is_empty() { fail SigninError { message: "Missing authorization code" } }
+            codex_exchange(got.0.clone(), flow.verifier.clone(), CODEX_REDIRECT)?
+        },
+        "openai" => {
+            // Only the whole callback address will do: it carries the client id issued for this sign-in.
+            let address = input.trim().clone()
+            if !whole_address { fail SigninError { message: "Paste the full callback URL from the browser" } }
+            if address.contains("://") && !address.starts_with(CHATGPT_REDIRECT) { fail SigninError { message: "The pasted callback URL must start with $CHATGPT_REDIRECT" } }
+            if got.0.is_empty() { fail SigninError { message: "Missing authorization code" } }
+            if got.1.is_empty() { fail SigninError { message: "Missing OAuth state" } }
+            if !bloodpie.oauth.same_secret(got.1.clone(), flow.state.clone()) { fail SigninError { message: "OAuth state mismatch" } }
+            let client = param(address, "client_id").trim().clone()
+            if client.is_empty() { fail SigninError { message: "OpenAI OAuth registration callback did not contain an issued client ID" } }
+            let r = post_form(CHATGPT_TOKEN, [("grant_type", "authorization_code"), ("client_id", client.clone()), ("code", got.0.clone()), ("code_verifier", flow.verifier.clone()), ("redirect_uri", CHATGPT_REDIRECT), ("resource", CHATGPT_RESOURCE)], "OpenAI OAuth token request")?
+            if !ok(r.clone()) { fail SigninError { message: with_detail("OpenAI OAuth token request failed (${r.status})", r.body.clone()) } }
+            if jstr(r.body.clone(), "id_token").trim().is_empty() { fail SigninError { message: "OpenAI OAuth token response did not contain an ID token" } }
+            chatgpt_credential(r.body.clone(), client)?
+        },
+        "openrouter" => {
+            if got.0.is_empty() { fail SigninError { message: "Missing authorization code" } }
+            let r = post_json("https://openrouter.ai/api/v1/auth/keys", "{\"code\":\"${esc(got.0.clone())}\",\"code_verifier\":\"${esc(flow.verifier.clone())}\",\"code_challenge_method\":\"S256\"}", "", "OpenRouter OAuth key exchange")?
+            if !ok(r.clone()) {
+                let nested = jnested(r.body.clone(), "error", "message")
+                let detail = { let d = jstr(r.body.clone(), "error_description"); if !d.is_empty() { d } else { let m = jstr(r.body.clone(), "message"); if !m.is_empty() { m } else { let e = jstr(r.body.clone(), "error"); if !e.is_empty() { e } else { nested } } } }
+                fail SigninError { message: "OpenRouter OAuth key exchange failed (HTTP ${r.status})${if detail.is_empty() { "" } else { ": $detail".clone() }}" }
+            }
+            let key = jstr(r.body.clone(), "key")
+            if key.is_empty() { fail SigninError { message: "OpenRouter OAuth response carries no \"key\"" } }
+            Credential { access: key, refresh: "", expires: NEVER }
+        },
+        "radius" => {
+            if !whole_address { fail SigninError { message: "Expected the full address from the browser's address bar" } }
+            if !flow.state.is_empty() && !bloodpie.oauth.same_secret(got.1.clone(), flow.state.clone()) { fail SigninError { message: "State mismatch" } }
+            if got.0.is_empty() { fail SigninError { message: "Missing authorization code" } }
+            radius_token(extra(flow.clone(), "gateway"), [("grant_type", "authorization_code"), ("client_id", RADIUS_CLIENT), ("redirect_uri", flow.redirect.clone()), ("code", got.0.clone()), ("code_verifier", flow.verifier.clone())])?
+        },
+        "google-ai-ultra" => {
+            if !got.1.is_empty() && !bloodpie.oauth.same_secret(got.1.clone(), flow.state.clone()) { fail SigninError { message: "State mismatch" } }
+            if got.0.is_empty() { fail SigninError { message: "Missing authorization code" } }
+            let client_id = extra(flow.clone(), "client_id")
+            let client_secret = std.sys.Env.var("BLOODPIE_GOOGLE_ULTRA_CLIENT_SECRET") ?? ""
+            if client_secret.is_empty() { fail SigninError { message: "Google AI Ultra needs your own Google OAuth client. Register a Desktop client, then set BLOODPIE_GOOGLE_ULTRA_CLIENT_ID and BLOODPIE_GOOGLE_ULTRA_CLIENT_SECRET." } }
+            let key = bloodpie.oauth.dpop_create_key() catch {
+                bloodpie.oauth.OAuthError { message } => fail SigninError { message },
+                std.sys.IoError { .. } => fail SigninError { message: "Could not create the sign-in key (openssl)" },
+            }
+            let tokens = bloodpie.oauth.ultra_exchange(client_id.clone(), client_secret, got.0.clone(), flow.verifier.clone(), enc(flow.redirect.clone()), key.clone(), flow.nonce.clone()) catch {
+                bloodpie.oauth.OAuthError { message } => fail SigninError { message },
+                std.sys.IoError { .. } => fail SigninError { message: "Could not sign the Google request (openssl)" },
+            }
+            key.nonce = tokens.nonce.clone()
+            // The real expiry: renewal starts five minutes before it.
+            Credential { access: tokens.access.clone(), refresh: tokens.refresh.clone(), expires: now_ms() + (if tokens.expires_in == 0 { 3599 } else { tokens.expires_in }) * 1000, fields: [("dpop", bloodpie.oauth.dpop_pack(key)), ("dpopNonce", tokens.nonce.clone()), ("clientId", client_id)] }
+        },
+        _ => fail SigninError { message: "${flow.name} does not finish with a pasted code" },
+    }
+    save(root, flow.provider.clone(), cred.clone())?
+    cred
+}
+
+fn anthropic_credential(body: str, what: str) -> Credential needs { std.sys.Clock } fails { SigninError } {
+    let access = jstr(body.clone(), "access_token")
+    let refresh = jstr(body.clone(), "refresh_token")
+    let lifetime = jnum(body, "expires_in")
+    if access.is_empty() || refresh.is_empty() || lifetime == 0 { fail SigninError { message: "$what returned invalid JSON. url=$ANTHROPIC_TOKEN" } }
+    Credential { access, refresh, expires: expiry(now_ms(), lifetime, 300000) }
+}
+
+fn codex_credential(body: str, operation: str) -> Credential needs { std.sys.Clock } fails { SigninError } {
+    let access = jstr(body.clone(), "access_token")
+    let refresh = jstr(body.clone(), "refresh_token")
+    let lifetime = jnum(body, "expires_in")
+    if access.is_empty() || refresh.is_empty() || lifetime == 0 { fail SigninError { message: "OpenAI Codex token $operation response missing fields" } }
+    let account = bloodpie.oauth.codex_account(access.clone())
+    if account.is_empty() { fail SigninError { message: "Failed to extract accountId from token" } }
+    Credential { access, refresh, expires: now_ms() + lifetime * 1000, fields: [("accountId", account)] }
+}
+
+fn codex_exchange(code: str, verifier: str, redirect: str) -> Credential needs { http.Client, std.sys.Clock } fails { SigninError } {
+    let r = post_form(CODEX_TOKEN, [("grant_type", "authorization_code"), ("client_id", CODEX_CLIENT), ("code", code.clone()), ("code_verifier", verifier.clone()), ("redirect_uri", redirect.clone())], "OpenAI Codex token exchange")?
+    if !ok(r.clone()) { fail SigninError { message: with_detail("OpenAI Codex token exchange failed (${r.status})", r.body.clone()) } }
+    codex_credential(r.body.clone(), "exchange")?
+}
+
+fn chatgpt_credential(body: str, client: str) -> Credential needs { std.sys.Clock } fails { SigninError } {
+    let access = jstr(body.clone(), "access_token")
+    let refresh = jstr(body.clone(), "refresh_token")
+    let scope = jstr(body.clone(), "scope")
+    let lifetime = jnum(body, "expires_in")
+    if access.trim().is_empty() { fail SigninError { message: "OpenAI OAuth token response has invalid access_token" } }
+    if refresh.trim().is_empty() { fail SigninError { message: "OpenAI OAuth token response has invalid refresh_token" } }
+    if scope.trim().is_empty() { fail SigninError { message: "OpenAI OAuth token response has invalid scope" } }
+    if lifetime == 0 { fail SigninError { message: "OpenAI OAuth token response has invalid expires_in" } }
+    let scopes: Vec<str> = []
+    for s in scope.trim().split(" ") { if !s.trim().is_empty() { scopes.push(move s.trim().clone()) } }
+    if !scopes.contains(CHATGPT_DIRECT_SCOPE) { fail SigninError { message: "OpenAI OAuth grant did not include $CHATGPT_DIRECT_SCOPE" } }
+    Credential { access, refresh, expires: expiry(now_ms(), lifetime, 180000), fields: [("clientId", client.clone())], lists: [("scopes", scopes)] }
+}
+
+/// One Radius token request; the credential records the issuing gateway so
+/// that no other gateway is ever sent these tokens.
+fn radius_token(gateway: str, fields: Vec<(str, str)>) -> Credential needs { http.Client, std.sys.Clock } fails { SigninError } {
+    if origin_of(gateway.clone()).is_empty() { fail SigninError { message: "This Radius sign-in names no gateway. Sign in to Radius again." } }
+    let r = post_form("${strip_slashes(gateway.clone())}/v1/oauth/token", fields, "Radius OAuth token request")?
+    if !ok(r.clone()) { fail SigninError { message: with_detail("Radius OAuth token request failed", r.body.clone()) } }
+    let access = jstr(r.body.clone(), "access_token")
+    let refresh = jstr(r.body.clone(), "refresh_token")
+    let lifetime = jnum(r.body.clone(), "expires_in")
+    if access.is_empty() || lifetime == 0 { fail SigninError { message: "Radius OAuth token response is missing required fields" } }
+    Credential { access, refresh, expires: expiry(now_ms(), lifetime, 60000), fields: [("scope", jstr(r.body.clone(), "scope")), ("gateway", origin_of(gateway))] }
+}
+
+/// Pi assertRadiusCredentialGateway: "" when the sign-in may be used with
+/// `gateway`, else the text of the refusal.
+pub fn radius_gateway_problem(cred: Credential, gateway: str) -> str {
+    let issuer = field(cred, "gateway")
+    let want = origin_of(radius_gateway(gateway))
+    // A sign-in stored without its gateway (an older one) is Pi's gateway's, and is used there only.
+    if issuer == want || (issuer.is_empty() && want == "https://radius.pi.dev") { "" } else { "This Radius sign-in is from ${if issuer.is_empty() { "an unknown gateway" } else { issuer }}, not $want. Sign in to Radius again." }
+}
+
+// ------------------------------------------------------------ device polls
+
+fn slow_down(mut flow: Flow, server_interval_s: u64) {
+    flow.slowed = true
+    flow.interval_ms = if server_interval_s > 0 { server_interval_s * 1000 } else { flow.interval_ms + 5000 }
+    if flow.interval_ms < 1000 { flow.interval_ms = 1000 }
+}
+
+/// Ask once whether a device sign-in was approved. The host waits
+/// `flow.interval_ms` before the first call and between calls (the value
+/// grows when the provider says `slow_down`). `.Done` means the credential
+/// is stored in `<root>/auth.json`.
+pub fn poll(root: str, mut flow: Flow) -> Step needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let late = deadline_problem(flow.clone(), now_ms())
+    if !late.is_empty() { return .Failed { message: late } }
+    match try poll_once(mut flow) {
+        .Err(e) => .Failed { message: e.message.clone() },
+        .Ok(found) => match found {
+            .None => .Pending,
+            .Some(cred) => match try save(root, flow.provider.clone(), cred.clone()) {
+                .Ok(_) => .Done { credential: cred },
+                .Err(e) => .Failed { message: e.message.clone() },
+            },
+        },
+    }
+}
+
+/// Pi pollOAuthDeviceCodeFlow's two timeout texts, "" while there is time.
+pub fn deadline_problem(flow: Flow, now: u64) -> str {
+    if flow.deadline_ms == 0 || now < flow.deadline_ms { return "" }
+    if flow.slowed { "Device flow timed out after one or more slow_down responses. This is often caused by clock drift in WSL or VM environments. Please sync or restart the VM clock and try again." } else { "Device flow timed out" }
+}
+
+fn poll_once(mut flow: Flow) -> Option<Credential> needs { http.Client, std.sys.Clock } fails { SigninError } {
+    match flow_kind(flow) {
+        "openai-codex" => {
+            let r = post_json("https://auth.openai.com/api/accounts/deviceauth/token", "{\"device_auth_id\":\"${esc(flow.device_code.clone())}\",\"user_code\":\"${esc(flow.user_code.clone())}\"}", "", "OpenAI Codex device auth")?
+            if ok(r.clone()) {
+                let code = jstr(r.body.clone(), "authorization_code")
+                let verifier = jstr(r.body.clone(), "code_verifier")
+                if code.is_empty() || verifier.is_empty() { fail SigninError { message: "Invalid OpenAI Codex device auth token response" } }
+                return .Some(codex_exchange(code, verifier, "https://auth.openai.com/deviceauth/callback")?)
+            }
+            if r.status == 403 || r.status == 404 { return .None }
+            let nested = jnested(r.body.clone(), "error", "code")
+            let code = { let c = jstr(r.body.clone(), "error"); if c.is_empty() { nested } else { c } }
+            if code == "deviceauth_authorization_pending" { return .None }
+            if code == "slow_down" { slow_down(mut flow, 0); return .None }
+            fail SigninError { message: "OpenAI Codex device auth failed with status ${r.status}${if code.is_empty() { "" } else { ": $code".clone() }}" }
+        },
+        "github-copilot" => {
+            let host = extra(flow.clone(), "domain")
+            let req = http.ClientRequest.post("https://$host/login/oauth/access_token").with_text_body(form([("client_id", bloodpie.oauth.copilot_client_id()), ("device_code", flow.device_code.clone()), ("grant_type", DEVICE_GRANT)]))
+            let req = req.with_header("Accept", "application/json")?.with_header("Content-Type", "application/x-www-form-urlencoded")?.with_header("User-Agent", "GitHubCopilotChat/0.35.0") catch { _ => fail SigninError { message: "GitHub device token: invalid header" } }
+            let r = send(req, "GitHub device token")?
+            if !ok(r.clone()) { fail SigninError { message: with_detail("${r.status}", r.body.clone()) } }
+            let github = jstr(r.body.clone(), "access_token")
+            if github.is_empty() {
+                let code = jstr(r.body.clone(), "error")
+                if code == "authorization_pending" { return .None }
+                if code == "slow_down" { slow_down(mut flow, jnum(r.body.clone(), "interval")); return .None }
+                if code.is_empty() { fail SigninError { message: "Invalid device token response" } }
+                let desc = jstr(r.body.clone(), "error_description")
+                fail SigninError { message: "Device flow failed: $code${if desc.is_empty() { "" } else { ": $desc".clone() }}" }
+            }
+            let enterprise = extra(flow.clone(), "enterprise")
+            let cred = copilot_exchange(github, enterprise.clone())?
+            let found = copilot_models(cred.access.clone(), enterprise.clone())?
+            let enabled: Vec<str> = found.0.clone()
+            for id in found.2 {
+                if copilot_enable(cred.access, id.clone(), enterprise) && !enabled.contains(id.clone()) { enabled.push(move id.clone()) }
+            }
+            .Some(Credential { access: cred.access.clone(), refresh: cred.refresh.clone(), expires: cred.expires, fields: cred.fields.clone(), lists: [("availableModelIds", enabled), ("availableClassifierModelIds", found.1.clone())] })
+        },
+        "xai" => {
+            let r = post_form(XAI_TOKEN, [("grant_type", DEVICE_GRANT), ("client_id", XAI_CLIENT), ("device_code", flow.device_code.clone())], "xAI OAuth device token polling")?
+            if ok(r.clone()) { return .Some(xai_credential(r.body.clone(), "")?) }
+            let code = jstr(r.body.clone(), "error")
+            if code == "authorization_pending" { return .None }
+            if code == "slow_down" { slow_down(mut flow, jnum(r.body.clone(), "interval")); return .None }
+            if code == "access_denied" || code == "authorization_denied" { fail SigninError { message: "xAI device authorization was denied" } }
+            if code == "expired_token" { fail SigninError { message: "xAI device code expired" } }
+            fail SigninError { message: with_detail("xAI OAuth device token polling failed (HTTP ${r.status})", r.body.clone()) }
+        },
+        "kimi-coding" => {
+            let host = extra(flow.clone(), "oauthHost")
+            let r = post_form("$host/api/oauth/token", [("client_id", KIMI_CLIENT), ("device_code", flow.device_code.clone()), ("grant_type", DEVICE_GRANT)], "Kimi Code device token request")?
+            if r.status >= 500 { fail SigninError { message: "Kimi Code device token request failed with status ${r.status}" } }
+            if ok(r.clone()) && !jstr(r.body.clone(), "access_token").is_empty() {
+                let cred = kimi_credential(r.body.clone(), "poll")?
+                return .Some(Credential { access: cred.access.clone(), refresh: cred.refresh.clone(), expires: cred.expires, fields: if host == KIMI_HOST { [] } else { [("oauthHost", host)] } })
+            }
+            let code = jstr(r.body.clone(), "error")
+            if code == "authorization_pending" { return .None }
+            if code == "slow_down" { slow_down(mut flow, jnum(r.body.clone(), "interval")); return .None }
+            if code == "expired_token" { fail SigninError { message: "Kimi Code device authorization expired. Please restart login." } }
+            if code == "access_denied" { fail SigninError { message: "Kimi Code login was denied." } }
+            fail SigninError { message: with_detail("Kimi Code device token request failed (status ${r.status})", r.body.clone()) }
+        },
+        "meta" => {
+            let r = post_form("https://auth.meta.com/oidc/device/token/", [("grant_type", DEVICE_GRANT), ("device_code", flow.device_code.clone()), ("client_id", META_CLIENT)], "Meta device token request")?
+            let identity = jstr(r.body.clone(), "access_token")
+            if ok(r.clone()) && !identity.is_empty() { return .Some(meta_mint(identity)?) }
+            let code = jstr(r.body.clone(), "error")
+            if code == "authorization_pending" { return .None }
+            if code == "slow_down" { slow_down(mut flow, jnum(r.body.clone(), "interval")); return .None }
+            if code == "access_denied" { fail SigninError { message: "Meta login was denied." } }
+            if code == "expired_token" { fail SigninError { message: "Meta device authorization expired. Please restart login." } }
+            fail SigninError { message: with_detail("Meta device token request failed with status ${r.status}", r.body.clone()) }
+        },
+        "radius" => {
+            let gateway = extra(flow.clone(), "gateway")
+            let r = post_form("$gateway/v1/oauth/token", [("grant_type", DEVICE_GRANT), ("client_id", RADIUS_CLIENT), ("device_code", flow.device_code.clone())], "Radius OAuth token request")?
+            if !ok(r.clone()) {
+                let code = jstr(r.body.clone(), "error")
+                if code == "authorization_pending" { return .None }
+                if code == "slow_down" { slow_down(mut flow, 0); return .None }
+                if code == "expired_token" { fail SigninError { message: "Device authorization expired." } }
+                if code == "access_denied" { fail SigninError { message: "Device authorization was denied." } }
+                fail SigninError { message: with_detail("Radius OAuth token request failed", r.body.clone()) }
+            }
+            let access = jstr(r.body.clone(), "access_token")
+            let lifetime = jnum(r.body.clone(), "expires_in")
+            if access.is_empty() || lifetime == 0 { fail SigninError { message: "Radius OAuth token response is missing required fields" } }
+            .Some(Credential { access, refresh: jstr(r.body.clone(), "refresh_token"), expires: expiry(now_ms(), lifetime, 60000), fields: [("scope", jstr(r.body.clone(), "scope")), ("gateway", origin_of(gateway))] })
+        },
+        _ => fail SigninError { message: "${flow.name} has no device sign-in" },
+    }
+}
+
+fn xai_credential(body: str, previous_refresh: str) -> Credential needs { std.sys.Clock } fails { SigninError } {
+    let access = jstr(body.clone(), "access_token")
+    if access.is_empty() { fail SigninError { message: "Invalid xAI OAuth response field: access_token" } }
+    let given = jstr(body.clone(), "refresh_token")
+    let refresh = if given.is_empty() { previous_refresh.clone() } else { given }
+    if refresh.is_empty() { fail SigninError { message: "Invalid xAI OAuth response field: refresh_token" } }
+    let lifetime = { let n = jnum(body, "expires_in"); if n == 0 { 3600 } else { n } }
+    Credential { access, refresh, expires: expiry(now_ms(), lifetime, 300000) }
+}
+
+fn kimi_credential(body: str, operation: str) -> Credential needs { std.sys.Clock } fails { SigninError } {
+    let access = jstr(body.clone(), "access_token")
+    let refresh = jstr(body.clone(), "refresh_token")
+    let lifetime = jnum(body, "expires_in")
+    if access.is_empty() || refresh.is_empty() || lifetime == 0 { fail SigninError { message: "Kimi Code token $operation response missing fields" } }
+    Credential { access, refresh, expires: now_ms() + lifetime * 1000 }
+}
+
+/// Meta: exchange the identity token for a Model API key that lasts a day.
+/// The identity token is kept as `refresh` and mints the next key.
+fn meta_mint(identity: str) -> Credential needs { http.Client, std.sys.Clock } fails { SigninError } {
+    let req = http.ClientRequest.post("https://api.meta.ai/muse-code/key").with_json_body("{}")
+    let req = req.with_bearer(identity.clone())?.with_header("Accept", "application/json")?.with_header("x-api-version", "1.0.0") catch { _ => fail SigninError { message: "Meta API key mint: invalid header" } }
+    let r = send(req, "Meta API key mint")?
+    if r.status == 401 || r.status == 403 { fail SigninError { message: "Meta session expired (status ${r.status}). Run `/login meta` to sign in again." } }
+    if !ok(r.clone()) { fail SigninError { message: with_detail("Meta API key mint failed with status ${r.status}", r.body.clone()) } }
+    let key = jstr(r.body.clone(), "api_key")
+    if key.is_empty() {
+        let action = trusted_url(jstr(r.body.clone(), "action_url"))
+        fail SigninError { message: "Meta did not issue an API key.${if action.is_empty() { "" } else { " Complete setup at $action".clone() }}" }
+    }
+    Credential { access: key, refresh: identity.clone(), expires: now_ms() + 86400000 }
+}
+
+// ---------------------------------------------------------- GitHub Copilot
+
+fn copilot_headers() -> Vec<(str, str)> {
+    [("User-Agent", "GitHubCopilotChat/0.35.0"), ("Editor-Version", "vscode/1.107.0"), ("Editor-Plugin-Version", "copilot-chat/0.35.0"), ("Copilot-Integration-Id", "vscode-chat")]
+}
+
+/// The API address of the account a Copilot token belongs to: the
+/// `proxy-ep` it names, else the enterprise domain, else the public one.
+pub fn copilot_base(token: str, enterprise: str) -> str {
+    let at = token.find("proxy-ep=") ?? token.len()
+    if at < token.len() {
+        let rest = token[at + 9..token.len()].clone()
+        let host = rest[0..(rest.find(";") ?? rest.len())].clone()
+        if !host.is_empty() && !host.contains("/") && !host.contains(" ") {
+            return "https://${if host.starts_with("proxy.") { "api.${host[6..host.len()]}".clone() } else { host }}"
+        }
+    }
+    let domain = enterprise_domain(enterprise)
+    if domain.is_empty() { COPILOT_DEFAULT_BASE.clone() } else { "https://copilot-api.$domain" }
+}
+
+/// Exchange a GitHub token for the short-lived Copilot token.
+fn copilot_exchange(github: str, enterprise: str) -> Credential needs { http.Client } fails { SigninError } {
+    let domain = { let d = enterprise_domain(enterprise.clone()); if d.is_empty() { "github.com" } else { d } }
+    let r = get_json("https://api.$domain/copilot_internal/v2/token", github.clone(), copilot_headers(), "Copilot token")?
+    if !ok(r.clone()) { fail SigninError { message: with_detail("Copilot token request failed (${r.status})", r.body.clone()) } }
+    let token = bloodpie.oauth.parse_copilot_token(std.bytes.of_str(r.body.clone())) catch { std.json.Bad { .. } => fail SigninError { message: "Copilot token request returned an unreadable reply" } }
+    let expires_at = jnum(r.body.clone(), "expires_at")
+    if token.is_empty() || expires_at == 0 { fail SigninError { message: "Invalid Copilot token response fields" } }
+    Credential { access: token, refresh: github.clone(), expires: expiry(0, expires_at, 300000), fields: [("enterpriseUrl", enterprise_domain(enterprise))] }
+}
+
+/// Pi parseGitHubCopilotModelCatalog: (models the account may use,
+/// classifier models, models that need their policy enabled first).
+pub fn copilot_catalog(body: str, allow_policy_fallback: bool) -> (Vec<str>, Vec<str>, Vec<str>) fails { SigninError } {
+    let rows: Vec<(str, str, bool, str)> = []
+    let read = try {
+        let data = std.json.Cursor.new(std.bytes.of_str(body).view_of()).field("data")?
+        let item = data.next_elem()?
+        while item is .Some(m) {
+            let id = m.opt_str("id")? ?? ""
+            let kind = ""
+            let tools_off = false
+            if m.get_field("capabilities")? is .Some(caps) {
+                kind = caps.opt_str("type")? ?? ""
+                if caps.get_field("supports")? is .Some(sup) { tools_off = (sup.opt_bool("tool_calls")? ?? true) == false }
+            }
+            let state = if m.get_field("policy")? is .Some(pol) { pol.opt_str("state")? ?? "" } else { "" }
+            if !id.is_empty() && !tools_off { rows.push(move (id, kind, m.opt_bool("model_picker_enabled")? ?? false, state)) }
+            item = data.next_elem()?
+        }
+        true
+    } catch { std.json.Bad { .. } => false }
+    if !read { fail SigninError { message: "Invalid Copilot models response" } }
+    let classifiers: Vec<str> = []
+    let picker: Vec<str> = []
+    for r in rows {
+        if r.1 == "decisions" && r.3 != "disabled" { classifiers.push(move r.0.clone()) }
+        if r.2 && r.3 != "disabled" { picker.push(move r.0.clone()) }
+    }
+    let fallback = allow_policy_fallback && picker.is_empty()
+    let available: Vec<str> = []
+    if !picker.is_empty() || !allow_policy_fallback {
+        available = picker.clone()
+    } else {
+        for r in rows { if r.3 == "enabled" { available.push(move r.0.clone()) } }
+    }
+    let policy: Vec<str> = []
+    for r in rows { if r.3 == "unconfigured" && (r.2 || fallback) { policy.push(move r.0.clone()) } }
+    (available, classifiers, policy)
+}
+
+fn copilot_models(token: str, enterprise: str) -> (Vec<str>, Vec<str>, Vec<str>) needs { http.Client } fails { SigninError } {
+    let base = copilot_base(token.clone(), enterprise)
+    let headers = copilot_headers()
+    headers.push(move ("X-GitHub-Api-Version", "2026-06-01"))
+    let r = get_json("$base/models", token, headers, "Copilot models")?
+    if !ok(r.clone()) { fail SigninError { message: with_detail("Copilot models request failed (${r.status})", r.body.clone()) } }
+    copilot_catalog(r.body.clone(), base == COPILOT_DEFAULT_BASE)?
+}
+
+/// Enable one model that the account's policy leaves unconfigured.
+fn copilot_enable(token: str, model_id: str, enterprise: str) -> bool needs { http.Client } {
+    match try copilot_policy(token, model_id, enterprise) { .Ok(r) => ok(r), .Err(_) => false }
+}
+
+fn copilot_policy(token: str, model_id: str, enterprise: str) -> Reply needs { http.Client } fails { SigninError } {
+    let base = copilot_base(token.clone(), enterprise)
+    let req = http.ClientRequest.post("$base/models/$model_id/policy").with_json_body("{\"state\":\"enabled\"}")
+    let req = req.with_bearer(token)?.with_header("openai-intent", "chat-policy")?.with_header("x-interaction-type", "chat-policy") catch { _ => fail SigninError { message: "Copilot model policy: invalid header" } }
+    for h in copilot_headers() {
+        req = req.with_header(h.0.clone(), h.1.clone()) catch { _ => fail SigninError { message: "Copilot model policy: invalid header" } }
+    }
+    send(req, "Copilot model policy")?
+}
+
+// ---------------------------------------------------------------- renewal
+
+/// Ask the provider for a fresh token with the stored one. Only what the
+/// HTTP transport has is needed (no environment, no processes).
+pub fn refresh(provider: str, cred: Credential) -> Credential needs { http.Client, std.sys.Clock } fails { SigninError } {
+    // A Radius sign-in is renewed as Radius renews, at the gateway kept with it, whatever id it is stored under.
+    let kind = if field(cred, "gateway").is_empty() { provider.clone() } else { "radius" }
+    match kind {
+        "anthropic" => {
+            let r = post_json(ANTHROPIC_TOKEN, "{\"grant_type\":\"refresh_token\",\"client_id\":\"$ANTHROPIC_CLIENT\",\"refresh_token\":\"${esc(cred.refresh.clone())}\"}", "", "Anthropic token refresh request")?
+            if !ok(r.clone()) { fail SigninError { message: with_detail("Anthropic token refresh request failed. url=$ANTHROPIC_TOKEN; status=${r.status}", r.body.clone()) } }
+            anthropic_credential(r.body.clone(), "Anthropic token refresh")?
+        },
+        "openai-codex" => {
+            let r = post_form(CODEX_TOKEN, [("grant_type", "refresh_token"), ("refresh_token", cred.refresh.clone()), ("client_id", CODEX_CLIENT)], "OpenAI Codex token refresh")?
+            if !ok(r.clone()) { fail SigninError { message: with_detail("OpenAI Codex token refresh failed (${r.status})", r.body.clone()) } }
+            codex_credential(r.body.clone(), "refresh")?
+        },
+        "openai" => {
+            let client = field(cred.clone(), "clientId")
+            if client.trim().is_empty() { fail SigninError { message: "Stored OpenAI OAuth credential does not contain an issued client ID; reconnect ChatGPT" } }
+            let r = post_form(CHATGPT_TOKEN, [("grant_type", "refresh_token"), ("client_id", client.clone()), ("refresh_token", cred.refresh.clone()), ("resource", CHATGPT_RESOURCE)], "OpenAI OAuth token request")?
+            if !ok(r.clone()) { fail SigninError { message: with_detail("OpenAI OAuth token request failed (${r.status})", r.body.clone()) } }
+            chatgpt_credential(r.body.clone(), client)?
+        },
+        "github-copilot" => {
+            let enterprise = field(cred.clone(), "enterpriseUrl")
+            let next = copilot_exchange(cred.refresh.clone(), enterprise.clone())?
+            let found = copilot_models(next.access.clone(), enterprise)?
+            Credential { access: next.access.clone(), refresh: next.refresh.clone(), expires: next.expires, fields: next.fields.clone(), lists: [("availableModelIds", found.0.clone()), ("availableClassifierModelIds", found.1.clone())] }
+        },
+        "xai" => {
+            let r = post_form(XAI_TOKEN, [("grant_type", "refresh_token"), ("client_id", XAI_CLIENT), ("refresh_token", cred.refresh.clone())], "xAI OAuth token refresh")?
+            if !ok(r.clone()) { fail SigninError { message: with_detail("xAI OAuth token refresh failed (HTTP ${r.status})", r.body.clone()) } }
+            xai_credential(r.body.clone(), cred.refresh.clone())?
+        },
+        "kimi-coding" => {
+            let host = { let h = field(cred.clone(), "oauthHost"); if h.is_empty() { KIMI_HOST.clone() } else { h } }
+            let next = loop (attempt: u64 = 0) {
+                if attempt > 0 { std.sys.Clock.sleep(std.time.millis(if attempt == 1 { 1000 } else if attempt == 2 { 2000 } else { 4000 })) }
+                let r = post_form("$host/api/oauth/token", [("client_id", KIMI_CLIENT), ("grant_type", "refresh_token"), ("refresh_token", cred.refresh.clone())], "Kimi Code token refresh")?
+                if ok(r.clone()) { break kimi_credential(r.body.clone(), "refresh")? }
+                if r.status == 401 || r.status == 403 || jstr(r.body.clone(), "error") == "invalid_grant" {
+                    let desc = jstr(r.body.clone(), "error_description")
+                    fail SigninError { message: "Kimi Code token refresh unauthorized (status ${r.status})${if desc.is_empty() { "" } else { ": $desc".clone() }}" }
+                }
+                if (r.status == 429 || r.status >= 500) && attempt < 3 { continue(attempt + 1) }
+                fail SigninError { message: with_detail("Kimi Code token refresh failed with status ${r.status}", r.body.clone()) }
+            }
+            Credential { access: next.access.clone(), refresh: next.refresh.clone(), expires: next.expires, fields: cred.fields.clone() }
+        },
+        "meta" => meta_mint(cred.refresh.clone())?,
+        "radius" => radius_token(field(cred.clone(), "gateway"), [("grant_type", "refresh_token"), ("client_id", RADIUS_CLIENT), ("refresh_token", cred.refresh.clone())])?,
+        "openrouter" => cred.clone(),
+        "google-ai-ultra" => fail SigninError { message: "Google AI Ultra tokens are renewed by `bloodpie auth refresh google-ai-ultra` (the signed request needs openssl)" },
+        _ => fail SigninError { message: "${provider_name(provider)} has no account sign-in" },
+    }
+}
+
+/// Pi `expiresSoon`: the token is within `margin_ms` of its expiry. A
+/// credential without an expiry is never renewed ahead of time.
+pub fn due(cred: Credential, now: u64, margin_ms: u64 = 300000) -> bool {
+    cred.expires > 0 && now + margin_ms >= cred.expires
+}
+
+/// The account credential to use for a request, renewed first when it has
+/// under five minutes left (or always, with `force`, after a 401). Renewal
+/// runs under `<root>/auth.json.renew.lock`, so two processes never spend
+/// the same refresh token; whoever waited re-reads and uses the other's
+/// result. `.None` means the provider has no stored account sign-in.
+/// A failed renewal is an error: no other key is tried in its place.
+pub fn renew_if_due(root: str, provider: str, force: bool = false) -> Option<Credential> needs { std.sys.Fs, std.sys.Clock, http.Client } fails { SigninError } {
+    let first = load(root.clone(), provider.clone())
+    let seen = match first { .None => return .None, .Some(c) => c }
+    if !force && !due(seen.clone(), now_ms()) { return .Some(seen) }
+    if seen.refresh.is_empty() || provider == "openrouter" { return .Some(seen) }
+    let guard = std.sys.Fs.open("$root/auth.json.renew.lock", .ReadWriteCreateNoFollow) catch {
+        std.sys.IoError { .. } => fail SigninError { message: "Credential store modify failed for $provider" },
+    }
+    defer { let _ = try std.sys.Fs.close(move guard) }
+    std.sys.Fs.lock(guard, .Exclusive) catch { std.sys.IoError { .. } => fail SigninError { message: "Credential store modify failed for $provider" } }
+    // Someone else may have renewed, or signed out, while this waited.
+    let current = match load(root.clone(), provider.clone()) { .None => return .None, .Some(c) => c }
+    if current.access != seen.access && !due(current.clone(), now_ms()) { return .Some(current) }
+    if !force && !due(current.clone(), now_ms()) { return .Some(current) }
+    let next = refresh(provider.clone(), current) catch {
+        SigninError { message } => fail SigninError { message: "OAuth refresh failed for $provider: $message. Sign in again with /login $provider" },
+    }
+    save(root, provider, next.clone())?
+    .Some(next)
+}
+
+/// Renew Google AI Ultra. Its token request is signed with the stored key
+/// (openssl), so only a caller that may start processes can do it. The
+/// client id and secret come from the environment.
+pub fn renew_ultra(root: str, force: bool = false) -> Option<Credential> needs { std.sys.Env, std.sys.Fs, http.Client, std.sys.Clock, std.sys.Process } fails { SigninError } {
+    renew_ultra_with(root, std.sys.Env.var("BLOODPIE_GOOGLE_ULTRA_CLIENT_ID") ?? "", std.sys.Env.var("BLOODPIE_GOOGLE_ULTRA_CLIENT_SECRET") ?? "", force)?
+}
+
+/// The same for a caller without the environment (the transport, during a
+/// session): the client id and secret are passed in.
+pub fn renew_ultra_with(root: str, given_id: str, client_secret: str, force: bool = false) -> Option<Credential> needs { std.sys.Fs, http.Client, std.sys.Clock, std.sys.Process } fails { SigninError } {
+    let cred = match load(root.clone(), "google-ai-ultra") { .None => return .None, .Some(c) => c }
+    if !force && !due(cred.clone(), now_ms()) { return .Some(cred) }
+    let client_id = if given_id.is_empty() { field(cred.clone(), "clientId") } else { given_id.clone() }
+    if client_id.is_empty() || client_secret.is_empty() { fail SigninError { message: "set BLOODPIE_GOOGLE_ULTRA_CLIENT_ID/SECRET to refresh" } }
+    let packed = field(cred.clone(), "dpop")
+    if packed.is_empty() { fail SigninError { message: "no DPoP key stored; run: bloodpie auth login google-ai-ultra" } }
+    let key = bloodpie.oauth.dpop_unpack(packed)
+    let nonce = { let n = field(cred.clone(), "dpopNonce"); if n.is_empty() { key.nonce.clone() } else { n } }
+    let tokens = bloodpie.oauth.ultra_refresh_clocked(client_id.clone(), client_secret, cred.refresh.clone(), key.clone(), nonce) catch {
+        bloodpie.oauth.OAuthError { message } => fail SigninError { message },
+        std.sys.IoError { .. } => fail SigninError { message: "Could not sign the Google request (openssl)" },
+    }
+    key.nonce = tokens.nonce.clone()
+    let next = Credential { access: tokens.access.clone(), refresh: if tokens.refresh.is_empty() { cred.refresh.clone() } else { tokens.refresh.clone() }, expires: now_ms() + (if tokens.expires_in == 0 { 3599 } else { tokens.expires_in }) * 1000, fields: [("dpop", bloodpie.oauth.dpop_pack(key)), ("dpopNonce", tokens.nonce.clone()), ("clientId", client_id)] }
+    save(root, "google-ai-ultra", next.clone())?
+    .Some(next)
+}
+
+/// `bloodpie auth refresh <provider>`: renew now, whatever the expiry.
+pub fn renew_now(root: str, provider: str) -> Credential needs { std.sys.Env, std.sys.Fs, http.Client, std.sys.Clock, std.sys.Process } fails { SigninError } {
+    let renewed = if provider == "google-ai-ultra" { renew_ultra(root, true)? } else { renew_if_due(root, provider.clone(), true)? }
+    match renewed {
+        .Some(c) => c,
+        .None => fail SigninError { message: "not logged in: $provider" },
+    }
+}
+
+// ------------------------------------------- sign-in with a key and fields
+
+/// The ways to set up a provider that takes more than one key (Pi
+/// `ApiKeyAuth.login` of Bedrock, Vertex and Cloudflare). Empty for
+/// providers that take a single key.
+pub fn key_methods(provider: str) -> Vec<Method> {
+    match provider {
+        "amazon-bedrock" => [Method { id: "bearer-token", label: "Bearer token" }, Method { id: "aws-profile", label: "AWS profile" }, Method { id: "credential-chain", label: "Existing AWS credential chain" }],
+        "google-vertex" => [Method { id: "api-key", label: "Google Cloud API key" }, Method { id: "adc", label: "Application Default Credentials" }, Method { id: "service-account", label: "Service account credentials file" }],
+        _ => [],
+    }
+}
+
+pub fn key_method_prompt(provider: str) -> str {
+    match provider {
+        "amazon-bedrock" => "Select Amazon Bedrock authentication method:",
+        "google-vertex" => "Select Google Vertex AI authentication method:",
+        _ => "",
+    }
+}
+
+/// What to tell the user before the questions of a method ("" for none).
+pub fn key_method_note(provider: str, method: str) -> str {
+    if provider == "amazon-bedrock" && method != "bearer-token" { return "Amazon Bedrock supports AWS profiles, IAM credentials, and role-based credentials.\n  AWS credential provider chain: https://docs.aws.amazon.com/sdkref/latest/guide/standardized-credentials.html" }
+    if provider == "google-vertex" && method == "adc" { return "Run `gcloud auth application-default login`, then provide the project and location.\n  Application Default Credentials: https://cloud.google.com/docs/authentication/provide-credentials-adc" }
+    if provider == "google-vertex" && method == "service-account" { return "Provide a service account credentials file, project, and location.\n  Application Default Credentials: https://cloud.google.com/docs/authentication/provide-credentials-adc" }
+    ""
+}
+
+/// The questions of a key sign-in. The answer to the question with id
+/// `key` is secret and becomes the stored key; every other id is the name
+/// of an environment value stored with the credential.
+pub fn key_questions(provider: str, method: str) -> Vec<Question> {
+    match provider {
+        "cloudflare-workers-ai" => [Question { id: "key", message: "Enter Cloudflare API key" }, Question { id: "CLOUDFLARE_ACCOUNT_ID", message: "Enter Cloudflare account ID" }],
+        "cloudflare-ai-gateway" => [Question { id: "key", message: "Enter Cloudflare API key" }, Question { id: "CLOUDFLARE_ACCOUNT_ID", message: "Enter Cloudflare account ID" }, Question { id: "CLOUDFLARE_GATEWAY_ID", message: "Enter Cloudflare AI Gateway ID" }],
+        "amazon-bedrock" => match method {
+            "bearer-token" => [Question { id: "key", message: "Enter Amazon Bedrock bearer token" }],
+            "aws-profile" => [Question { id: "AWS_PROFILE", message: "Enter AWS profile name" }],
+            _ => [Question { id: "", message: "Configure AWS credentials, then press Enter to continue" }],
+        },
+        "google-vertex" => match method {
+            "api-key" => [Question { id: "key", message: "Enter Google Cloud API key" }],
+            "service-account" => [Question { id: "GOOGLE_CLOUD_PROJECT", message: "Enter Google Cloud project ID" }, Question { id: "GOOGLE_CLOUD_LOCATION", message: "Enter Google Cloud location" }, Question { id: "GOOGLE_APPLICATION_CREDENTIALS", message: "Enter service account credentials file path" }],
+            _ => [Question { id: "GOOGLE_CLOUD_PROJECT", message: "Enter Google Cloud project ID" }, Question { id: "GOOGLE_CLOUD_LOCATION", message: "Enter Google Cloud location" }],
+        },
+        _ => [Question { id: "key", message: "Enter API key" }],
+    }
+}
+
+/// The auth.json member for a key sign-in: `{"type":"api_key", key?, env?}`.
+pub fn key_entry_json(provider: str, answers: Vec<(str, str)>) -> str {
+    let out = "\"${esc(provider)}\":{\"type\":\"api_key\""
+    let key = answer(answers.clone(), "key")
+    if !key.is_empty() { out.push(",\"key\":\"${esc(key)}\"") }
+    let env: Vec<str> = []
+    for a in answers {
+        if a.0 != "key" && !a.0.is_empty() && !a.1.trim().is_empty() { env.push(move "\"${esc(a.0.clone())}\":\"${esc(a.1.trim().clone())}\"".clone()) }
+    }
+    if !env.is_empty() { out.push(",\"env\":{${std.text.join(env, ",")}}") }
+    out.push("}")
+    out
+}
+
+/// Store a key sign-in with its fields in `<root>/auth.json`.
+pub fn save_key(root: str, provider: str, answers: Vec<(str, str)>) needs { std.sys.Fs } fails { SigninError } {
+    for q in key_questions(provider.clone(), "") {
+        if (q.id == "key" || q.id.starts_with("CLOUDFLARE_")) && key_methods(provider).is_empty() && answer(answers, q.id.clone()).is_empty() {
+            fail SigninError { message: "${q.message}: nothing was entered" }
+        }
+    }
+    bloodpie.config.upsert_auth_entry_in(root.clone(), provider.clone(), key_entry_json(provider, answers)) catch {
+        std.sys.IoError { .. } => fail SigninError { message: "Cannot update $root/auth.json" },
+    }
+}
+
+// ------------------------------------------------------- lists for hosts
+
+/// Pi's partner providers: listed first and marked with `✦`.
+pub fn is_partner(provider: str) -> bool { provider == "radius" || provider == "openrouter" }
+
+/// The provider list in Pi's order: Radius and OpenRouter first, then by
+/// name (Pi oauth-selector).
+pub fn login_order(providers: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for first in ["radius", "openrouter"] { if providers.contains(first) { out.push(move first.clone()) } }
+    let rest: Vec<str> = []
+    for p in providers { if !is_partner(p.clone()) { rest.push(move "${provider_name(p.clone()).lower()}\n$p".clone()) } }
+    rest.sort()
+    for row in rest {
+        let at = row.find("\n") ?? 0
+        out.push(move row[at + 1..row.len()].clone())
+    }
+    out
+}
+
+/// Whether the account behind the stored sign-in may use a model (Pi
+/// `filterModels`): GitHub Copilot lists the models of the account, and a
+/// "Sign in with ChatGPT" account has no classifier models.
+pub fn credential_allows(cred: Credential, provider: str, model_id: str, classifier: bool) -> bool {
+    if provider == "openai" { return !classifier }
+    if provider != "github-copilot" { return true }
+    let name = if classifier { "availableClassifierModelIds" } else { "availableModelIds" }
+    let known = false
+    for l in cred.lists { if l.0 == name { known = true } }
+    !known || list(cred, name).contains(model_id)
+}
+
+/// Pi `auth login`: "" when the provider can be signed in to, else what to
+/// tell the user (the unknown name and the providers there are).
+pub fn unknown_provider(provider: str, root: str) -> str needs { std.sys.Fs } {
+    let known = bloodpie.config.known_providers()
+    for p in account_providers() { if !known.contains(p.clone()) { known.push(move p.clone()) } }
+    // Custom providers come from the user's models.json (the project's is not read).
+    let text = file_text("$root/models.json")
+    for m in bloodpie.catalog.apply_models_json([], text.clone()) { if !known.contains(m.provider.clone()) { known.push(move m.provider.clone()) } }
+    for kv in bloodpie.catalog.provider_api_keys(text) { if !known.contains(kv.0.clone()) { known.push(move kv.0.clone()) } }
+    for d in bloodpie.modelsfile.radius_providers(root) { if !known.contains(d.0.clone()) { known.push(move d.0.clone()) } }
+    if known.contains(provider.clone()) { return "" }
+    let clean = ""
+    for i in 0..provider.len() { let b = provider.byte(i); if b >= 32 && b != 127 { clean.push(provider[i..i + 1].clone()) } else { clean.push("?") } }
+    let names: Vec<str> = []
+    for p in login_order(known) { if p != "faux" { names.push(move p.clone()) } }
+    names.sort()
+    "Unknown provider \"$clean\".\nProviders: ${std.text.join(names, ", ")}"
+}
+
+// ----------------------------------------------------------- command line
+
+fn open_in_browser(url: str) needs { std.sys.Process } {
+    if origin_of(url.clone()).is_empty() { return }
+    let cmd = std.sys.command(if std.os.target() is .MacOs { "open" } else { "xdg-open" })
+    cmd.args = [url.clone()]
+    let _ran = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { .. } => return,
+        std.sys.IoError { .. } => return,
+    }
+}
+
+fn ask_line(prompt: str) -> str needs { std.sys.Stdio } {
+    let _shown = try std.sys.Stdio.write_out(prompt)
+    let reader = std.io.StdinLineReader.new(.{})
+    let line: Option<str> = try { reader.next_line()? ?? "" }
+    (line ?? "").trim().clone()
+}
+
+/// `bloodpie auth login <provider>` for an account sign-in (Pi
+/// cli/auth-login.ts): picks the method (`--no-browser` takes the other
+/// one), shows the address or device code, opens the browser, waits, and
+/// reports where the credential was saved. Returns the exit code.
+pub fn cli_login(root: str, provider: str, browser: bool) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, http.Client, std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Process } {
+    cli_login_at(root, provider, "", browser)
+}
+
+/// `bloodpie auth login <provider>` for a models.json provider declared
+/// with `oauth: "radius"`: Radius's sign-in at the provider's own gateway.
+pub fn cli_login_gateway(root: str, provider: str, gateway: str, browser: bool) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, http.Client, std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Process } {
+    cli_login_at(root, provider, gateway, browser)
+}
+
+fn start_at(root: str, provider: str, gateway: str, method: str, answers: Vec<(str, str)>) -> Flow needs { http.Client, std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Fs } fails { SigninError } {
+    if gateway.is_empty() { start(root, provider, method, answers)? } else { start_gateway(root, provider, gateway, method)? }
+}
+
+fn cli_login_at(root: str, provider: str, gateway: str, browser: bool) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, http.Client, std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Process } {
+    // `kind` picks the methods and questions; the credential is kept under `provider`.
+    let kind = if gateway.is_empty() { provider.clone() } else { "radius" }
+    let name = if gateway.is_empty() { provider_name(provider) } else { provider.clone() }
+    let all = methods(kind)
+    if all.is_empty() { std.sys.Stdio.eprintln("$name has no account sign-in."); return 1 }
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) {
+        std.sys.Stdio.eprintln("\"bloodpie auth login <provider> [--api-key] [--no-browser]\" requires an interactive terminal")
+        return 1
+    }
+    let heading = login_label(kind)
+    if !heading.is_empty() { let _h = try std.sys.Stdio.write_out("$heading\n") }
+    let method = all[0].id.clone()
+    let skipped: Vec<str> = []
+    if browser {
+        for i in 1..all.len() { skipped.push(move all[i].label.clone()) }
+    } else if all.len() == 2 {
+        let _w = try std.sys.Stdio.write_out("${method_prompt(kind)} ${all[1].label}\n")
+        method = all[1].id.clone()
+    } else if all.len() > 2 {
+        let _w = try std.sys.Stdio.write_out("${method_prompt(kind)}\n")
+        for i in 1..all.len() { let _l = try std.sys.Stdio.write_out("  ${i}. ${all[i].label}\n") }
+        let n = std.num.parse_u64(ask_line("Select 1-${all.len() - 1}: ")) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+        if n == 0 || n >= all.len() { std.sys.Stdio.eprintln("Login cancelled."); return 1 }
+        method = all[n].id.clone()
+    }
+    let answers: Vec<(str, str)> = []
+    for q in questions(kind, method.clone()) {
+        answers.push(move (q.id.clone(), ask_line("${q.message}${if q.placeholder.is_empty() { "" } else { " (${q.placeholder})".clone() }}: ")))
+    }
+    let flow = start_at(root, provider, gateway, method, answers) catch {
+        SigninError { message } => { std.sys.Stdio.eprintln("Failed to log in to $name: $message"); return 1 },
+    }
+    let done = try cli_wait(root.clone(), mut flow, browser, skipped)
+    match done {
+        .Err(e) => {
+            if e.message == "Login cancelled" { std.sys.Stdio.eprintln("Login cancelled.") } else { std.sys.Stdio.eprintln("Failed to log in to $name: ${e.message}") }
+            1
+        },
+        .Ok(_) => {
+            let label = if provider == "google-ai-ultra" { "Google AI Ultra plan connected" } else { "Logged in to $name".clone() }
+            let _w = try std.sys.Stdio.write_out("$label. Credentials saved to $root/auth.json\n")
+            let warn = after_signin_warning(provider.clone())
+            if !warn.is_empty() { let _x = try std.sys.Stdio.write_out("$warn\n") }
+            if kind == "radius" {
+                // Pi refreshProviderCatalog: the gateway's list is empty until the first signed-in fetch.
+                let at = if gateway.is_empty() { bloodpie.radius.configured_gateway() } else { gateway.clone() }
+                let note = bloodpie.radius.refresh_note(root.clone(), at.clone(), provider.clone())
+                if !note.is_empty() { let _n = try std.sys.Stdio.write_out("$note\n") }
+                let recommended = bloodpie.radius.default_model(root, at, provider.clone())
+                if !recommended.is_empty() { let _r = try std.sys.Stdio.write_out("Radius recommends the model $provider/$recommended\n") }
+            }
+            0
+        }
+    }
+}
+
+fn cli_wait(root: str, mut flow: Flow, browser: bool, skipped: Vec<str>) -> Credential needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, http.Client, std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Process } fails { SigninError } {
+    if !flow.user_code.is_empty() {
+        let _w = try std.sys.Stdio.write_out("Open ${flow.url} and enter code: ${flow.user_code}\n")
+        if browser { open_in_browser(flow.url.clone()) }
+        let _w2 = try std.sys.Stdio.write_out("Waiting for authentication...\n")
+        return device_wait(root, mut flow)?
+    }
+    if !flow.progress.is_empty() { let _p = try std.sys.Stdio.write_out("${flow.progress}\n") }
+    let _w = try std.sys.Stdio.write_out("Open this URL to sign in:\n  ${flow.url}\n${flow.instructions}\n")
+    if browser { open_in_browser(flow.url.clone()) }
+    if skipped.len() == 1 {
+        let _h = try std.sys.Stdio.write_out("To use \"${skipped[0]}\" instead, run \"bloodpie auth login ${flow.provider} --no-browser\"\n")
+    }
+    // The command line listens first and asks for a pasted answer after.
+    let target = if flow.listen_port == 0 || !browser { "" } else { wait_callback(flow.clone(), 300)? }
+    let input = if target.is_empty() { ask_line("${flow.paste_prompt} ") } else { target }
+    if input.is_empty() { fail SigninError { message: "Login cancelled" } }
+    finish(root, flow.clone(), input)?
+}
+
+/// `bloodpie auth login <provider>` for a provider whose key comes with
+/// other fields or a choice (Cloudflare, Bedrock, Vertex): asks Pi's
+/// questions and stores the answers. Returns the exit code.
+pub fn cli_key_login(root: str, provider: str) -> u8 needs { std.sys.Stdio, std.sys.Tty, std.sys.Fs } {
+    let name = provider_name(provider.clone())
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) {
+        std.sys.Stdio.eprintln("\"bloodpie auth login <provider> [--api-key] [--no-browser]\" requires an interactive terminal")
+        return 1
+    }
+    let choices = key_methods(provider.clone())
+    let method = ""
+    if !choices.is_empty() {
+        let _w = try std.sys.Stdio.write_out("${key_method_prompt(provider.clone())}\n")
+        for i in 0..choices.len() { let _l = try std.sys.Stdio.write_out("  ${i + 1}. ${choices[i].label}\n") }
+        let n = std.num.parse_u64(ask_line("Select 1-${choices.len()}: ")) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+        if n == 0 || n > choices.len() { std.sys.Stdio.eprintln("Login cancelled."); return 1 }
+        method = choices[n - 1].id.clone()
+        let note = key_method_note(provider.clone(), method.clone())
+        if !note.is_empty() { let _n = try std.sys.Stdio.write_out("$note\n") }
+    }
+    let answers: Vec<(str, str)> = []
+    for q in key_questions(provider.clone(), method) {
+        let said = if q.id == "key" {
+            let bytes = std.sys.Tty.prompt_no_echo("${q.message}: ", 8192) catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Login cancelled."); return 1 } }
+            let typed: Option<str> = try { bytes.to_str()? }
+            (typed ?? "").trim().clone()
+        } else {
+            ask_line("${q.message}: ")
+        }
+        if !q.id.is_empty() { answers.push(move (q.id.clone(), said)) }
+    }
+    match try save_key(root.clone(), provider, answers) {
+        .Err(e) => { std.sys.Stdio.eprintln("Failed to log in to $name: ${e.message}"); 1 },
+        .Ok(_) => { let _w = try std.sys.Stdio.write_out("Saved API key for $name. Credentials saved to $root/auth.json\n"); 0 },
+    }
+}
+
+/// Whether `auth login` asks more than one key for this provider.
+pub fn has_key_fields(provider: str) -> bool {
+    provider == "cloudflare-workers-ai" || provider == "cloudflare-ai-gateway" || provider == "amazon-bedrock" || provider == "google-vertex"
+}
+
+/// Poll a device sign-in to its end, waiting between polls (for hosts
+/// that can block; others call `poll` from their own timer).
+pub fn device_wait(root: str, mut flow: Flow, cancel: Option<std.tasks.CancelToken> = .None) -> Credential needs { http.Client, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { SigninError } {
+    loop (n: u64 = 0) {
+        let slept: u64 = 0
+        while slept < flow.interval_ms {
+            if cancel is .Some(tok) && tok.is_cancelled() { fail SigninError { message: "Login cancelled" } }
+            std.sys.Clock.sleep(std.time.millis(250))
+            slept += 250
+        }
+        match poll(root, mut flow) {
+            .Pending => continue(n + 1),
+            .Done { credential } => break credential,
+            .Failed { message } => fail SigninError { message },
+        }
+    }
+}
+
+// ------------------------------------------------------------------ tests
+
+priv fn head(line: str) -> str { "$line\r\nHost: localhost:4567\r\n\r\n" }
+
+priv fn sent_body(req: http.ClientRequest) -> str {
+    match req.body { .Text { data } => data.clone(), .Json { data } => data.clone(), _ => "" }
+}
+
+priv fn last_sent() -> http.ClientRequest needs { http.ClientStubCtrl } {
+    let all = http.ClientStubCtrl.requests()
+    all[all.len() - 1].clone()
+}
+
+priv fn failure(step: Step) -> str {
+    match step { .Failed { message } => message.clone(), .Pending => "pending", .Done { .. } => "done" }
+}
+
+test "sign-in table, addresses and pasted answers" {
+    assert methods("anthropic").len() == 2 && methods("anthropic")[1].id == "copy_code"
+    assert methods("openai-codex")[1].id == "device_code" && methods("radius")[1].id == "device-code"
+    assert methods("xai")[0].id == "device" && methods("openrouter")[0].id == "browser" && methods("cerebras").is_empty()
+    assert account_name("openai") == "OpenAI (ChatGPT subscription)" && login_label("openai") == "Sign in with ChatGPT"
+    assert has_account_signin("google-ai-ultra") && !has_account_signin("groq")
+    for p in account_providers() { assert has_account_signin(p.clone()) && !methods(p.clone()).is_empty() }
+    assert questions("github-copilot", "device")[0].id == "enterprise" && questions("xai", "device").is_empty()
+    assert radius_gateway("") == "https://radius.pi.dev" && radius_gateway("radius.example.com//") == "https://radius.example.com" && radius_gateway("http://127.0.0.1:9000/") == "http://127.0.0.1:9000"
+    assert origin_of("https://Radius.Pi.dev/v1/messages?x=1") == "https://radius.pi.dev" && origin_of("ftp://x").is_empty() && origin_of("javascript:alert(1)").is_empty()
+    assert enterprise_domain("https://Company.GHE.com/login") == "company.ghe.com" && enterprise_domain("company.ghe.com") == "company.ghe.com" && enterprise_domain("  ").is_empty() && enterprise_domain("bad host").is_empty()
+    assert copilot_base("tid=1;exp=2;proxy-ep=proxy.business.githubcopilot.com;sku=x", "") == "https://api.business.githubcopilot.com"
+    assert copilot_base("tid=1", "company.ghe.com") == "https://copilot-api.company.ghe.com" && copilot_base("tid=1", "") == COPILOT_DEFAULT_BASE
+    assert parse_input("http://localhost:1455/auth/callback?code=a%2Bb&state=s1") == ("a+b", "s1")
+    assert parse_input("  thecode#thestate ") == ("thecode", "thestate") && parse_input("code=c1&state=s2") == ("c1", "s2") && parse_input("bare") == ("bare", "") && parse_input("") == ("", "")
+    let flow = Flow { provider: "radius", name: "Radius", listen_port: 4567, listen_path: "/oauth/callback", state: "st" }
+    let good = callback_reply(flow.clone(), head("GET /oauth/callback?code=c9&state=st HTTP/1.1"))
+    assert good.0.starts_with("HTTP/1.1 200 OK") && good.0.contains("Signed in to Radius. You may now close this page.") && good.1 == "/oauth/callback?code=c9&state=st" && good.2.is_empty()
+    assert callback_reply(flow.clone(), head("GET /other?code=c9&state=st HTTP/1.1")).0.starts_with("HTTP/1.1 404") && callback_reply(flow.clone(), head("POST /oauth/callback?code=c9&state=st HTTP/1.1")).1.is_empty()
+    let wrong = callback_reply(flow.clone(), head("GET /oauth/callback?code=c9&state=other HTTP/1.1"))
+    assert wrong.0.contains("State mismatch.") && wrong.1.is_empty() && wrong.2.is_empty()
+    let denied = callback_reply(flow.clone(), head("GET /oauth/callback?error=access_denied&error_description=No%20thanks&state=st HTTP/1.1"))
+    assert denied.0.starts_with("HTTP/1.1 400") && denied.2 == "Radius authorization failed: No thanks"
+    assert callback_reply(flow.clone(), head("GET /oauth/callback?state=st HTTP/1.1")).0.contains("Missing authorization code.")
+    // A request that does not name this listener is refused, whatever it carries:
+    // another site's name aimed at this machine, another port, or no Host at all.
+    for other in ["GET /oauth/callback?code=c9&state=st HTTP/1.1\r\nHost: attacker.example:4567\r\n\r\n", "GET /oauth/callback?code=c9&state=st HTTP/1.1\r\nHost: localhost:4568\r\n\r\n", "GET /oauth/callback?code=c9&state=st HTTP/1.1\r\n\r\n", "GET /oauth/callback?code=c9&state=st HTTP/1.1"] {
+        let refused = callback_reply(flow, other)
+        assert refused.0.starts_with("HTTP/1.1 400") && refused.0.contains("Callback host not recognised.") && refused.1.is_empty() && refused.2.is_empty()
+    }
+    assert !callback_reply(flow.clone(), "GET /oauth/callback?code=c9&state=st HTTP/1.1\r\nHost: 127.0.0.1:4567\r\n\r\n").1.is_empty()
+    // No flow takes a code unchecked: without a state the path must be one nobody can guess.
+    let bare = Flow { provider: "openrouter", name: "OpenRouter", listen_port: 4567, listen_path: "/oauth/callback" }
+    assert callback_reply(bare, head("GET /oauth/callback?code=c9 HTTP/1.1")).0.contains("State mismatch.")
+    let secret_path = Flow { provider: "openrouter", name: "OpenRouter", listen_port: 4567, listen_path: "/oauth/callback/0123456789abcdefghijklmnopqrstuvwxyzABCDEFG" }
+    assert callback_reply(secret_path.clone(), head("GET /oauth/callback/0123456789abcdefghijklmnopqrstuvwxyzABCDEFG?code=c9 HTTP/1.1")).1.ends_with("?code=c9")
+    assert callback_reply(secret_path, head("GET /oauth/callback/0123456789abcdefghijklmnopqrstuvwxyzABCDEFX?code=c9 HTTP/1.1")).0.starts_with("HTTP/1.1 404")
+    assert expiry(0, 60, 300000) == 1 && expiry(1000, 3600, 300000) == 3301000
+}
+
+priv fn account_allows(root: str, provider: str, model_id: str, classifier: bool) -> bool needs { std.sys.Fs } {
+    match load(root, provider) {
+        .None => true,
+        .Some(cred) => credential_allows(cred, provider, model_id, classifier),
+    }
+}
+
+test "key sign-ins with fields, the list order, and what an account may use" {
+    assert key_methods("amazon-bedrock").len() == 3 && key_methods("google-vertex")[2].id == "service-account" && key_methods("groq").is_empty()
+    assert key_questions("cloudflare-ai-gateway", "").len() == 3 && key_questions("cloudflare-ai-gateway", "")[2].id == "CLOUDFLARE_GATEWAY_ID" && key_questions("cloudflare-workers-ai", "")[1].message == "Enter Cloudflare account ID"
+    assert key_questions("amazon-bedrock", "aws-profile")[0].id == "AWS_PROFILE" && key_questions("amazon-bedrock", "credential-chain")[0].id.is_empty() && key_questions("google-vertex", "adc").len() == 2 && key_questions("groq", "")[0].id == "key"
+    assert key_method_note("amazon-bedrock", "bearer-token").is_empty() && key_method_note("google-vertex", "adc").starts_with("Run `gcloud auth application-default login`") && has_key_fields("google-vertex") && !has_key_fields("groq")
+    assert key_entry_json("cloudflare-ai-gateway", [("key", "cf\"k"), ("CLOUDFLARE_ACCOUNT_ID", " acct "), ("CLOUDFLARE_GATEWAY_ID", "gw")]) == "\"cloudflare-ai-gateway\":{\"type\":\"api_key\",\"key\":\"cf\\\"k\",\"env\":{\"CLOUDFLARE_ACCOUNT_ID\":\"acct\",\"CLOUDFLARE_GATEWAY_ID\":\"gw\"}}"
+    assert key_entry_json("amazon-bedrock", [("AWS_PROFILE", "work")]) == "\"amazon-bedrock\":{\"type\":\"api_key\",\"env\":{\"AWS_PROFILE\":\"work\"}}" && key_entry_json("amazon-bedrock", []) == "\"amazon-bedrock\":{\"type\":\"api_key\"}"
+    assert login_order(["xai", "openrouter", "anthropic", "radius", "github-copilot"]) == ["radius", "openrouter", "anthropic", "github-copilot", "xai"] && is_partner("radius") && !is_partner("anthropic")
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/r")?
+        save_key("/r", "cloudflare-workers-ai", [("key", "cf-key"), ("CLOUDFLARE_ACCOUNT_ID", "acct-1")])?
+        assert bloodpie.config.auth_key_in("/r", "cloudflare-workers-ai") == "cf-key" && bloodpie.config.auth_env_in("/r", "cloudflare-workers-ai", "CLOUDFLARE_ACCOUNT_ID") == "acct-1"
+        assert match try save_key("/r", "cloudflare-ai-gateway", [("key", "cf-key"), ("CLOUDFLARE_ACCOUNT_ID", "acct-1")]) { .Ok(_) => "", .Err(e) => e.message.clone() } == "Enter Cloudflare AI Gateway ID: nothing was entered"
+        save_key("/r", "amazon-bedrock", [("AWS_PROFILE", "work")])?
+        assert bloodpie.config.auth_env_in("/r", "amazon-bedrock", "AWS_PROFILE") == "work"
+        // Copilot lists what the account may use; a ChatGPT sign-in has no classifiers; others are not filtered.
+        assert account_allows("/r", "github-copilot", "gpt-5.4", false)
+        save("/r", "github-copilot", Credential { access: "tid=1", refresh: "ghu", expires: 9, lists: [("availableModelIds", ["gpt-5.4"]), ("availableClassifierModelIds", [])] })?
+        assert account_allows("/r", "github-copilot", "gpt-5.4", false) && !account_allows("/r", "github-copilot", "claude-x", false) && !account_allows("/r", "github-copilot", "judge", true)
+        save("/r", "openai", Credential { access: "at", refresh: "rt", expires: 9, fields: [("clientId", "c")] })?
+        assert account_allows("/r", "openai", "gpt-5.4", false) && !account_allows("/r", "openai", "gpt-6-luna-decisions", true) && account_allows("/r", "xai", "grok", true)
+        assert unknown_provider("anthropic", "/r").is_empty() && unknown_provider("google-ai-ultra", "/r").is_empty()
+        let unknown = unknown_provider("anthropc", "/r")
+        assert unknown.starts_with("Unknown provider \"anthropc\".\nProviders: amazon-bedrock, ant-ling, anthropic, azure, ") && !unknown.contains("faux")
+    }
+}
+
+test "a stored account credential round-trips and an API key is not one" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/r")?
+        std.sys.write_text("/r/auth.json", "{\"groq\":{\"type\":\"api_key\",\"key\":\"gsk-1\"}}\n")?
+        let cred = Credential { access: "acc\"1", refresh: "ref1", expires: 1234, fields: [("gateway", "https://radius.pi.dev"), ("empty", "")], lists: [("availableModelIds", ["a", "b"]), ("none", [])] }
+        save("/r", "radius", cred)?
+        let back = load("/r", "radius") ?? Credential {}
+        assert back.access == "acc\"1" && back.refresh == "ref1" && back.expires == 1234
+        assert field(back.clone(), "gateway") == "https://radius.pi.dev" && field(back.clone(), "empty").is_empty()
+        assert list(back.clone(), "availableModelIds") == ["a", "b"] && list(back, "none").is_empty()
+        assert load("/r", "groq") is .None && load("/r", "absent") is .None && load("/missing", "radius") is .None
+        assert bloodpie.config.auth_key_in("/r", "groq") == "gsk-1"
+        // A Copilot sign-in from an older build stored the GitHub token as the access token.
+        std.sys.write_text("/r/auth.json", "{\"github-copilot\":{\"type\":\"oauth\",\"access\":\"gho_old\"}}\n")?
+        let old = load("/r", "github-copilot") ?? Credential {}
+        assert old.access.is_empty() && old.refresh == "gho_old" && due(old, 5)
+    }
+}
+
+test "Anthropic sign-in: browser and copy-code send Pi's authorize and token requests" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty, std.sys.Net.Live, std.sys.MemFs, std.sys.Process.Test } {
+        let now = now_ms()
+        let flow = start("/r", "anthropic", "", [])?
+        assert flow.method == "browser" && flow.listen_path == "/callback" && flow.redirect.starts_with("http://localhost:") && flow.redirect.ends_with("/callback")
+        assert flow.url.starts_with("https://claude.ai/oauth/authorize?code=true&client_id=9d1c250a-e61b-44d9-88ed-5944d1962f5e&response_type=code&redirect_uri=http%3A%2F%2Flocalhost%3A")
+        assert flow.url.contains("&scope=org%3Acreate_api_key%20user%3Aprofile%20user%3Ainference%20user%3Asessions%3Aclaude_code%20user%3Amcp_servers%20user%3Afile_upload&code_challenge=${bloodpie.oauth.pkce_challenge(flow.verifier.clone())}&code_challenge_method=S256&state=${flow.state}")
+        assert flow.state == flow.verifier && !flow.paste_prompt.is_empty()
+        let copy = start("/r", "anthropic", "copy_code", [])?
+        assert copy.listen_port == 0 && copy.redirect == "https://platform.claude.com/oauth/code/callback" && copy.paste_placeholder == "code#state"
+        assert copy.url.contains("redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback")
+        assert (try start("/r", "anthropic", "fax", [])) is .Err(_)
+        http.ClientStubCtrl.on_post("/v1/oauth/token", 200, "{\"access_token\":\"sk-ant-oat-new\",\"refresh_token\":\"rt-new\",\"expires_in\":3600}")
+        let cred = finish("/r", copy.clone(), "the-code#${copy.state}")?
+        let req = last_sent()
+        assert req.url == "https://platform.claude.com/v1/oauth/token" && req.headers.get("accept") == .Some("application/json") && req.body is .Json { .. }
+        assert sent_body(req) == "{\"grant_type\":\"authorization_code\",\"client_id\":\"9d1c250a-e61b-44d9-88ed-5944d1962f5e\",\"code\":\"the-code\",\"state\":\"${copy.state}\",\"redirect_uri\":\"https://platform.claude.com/oauth/code/callback\",\"code_verifier\":\"${copy.verifier}\"}"
+        assert cred.access == "sk-ant-oat-new" && cred.expires == expiry(now, 3600, 300000)
+        let stored = load("/r", "anthropic") ?? Credential {}
+        assert stored.refresh == "rt-new" && stored.expires == cred.expires
+        assert match try finish("/r", copy.clone(), "the-code#someone-else") { .Ok(_) => "", .Err(e) => e.message.clone() } == "OAuth state mismatch"
+        assert match try finish("/r", copy.clone(), "   ") { .Ok(_) => "", .Err(e) => e.message.clone() } == "Missing authorization code"
+        // A refused exchange names the status and the server's error, never a token.
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/v1/oauth/token", 400, "{\"error\":\"invalid_grant\",\"error_description\":\"code expired\",\"access_token\":\"sk-ant-leak\"}")
+        let refused = match try finish("/r", flow.clone(), "${flow.redirect}?code=c1&state=${flow.state}") { .Ok(_) => "", .Err(e) => e.message.clone() }
+        assert refused.contains("status=400") && refused.ends_with("invalid_grant: code expired") && !refused.contains("sk-ant-leak")
+        assert after_signin_warning("anthropic").contains("extra usage") && after_signin_warning("openai").is_empty()
+    }
+}
+
+test "OpenAI sign-ins: Codex browser and device code, and Sign in with ChatGPT" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty, std.sys.Net.Live, std.sys.MemFs, std.sys.Process.Test } {
+        let now = now_ms()
+        let claims = "{\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"acct-7\"}}"
+        let jwt = "h.${std.enc.base64_str(std.bytes.of_str(claims).view_of(), .UrlNoPad)}.s"
+        let browser = start("/r", "openai-codex", "browser", [])?
+        assert browser.listen_port == 1455 && browser.listen_path == "/auth/callback" && browser.redirect == "http://localhost:1455/auth/callback"
+        assert browser.url.starts_with("https://auth.openai.com/oauth/authorize?response_type=code&client_id=app_EMoamEEZ73f0CkXaXp7hrann&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback&scope=openid%20profile%20email%20offline_access&code_challenge=")
+        assert browser.url.ends_with("&id_token_add_organizations=true&codex_cli_simplified_flow=true&originator=bloodpie")
+        http.ClientStubCtrl.on_post("/oauth/token", 200, "{\"access_token\":\"$jwt\",\"refresh_token\":\"rt-codex\",\"expires_in\":3600}")
+        let cred = finish("/r", browser.clone(), "http://localhost:1455/auth/callback?code=co1&state=${browser.state}")?
+        assert sent_body(last_sent()) == "grant_type=authorization_code&client_id=app_EMoamEEZ73f0CkXaXp7hrann&code=co1&code_verifier=${browser.verifier}&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback"
+        assert field(cred.clone(), "accountId") == "acct-7" && cred.expires == now + 3600000
+        assert bloodpie.config.auth_entry_in("/r", "openai-codex") == (jwt.clone(), "rt-codex")
+        assert match try finish("/r", browser.clone(), "http://localhost:1455/auth/callback?code=co1&state=nope") { .Ok(_) => "", .Err(e) => e.message.clone() } == "State mismatch"
+        // Device code: ask for a code, poll until approved, then exchange what the poll returned.
+        http.ClientStubCtrl.on_post("/api/accounts/deviceauth/usercode", 200, "{\"device_auth_id\":\"dev-1\",\"user_code\":\"ABCD-EFGH\",\"interval\":\"5\"}")
+        let dev = start("/r", "openai-codex", "device_code", [])?
+        assert sent_body(last_sent()) == "{\"client_id\":\"app_EMoamEEZ73f0CkXaXp7hrann\"}"
+        assert dev.user_code == "ABCD-EFGH" && dev.url == "https://auth.openai.com/codex/device" && dev.interval_ms == 5000 && dev.deadline_ms == now + 900000 && dev.listen_port == 0
+        http.ClientStubCtrl.on_post("/api/accounts/deviceauth/token", 403, "{}")
+        assert poll("/r", mut dev) is .Pending
+        assert sent_body(last_sent()) == "{\"device_auth_id\":\"dev-1\",\"user_code\":\"ABCD-EFGH\"}"
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/api/accounts/deviceauth/token", 200, "{\"authorization_code\":\"ac-1\",\"code_verifier\":\"cv-1\"}")
+        http.ClientStubCtrl.on_post("/oauth/token", 200, "{\"access_token\":\"$jwt\",\"refresh_token\":\"rt-device\",\"expires_in\":60}")
+        assert poll("/r", mut dev) is .Done { .. }
+        assert sent_body(last_sent()) == "grant_type=authorization_code&client_id=app_EMoamEEZ73f0CkXaXp7hrann&code=ac-1&code_verifier=cv-1&redirect_uri=https%3A%2F%2Fauth.openai.com%2Fdeviceauth%2Fcallback"
+        assert bloodpie.config.auth_entry_in("/r", "openai-codex").1 == "rt-device"
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/api/accounts/deviceauth/usercode", 404, "")
+        assert match try start("/r", "openai-codex", "device_code", []) { .Ok(_) => "", .Err(e) => e.message.clone() } == "OpenAI Codex device code login is not enabled for this server. Use browser login or verify the server URL."
+        // Sign in with ChatGPT: the client id is issued in the callback and kept for renewal.
+        let chat = start("/r", "openai", "", [("device_id", "0A0B0C0D-1111-4222-8333-444455556666")])?
+        assert chat.url.starts_with("https://auth.openai.com/api/accounts/authorize?client_id=dynamic_agent_client&agent_name_hint=Bloodpie&ext_agent_host_id=urn%3Auuid%3A0a0b0c0d-1111-4222-8333-444455556666&response_type=code&redirect_uri=http%3A%2F%2F127.0.0.1%3A1455%2Fauth%2Fcallback&resource=https%3A%2F%2Fapi.openai.com%2Fv1&scope=openid%20profile%20email%20offline_access%20resource.invoke%20chatgpt.tokens.use.direct&state=")
+        assert chat.url.contains("&code_challenge_method=S256&nonce=") && chat.listen_port == 1455
+        let made = start("/r", "openai", "", [])?
+        assert made.url.contains("ext_agent_host_id=urn%3Auuid%3A") && std.sys.Fs.read_text("/r/device-id")?.len() == 36
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/api/accounts/oauth/token", 200, "{\"access_token\":\"at-chat\",\"refresh_token\":\"rt-chat\",\"expires_in\":3600,\"scope\":\"openid chatgpt.tokens.use.direct\",\"id_token\":\"idt\"}")
+        let got = finish("/r", chat.clone(), "http://127.0.0.1:1455/auth/callback?code=cc1&state=${chat.state}&client_id=issued-1")?
+        assert last_sent().url == "https://auth.openai.com/api/accounts/oauth/token"
+        assert sent_body(last_sent()) == "grant_type=authorization_code&client_id=issued-1&code=cc1&code_verifier=${chat.verifier}&redirect_uri=http%3A%2F%2F127.0.0.1%3A1455%2Fauth%2Fcallback&resource=https%3A%2F%2Fapi.openai.com%2Fv1"
+        assert field(got.clone(), "clientId") == "issued-1" && list(got.clone(), "scopes") == ["openid", "chatgpt.tokens.use.direct"] && got.expires == expiry(now, 3600, 180000)
+        assert match try finish("/r", chat.clone(), "cc1") { .Ok(_) => "", .Err(e) => e.message.clone() } == "Paste the full callback URL from the browser"
+        assert match try finish("/r", chat.clone(), "http://127.0.0.1:1455/auth/callback?code=cc1&state=${chat.state}") { .Ok(_) => "", .Err(e) => e.message.clone() } == "OpenAI OAuth registration callback did not contain an issued client ID"
+        assert match try finish("/r", chat.clone(), "http://evil.example/auth/callback?code=cc1&state=${chat.state}&client_id=x") { .Ok(_) => "", .Err(e) => e.message.clone() } == "The pasted callback URL must start with http://127.0.0.1:1455/auth/callback"
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/api/accounts/oauth/token", 200, "{\"access_token\":\"at-chat\",\"refresh_token\":\"rt-chat\",\"expires_in\":3600,\"scope\":\"openid\",\"id_token\":\"idt\"}")
+        assert match try finish("/r", chat.clone(), "http://127.0.0.1:1455/auth/callback?code=cc1&state=${chat.state}&client_id=issued-1") { .Ok(_) => "", .Err(e) => e.message.clone() } == "OpenAI OAuth grant did not include chatgpt.tokens.use.direct"
+    }
+}
+
+test "OpenRouter and Radius sign-ins" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty, std.sys.Net.Live, std.sys.MemFs, std.sys.Process.Test } {
+        let now = now_ms()
+        let router = start("/r", "openrouter", "", [])?
+        assert router.listen_port != 0 && router.listen_path.starts_with("/oauth/callback/") && router.listen_path.len() > 30
+        assert router.url == "https://openrouter.ai/auth?callback_url=${enc(router.redirect.clone())}&code_challenge=${bloodpie.oauth.pkce_challenge(router.verifier.clone())}&code_challenge_method=S256"
+        assert router.progress == "Listening for OpenRouter OAuth callback on ${router.redirect}"
+        http.ClientStubCtrl.on_post("/api/v1/auth/keys", 200, "{\"key\":\"sk-or-v1-new\"}")
+        let key = finish("/r", router.clone(), "${router.redirect}?code=orc")?
+        assert last_sent().url == "https://openrouter.ai/api/v1/auth/keys" && sent_body(last_sent()) == "{\"code\":\"orc\",\"code_verifier\":\"${router.verifier}\",\"code_challenge_method\":\"S256\"}"
+        assert key.access == "sk-or-v1-new" && key.expires == NEVER && bloodpie.config.auth_key_in("/r", "openrouter") == "sk-or-v1-new"
+        // A permanent key is never renewed.
+        http.ClientStubCtrl.clear_requests()
+        assert (renew_if_due("/r", "openrouter")? ?? Credential {}).access == "sk-or-v1-new" && http.ClientStubCtrl.request_count() == 0
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/api/v1/auth/keys", 403, "{\"error\":{\"message\":\"code used\"}}")
+        assert match try finish("/r", router.clone(), "orc") { .Ok(_) => "", .Err(e) => e.message.clone() } == "OpenRouter OAuth key exchange failed (HTTP 403): code used"
+        // Radius, browser: the gateway names where to authorize; the token stays bound to that gateway.
+        http.ClientStubCtrl.on_get("/v1/oauth", 200, "{\"authorizationEndpoint\":\"https://accounts.example/authorize\"}")
+        let radius = start("/r", "radius", "browser", [("gateway", "gw.example.com/"), ("product", "bloodpie")])?
+        assert last_sent().url == "https://gw.example.com/v1/oauth" && extra(radius.clone(), "gateway") == "https://gw.example.com"
+        assert radius.url == "https://accounts.example/authorize?response_type=code&client_id=pi-gateway&redirect_uri=${enc(radius.redirect.clone())}&scope=gateway%20offline_access&code_challenge=${bloodpie.oauth.pkce_challenge(radius.verifier.clone())}&code_challenge_method=S256&handoff=url&state=${radius.state}&product=bloodpie"
+        assert radius.redirect.starts_with("http://127.0.0.1:") && radius.redirect.ends_with("/oauth/callback") && radius.progress == "Listening for OAuth callback on ${radius.redirect}"
+        http.ClientStubCtrl.on_post("/v1/oauth/token", 200, "{\"access_token\":\"rad-at\",\"refresh_token\":\"rad-rt\",\"expires_in\":600,\"scope\":\"gateway offline_access\"}")
+        let rc = finish("/r", radius.clone(), "/oauth/callback?code=rc1&state=${radius.state}")?
+        assert last_sent().url == "https://gw.example.com/v1/oauth/token"
+        assert sent_body(last_sent()) == "grant_type=authorization_code&client_id=pi-gateway&redirect_uri=${enc(radius.redirect.clone())}&code=rc1&code_verifier=${radius.verifier}"
+        assert rc.expires == expiry(now, 600, 60000) && field(rc.clone(), "gateway") == "https://gw.example.com"
+        assert radius_gateway_problem(rc.clone(), "gw.example.com").is_empty()
+        // A sign-in stored without its gateway is Pi's gateway's, and is used there only.
+        assert radius_gateway_problem(Credential { access: "a" }, "").is_empty() && radius_gateway_problem(Credential { access: "a" }, "gw.example.com") == "This Radius sign-in is from an unknown gateway, not https://gw.example.com. Sign in to Radius again."
+        assert radius_gateway_problem(rc.clone(), "") == "This Radius sign-in is from https://gw.example.com, not https://radius.pi.dev. Sign in to Radius again."
+        assert match try finish("/r", radius.clone(), "rc1") { .Ok(_) => "", .Err(e) => e.message.clone() } == "Expected the full address from the browser's address bar"
+        assert match try finish("/r", radius.clone(), "/oauth/callback?code=rc1&state=forged") { .Ok(_) => "", .Err(e) => e.message.clone() } == "State mismatch"
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/v1/oauth", 200, "{\"authorizationEndpoint\":\"javascript:alert(1)\"}")
+        assert match try start("/r", "radius", "browser", []) { .Ok(_) => "", .Err(e) => e.message.clone() } == "Invalid Radius OAuth config from https://radius.pi.dev"
+        // Radius, device code.
+        http.ClientStubCtrl.on_post("/v1/oauth/device", 200, "{\"device_code\":\"dc-r\",\"user_code\":\"WXYZ\",\"verification_uri\":\"https://radius.pi.dev/device\",\"verification_uri_complete\":\"https://radius.pi.dev/device?code=WXYZ\",\"expires_in\":600,\"interval\":2}")
+        let dev = start("/r", "radius", "device-code", [])?
+        assert last_sent().url == "https://radius.pi.dev/v1/oauth/device" && sent_body(last_sent()) == "client_id=pi-gateway&scope=gateway%20offline_access"
+        assert dev.url == "https://radius.pi.dev/device?code=WXYZ" && dev.user_code == "WXYZ" && dev.interval_ms == 2000 && dev.deadline_ms == now + 600000
+        http.ClientStubCtrl.on_post("/v1/oauth/token", 400, "{\"error\":\"authorization_pending\"}")
+        assert poll("/r", mut dev) is .Pending
+        assert sent_body(last_sent()) == "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&client_id=pi-gateway&device_code=dc-r"
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/v1/oauth/token", 400, "{\"error\":\"slow_down\"}")
+        assert poll("/r", mut dev) is .Pending && dev.interval_ms == 7000 && dev.slowed
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/v1/oauth/token", 400, "{\"error\":\"access_denied\"}")
+        assert failure(poll("/r", mut dev)) == "Device authorization was denied."
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/v1/oauth/token", 200, "{\"access_token\":\"rad-dev\",\"refresh_token\":\"rad-rt2\",\"expires_in\":600}")
+        assert poll("/r", mut dev) is .Done { .. }
+        let saved = load("/r", "radius") ?? Credential {}
+        assert saved.access == "rad-dev" && field(saved, "gateway") == "https://radius.pi.dev"
+        // `--api-key`: every account provider takes a key as well, but for two.
+        assert api_key_login_problem("github-copilot").is_empty() && api_key_login_problem("xai").is_empty() && api_key_login_problem("radius").is_empty() && api_key_login_problem("groq").is_empty()
+        assert api_key_login_problem("google-ai-ultra") == "${provider_name("google-ai-ultra")} has no API key login. Omit --api-key to sign in." && !api_key_login_problem("openai-codex").is_empty()
+        // A models.json provider declared with `oauth: "radius"` signs in at its own gateway, under its own id.
+        std.sys.write_text("/r/models.json", "{\"providers\":{\"team\":{\"oauth\":\"radius\",\"baseUrl\":\"https://gw.example.com/v1\"},\"plain\":{\"baseUrl\":\"https://x.example/v1\",\"apiKey\":\"k\",\"api\":\"openai-completions\",\"models\":[{\"id\":\"m\"}]}}}")?
+        assert models_gateway("/r", "team") == "https://gw.example.com" && models_gateway("/r", "plain").is_empty() && models_gateway("/r", "radius").is_empty()
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/v1/oauth/device", 200, "{\"device_code\":\"dc-t\",\"user_code\":\"TEAM\",\"verification_uri\":\"https://gw.example.com/device\",\"expires_in\":600,\"interval\":2}")
+        let team = start_gateway("/r", "team", models_gateway("/r", "team"), "device-code")?
+        assert last_sent().url == "https://gw.example.com/v1/oauth/device" && team.provider == "team" && team.user_code == "TEAM"
+        http.ClientStubCtrl.on_post("/v1/oauth/token", 200, "{\"access_token\":\"team-at\",\"refresh_token\":\"team-rt\",\"expires_in\":600}")
+        assert poll("/r", mut team) is .Done { .. } && last_sent().url == "https://gw.example.com/v1/oauth/token"
+        let kept = load("/r", "team") ?? Credential {}
+        assert kept.access == "team-at" && field(kept, "gateway") == "https://gw.example.com" && (load("/r", "radius") ?? Credential {}).access == "rad-dev"
+        // It is renewed as Radius renews, at the gateway kept with it.
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/v1/oauth/token", 200, "{\"access_token\":\"team-at2\",\"refresh_token\":\"team-rt2\",\"expires_in\":600}")
+        let renewed = renew_if_due("/r", "team", true)? ?? Credential {}
+        assert renewed.access == "team-at2" && last_sent().url == "https://gw.example.com/v1/oauth/token" && sent_body(last_sent()) == "grant_type=refresh_token&client_id=pi-gateway&refresh_token=team-rt"
+        assert deadline_problem(dev.clone(), dev.deadline_ms - 1).is_empty()
+        assert deadline_problem(dev.clone(), dev.deadline_ms).starts_with("Device flow timed out after one or more slow_down responses.")
+    }
+}
+
+test "device sign-ins: GitHub Copilot, xAI, Kimi Code and Meta" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty, std.sys.Net.Live, std.sys.MemFs, std.sys.Process.Test } {
+        let now = now_ms()
+        // GitHub Copilot on a GitHub Enterprise domain.
+        http.ClientStubCtrl.on_post("/login/device/code", 200, "{\"device_code\":\"gh-dc\",\"user_code\":\"1A2B-3C4D\",\"verification_uri\":\"https://company.ghe.com/login/device\",\"expires_in\":900,\"interval\":5}")
+        let gh = start("/r", "github-copilot", "", [("enterprise", "https://company.ghe.com/")])?
+        assert last_sent().url == "https://company.ghe.com/login/device/code" && sent_body(last_sent()) == "client_id=Iv1.b507a08c87ecfe98&scope=read%3Auser" && last_sent().headers.get("user-agent") == .Some("GitHubCopilotChat/0.35.0")
+        assert gh.user_code == "1A2B-3C4D" && gh.url == "https://company.ghe.com/login/device" && gh.deadline_ms == now + 900000
+        assert match try start("/r", "github-copilot", "", [("enterprise", "not a host")]) { .Ok(_) => "", .Err(e) => e.message.clone() } == "Invalid GitHub Enterprise URL/domain"
+        http.ClientStubCtrl.on_post("/login/oauth/access_token", 200, "{\"error\":\"authorization_pending\"}")
+        assert poll("/r", mut gh) is .Pending
+        assert last_sent().url == "https://company.ghe.com/login/oauth/access_token"
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/login/oauth/access_token", 200, "{\"access_token\":\"ghu_github\"}")
+        http.ClientStubCtrl.on_get("/copilot_internal/v2/token", 200, "{\"token\":\"tid=9;proxy-ep=proxy.enterprise.githubcopilot.com;exp=1\",\"expires_at\":2000000000}")
+        http.ClientStubCtrl.on_get("/models", 200, "{\"data\":[{\"id\":\"gpt-5.4\",\"model_picker_enabled\":true,\"policy\":{\"state\":\"enabled\"},\"capabilities\":{\"type\":\"chat\"}},{\"id\":\"claude-x\",\"model_picker_enabled\":true,\"policy\":{\"state\":\"unconfigured\"}},{\"id\":\"off\",\"model_picker_enabled\":true,\"policy\":{\"state\":\"disabled\"}},{\"id\":\"no-tools\",\"model_picker_enabled\":true,\"capabilities\":{\"supports\":{\"tool_calls\":false}}},{\"id\":\"judge\",\"capabilities\":{\"type\":\"decisions\"}}]}")
+        http.ClientStubCtrl.on_post("/models/claude-x/policy", 200, "{}")
+        assert poll("/r", mut gh) is .Done { .. }
+        let all = http.ClientStubCtrl.requests()
+        let exchange = all[all.len() - 3].clone()
+        assert exchange.url == "https://api.company.ghe.com/copilot_internal/v2/token" && exchange.headers.get("authorization") == .Some("Bearer ghu_github") && exchange.headers.get("editor-version") == .Some("vscode/1.107.0") && exchange.headers.get("copilot-integration-id") == .Some("vscode-chat")
+        let listing = all[all.len() - 2].clone()
+        assert listing.url == "https://api.enterprise.githubcopilot.com/models" && listing.headers.get("x-github-api-version") == .Some("2026-06-01") && listing.headers.get("authorization") == .Some("Bearer tid=9;proxy-ep=proxy.enterprise.githubcopilot.com;exp=1")
+        let policy = all[all.len() - 1].clone()
+        assert policy.url == "https://api.enterprise.githubcopilot.com/models/claude-x/policy" && sent_body(policy.clone()) == "{\"state\":\"enabled\"}" && policy.headers.get("openai-intent") == .Some("chat-policy")
+        let cop = load("/r", "github-copilot") ?? Credential {}
+        assert cop.refresh == "ghu_github" && cop.access.starts_with("tid=9;") && cop.expires == 2000000000000 - 300000 && field(cop.clone(), "enterpriseUrl") == "company.ghe.com"
+        assert list(cop.clone(), "availableModelIds") == ["gpt-5.4", "claude-x"] && list(cop, "availableClassifierModelIds") == ["judge"]
+        let individual = copilot_catalog("{\"data\":[{\"id\":\"a\",\"policy\":{\"state\":\"enabled\"}},{\"id\":\"b\",\"policy\":{\"state\":\"unconfigured\"}}]}", true)?
+        assert individual.0 == ["a"] && individual.2 == ["b"] && copilot_catalog("{\"data\":[{\"id\":\"a\",\"policy\":{\"state\":\"enabled\"}}]}", false)?.0.is_empty()
+        assert (try copilot_catalog("{}", true)) is .Err(_)
+        // xAI.
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/oauth2/device/code", 200, "{\"device_code\":\"x-dc\",\"user_code\":\"XAI-1\",\"verification_uri\":\"https://accounts.x.ai/device\",\"verification_uri_complete\":\"https://accounts.x.ai/device?c=XAI-1\",\"expires_in\":300,\"interval\":3}")
+        let xai = start("/r", "xai", "", [])?
+        assert last_sent().url == "https://auth.x.ai/oauth2/device/code" && sent_body(last_sent()).starts_with("client_id=b1a00492-073a-47ea-816f-4c329264a828&scope=openid%20profile%20email%20offline_access%20grok-cli%3Aaccess%20api%3Aaccess")
+        assert xai.url == "https://accounts.x.ai/device?c=XAI-1" && xai.interval_ms == 3000
+        http.ClientStubCtrl.on_post("/oauth2/token", 400, "{\"error\":\"slow_down\",\"interval\":9}")
+        assert poll("/r", mut xai) is .Pending && xai.interval_ms == 9000
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/oauth2/token", 200, "{\"access_token\":\"xai-at\",\"refresh_token\":\"xai-rt\"}")
+        assert poll("/r", mut xai) is .Done { .. }
+        assert (load("/r", "xai") ?? Credential {}).expires == expiry(now, 3600, 300000)
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/oauth2/device/code", 200, "{\"device_code\":\"x-dc\",\"user_code\":\"XAI-1\",\"verification_uri\":\"http://accounts.x.ai/device\",\"expires_in\":300}")
+        assert match try start("/r", "xai", "", []) { .Ok(_) => "", .Err(e) => e.message.clone() } == "Untrusted verification URI in xAI OAuth response"
+        // Kimi Code.
+        http.ClientStubCtrl.on_post("/api/oauth/device_authorization", 200, "{\"device_code\":\"k-dc\",\"user_code\":\"KIMI\",\"verification_uri\":\"https://www.kimi.com/code/authorize\",\"verification_uri_complete\":\"https://www.kimi.com/code/authorize?user_code=KIMI\"}")
+        let kimi = start("/r", "kimi-coding", "", [])?
+        assert last_sent().url == "https://auth.kimi.com/api/oauth/device_authorization" && kimi.deadline_ms == now + 900000 && kimi.interval_ms == 5000
+        http.ClientStubCtrl.on_post("/api/oauth/token", 200, "{\"access_token\":\"kimi-at\",\"refresh_token\":\"kimi-rt\",\"expires_in\":900}")
+        assert poll("/r", mut kimi) is .Done { .. }
+        assert sent_body(last_sent()) == "client_id=17e5f671-d194-4dfb-9706-5516cb48c098&device_code=k-dc&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code"
+        assert (load("/r", "kimi-coding") ?? Credential {}).expires == now + 900000
+        // Meta: the device token is an identity token that mints the API key.
+        http.ClientStubCtrl.on_post("/oidc/device/authorization/", 200, "{\"device_code\":\"m-dc\",\"user_code\":\"META\",\"verification_uri\":\"https://auth.meta.com/device\",\"expires_in\":600,\"interval\":5}")
+        let meta = start("/r", "meta", "", [])?
+        http.ClientStubCtrl.on_post("/oidc/device/token/", 200, "{\"access_token\":\"meta-identity\"}")
+        http.ClientStubCtrl.on_post("/muse-code/key", 200, "{\"api_key\":\"meta-key\"}")
+        assert poll("/r", mut meta) is .Done { .. }
+        assert last_sent().url == "https://api.meta.ai/muse-code/key" && last_sent().headers.get("authorization") == .Some("Bearer meta-identity") && last_sent().headers.get("x-api-version") == .Some("1.0.0")
+        let mc = load("/r", "meta") ?? Credential {}
+        assert mc.access == "meta-key" && mc.refresh == "meta-identity" && mc.expires == now + 86400000
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/oidc/device/token/", 400, "{\"error\":\"expired_token\"}")
+        assert failure(poll("/r", mut meta)) == "Meta device authorization expired. Please restart login."
+        assert deadline_problem(meta.clone(), meta.deadline_ms) == "Device flow timed out" && deadline_problem(Flow {}, 99).is_empty()
+    }
+}
+
+test "every account token is renewed before it expires, under the store, and a failure is an error" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.MemFs } {
+        let now = now_ms()
+        let soon = now + 60000
+        let later = now + 3600000
+        std.sys.Fs.make_dir_all("/r")?
+        // Not due: nothing is sent. No stored sign-in, or an API key: nothing to renew.
+        save("/r", "anthropic", Credential { access: "at-old", refresh: "rt-old", expires: later })?
+        assert (renew_if_due("/r", "anthropic")? ?? Credential {}).access == "at-old" && http.ClientStubCtrl.request_count() == 0
+        assert renew_if_due("/r", "xai")? is .None && renew_if_due("/missing", "xai")? is .None
+        assert due(Credential { expires: now + 300000 }, now) && !due(Credential { expires: now + 300001 }, now) && !due(Credential { expires: 0 }, now)
+        // Anthropic.
+        save("/r", "anthropic", Credential { access: "at-old", refresh: "rt-old", expires: soon })?
+        http.ClientStubCtrl.on_post("/v1/oauth/token", 200, "{\"access_token\":\"at-new\",\"refresh_token\":\"rt-new\",\"expires_in\":3600}")
+        assert (renew_if_due("/r", "anthropic")? ?? Credential {}).access == "at-new"
+        assert last_sent().url == "https://platform.claude.com/v1/oauth/token" && sent_body(last_sent()) == "{\"grant_type\":\"refresh_token\",\"client_id\":\"9d1c250a-e61b-44d9-88ed-5944d1962f5e\",\"refresh_token\":\"rt-old\"}"
+        assert bloodpie.config.auth_entry_in("/r", "anthropic") == ("at-new", "rt-new") && bloodpie.config.auth_expires_in("/r", "anthropic") == expiry(now, 3600, 300000)
+        // Radius renews at the gateway that issued the token, and nowhere else.
+        http.ClientStubCtrl.clear_routes()
+        save("/r", "radius", Credential { access: "rad-old", refresh: "rad-rt", expires: soon, fields: [("gateway", "https://gw.example.com")] })?
+        http.ClientStubCtrl.on_post("/v1/oauth/token", 200, "{\"access_token\":\"rad-new\",\"refresh_token\":\"rad-rt2\",\"expires_in\":600}")
+        let rad = renew_if_due("/r", "radius")? ?? Credential {}
+        assert last_sent().url == "https://gw.example.com/v1/oauth/token" && sent_body(last_sent()) == "grant_type=refresh_token&client_id=pi-gateway&refresh_token=rad-rt"
+        assert rad.access == "rad-new" && field(rad, "gateway") == "https://gw.example.com"
+        save("/r", "radius", Credential { access: "rad-old", refresh: "rad-rt", expires: soon })?
+        let unbound = match try renew_if_due("/r", "radius") { .Ok(_) => "", .Err(e) => e.message.clone() }
+        assert unbound.starts_with("OAuth refresh failed for radius: This Radius sign-in names no gateway.") && !unbound.contains("rad-rt")
+        // Sign in with ChatGPT renews with the client id issued at sign-in.
+        http.ClientStubCtrl.clear_routes()
+        save("/r", "openai", Credential { access: "chat-old", refresh: "chat-rt", expires: soon, fields: [("clientId", "issued-1")] })?
+        http.ClientStubCtrl.on_post("/api/accounts/oauth/token", 200, "{\"access_token\":\"chat-new\",\"refresh_token\":\"chat-rt2\",\"expires_in\":3600,\"scope\":\"chatgpt.tokens.use.direct\"}")
+        let chat = renew_if_due("/r", "openai")? ?? Credential {}
+        assert sent_body(last_sent()) == "grant_type=refresh_token&client_id=issued-1&refresh_token=chat-rt&resource=https%3A%2F%2Fapi.openai.com%2Fv1"
+        assert chat.access == "chat-new" && field(chat.clone(), "clientId") == "issued-1" && chat.expires == expiry(now, 3600, 180000)
+        // xAI may keep the refresh token; Kimi retries a busy server; Meta mints a new one-day key.
+        save("/r", "xai", Credential { access: "x-old", refresh: "x-rt", expires: soon })?
+        http.ClientStubCtrl.on_post("/oauth2/token", 200, "{\"access_token\":\"x-new\",\"expires_in\":1800}")
+        let x = renew_if_due("/r", "xai")? ?? Credential {}
+        assert last_sent().url == "https://auth.x.ai/oauth2/token" && sent_body(last_sent()) == "grant_type=refresh_token&client_id=b1a00492-073a-47ea-816f-4c329264a828&refresh_token=x-rt"
+        assert x.access == "x-new" && x.refresh == "x-rt" && x.expires == expiry(now, 1800, 300000)
+        save("/r", "kimi-coding", Credential { access: "k-old", refresh: "k-rt", expires: soon })?
+        http.ClientStubCtrl.on_post("/api/oauth/token", 200, "{\"access_token\":\"k-new\",\"refresh_token\":\"k-rt2\",\"expires_in\":900}")
+        assert (renew_if_due("/r", "kimi-coding")? ?? Credential {}).refresh == "k-rt2" && last_sent().url == "https://auth.kimi.com/api/oauth/token"
+        save("/r", "meta", Credential { access: "m-old", refresh: "m-identity", expires: soon })?
+        http.ClientStubCtrl.on_post("/muse-code/key", 200, "{\"api_key\":\"m-new\"}")
+        let m = renew_if_due("/r", "meta")? ?? Credential {}
+        assert m.access == "m-new" && m.refresh == "m-identity" && m.expires == now + 86400000
+        // GitHub Copilot exchanges the GitHub token again and re-reads the account's models.
+        save("/r", "github-copilot", Credential { access: "tid=1;exp=1", refresh: "ghu_github", expires: soon, fields: [("enterpriseUrl", "company.ghe.com")] })?
+        http.ClientStubCtrl.on_get("/copilot_internal/v2/token", 200, "{\"token\":\"tid=2;exp=2\",\"expires_at\":2000000000}")
+        http.ClientStubCtrl.on_get("/models", 200, "{\"data\":[{\"id\":\"gpt-5.4\",\"model_picker_enabled\":true}]}")
+        let cop = renew_if_due("/r", "github-copilot")? ?? Credential {}
+        assert last_sent().url == "https://copilot-api.company.ghe.com/models"
+        assert cop.access == "tid=2;exp=2" && cop.refresh == "ghu_github" && list(cop.clone(), "availableModelIds") == ["gpt-5.4"] && field(cop, "enterpriseUrl") == "company.ghe.com"
+        // A refused renewal is an error that names no token, and the stored sign-in is left as it was.
+        http.ClientStubCtrl.clear_routes()
+        save("/r", "anthropic", Credential { access: "at-secret", refresh: "rt-secret", expires: soon })?
+        http.ClientStubCtrl.on_post("/v1/oauth/token", 400, "{\"error\":\"invalid_grant\",\"error_description\":\"Refresh token not found or invalid\",\"refresh_token\":\"rt-secret\"}")
+        let refused = match try renew_if_due("/r", "anthropic") { .Ok(_) => "", .Err(e) => e.message.clone() }
+        assert refused.starts_with("OAuth refresh failed for anthropic: Anthropic token refresh request failed.") && refused.contains("invalid_grant: Refresh token not found or invalid") && refused.ends_with("Sign in again with /login anthropic")
+        assert !refused.contains("rt-secret") && !refused.contains("at-secret")
+        assert bloodpie.config.auth_entry_in("/r", "anthropic") == ("at-secret", "rt-secret")
+        // After a 401 the token is renewed even when it does not look expired.
+        http.ClientStubCtrl.clear_routes()
+        save("/r", "anthropic", Credential { access: "at-old", refresh: "rt-old", expires: later })?
+        http.ClientStubCtrl.on_post("/v1/oauth/token", 200, "{\"access_token\":\"at-forced\",\"refresh_token\":\"rt-forced\",\"expires_in\":3600}")
+        assert (renew_if_due("/r", "anthropic", true)? ?? Credential {}).access == "at-forced"
+    }
+}

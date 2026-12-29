@@ -14,7 +14,10 @@ md_path = sys.argv[2] if len(sys.argv) > 2 else "/tmp/modelsdev.json"
 CHAT_API_OVERRIDES = {"openai": "openai-responses"}
 CLASSIFIER_MODELS = {}
 
-# provider id -> (api, base_url) from Pi provider definitions (first literals win)
+# provider id -> (api, base_url) from Pi provider definitions (first literals win).
+# Many definitions pass the base URL as a constant or a helper argument, which
+# this scrape cannot see: catalog_endpoints.py holds those, and its check()
+# refuses to write a catalog in which a provider has no base URL.
 providers = {}
 for f in sorted(glob.glob(os.path.join(pi, "packages/ai/catalog/providers/*.ts"))):
     pid = os.path.basename(f)[:-3]
@@ -459,8 +462,8 @@ images = list(OR_IMAGES)
 classifiers.extend(OR_CLF)
 classifiers.extend(VG_CLF)
 classifiers.append(_clf("gpt-6-luna", "GPT-6 Luna", "openai", DEC, "https://api.openai.com/v1", 922000))
-classifiers.append(_clf("gpt-6-luna-decisions", "GPT-6 Luna Decisions", "github-copilot", DEC, "https://api.enterprise.githubcopilot.com", 872000))
-classifiers.append(_clf("microsoft-decision-1", "Microsoft-Decision-1", "github-copilot", SYS1, "https://api.enterprise.githubcopilot.com", 32768, 0.042))
+classifiers.append(_clf("gpt-6-luna-decisions", "GPT-6 Luna Decisions", "github-copilot", DEC, "https://api.individual.githubcopilot.com", 872000))
+classifiers.append(_clf("microsoft-decision-1", "Microsoft-Decision-1", "github-copilot", SYS1, "https://api.individual.githubcopilot.com", 32768, 0.042))
 out.extend(OR_CHAT)
 out.extend(VG_CHAT)
 
@@ -767,7 +770,7 @@ for _src in list(out):
         _mir = dict(_src)
         _mir["provider"] = "cloudflare-ai-gateway"
         _mir["id"] = f"workers-ai/{_src['id']}"
-        _mir["base_url"] = "https://gateway.ai.cloudflare.com/v1/{account}/{gateway}/compat"
+        _mir["base_url"] = "https://gateway.ai.cloudflare.com/v1/{CLOUDFLARE_ACCOUNT_ID}/{CLOUDFLARE_GATEWAY_ID}/compat"
         out.append(_mir)
 # Radius public catalog (unauthenticated /v1/config)
 _radius = _fetch_json("https://radius.pi.dev/v1/config", "/tmp/radius-config.json")
@@ -839,6 +842,9 @@ for _c in classifiers:
         _c["context_window"] = 32768
     if _c["provider"] == "github-copilot" and _c["id"] == "gpt-6-luna-decisions":
         _c["context_window"] = 872000
+import catalog_endpoints
+out, classifiers, images = catalog_endpoints.apply(out, classifiers, images)
+catalog_endpoints.check(out, classifiers, images)
 json.dump({"models": out, "classifiers": classifiers, "images": images}, open("catalog.json", "w"), separators=(",", ":"))
 from collections import Counter
 print(f"providers={len(providers)} models={len(out)} classifiers={len(classifiers)} images={len(images)} by_provider={dict(Counter(m['provider'] for m in out))}")
