@@ -93,7 +93,7 @@ class Mock(BaseHTTPRequestHandler):
             reply = None
             if "## Goal" in sent:
                 reply = "SUMMARY OF EARLIER WORK"
-            elif name == "overflow" and "(session summary)" in sent:
+            elif name == "overflow" and "compacted into the following summary" in sent:
                 reply = "AFTER SUMMARY"
             elif name == "overflow":
                 return self.plain(400, json.dumps({"error": {"code": "context_length_exceeded",
