@@ -1,0 +1,290 @@
+/// Interactive `/trust` selector, `/mcp` manager (config errors, ping/health,
+/// OAuth sign-in/out with pasted redirect URL, enable/disable, exposure), and
+/// `/reload` (re-reading models.json, settings, themes, skills, prompts, MCP).
+namespace bloodpie.tuiapp
+
+// =========================================================================
+// /trust (Gap 26)
+// =========================================================================
+
+fn open_trust_picker(mut s: State) needs { std.sys.Fs, std.sys.Env } {
+    let cwd = bloodpie.config.work_dir()
+    let parent = bloodpie.coding.parent_dir(cwd.clone())
+    s.trust_parent_dir = parent.clone()
+    let labels: Vec<str> = ["Trust this folder ($cwd)"]
+    let vals: Vec<str> = ["trust"]
+    if !parent.is_empty() && parent != "/" {
+        labels.push(move "Trust parent folder ($parent)")
+        vals.push(move "trust-parent")
+    }
+    labels.push(move "Do not trust")
+    vals.push(move "untrust")
+    labels.push(move "Trust (this session only)")
+    vals.push(move "session-trust")
+    labels.push(move "Do not trust (this session only)")
+    vals.push(move "session-untrust")
+    open_picker(mut s, "trust", labels, vals, false)
+    refresh_picker_note(mut s)
+}
+
+/// Immediately reloads screen settings, theme sources, system prompt, catalog, and startup listing after trust changes.
+fn refresh_after_trust(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, bloodpie.ai.Deltas, std.sys.Stdio } {
+    let cwd = bloodpie.config.work_dir()
+    let settings = app_settings(s)
+    apply_settings(mut s, settings.clone())
+    s.scr.theme_src = theme_sources_for(s.home.clone(), cwd.clone(), s.trusted, s.launch.clone())
+    let _wrong = use_theme(mut s, s.scr.theme_wish.clone())
+    let found = bloodpie.ext.resources_discover(s.exts.clone(), ".", "reload")
+    s.system = bloodpie.cli.run_system_prompt(s.launch.clone(), s.home.clone(), cwd.clone(), s.trusted, found.0.clone(), "", "", "", s.exts)
+    s.catalog = bloodpie.resources.load_catalog(bloodpie.cli.resource_query(s.launch, s.home, cwd, s.trusted, found.0, found.1))
+    note_loaded(mut s)
+}
+
+fn apply_trust_choice(mut s: State, choice: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, bloodpie.ai.Deltas, std.sys.Stdio } {
+    let cwd = bloodpie.config.work_dir()
+    if choice == "trust" || choice == "untrust" {
+        s.trusted = choice == "trust"
+        match try bloodpie.config.set_trust(s.home.clone(), cwd, s.trusted) {
+            .Ok(_) => status_note(mut s, "Saved trust decision: ${if s.trusted { "trusted" } else { "untrusted" }}"),
+            .Err(_) => status_note(mut s, "project trust: ${if s.trusted { "on" } else { "off" }} (not saved)"),
+        }
+    } else if choice == "trust-parent" && !s.trust_parent_dir.is_empty() {
+        s.trusted = true
+        match try bloodpie.config.set_trust(s.home.clone(), s.trust_parent_dir.clone(), true) {
+            .Ok(_) => status_note(mut s, "Saved trust decision: trusted (${s.trust_parent_dir})"),
+            .Err(_) => status_note(mut s, "project trust: on (not saved)"),
+        }
+    } else if choice == "session-trust" {
+        s.trusted = true
+        status_note(mut s, "Project trusted for this session only")
+    } else if choice == "session-untrust" {
+        s.trusted = false
+        status_note(mut s, "Project untrusted for this session only")
+    }
+    refresh_after_trust(mut s)
+}
+
+// =========================================================================
+// /mcp (config errors, ping/health, sign-in with redirect paste, enable/disable, exposure)
+// =========================================================================
+
+fn open_mcp_manager(mut s: State) needs { std.sys.Fs, std.sys.Env } {
+    let loaded = bloodpie.mcp.load_config_in(root_of(s), ".", s.trusted)
+    for err in loaded.errors { s.lines.push(move "config error: $err") }
+    if loaded.servers.is_empty() {
+        s.lines.push(move "no MCP servers configured (bloodpie mcp add ...)")
+        return
+    }
+    let labels: Vec<str> = []
+    let names: Vec<str> = []
+    for cfg in loaded.servers {
+        let state = if cfg.disabled { "disabled" } else { "enabled" }
+        let desc = if cfg.description.is_empty() { "" } else { " — ${cfg.description}" }
+        let scope = if cfg.scope.is_empty() { "" } else { " (${cfg.scope})" }
+        labels.push(move "${cfg.name}  [${cfg.exposure} · $state]$scope$desc")
+        names.push(move cfg.name.clone())
+    }
+    open_picker(mut s, "mcp", labels, names, true)
+    refresh_picker_note(mut s)
+}
+
+fn open_mcp_actions(mut s: State, server_name: str) needs { std.sys.Fs, std.sys.Env } {
+    s.mcp_selected = server_name.clone()
+    let labels: Vec<str> = [
+        "Ping / health check",
+        "Sign in (OAuth)",
+        "Sign out (remove token)",
+        "Toggle enabled / disabled",
+        "Set exposure: codemode",
+        "Set exposure: deferred",
+        "Set exposure: direct",
+        "Set exposure: hidden",
+    ]
+    let vals: Vec<str> = ["ping", "login", "logout", "toggle", "exp:codemode", "exp:deferred", "exp:direct", "exp:hidden"]
+    open_picker(mut s, "mcp-action", labels, vals, false)
+    s.picker_note = "MCP server: $server_name"
+}
+
+priv fn find_mcp_server(s: State, name: str) -> Option<bloodpie.mcp.ServerConfig> needs { std.sys.Fs, std.sys.Env } {
+    let loaded = bloodpie.mcp.load_config_in(root_of(s), ".", s.trusted)
+    for cfg in loaded.servers {
+        if cfg.name == name { return .Some(cfg.clone()) }
+    }
+    .None
+}
+
+fn mcp_ping_server(mut s: State, name: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, http.Client, std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let .Some(cfg) = find_mcp_server(s, name.clone()) else {
+        s.lines.push(move "MCP server not found: $name")
+        return
+    }
+    let pool = bloodpie.mcp.connect_all([cfg], s.home.clone())
+    defer bloodpie.mcp.Pool.close(move pool)
+    let ok = bloodpie.mcp.pool_ping(mut pool, name.clone())
+    let changed = bloodpie.mcp.take_tool_changes(mut pool)
+    if !changed.is_empty() { s.lines.push(move "MCP tool list changed: ${std.text.join(changed, ", ")}") }
+    status_note(mut s, if ok { "MCP $name: healthy (ping ok)" } else { "MCP $name: unreachable or ping failed" })
+}
+
+fn mcp_begin_signin(mut s: State, name: str) needs { std.sys.Fs, std.sys.Env, http.Client, std.sys.Random } {
+    let .Some(cfg) = find_mcp_server(s, name.clone()) else {
+        s.lines.push(move "MCP server not found: $name")
+        return
+    }
+    if cfg.url.is_empty() {
+        s.lines.push(move "MCP server \"$name\" has no HTTP URL for OAuth sign-in")
+        return
+    }
+    let port = if cfg.oauth_callback_port > 0 { cfg.oauth_callback_port } else { 8765 }
+    let redirect = if !cfg.oauth_callback_url.is_empty() { cfg.oauth_callback_url.clone() } else { "http://127.0.0.1:$port/callback" }
+    match try bloodpie.mcp.start_sign_in(cfg.clone(), root_of(s), bloodpie.mcp.Challenge {}, redirect) {
+        .Ok(start) => {
+            s.mcp_signin_cfg = .Some(cfg)
+            s.mcp_signin_start = .Some(start.clone())
+            s.mcp_signin_url = start.url.clone()
+            s.lines.push(move "Open this URL to sign in to MCP \"$name\": ${start.url}")
+            open_inline_prompt(mut s, "mcp-redirect", "Paste redirect URL for MCP \"$name\":", "", "Enter finish sign-in · Esc cancel")
+        },
+        .Err(e) => s.lines.push(move "MCP sign-in failed for \"$name\": ${e.message}"),
+    }
+}
+
+fn finish_mcp_signin_paste(mut s: State) needs { std.sys.Fs, std.sys.Env, http.Client, std.sys.Clock } {
+    let pasted = s.prompt_input.text().trim().clone()
+    close_inline_prompt(mut s)
+    let .Some(cfg) = s.mcp_signin_cfg.clone() else { return }
+    let .Some(start) = s.mcp_signin_start.clone() else { return }
+    s.mcp_signin_cfg = .None
+    s.mcp_signin_start = .None
+    let resp = bloodpie.mcp.response_from_redirect_url(pasted, start.state.clone(), start.redirect.clone()) catch {
+        bloodpie.mcp.McpError { message } => {
+            s.lines.push(move "MCP sign-in failed: $message")
+            return
+        },
+    }
+    match try bloodpie.mcp.finish_sign_in(cfg.clone(), root_of(s), start, resp) {
+        .Ok(_) => status_note(mut s, "Signed in to MCP server \"${cfg.name}\""),
+        .Err(e) => s.lines.push(move "MCP sign-in failed: ${e.message}"),
+    }
+}
+
+fn mcp_logout_server(mut s: State, name: str) needs { std.sys.Fs, std.sys.Env } {
+    let removed = bloodpie.config.remove_auth_entry(s.home.clone(), "mcp:$name")
+    status_note(mut s, if removed { "Signed out of MCP server \"$name\"" } else { "No stored sign-in for MCP server \"$name\"" })
+}
+
+fn mcp_update_field(mut s: State, name: str, field: str, raw_val: str) needs { std.sys.Fs, std.sys.Env } {
+    let path = "${root_of(s)}/mcp.json"
+    match try bloodpie.config.change_json_file("$path.lock", path.clone(), [bloodpie.config.SettingChange { path: ["mcpServers", name.clone(), field.clone()], raw: raw_val.clone() }]) {
+        .Ok(_) => status_note(mut s, "MCP $name: updated $field"),
+        .Err(_) => s.lines.push(move "error: Could not update $path"),
+    }
+}
+
+fn mcp_run_action(mut s: State, name: str, action: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, http.Client, std.sys.Net, std.sys.Clock, std.sys.Random } {
+    if action == "ping" { mcp_ping_server(mut s, name); return }
+    if action == "login" { mcp_begin_signin(mut s, name); return }
+    if action == "logout" { mcp_logout_server(mut s, name); return }
+    if action == "toggle" {
+        if find_mcp_server(s, name.clone()) is .Some(cfg) {
+            mcp_update_field(mut s, name, "enabled", if cfg.disabled { "true" } else { "false" })
+        }
+        return
+    }
+    if action.starts_with("exp:") {
+        let mode = action[4..action.len()].clone()
+        mcp_update_field(mut s, name, "exposure", "\"$mode\"")
+    }
+}
+
+fn handle_mcp_command(mut s: State, rest: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, http.Client, std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let trimmed = rest.trim().clone()
+    if trimmed.is_empty() {
+        open_mcp_manager(mut s)
+        return
+    }
+    let gap = trimmed.find(" ") ?? trimmed.len()
+    let verb = trimmed[0..gap].clone()
+    let arg = if gap < trimmed.len() { trimmed[gap + 1..trimmed.len()].trim().clone() } else { "" }
+    if verb == "login" && !arg.is_empty() { mcp_begin_signin(mut s, arg); return }
+    if verb == "logout" && !arg.is_empty() { mcp_logout_server(mut s, arg); return }
+    if (verb == "ping" || verb == "reconnect") && !arg.is_empty() { mcp_ping_server(mut s, arg); return }
+    open_mcp_manager(mut s)
+}
+
+// =========================================================================
+// /reload (models.json, settings, themes, skills, prompts, ext UI reset, @ scan, MCP errors)
+// =========================================================================
+
+fn perform_reload(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Process, http.Client, std.sys.Stdio, std.sys.Clock, std.sys.Random, bloodpie.ai.Deltas } {
+    if s.busy {
+        status_note(mut s, "(wait for the reply or compaction to finish before reloading)")
+        return
+    }
+    let cwd = bloodpie.config.work_dir()
+    // Reset extension UI elements on reload (Pi D145).
+    s.statuses.clear()
+    s.widgets.clear()
+    s.header_text = ""
+    s.footer_text = ""
+    s.custom_title = ""
+    s.ext_load_errors.clear()
+    let settings = app_settings(s)
+    apply_settings(mut s, settings.clone())
+    s.scr.theme_src = theme_sources_for(s.home.clone(), cwd.clone(), s.trusted, s.launch.clone())
+    let theme_problem = use_theme(mut s, if s.launch.use_theme.is_empty() { settings.theme.clone() } else { s.launch.use_theme.clone() })
+    if !theme_problem.is_empty() { s.lines.push(move "(theme error: $theme_problem)") }
+    // Reload packages (when online), extensions and track any load errors.
+    if !s.launch.no_extensions { bloodpie.packages.reconcile_at_startup(s.home.clone(), ".", s.trusted, s.launch.offline || bloodpie.packages.is_offline()) }
+    let reloaded_exts = bloodpie.cli.launch_exts(s.launch.clone(), root_of(s), s.home.clone(), ".", s.trusted)
+    for note in bloodpie.ext.load_notes(reloaded_exts) { s.ext_load_errors.push(move note.clone()) }
+    s.exts = reloaded_exts
+    reload_models(mut s)
+    if !s.models_problems.is_empty() { s.lines.push(move "models.json error: ${s.models_problems}") }
+    let found = bloodpie.ext.resources_discover(s.exts.clone(), ".", "reload")
+    s.system = bloodpie.cli.run_system_prompt(s.launch.clone(), s.home.clone(), cwd.clone(), s.trusted, found.0.clone(), "", "", "", s.exts)
+    s.catalog = bloodpie.resources.load_catalog(bloodpie.cli.resource_query(s.launch, s.home, cwd.clone(), s.trusted, found.0, found.1))
+    s.mention_files = bloodpie.tuimention.scan(cwd, 5000, s.home.clone(), std.sys.Env.var("XDG_CONFIG_HOME") ?? "")
+    apply_keybindings(mut s, s.home.clone())
+    let own_keys: Vec<str> = []
+    for binding in s.keys.active() {
+        for key in binding.keys { own_keys.push(move key.clone()) }
+    }
+    s.ext_keys = bloodpie.ext.shortcut_keys(s.exts, own_keys, mut s.lines)
+    let mcp = bloodpie.mcp.load_config_in(root_of(s), ".", s.trusted)
+    for err in mcp.errors { s.lines.push(move "config error: $err") }
+    note_loaded(mut s)
+    status_note(mut s, "(reloaded models, settings, themes, skills, prompts, keybindings)")
+}
+
+test "trust refresh updates themes immediately, mcp surfaces config errors, reload resets UI" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, std.sys.Random.Fixed, http.Client.Stub(.empty()), bloodpie.ai.NoDeltas } {
+        std.sys.Env.Test.set("HOME", "/h")
+        std.sys.Fs.make_dir_all("/h/.bloodpie/agent")?
+        std.sys.Fs.make_dir_all("/proj/.bloodpie/themes")?
+        std.sys.write_text("/h/.bloodpie/agent/mcp.json", "{\"mcpServers\":{\"ok\":{\"command\":\"echo\"},\"bad\":{\"args\":[\"x\"]}}}")?
+        let s = State.new()
+        s.home = "/h"
+        s.agent_root = "/h/.bloodpie/agent"
+        s.trusted = false
+        let src_untrusted = theme_sources_for("/h", "/proj", false, s.launch)
+        let src_trusted = theme_sources_for("/h", "/proj", true, s.launch)
+        assert src_untrusted.cwd.is_empty() && src_trusted.cwd == "/proj"
+        open_trust_picker(mut s)
+        assert s.picker_kind == "trust" && s.picker.len() >= 3
+        open_mcp_manager(mut s)
+        assert s.picker_kind == "mcp" && s.picker_paths.contains("ok")
+        assert s.picker_note.contains("config error:")
+        open_mcp_actions(mut s, "ok")
+        assert s.picker_kind == "mcp-action" && s.picker_paths.contains("ping") && s.picker_paths.contains("login")
+        // /reload refuses when busy, resets extension UI when idle.
+        s.statuses = [("k", "v")]
+        s.custom_title = "T"
+        s.busy = true
+        perform_reload(mut s)
+        assert s.custom_title == "T"
+        s.busy = false
+        perform_reload(mut s)
+        assert s.custom_title.is_empty() && s.statuses.is_empty()
+    }
+}
