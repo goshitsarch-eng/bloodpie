@@ -228,6 +228,9 @@ pub struct State {
     virtual_state: str = "", system_extra: str = "", notice_compaction_costs: bool = false,
     followups: Vec<str> = [],
     pending_followup: bool = false,
+    /// A `/compact` typed while other work ran: that work was stopped, and the
+    /// command runs when it has reported back.
+    compact_after: str = "",
     statuses: Vec<(str, str)> = [],
     widgets: Vec<(str, str)> = [],
     header_text: str = "",
@@ -2534,7 +2537,15 @@ fn enqueue_or_submit(mut s: State, sink: std.sync.Sink<Work>, cancel_box: std.sy
         return .Redraw
     }
     if text == "/compact" || text.starts_with("/compact ") {
-        if s.busy { s.lines.push(move "(busy; try after this turn)".clone()); return .Redraw }
+        if s.busy {
+            // Pi stops what is running and then compacts (its compact() begins
+            // with abort()): the command waits until that work has reported back.
+            s.input.clear()
+            s.compact_after = text
+            s.stopping = true
+            std.sync.Shared.with_mutex<std.tasks.CancelSource, ()>(cancel_box, { mut src => src.cancel() })
+            return .Redraw
+        }
         let instructions = if text.len() > 9 { text[9..text.len()].trim().clone() } else { "".clone() }
         s.input.clear()
         s.busy = true
@@ -2866,6 +2877,19 @@ fn step(mut s: State, move msg: Msg, work_sink: std.sync.Sink<Work>, cancel_box:
         let act = on(mut s, move msg)
         if ended { s.branch = bloodpie.toolview.git_branch(bloodpie.config.work_dir()) }
         if success { signed_in(mut s, "openai-codex") }
+        if !s.busy && !s.compact_after.is_empty() {
+            // What a `/compact` stopped has reported back: compact now. Prompts
+            // queued meanwhile are sent when the compaction is done.
+            let wanted = s.compact_after.clone()
+            s.compact_after = ""
+            s.stopping = false
+            s.pending_followup = false
+            let held = s.input.text().clone()
+            s.input.set_text(move wanted)
+            let started = enqueue_or_submit(mut s, work_sink, cancel_box, steer_box, ui_box)
+            s.input.set_text(move held)
+            return started
+        }
         if s.pending_followup {
             s.pending_followup = false
             let next = s.followups.get_cloned(0) ?? ""
@@ -3762,6 +3786,60 @@ test "what a turn summarised after its prompt stays in the scrollback" {
     let settled = s.history.clone()
     let _d = on(mut s, .Done { history: settled, compacted: 0, text: "three", tokens: 0, late_gone: gone })
     assert s.archive.len() == 3 && s.history.len() == 2
+}
+
+test "/compact during a turn stops the turn and compacts when it has ended" {
+    provide { bloodpie.ai.Faux, bloodpie.ai.NoDeltas, std.sys.MemFs, std.sys.Process.Test, std.sys.Dns.Memory, std.sys.Poll.Test, std.sys.TlsRoots.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) , std.sys.SystemEnv, std.sys.SystemStdio, bloodpie.ai.FauxClassifier, bloodpie.ai.FauxImageGen } {
+        let s = State.new()
+        s.history.push(move bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text("one")] })
+        s.history.push(move bloodpie.ai.Message { role: .Assistant, content: [bloodpie.ai.Content.Text("two")] })
+        let chan = std.sync.Channel.new<Work>(4)
+        defer std.sync.Channel.close_drain(move chan) { move item => { std.tasks.CancelSource.close(move item.cancel); std.sync.Shared.release_mutex(move item.steer); std.sync.Shared.release_mutex(move item.ui) } }
+        let sink = chan.sink()
+        defer std.sync.Sink.release(move sink)
+        let cbox = std.sync.Shared.new_mutex(std.tasks.CancelSource.new())
+        defer std.sync.Shared.release_mutex_with(move cbox) { move src => std.tasks.CancelSource.close(move src) }
+        let sbox = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move sbox)
+        let ubox = bloodpie.codemode.ui_new("tui")
+        defer std.sync.Shared.release_mutex(move ubox)
+        // A turn is running and a prompt waits behind it.
+        s.busy = true
+        s.followups.push(move "queued prompt")
+        s.input.set_text(move "/compact keep the names")
+        let _typed = enqueue_or_submit(mut s, sink, cbox, sbox, ubox)
+        // Not refused: the turn is told to stop and the command is kept.
+        let stopped = std.sync.Shared.with_mutex<std.tasks.CancelSource, bool>(cbox, { mut src => src.is_cancelled() })
+        assert stopped && s.busy && s.stopping && s.compact_after == "/compact keep the names"
+        assert s.input.text().is_empty()
+        for line in s.lines { assert !line.contains("busy") }
+        // The stopped turn reports back: the compaction starts at once, with
+        // the instructions, under a fresh stop signal, before the queued prompt.
+        s.input.set_text(move "a draft")
+        let settled = s.history.clone()
+        let _ended = step(mut s, .Done { history: settled, compacted: 0, text: "(aborted)", tokens: 0, cost_micro: 0, extra_texts: [], extra_show: [], thinking: "", routed_model: "", virtual_state: "" }, sink, cbox, sbox, ubox)
+        assert s.busy && !s.stopping && s.compact_after.is_empty()
+        assert s.lines[s.lines.len() - 1] == "(compacting...)"
+        assert s.input.text() == "a draft"
+        assert s.followups.len() == 1 && !s.pending_followup
+        let live = std.sync.Shared.with_mutex<std.tasks.CancelSource, bool>(cbox, { mut src => !src.is_cancelled() })
+        assert live
+        let sent = ""
+        match std.sync.Channel.recv_timeout(chan, 1_000_000) {
+            .Ok(job) => {
+                sent = "${job.kind}: ${job.prompt}"
+                let Work { cancel, steer, ui, .. } = job
+                std.tasks.CancelSource.close(move cancel)
+                std.sync.Shared.release_mutex(move steer)
+                std.sync.Shared.release_mutex(move ui)
+            },
+            .Err(_) => {},
+        }
+        assert sent == "compact: keep the names"
+        // When the compaction is done the queued prompt is next.
+        let _done = on(mut s, .Compacted { summary: "", cut: 0, cost_micro: 0, details: "", tokens_before: 0, problem: "Nothing to compact (session too small)" })
+        assert !s.busy && s.pending_followup
+    }
 }
 
 test "a turn keeps its words, shows how its calls went and survives Esc" {
