@@ -177,6 +177,8 @@ pkg/ui draws no title bar. GNOME's compositor (checked on Mutter 50.1, headless)
 
 Release: `scripts/release-linux.sh`, then `scripts/test-packages.sh dist/release` and `dist/release-arm64`. Binaries need glibc 2.34.
 
+Stopping a reply used to tell the model only `(aborted)`, so a follow-up such as "go on" had nothing to go on from. The words that had arrived are now kept in the conversation, ahead of the mark; a resumed session shows them, and `/copy` leaves the mark out.
+
 Last release: `50bc48d`, x86-64 and ARM64 (2026-12-29). Unit tests 150 and desktop 19 passed in the release container, eight install checks passed for each architecture (ARM64 under QEMU) and 19 checks passed driving the released desktop in a real window. At the earlier release `ce4abf8`, on ARM hardware the released command line passed 43 session and 40 provider scenarios and the terminal test, and the released desktop rendered a reply off-screen.
 
 ## Known limits from Blood 0.0.25 `ui` on Linux
