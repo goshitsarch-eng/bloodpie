@@ -7,6 +7,7 @@ Work happens on `claude/mission` and is fast-forwarded into `main` (which anothe
 - **Never compile Blood on the owner's laptop.** A `bloodpie` build needed 20.5 GiB and was crashing it. Build on AWS.
 - Build machine: `bloodpie-dev`, r8i.xlarge (4 vCPU, 32 GiB), `us-west-2`, Ubuntu 26.04, Blood 0.0.25. Scripts live in `~/bloodpie-aws/` on the owner's machine: `box.sh start|run|sync|stop`, `provision.sh`, `gui-setup.sh`, `e2e.sh`, `cross-arm.sh`, `interact.sh` (drives the real window), `shots.sh`.
 - Release: `scripts/release-linux.sh` builds and packages in an Ubuntu 22.04 container; `scripts/test-packages.sh` installs the packages in clean distributions.
+- Tests that need a built binary: `scripts/test-session-contracts.py`, `scripts/test-providers.py`, `scripts/test-tui.py` (the TUI build).
 - Don't run a build on the machine while the end-to-end tests run there: the 25-turn terminal test fails under load.
 - AWS only (no GitHub Actions runners). Ask before adding billable machines.
 
@@ -67,6 +68,18 @@ The sidebar shows how long ago each session was used and lists other projects; c
 - RPC ignored `compaction.enabled = false`.
 - With compaction off, 1,000 RPC turns of 1.8 KB take 5.9 s, peak 50 MB, and leave a 4.0 MB session.
 
+## Providers
+
+Every earlier test used the offline echo provider, so the real wire formats had barely run. `scripts/test-providers.py BINARY` now serves all of them from a local server that misbehaves on purpose (37 scenarios; the previous build passed 16). Fixed:
+
+- **Google and Vertex: every tool call failed.** Streamed arguments were never read, and reasoning text was shown as part of the reply.
+- **Two tool calls in one reply were merged** (OpenAI-compatible chat, Mistral, Bedrock): the model saw `unknown tool: bashbash`.
+- A stream cut off part-way, an error sent mid-stream, an empty body or an HTML page passed for a finished reply with exit 0.
+- Reaching the token limit went unreported (OpenAI chat, Anthropic, Google, Bedrock).
+- A retried request printed the partial reply again. Print mode now writes only the final reply when its output is piped.
+
+Not exercised against the real services, and Bedrock's and Google Interactions' framing have unit tests only.
+
 ## Command line
 
 - With no credential configured, print, REPL and RPC modes **answered any model with the offline echo provider, under the real model's name**. It now stands in only for `--offline` or `BLOODPIE_HTTP=0`; otherwise the request fails with `no API key for provider …`.
@@ -100,7 +113,7 @@ pkg/ui draws no title bar. GNOME's compositor (checked on Mutter 50.1, headless)
 | Platform | Compiles | Tests | Runs | Packaged | Signed |
 |---|---|---|---|---|---|
 | Linux x86-64, command line | yes | yes (Ubuntu 22.04 and 26.04) | containers: Ubuntu 22.04 and 24.04, Debian 12, Fedora, Rocky 9 | tar.gz, deb, rpm | no |
-| Linux x86-64, desktop | yes | yes | X11 under Xvfb with software rendering; one frame in Ubuntu 22.04 and Fedora containers. Not yet on a real GPU or under Wayland | tar.gz, deb, rpm | no |
+| Linux x86-64, desktop | yes | yes | X11 (Xvfb) and Wayland (Weston, Mutter) with software rendering; one frame in Ubuntu 22.04 and Fedora containers. Not yet on a real GPU | tar.gz, deb, rpm | no |
 | Linux ARM64, command line | yes (cross) | no | QEMU emulation only, same distributions | tar.gz, deb, rpm | no |
 | Linux ARM64, desktop | no (needs ARM64 windowing libraries) | | | | |
 | macOS arm64 / Intel | not tried (needs a rented Mac) | | | | |
