@@ -7,7 +7,7 @@ namespace bloodpie.ext
 pub struct Skill { name: str, description: str, path: str, disable_model_invocation: bool = false }
 
 @derive(std.Show)
-pub struct PromptTemplate { name: str, description: str, body: str, argument_hint: str = "" }
+pub struct PromptTemplate { name: str, description: str, body: str, argument_hint: str = "", path: str = "" }
 
 @derive(std.Show, std.Json)
 pub struct Theme { name: str, bg: str = "#1e1e2e", fg: str = "#cdd6f4", accent: str = "#89b4fa" }
@@ -433,7 +433,7 @@ fn load_one(path: str, cwd: str) -> Option<Extension> needs { std.sys.Fs, std.sy
     let decls = both.0.clone()
     let virtuals = both.1.clone()
     let providers = parse_providers(bloodpie.codemode.take_providers(bridge_view))
-    if decls.is_empty() && virtuals.is_empty() && providers.is_empty() && !src.contains("before_tool") && !src.contains("on_session") && !src.contains("on_event") && !src.contains("prepare_turn") && !src.contains("on_warming_decision") && !src.contains("project_trust") && !src.contains("on_resources_discover") && !src.contains("on_user_bash") && !src.contains("after_tool") && !src.contains("on_input") && !src.contains("on_session_before_tree") { return .None }
+    if decls.is_empty() && virtuals.is_empty() && providers.is_empty() && !src.contains("before_tool") && !src.contains("on_session") && !src.contains("on_event") && !src.contains("prepare_turn") && !src.contains("on_warming_decision") && !src.contains("project_trust") && !src.contains("on_resources_discover") && !src.contains("on_user_bash") && !src.contains("after_tool") && !src.contains("on_input") && !src.contains("on_session_before_tree") && !src.contains("on_bus") { return .None }
     let file = path.clone()
     let stem = file.replace(".lua", "")
     .Some(Extension { name: stem, path: path.clone(), decls, virtuals, providers })
@@ -578,13 +578,15 @@ fn persist_store(store: std.sync.Shared<std.sync.Mutex<Vec<(str, str)>>>, cwd: s
 
 /// Extension event bus (Pi `pi.on(...)`): calls `on_event(name, payload_json)`
 /// in every extension that defines it. Observer-only; errors are swallowed.
-pub fn emit(exts: Vec<Extension>, event: str, payload_json: str, cwd: str, move ui: Option<std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>> = .None) -> Vec<str> needs { std.sys.Fs, std.sys.Process, bloodpie.ai.Deltas, std.sys.Stdio , std.sys.Clock} {
+/// What the handlers send with `events_emit` is delivered before it returns.
+/// `handler` names the Lua function called: `on_bus` for a bus message.
+pub fn emit(exts: Vec<Extension>, event: str, payload_json: str, cwd: str, move ui: Option<std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>> = .None, handler: str = "on_event") -> Vec<str> needs { std.sys.Fs, std.sys.Process, bloodpie.ai.Deltas, std.sys.Stdio , std.sys.Clock} {
     let all_drafts: Vec<str> = []
     let ui_state = bloodpie.codemode.ui_take(move ui)
     defer std.sync.Shared.release_mutex(move ui_state)
     for ext in exts {
         let src = std.sys.Fs.read_text(ext.path.clone()) catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
-        if !src.contains("on_event") { continue }
+        if !src.contains(handler) { continue }
         let vm = lua.Vm.with_limits(lua.Limits { max_steps: 500_000 }) catch { _ => continue }
         bloodpie.codemode.register_all(mut vm)
         let out = std.sync.Shared.new_mutex<Vec<str>>([])
@@ -597,7 +599,7 @@ pub fn emit(exts: Vec<Extension>, event: str, payload_json: str, cwd: str, move 
         let appended = bloodpie.codemode.appended_box()
         defer std.sync.Shared.release_mutex(move appended)
         let _result = provide { bloodpie.codemode.ToolsHost(out, cwd.clone(), store, notes, ui_sh, bridge_x, appended) } {
-            try vm.eval_with_host("$src\nEVENT_NAME = [====[$event]====]\nEVENT_JSON = [====[$payload_json]====]\nif on_event then on_event(EVENT_NAME, EVENT_JSON) end")
+            try vm.eval_with_host("$src\nEVENT_NAME = [====[$event]====]\nEVENT_JSON = [====[$payload_json]====]\nif $handler then $handler(EVENT_NAME, EVENT_JSON) end")
         }
         match _result {
             .Ok(_) => {},
@@ -610,7 +612,36 @@ pub fn emit(exts: Vec<Extension>, event: str, payload_json: str, cwd: str, move 
         std.sync.Shared.release_mutex(move notes)
         std.sync.Shared.release_mutex(move store)
     }
+    // A bus message is passed on by `bus_deliver`, which called this.
+    if handler == "on_event" { for d in bus_deliver(exts, cwd, ui_state) { all_drafts.push(move d.clone()) } }
     all_drafts
+}
+
+/// The most messages one delivery passes on. Handlers that answer each other
+/// without end stop here instead of holding the agent up for ever.
+const BUS_LIMIT: u64 = 256
+
+/// Delivers what is waiting on the shared event bus (Pi `pi.events`): every
+/// extension's `on_bus(channel, data_json)` hears each message, and the
+/// program that runs bloodpie gets it as an `extension_event` event. A
+/// handler may send again; that is delivered too, up to `BUS_LIMIT` messages.
+/// Returns the session entries the handlers drafted.
+pub fn bus_deliver(exts: Vec<Extension>, cwd: str, ui_state: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) -> Vec<str> needs { std.sys.Fs, std.sys.Process, bloodpie.ai.Deltas, std.sys.Stdio , std.sys.Clock} {
+    let drafts: Vec<str> = []
+    loop (delivered: u64 = 0) {
+        let waiting = bloodpie.codemode.take_bus(ui_state)
+        if waiting.is_empty() { break }
+        if delivered >= BUS_LIMIT {
+            bloodpie.ai.Deltas.event("extension_error", "{\"extensionPath\":\"events_emit\",\"event\":\"${bloodpie.rpc.esc(waiting[0].0.clone())}\",\"error\":\"more than $BUS_LIMIT messages on the event bus in one delivery; the rest were dropped\"}")
+            break
+        }
+        for sent in waiting {
+            bloodpie.ai.Deltas.event("extension_event", "{\"channel\":\"${bloodpie.rpc.esc(sent.0.clone())}\",\"data\":${bloodpie.rpc.value_json(sent.1.clone())}}")
+            for d in emit(exts, sent.0.clone(), sent.1.clone(), cwd, .Some(ui_state.share()), "on_bus") { drafts.push(move d.clone()) }
+        }
+        continue(delivered + waiting.len())
+    }
+    drafts
 }
 
 /// Extension `prepare_turn(turn_json)` hook (Pi prepareNextTurn/prepareRequest):
@@ -1069,4 +1100,41 @@ test "lua extension load and run" {
         assert (before_tool(exts2, "read", "{}", "/w") ?? "") == "{}"
 
 }
+}
+
+test "a message on the event bus reaches every extension and the host, and an endless exchange is stopped" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.SystemEnv, std.sys.Stdio.Capture, bloodpie.cli.HostDeltas(true, false), std.sys.Clock.Fixed, bloodpie.ai.FauxClassifier } {
+        std.sys.Fs.make_dir_all("/w/.bloodpie/extensions")?
+        std.sys.write_text("/w/.bloodpie/extensions/sender.lua", "function on_event(name, payload) if name == 'turn_end' then events_emit('build:done', '{\"ok\":true}') events_emit('note', 'plain \"text\"') end end")?
+        std.sys.write_text("/w/.bloodpie/extensions/hearer.lua", "function on_bus(channel, data) if channel == 'build:done' then append_entry('heard', data) end end")?
+        let exts = load_extensions("/h", "/w", true)
+        assert exts.len() == 2
+        // The sender's own event handler does not hear the bus; the hearer does.
+        let drafts = emit(exts.clone(), "turn_end", "{}", "/w")
+        assert drafts.len() == 1 && drafts[0].contains("\"customType\":\"heard\"")
+        let told: Vec<str> = []
+        for line in std.sys.Stdio.Capture.stdout_text()?.lines() { if !line.trim().is_empty() { told.push(move line.clone()) } }
+        assert told.len() == 2
+        for line in told {
+            let parsed: Option<std.json.Value> = try std.json.Value.parse(line.clone())
+            assert parsed is .Some(.Object { .. })
+        }
+        let first = std.json.Cursor.new(std.bytes.of_str(told[0].clone()).view_of())
+        assert (first.opt_str("type")? ?? "") == "extension_event" && (first.opt_str("channel")? ?? "") == "build:done" && (first.field("data")?.opt_bool("ok")? ?? false)
+        // Data that is not JSON travels as a string.
+        let second = std.json.Cursor.new(std.bytes.of_str(told[1].clone()).view_of())
+        assert (second.opt_str("channel")? ?? "") == "note" && (second.opt_str("data")? ?? "") == "plain \"text\""
+        // Two handlers that answer each other are cut off and the host is told.
+        std.sys.write_text("/w/.bloodpie/extensions/hearer.lua", "function on_bus(channel, data) events_emit(channel, data) end")?
+        assert emit(exts, "turn_end", "{}", "/w").is_empty()
+        let stopped = false
+        for line in std.sys.Stdio.Capture.stdout_text()?.lines() {
+            if line.trim().is_empty() { continue }
+            let parsed: Option<std.json.Value> = try std.json.Value.parse(line.clone())
+            assert parsed is .Some(.Object { .. })
+            let event = std.json.Cursor.new(std.bytes.of_str(line.clone()).view_of())
+            if (event.opt_str("type")? ?? "") == "extension_error" && (event.opt_str("error")? ?? "").contains("event bus") { stopped = true }
+        }
+        assert stopped
+    }
 }
