@@ -1,0 +1,1452 @@
+/// Interactive pickers for the terminal app: /settings (on the full 82-entry
+/// settings catalogue), /model & /scoped-models, /thinking, /tree (with
+/// connectors, filters, folding, labels, timestamps, copy and custom-prompt
+/// branch summaries), and /resume (with scope, sort, named filter, path toggle,
+/// regex/phrase message search, rename, confirmed delete and missing-cwd prompt).
+namespace bloodpie.tuiapp
+
+/// Cached metadata for one session file in `/resume`.
+struct ResumeItem {
+    path: str = "",
+    id: str = "",
+    parent: str = "",
+    name: str = "",
+    title: str = "",
+    cwd: str = "",
+    used: u64 = 0,
+    count: u64 = 0,
+    age: str = "",
+    search_text: str = "",
+    named: bool = false,
+}
+
+/// Settings in force for `s`: respects project trust, environment fallbacks
+/// (`PI_HARDWARE_CURSOR`, `BLOODPIE_CLEAR_ON_SHRINK`, `BLOODPIE_USE_THEME`,
+/// `BLOODPIE_TUI_MODE`), and launch overrides (`-ne`, `-e builtin:`).
+fn app_settings(s: State) -> bloodpie.config.Settings needs { std.sys.Fs, std.sys.Env } {
+    let raw = if !s.agent_root.is_empty() {
+        bloodpie.config.load_settings_at(s.agent_root.clone(), ".", s.trusted)
+    } else {
+        bloodpie.config.load_settings_at(bloodpie.config.agent_root(s.home.clone()), ".", s.trusted)
+    }
+    bloodpie.cli.launch_settings(raw, s.launch.clone())
+}
+
+/// Root agent folder for `s`, deriving it from `s.home` when `s.agent_root` is unset.
+priv fn root_of(s: State) -> str needs { std.sys.Env } {
+    if !s.agent_root.is_empty() { s.agent_root.clone() } else { bloodpie.config.agent_root(s.home.clone()) }
+}
+
+/// Builds `tuitheme.Sources` using `resources_for(home, cwd, trusted, "themes")`.
+fn theme_sources_for(home: str, cwd: str, trusted: bool, options: bloodpie.cli.Args) -> bloodpie.tuitheme.Sources needs { std.sys.Fs, std.sys.Env } {
+    let root = bloodpie.config.agent_root(home.clone())
+    let extra: Vec<str> = []
+    if !options.no_themes {
+        for listed in bloodpie.config.resources_for(home.clone(), cwd.clone(), trusted, "themes").0 {
+            extra.push(move listed.clone())
+        }
+    }
+    for named in options.themes { extra.push(move named.clone()) }
+    bloodpie.tuitheme.Sources {
+        root,
+        cwd: if trusted { cwd.clone() } else { "" },
+        extra,
+        discover: !options.no_themes,
+    }
+}
+
+/// Applies all display and runtime settings from `settings` into `s`.
+fn apply_settings(mut s: State, settings: bloodpie.config.Settings) {
+    s.compact_on = settings.compaction_enabled
+    s.hide_thinking = settings.hide_thinking_block
+    s.notice_compaction_costs = settings.notice_compaction_costs
+    s.notice_cache_warming = settings.notice_cache_warming
+    s.autocomplete_max = settings.autocomplete_max_visible
+    s.output_pad = settings.output_pad
+    s.editor_pad = settings.editor_padding_x
+    s.show_images = settings.terminal_show_images
+    s.image_width_cells = settings.terminal_image_width_cells
+    s.md_code_indent = settings.markdown_code_block_indent.clone()
+    s.md_show_link_urls = settings.markdown_show_link_urls
+    s.follow_up_mode = settings.follow_up_mode.clone()
+    let mode = if s.launch.verbose { "false" } else if settings.quiet_startup_mode.is_empty() { "false" } else { settings.quiet_startup_mode.clone() }
+    s.quiet_startup_mode = mode.clone()
+    s.quiet_start = mode == "true"
+    s.scr.prefs = bloodpie.tuiscreen.prefs_of(settings.clone())
+    s.term_env.clear_on_shrink = s.scr.prefs.clear_on_shrink
+    s.term_env.hardware_cursor = s.scr.prefs.hardware_cursor
+    s.model_default_key = if !settings.default_provider.is_empty() && !settings.default_model.is_empty() {
+        "${settings.default_provider}/${settings.default_model}"
+    } else {
+        settings.default_model.clone()
+    }
+    s.view = Transcript {}
+}
+
+/// Theme token for the editor border corresponding to the current thinking level.
+fn thinking_edge_token(level: bloodpie.ai.ThinkingLevel) -> str {
+    match level {
+        .Off => "thinkingOff",
+        .Minimal => "thinkingMinimal",
+        .Low => "thinkingLow",
+        .Medium => "thinkingMedium",
+        .High => "thinkingHigh",
+        .Xhigh => "thinkingXhigh",
+        .Max => "thinkingMax",
+    }
+}
+
+/// Editor border colour: `bashMode` when typing `!`, otherwise the current thinking-level token.
+fn editor_border_color(s: State) -> tui.Color {
+    if s.edge_bash { return theme_fg(s, "bashMode", "success") }
+    let tok = thinking_edge_token(bloodpie.ai.clamp_thinking(s.model.clone(), s.thinking))
+    if bloodpie.tui.theme_lookup(s.theme_colors, tok) != 0 { return theme_fg(s, tok) }
+    theme_fg(s, "accent")
+}
+
+/// Opens a single-line inline prompt for settings edits, labels, rename, etc.
+fn open_inline_prompt(mut s: State, mode: str, title: str, initial: str, hint: str) {
+    s.prompt_mode = mode.clone()
+    s.prompt_title = title.clone()
+    s.prompt_hint = hint.clone()
+    s.prompt_input = tui.TextInputState.single_line()
+    if !initial.is_empty() { s.prompt_input.set_text(move initial.clone()) }
+}
+
+fn close_inline_prompt(mut s: State) {
+    s.prompt_mode = ""
+    s.prompt_title = ""
+    s.prompt_hint = ""
+    s.prompt_input = tui.TextInputState.single_line()
+}
+
+/// Draws the inline prompt bar when `s.prompt_mode` is active.
+fn draw_inline_prompt(mut v: tui.View<Msg>, mut s: State, cols: u64) {
+    let border = theme_fg(s, "borderAccent", "accent")
+    let rule_col = theme_fg(s, "borderMuted", "muted")
+    v.text_untrusted("  ${s.prompt_title}", .{ bold: true, foreground: border })
+    let w = if cols > 4 { (cols - 4).to_u16() } else { 1 }
+    s.prompt_input.sync_scroll(w, 1)
+    tui.text_input_themed(mut v, "prompt-field", mut s.prompt_input, "", height: .fixed(1), border: .Rounded, border_color: border)
+    v.text_untrusted("  ${s.prompt_hint}", .{ dim: true, foreground: rule_col })
+}
+
+/// Fuzzy match score for pickers: higher is better; -1 means no match.
+fn fuzzy_score(query: str, text: str) -> i64 {
+    if query.is_empty() { return 0 }
+    let q = query.ascii_lower_str()
+    let t = text.ascii_lower_str()
+    if t == q { return 10000 }
+    if t.starts_with(q) { return 5000 - (t.len() - q.len()).to_i64() }
+    let pos: Option<u64> = try t.find(q.clone())
+    if pos is .Some(at) {
+        let boundary = at == 0 || t.byte(at - 1) == '/' || t.byte(at - 1) == '-' || t.byte(at - 1) == '_' || t.byte(at - 1) == ' ' || t.byte(at - 1) == ':'
+        return (if boundary { 3000 } else { 1500 }) - at.to_i64()
+    }
+    let score: i64 = 0
+    let qi: u64 = 0
+    let ti: u64 = 0
+    let streak: i64 = 0
+    while qi < q.len() && ti < t.len() {
+        if q.byte(qi) == t.byte(ti) {
+            let boundary = ti == 0 || t.byte(ti - 1) == '/' || t.byte(ti - 1) == '-' || t.byte(ti - 1) == '_' || t.byte(ti - 1) == ' '
+            score += 10 + streak * 5 + (if boundary { 15 } else { 0 })
+            streak += 1
+            qi += 1
+        } else {
+            streak = 0
+        }
+        ti += 1
+    }
+    if qi >= q.len() { score } else { -1 }
+}
+
+/// Moves picker selection by `delta`, wrapping around ends when `wrap` is true.
+fn picker_move(mut s: State, down: bool, step: u64, wrap: bool) {
+    let n = s.picker.len()
+    if n == 0 { s.picker_idx = 0; return }
+    if down {
+        if s.picker_idx + step < n { s.picker_idx += step }
+        else if wrap && step == 1 { s.picker_idx = 0 }
+        else { s.picker_idx = n - 1 }
+    } else {
+        if s.picker_idx >= step { s.picker_idx -= step }
+        else if wrap && step == 1 { s.picker_idx = n - 1 }
+        else { s.picker_idx = 0 }
+    }
+}
+
+/// Updates `s.picker_filter` through a single-line `TextInputState` (supports cursor, word move/delete, Ctrl+U, UTF-8).
+fn picker_filter_key(mut s: State, ev: terminal.Event) -> bool {
+    if !s.picker_searchable { return false }
+    if ev is .Key { code, mods, kind, .. } {
+        if kind == terminal.KEY_RELEASE { return false }
+        let handled = code == terminal.KEY_BACKSPACE || code == terminal.KEY_DELETE || code == terminal.KEY_LEFT || code == terminal.KEY_RIGHT || code == terminal.KEY_HOME || code == terminal.KEY_END
+            || (mods == terminal.MOD_CTRL && (code == 'a' || code == 'e' || code == 'u' || code == 'w' || code == 'k' || code == 'b' || code == 'f'))
+            || (mods == terminal.MOD_ALT && (code == 'b' || code == 'f' || code == terminal.KEY_BACKSPACE))
+            || ((mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) == 0 && code >= 32 && code != 127 && !(code >= 57344 && code <= 63743))
+        if !handled { return false }
+        // Keep `picker_search_input` aligned if tests or callers edited `picker_filter` directly.
+        if s.picker_search_input.text() != s.picker_filter {
+            s.picker_search_input.set_text(move s.picker_filter.clone())
+        }
+        let was = s.picker_filter.clone()
+        let _changed = s.picker_search_input.handle_key(tui.KeyEvent { code, mods, kind })
+        let now = s.picker_search_input.text().clone()
+        if now != was {
+            s.picker_filter = now
+            s.picker_idx = 0
+            refilter_picker(mut s)
+        }
+        return true
+    }
+    false
+}
+
+/// Appends pasted text into the picker filter and refilters.
+fn picker_filter_paste(mut s: State, pasted: str) {
+    let clean = pasted.replace("\r", " ").replace("\n", " ")
+    if s.picker_search_input.text() != s.picker_filter {
+        s.picker_search_input.set_text(move s.picker_filter.clone())
+    }
+    let added = false
+    for ch in clean.chars() {
+        if ch >= 32 && ch != 127 {
+            s.picker_filter.push(std.text.from_scalar(ch))
+            added = true
+        }
+    }
+    s.picker_search_input.set_text(move s.picker_filter.clone())
+    if added { s.picker_idx = 0; refilter_picker(mut s) }
+}
+
+// =========================================================================
+// /settings (backed by bloodpie.config.settings_catalogue & set_setting)
+// =========================================================================
+
+priv fn setting_source_tag(src: bloodpie.config.SettingSource) -> str {
+    match src { .Default => "", .Global => " (global)", .Project => " (project)" }
+}
+
+priv fn setting_display_value(info: bloodpie.config.SettingInfo) -> str {
+    if info.kind is .Switch { return info.value.clone() }
+    if info.kind is .List {
+        let joined = info.value.replace("\n", ", ")
+        return if joined.is_empty() { "(empty)" } else { bloodpie.tui.fit(joined, 32) }
+    }
+    for i in 0..info.choices.len() {
+        if info.choices[i] == info.value {
+            let lbl = info.choice_labels.get_cloned(i) ?? ""
+            if !lbl.is_empty() { return lbl }
+        }
+    }
+    if info.value.is_empty() { "(unset)" } else { bloodpie.tui.fit(info.value.clone(), 32) }
+}
+
+priv fn setting_row_text(info: bloodpie.config.SettingInfo) -> str {
+    let prefix = if info.group.is_empty() { "" } else { "[${info.group}] " }
+    let gmark = if info.global_only { " [g]" } else { "" }
+    "$prefix${info.label} — ${setting_display_value(info)}${setting_source_tag(info.source)}$gmark"
+}
+
+priv fn settings_scope_value(s: State) -> bloodpie.config.SettingsScope {
+    if s.settings_scope == "project" { bloodpie.config.SettingsScope.Project } else { bloodpie.config.SettingsScope.Global }
+}
+
+fn find_setting_info(s: State, key: str) -> Option<bloodpie.config.SettingInfo> needs { std.sys.Fs, std.sys.Env } {
+    for info in bloodpie.config.settings_catalogue(root_of(s), ".", s.trusted) {
+        if info.key == key || (!info.id.is_empty() && info.id == key) { return .Some(info.clone()) }
+    }
+    .None
+}
+
+/// Updates the footer note shown under the active picker.
+fn refresh_picker_note(mut s: State) needs { std.sys.Fs, std.sys.Env } {
+    s.picker_note = ""
+    if s.picker_kind == "settings" {
+        let key = s.picker_paths.get_cloned(s.picker_idx) ?? ""
+        if !key.is_empty() {
+            if find_setting_info(s, key) is .Some(info) {
+                let extra = if info.global_only { " (global only)" } else { "" }
+                s.picker_note = "${info.about}$extra"
+            }
+        }
+        return
+    }
+    if s.picker_kind == "model" {
+        let key = s.picker_paths.get_cloned(s.picker_idx) ?? ""
+        for m in s.models {
+            if "${m.provider}/${m.id}" == key {
+                s.picker_note = "Model Name: ${if m.name.is_empty() { m.id.clone() } else { m.name.clone() }}"
+                break
+            }
+        }
+        if !s.models_problems.is_empty() {
+            let line = s.models_problems.split("\n").get_cloned(0) ?? s.models_problems.clone()
+            s.picker_note = if s.picker_note.is_empty() { "models.json error: $line" } else { "${s.picker_note}  ·  models.json error: $line" }
+        }
+        return
+    }
+    if s.picker_kind == "scoped" {
+        let n = s.scoped_draft.len()
+        let avail: u64 = visible_models(s).len()
+        let unavail: u64 = 0
+        for id in s.scoped_draft {
+            let found = false
+            for m in visible_models(s) { if "${m.provider}/${m.id}" == id { found = true; break } }
+            if !found { unavail += 1 }
+        }
+        let counts = if n == 0 { "all enabled" } else if unavail > 0 { "$n/$avail enabled · $unavail unavailable" } else { "$n/$avail enabled" }
+        let dirty = if s.scoped_dirty { " (unsaved)" } else { "" }
+        s.picker_note = "$counts$dirty"
+        return
+    }
+    if s.picker_kind == "thinking" {
+        let lvl = s.picker_paths.get_cloned(s.picker_idx) ?? ""
+        if !lvl.is_empty() {
+            let cycle = one_key(s.keys.display("app.thinking.cycle"))
+            s.picker_note = "${thinking_desc(lvl)}  ·  ${if cycle.is_empty() { "Shift+Tab" } else { cycle }} cycles in-session"
+        }
+        return
+    }
+    if s.picker_kind == "trust" {
+        let saved = bloodpie.config.trust_decision(s.home, bloodpie.config.work_dir())
+        let state_txt = if s.trusted { "trusted" } else { "untrusted" }
+        let saved_txt = match saved { .Some(true) => "trusted", .Some(false) => "untrusted", .None => "none" }
+        s.picker_note = "Saved decision: $saved_txt  ·  Current session: $state_txt"
+        return
+    }
+    if s.picker_kind == "mcp" {
+        let loaded = bloodpie.mcp.load_config_in(root_of(s), ".", s.trusted)
+        if !loaded.errors.is_empty() {
+            s.picker_note = "config error: ${loaded.errors[0]}"
+        }
+        return
+    }
+    if s.picker_kind == "resume" && !s.resume_confirm_delete.is_empty() {
+        s.picker_note = "Delete session? Enter confirm · Esc cancel"
+    }
+}
+
+fn open_settings_picker(mut s: State, keep_filter: str = "", keep_idx: u64 = 0) needs { std.sys.Fs, std.sys.Env } {
+    let entries = bloodpie.config.settings_catalogue(root_of(s), ".", s.trusted)
+    let labels: Vec<str> = []
+    let keys: Vec<str> = []
+    for entry in entries {
+        labels.push(move setting_row_text(entry.clone()))
+        keys.push(move entry.key.clone())
+    }
+    open_picker(mut s, "settings", labels, keys, true)
+    if !keep_filter.is_empty() {
+        s.picker_filter = keep_filter.clone()
+        s.picker_search_input.set_text(move keep_filter.clone())
+        refilter_picker(mut s)
+    }
+    if keep_idx < s.picker.len() { s.picker_idx = keep_idx }
+    refresh_picker_note(mut s)
+}
+
+fn open_theme_picker(mut s: State) needs { std.sys.Fs } {
+    let labels: Vec<str> = []
+    let paths: Vec<str> = []
+    let cur = s.scr.theme_wish.clone()
+    let opts: Vec<str> = ["system", "automatic"]
+    for tn in bloodpie.tuitheme.names(s.scr.theme_src) {
+        if !opts.contains(tn.clone()) { opts.push(move tn.clone()) }
+    }
+    let at: u64 = 0
+    for i in 0..opts.len() {
+        let name = opts[i].clone()
+        let active = if name == "automatic" { cur.contains("/") } else { cur == name || (name == "system" && cur.is_empty()) }
+        if active { at = i }
+        let suffix = if name == "automatic" { " (light/dark pair)" } else { "" }
+        labels.push(move "${if active { "✓ " } else { "  " }}$name$suffix")
+        paths.push(move name)
+    }
+    open_picker(mut s, "theme", labels, paths, true)
+    s.picker_idx = at
+}
+
+fn open_auto_theme_picker(mut s: State, step_name: str) needs { std.sys.Fs } {
+    s.theme_auto_step = step_name.clone()
+    let labels: Vec<str> = []
+    let paths: Vec<str> = []
+    for tn in bloodpie.tuitheme.names(s.scr.theme_src) {
+        labels.push(move tn.clone())
+        paths.push(move tn.clone())
+    }
+    open_picker(mut s, "theme-auto", labels, paths, true)
+}
+
+fn open_model_thinking_picker(mut s: State) needs { std.sys.Fs, std.sys.Env } {
+    let cfg = app_settings(s)
+    let labels: Vec<str> = []
+    let paths: Vec<str> = []
+    for m in bloodpie.ai.sort_by_rank(visible_models(s)) {
+        let key = "${m.provider}/${m.id}"
+        let ov = bloodpie.config.model_thinking_level(cfg, key)
+        labels.push(move "$key${if ov.is_empty() { "" } else { " — $ov" }}")
+        paths.push(move key)
+    }
+    open_picker(mut s, "model-thinking", labels, paths, true)
+}
+
+fn open_model_thinking_level_picker(mut s: State, model_key: str) needs { std.sys.Fs, std.sys.Env } {
+    s.model_thinking_target = model_key.clone()
+    let cfg = app_settings(s)
+    let cur = bloodpie.config.model_thinking_level(cfg, model_key.clone())
+    let labels: Vec<str> = ["${if cur.is_empty() { "✓ " } else { "  " }}(clear override)"]
+    let paths: Vec<str> = [""]
+    for lvl in ["off", "minimal", "low", "medium", "high", "xhigh", "max"] {
+        labels.push(move "${if cur == lvl { "✓ " } else { "  " }}$lvl — ${thinking_desc(lvl)}")
+        paths.push(move lvl.clone())
+    }
+    open_picker(mut s, "model-thinking-level", labels, paths, false)
+}
+
+fn save_setting_and_apply(mut s: State, key: str, value: str, stay_in_settings: bool) -> str needs { std.sys.Fs, std.sys.Env } {
+    let err = bloodpie.config.set_setting(root_of(s), ".", s.trusted, settings_scope_value(s), key.clone(), value.clone())
+    if !err.is_empty() {
+        status_note(mut s, "Warning: $err")
+        return err
+    }
+    let updated = app_settings(s)
+    apply_settings(mut s, updated.clone())
+    if key == "theme" {
+        s.scr.theme_wish = value.clone()
+        s.scr.theme_kept = true
+        let wrong = use_theme(mut s, value.clone())
+        status_note(mut s, if wrong.is_empty() { "theme: $value" } else { "theme: $value ($wrong)" })
+    } else if key == "tuiMode" {
+        status_note(mut s, "tuiMode: $value (restart to switch screen mode)")
+    } else {
+        status_note(mut s, "$key: ${value.replace("\n", ", ")}")
+    }
+    if stay_in_settings {
+        let filter = s.picker_filter.clone()
+        let idx = s.picker_idx
+        open_settings_picker(mut s, filter, idx)
+    }
+    ""
+}
+
+fn activate_settings_row(mut s: State) needs { std.sys.Fs, std.sys.Env } {
+    let key = s.picker_paths.get_cloned(s.picker_idx) ?? ""
+    if key.is_empty() { return }
+    let .Some(info) = find_setting_info(s, key.clone()) else { return }
+    if key == "theme" {
+        s.settings_back_filter = s.picker_filter.clone()
+        s.settings_back_idx = s.picker_idx
+        open_theme_picker(mut s)
+        return
+    }
+    if key == "modelThinkingLevels" {
+        s.settings_back_filter = s.picker_filter.clone()
+        s.settings_back_idx = s.picker_idx
+        open_model_thinking_picker(mut s)
+        return
+    }
+    if info.kind is .Switch {
+        let next = if info.value == "true" { "false" } else { "true" }
+        let _err = save_setting_and_apply(mut s, key, next, true)
+        return
+    }
+    if info.kind is .Choice && !info.choices.is_empty() {
+        let at: u64 = 0
+        for i in 0..info.choices.len() {
+            if info.choices[i] == info.value { at = i; break }
+        }
+        let next = info.choices[(at + 1) % info.choices.len()].clone()
+        let _err = save_setting_and_apply(mut s, key, next, true)
+        return
+    }
+    s.settings_edit_key = key.clone()
+    s.settings_edit_label = info.label.clone()
+    s.settings_edit_value = info.value.clone()
+    s.settings_back_filter = s.picker_filter.clone()
+    s.settings_back_idx = s.picker_idx
+    let init = if info.kind is .List { info.value.replace("\n", ", ") } else { info.value.clone() }
+    let hint = if info.kind is .List { "Comma-separated values · Enter save · Esc back" } else { "Enter save · Esc back" }
+    open_inline_prompt(mut s, "settings-edit", "${info.label} (${info.key})", init, hint)
+}
+
+fn finish_settings_edit(mut s: State) needs { std.sys.Fs, std.sys.Env } {
+    let key = s.settings_edit_key.clone()
+    let raw = s.prompt_input.text().trim().clone()
+    let filter = s.settings_back_filter.clone()
+    let idx = s.settings_back_idx
+    close_inline_prompt(mut s)
+    let value = raw.clone()
+    if find_setting_info(s, key.clone()) is .Some(info) {
+        if info.kind is .List {
+            let parts: Vec<str> = []
+            for p in raw.split(",") { if !p.trim().is_empty() { parts.push(move p.trim().clone()) } }
+            value = std.text.join(parts, "\n")
+        }
+    }
+    let _err = save_setting_and_apply(mut s, key, value, false)
+    open_settings_picker(mut s, filter, idx)
+}
+
+fn reset_selected_setting(mut s: State) needs { std.sys.Fs, std.sys.Env } {
+    let key = s.picker_paths.get_cloned(s.picker_idx) ?? ""
+    if key.is_empty() { return }
+    let err = bloodpie.config.clear_setting(root_of(s), ".", s.trusted, settings_scope_value(s), key.clone())
+    if !err.is_empty() {
+        status_note(mut s, "Warning: $err")
+        return
+    }
+    apply_settings(mut s, app_settings(s))
+    status_note(mut s, "reset $key to ${if s.settings_scope == "project" { "global/default" } else { "default" }}")
+    let filter = s.picker_filter.clone()
+    let idx = s.picker_idx
+    open_settings_picker(mut s, filter, idx)
+}
+
+// =========================================================================
+// /model & /scoped-models & Ctrl+P cycling
+// =========================================================================
+
+/// Re-reads models.json and rebuilds `s.models` (keeping extension registrations & virtual models).
+fn reload_models(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Process, http.Client, std.sys.Stdio } {
+    if s.home.is_empty() { return }
+    let got = bloodpie.modelsfile.reload(s.home.clone())
+    s.models_problems = got.problems.clone()
+    let next = got.chat.clone()
+    let regs = bloodpie.ext.all_provider_regs(s.exts.clone())
+    if !regs.is_empty() { next = bloodpie.catalog.apply_provider_regs(next, regs) }
+    for vm in bloodpie.ext.virtual_models(s.exts.clone()) { next.push(move vm.clone()) }
+    s.models = next
+    refresh_available(mut s)
+}
+
+/// Active model-scope patterns: session scope (`--models` or `/scoped-models` edits), else `enabledModels`.
+fn effective_scope_patterns(s: State) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    if s.session_scope_set { return s.session_scope.clone() }
+    app_settings(s).enabled_models
+}
+
+/// Resolves the cycling/scoped model pool from `--models` or `enabledModels`.
+fn scoped_pool(s: State) -> Vec<bloodpie.ai.Model> needs { std.sys.Fs, std.sys.Env } {
+    let patterns = effective_scope_patterns(s)
+    if patterns.is_empty() { return [] }
+    let vis = visible_models(s)
+    let matched = bloodpie.cli.scope_models(vis.clone(), patterns.clone())
+    let out: Vec<bloodpie.ai.Model> = []
+    for m in matched.models { out.push(move m.clone()) }
+    out
+}
+
+/// Pool used for Ctrl+P / Shift+Ctrl+P cycling: scoped models when defined, else all visible models.
+fn cycle_pool(s: State) -> Vec<bloodpie.ai.Model> needs { std.sys.Fs, std.sys.Env } {
+    let scoped = scoped_pool(s)
+    if !scoped.is_empty() { scoped } else { visible_models(s) }
+}
+
+/// Switches to `chosen`, applying `modelThinkingLevels` (or `--models` pinned level), recording, and emitting `model_select`.
+fn select_model(mut s: State, chosen: bloodpie.ai.Model, source: str, save_default: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, bloodpie.ai.Deltas } {
+    let prev = "${s.model.provider}/${s.model.id}"
+    let prev_level = bloodpie.rpc.thinking_name(s.thinking)
+    s.model = chosen.clone()
+    let cfg = app_settings(s)
+    let next_level = bloodpie.cli.switched_thinking(cfg.clone(), chosen.clone(), s.thinking)
+    if bloodpie.cli.scope_level(bloodpie.cli.ModelScope { levels: s.scope_levels.clone() }, "${chosen.provider}/${chosen.id}") is .Some(pinned) {
+        if bloodpie.config.model_thinking_level(cfg.clone(), "${chosen.provider}/${chosen.id}").is_empty() {
+            next_level = pinned
+        }
+    }
+    s.thinking = bloodpie.ai.clamp_thinking(chosen.clone(), next_level)
+    let next_level_name = bloodpie.rpc.thinking_name(s.thinking)
+    note_selection(mut s)
+    bloodpie.ext.emit(s.exts.clone(), "model_select", "{\"model\":\"${chosen.provider}/${chosen.id}\",\"previousModel\":\"$prev\",\"source\":\"$source\"}", ".", .None)
+    if next_level_name != prev_level {
+        bloodpie.ext.emit(s.exts.clone(), "thinking_level_select", "{\"level\":\"$next_level_name\",\"previousLevel\":\"$prev_level\"}", ".", .None)
+    }
+    if save_default {
+        let e1 = bloodpie.config.set_setting(root_of(s), ".", s.trusted, bloodpie.config.SettingsScope.Global, "defaultProvider", chosen.provider.clone())
+        let e2 = bloodpie.config.set_setting(root_of(s), ".", s.trusted, bloodpie.config.SettingsScope.Global, "defaultModel", chosen.id.clone())
+        if e1.is_empty() && e2.is_empty() {
+            s.model_default_key = "${chosen.provider}/${chosen.id}"
+            status_note(mut s, "Default model: ${chosen.provider}/${chosen.id}")
+        } else {
+            status_note(mut s, "model: ${chosen.provider}/${chosen.id} (could not save default: $e1 $e2)")
+        }
+    } else {
+        status_note(mut s, "model: ${chosen.provider}/${chosen.id}")
+    }
+}
+
+priv fn model_row_label(m: bloodpie.ai.Model, current_key: str, default_key: str) -> str {
+    let q = "${m.provider}/${m.id}"
+    let mark = if q == current_key { "✓ " } else { "  " }
+    let distinct = if !m.name.is_empty() && m.name != m.id && !m.id.contains(m.name) { " — ${m.name}" } else { "" }
+    let lbl = if m.label.is_empty() { "" } else { " [${m.label}]" }
+    let def = if !default_key.is_empty() && q == default_key { " · default" } else { "" }
+    "$mark$q$distinct$lbl$def"
+}
+
+fn fill_model_picker(mut s: State, initial_filter: str) needs { std.sys.Fs, std.sys.Env } {
+    let scoped = scoped_pool(s)
+    let pool = if s.model_picker_scope == "scoped" && !scoped.is_empty() { scoped } else { visible_models(s) }
+    if s.model_picker_scope == "scoped" && scoped.is_empty() { s.model_picker_scope = "all" }
+    let cur_key = "${s.model.provider}/${s.model.id}"
+    let def_key = s.model_default_key.clone()
+    let ranked = bloodpie.ai.sort_by_rank(pool)
+    // Order: current model first, default second, then rank order.
+    let ordered: Vec<bloodpie.ai.Model> = []
+    for m in ranked { if "${m.provider}/${m.id}" == cur_key { ordered.push(move m.clone()) } }
+    for m in ranked {
+        let q = "${m.provider}/${m.id}"
+        if q != cur_key && !def_key.is_empty() && q == def_key { ordered.push(move m.clone()) }
+    }
+    for m in ranked {
+        let q = "${m.provider}/${m.id}"
+        if q != cur_key && (def_key.is_empty() || q != def_key) { ordered.push(move m.clone()) }
+    }
+    let labels: Vec<str> = []
+    let paths: Vec<str> = []
+    for m in ordered {
+        let q = "${m.provider}/${m.id}"
+        labels.push(move model_row_label(m.clone(), cur_key, def_key))
+        paths.push(move q)
+    }
+    if labels.is_empty() {
+        s.lines.push(move "(no authenticated providers - /login to add one)")
+        return
+    }
+    open_picker(mut s, "model", labels, paths, true)
+    if !initial_filter.is_empty() {
+        s.picker_filter = initial_filter.clone()
+        s.picker_search_input.set_text(move initial_filter.clone())
+        refilter_picker(mut s)
+    }
+    refresh_picker_note(mut s)
+}
+
+fn open_model_picker_fresh(mut s: State, initial_filter: str = "") needs { std.sys.Fs, std.sys.Env, std.sys.Process, http.Client, std.sys.Stdio } {
+    if !s.home.is_empty() { reload_models(mut s) }
+    if !s.models_problems.is_empty() { s.lines.push(move "models.json error: ${s.models_problems}") }
+    let scoped = scoped_pool(s)
+    s.model_picker_scope = if !scoped.is_empty() && initial_filter.is_empty() { "scoped" } else { "all" }
+    fill_model_picker(mut s, initial_filter)
+}
+
+fn open_scoped_picker(mut s: State) needs { std.sys.Fs, std.sys.Env } {
+    let draft = effective_scope_patterns(s)
+    s.scoped_draft = draft.clone()
+    s.scoped_dirty = false
+    refresh_scoped_rows(mut s, "")
+}
+
+fn refresh_scoped_rows(mut s: State, keep_key: str) needs { std.sys.Fs, std.sys.Env } {
+    let all = bloodpie.ai.sort_by_rank(visible_models(s))
+    let all_ids: Vec<str> = []
+    for m in all { all_ids.push(move "${m.provider}/${m.id}") }
+    let draft = s.scoped_draft.clone()
+    let ordered: Vec<str> = []
+    if !draft.is_empty() {
+        for id in draft { if !ordered.contains(id.clone()) { ordered.push(move id.clone()) } }
+    }
+    for id in all_ids { if !ordered.contains(id.clone()) { ordered.push(move id.clone()) } }
+    let labels: Vec<str> = []
+    let paths: Vec<str> = []
+    let at: u64 = 0
+    for i in 0..ordered.len() {
+        let q = ordered[i].clone()
+        let on = draft.is_empty() || draft.contains(q.clone())
+        let avail = all_ids.contains(q.clone())
+        let label = "${if on { "✓" } else { " " }} $q${if avail { "" } else { " (unavailable)" }}"
+        if !keep_key.is_empty() && q == keep_key { at = i }
+        labels.push(move label)
+        paths.push(move q)
+    }
+    let filter = s.picker_filter.clone()
+    open_picker(mut s, "scoped", labels, paths, true)
+    if !filter.is_empty() {
+        s.picker_filter = filter.clone()
+        s.picker_search_input.set_text(move filter.clone())
+        refilter_picker(mut s)
+    }
+    if at < s.picker.len() { s.picker_idx = at }
+    refresh_picker_note(mut s)
+}
+
+fn scoped_apply_draft(mut s: State, move next: Vec<str>, keep_key: str) needs { std.sys.Fs, std.sys.Env } {
+    let all_ids: Vec<str> = []
+    for m in visible_models(s) { all_ids.push(move "${m.provider}/${m.id}") }
+    // Collapse back to empty (= all enabled) when every available model is enabled.
+    let covers_all = !all_ids.is_empty() && next.len() == all_ids.len()
+    if covers_all {
+        for id in all_ids { if !next.contains(id) { covers_all = false; break } }
+    }
+    s.scoped_draft = if covers_all { [] } else { next }
+    s.scoped_dirty = true
+    s.session_scope = s.scoped_draft.clone()
+    s.session_scope_set = true
+    refresh_scoped_rows(mut s, keep_key)
+}
+
+fn scoped_key(mut s: State, ev: terminal.Event) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if s.picker_kind != "scoped" { return false }
+    let selected = s.picker_paths.get_cloned(s.picker_idx) ?? ""
+    if s.keys.matches("app.models.save", ev) {
+        let val = std.text.join(s.scoped_draft, "\n")
+        let err = if s.scoped_draft.is_empty() {
+            bloodpie.config.clear_setting(root_of(s), ".", s.trusted, bloodpie.config.SettingsScope.Global, "enabledModels")
+        } else {
+            bloodpie.config.set_setting(root_of(s), ".", s.trusted, bloodpie.config.SettingsScope.Global, "enabledModels", val)
+        }
+        if err.is_empty() {
+            s.scoped_dirty = false
+            s.session_scope = s.scoped_draft.clone()
+            s.session_scope_set = !s.scoped_draft.is_empty()
+            status_note(mut s, "Model selection saved to settings")
+        } else {
+            status_note(mut s, "Warning: $err")
+        }
+        refresh_picker_note(mut s)
+        return true
+    }
+    if s.keys.matches("app.models.enableAll", ev) {
+        let next = s.scoped_draft.clone()
+        if !next.is_empty() {
+            for p in s.picker_paths { if !next.contains(p.clone()) { next.push(move p.clone()) } }
+            scoped_apply_draft(mut s, move next, selected)
+        }
+        return true
+    }
+    if s.keys.matches("app.models.clearAll", ev) {
+        let targets = s.picker_paths.clone()
+        let next: Vec<str> = []
+        if s.scoped_draft.is_empty() {
+            for p in s.picker_all_paths { if !targets.contains(p.clone()) { next.push(move p.clone()) } }
+        } else {
+            for p in s.scoped_draft { if !targets.contains(p.clone()) { next.push(move p.clone()) } }
+        }
+        scoped_apply_draft(mut s, move next, selected)
+        return true
+    }
+    if s.keys.matches("app.models.toggleProvider", ev) && !selected.is_empty() {
+        let slash = selected.find("/") ?? selected.len()
+        let prov = selected[0..slash].clone()
+        let matches: Vec<str> = []
+        for p in s.picker_all_paths { if p.starts_with("$prov/") { matches.push(move p.clone()) } }
+        let any_off = false
+        if !s.scoped_draft.is_empty() {
+            for m in matches { if !s.scoped_draft.contains(m) { any_off = true; break } }
+        }
+        let next = s.scoped_draft.clone()
+        if next.is_empty() {
+            for p in s.picker_all_paths { if !matches.contains(p.clone()) { next.push(move p.clone()) } }
+        } else if any_off {
+            for m in matches { if !next.contains(m.clone()) { next.push(move m.clone()) } }
+        } else {
+            let kept: Vec<str> = []
+            for p in next { if !matches.contains(p.clone()) { kept.push(move p.clone()) } }
+            next = kept
+        }
+        scoped_apply_draft(mut s, move next, selected)
+        return true
+    }
+    if (s.keys.matches("app.models.reorderUp", ev) || s.keys.matches("app.models.reorderDown", ev)) && !s.scoped_draft.is_empty() && !selected.is_empty() {
+        let up = s.keys.matches("app.models.reorderUp", ev)
+        let list = s.scoped_draft.clone()
+        let at = std.u64.MAX
+        for i in 0..list.len() { if list[i] == selected { at = i; break } }
+        if at != std.u64.MAX {
+            let to = if up { if at > 0 { at - 1 } else { at } } else { if at + 1 < list.len() { at + 1 } else { at } }
+            if to != at {
+                let tmp = list[at].clone()
+                list[at] = list[to].clone()
+                list[to] = tmp
+                scoped_apply_draft(mut s, move list, selected)
+            }
+        }
+        return true
+    }
+    false
+}
+
+fn scoped_toggle_selected(mut s: State) needs { std.sys.Fs, std.sys.Env } {
+    let q = s.picker_paths.get_cloned(s.picker_idx) ?? ""
+    if q.is_empty() { return }
+    let next = s.scoped_draft.clone()
+    if next.is_empty() {
+        for p in s.picker_all_paths { if p != q { next.push(move p.clone()) } }
+    } else if next.contains(q.clone()) {
+        let kept: Vec<str> = []
+        for x in next { if x != q { kept.push(move x.clone()) } }
+        next = kept
+    } else {
+        next.push(move q.clone())
+    }
+    scoped_apply_draft(mut s, move next, q)
+}
+
+// =========================================================================
+// /thinking selector (Gap 17)
+// =========================================================================
+
+fn thinking_desc(level: str) -> str {
+    match level {
+        "off" => "No reasoning",
+        "minimal" => "Very brief reasoning",
+        "low" => "Light reasoning",
+        "medium" => "Moderate reasoning",
+        "high" => "Deep reasoning",
+        "xhigh" => "Extra-high reasoning",
+        "max" => "Maximum reasoning",
+        _ => "",
+    }
+}
+
+fn open_thinking_picker(mut s: State) needs { std.sys.Fs, std.sys.Env } {
+    let cur = bloodpie.rpc.thinking_name(bloodpie.ai.clamp_thinking(s.model.clone(), s.thinking))
+    let def = app_settings(s).default_thinking.clone()
+    let labels: Vec<str> = []
+    let paths: Vec<str> = []
+    let at: u64 = 0
+    let levels = bloodpie.rpc.thinking_levels(s.model.clone())
+    for i in 0..levels.len() {
+        let lvl = levels[i].clone()
+        if lvl == cur { at = i }
+        let mark = if lvl == cur { "✓ " } else { "  " }
+        let def_mark = if lvl == def { " · default" } else { "" }
+        labels.push(move "$mark$lvl — ${thinking_desc(lvl)}$def_mark")
+        paths.push(move lvl)
+    }
+    open_picker(mut s, "thinking", labels, paths, true)
+    s.picker_idx = at
+    refresh_picker_note(mut s)
+}
+
+fn apply_thinking_level(mut s: State, level_name: str, save_default: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, bloodpie.ai.Deltas } {
+    let allowed = bloodpie.rpc.thinking_levels(s.model.clone())
+    let want = level_name.trim().lower()
+    if !allowed.contains(want.clone()) {
+        status_note(mut s, "Invalid thinking level \"$level_name\". Available levels: ${std.text.join(allowed, ", ")}")
+        return
+    }
+    let .Some(lvl) = bloodpie.ai.parse_thinking(want.clone()) else { return }
+    let prev = bloodpie.rpc.thinking_name(s.thinking)
+    s.thinking = lvl
+    note_selection(mut s)
+    bloodpie.ext.emit(s.exts.clone(), "thinking_level_select", "{\"level\":\"$want\",\"previousLevel\":\"$prev\"}", ".", .None)
+    if save_default {
+        let err = bloodpie.config.set_setting(root_of(s), ".", s.trusted, bloodpie.config.SettingsScope.Global, "defaultThinkingLevel", want.clone())
+        status_note(mut s, if err.is_empty() { "Default thinking level: $want" } else { "thinking: $want (could not save default: $err)" })
+    } else {
+        status_note(mut s, "thinking: $want")
+    }
+}
+
+// =========================================================================
+// /tree (connectors, filters, folding, labels, timestamps, copy, 3-way prompt)
+// =========================================================================
+
+priv fn tree_connectors(rows: Vec<bloodpie.session.TreeRow>, idx: u64) -> str {
+    let row = rows[idx].clone()
+    if row.indent == 0 { return "" }
+    let out = ""
+    for level in 1..row.indent {
+        let more = false
+        for j in (idx + 1)..rows.len() {
+            if rows[j].indent < level { break }
+            if rows[j].indent == level { more = true; break }
+        }
+        out.push(if more { "│ " } else { "  " })
+    }
+    let sibling_after = false
+    for j in (idx + 1)..rows.len() {
+        if rows[j].indent < row.indent { break }
+        if rows[j].indent == row.indent { sibling_after = true; break }
+    }
+    out.push(if sibling_after { "├─ " } else { "└─ " })
+    out
+}
+
+priv fn tree_entry_label(row: bloodpie.session.TreeRow, shown: u64, prefix: str, folded: bool, show_ts: bool) -> str {
+    let what = if row.kind == "message" {
+        if row.role == "toolResult" { "[tool]" } else { row.role.clone() }
+    } else if row.kind == "compaction" { "[compaction]" }
+    else if row.kind == "branch_summary" { "[branch]" }
+    else if row.kind == "bash_execution" { "[bash]" }
+    else if row.kind == "model_change" { "[model]" }
+    else if row.kind == "thinking_level_change" { "[thinking]" }
+    else { "[${row.kind}]" }
+    let fold_mark = if row.forks > 1 { if folded { "⊞ " } else { "⊟ " } } else { "" }
+    let active_mark = if row.active { "• " } else { "" }
+    let label = if row.label.is_empty() { "" } else { " [${row.label}]" }
+    let ts = if show_ts && row.label_ms > 0 { " @${row.label_ms / 1000}" } else { "" }
+    let place = if row.current { "  ·  you are here" } else if row.active { "" } else { "  ·  other branch" }
+    "#$shown $prefix$fold_mark$active_mark$what$label$ts: ${bloodpie.tui.fit(row.text.clone(), 44)}  (${row.id})$place"
+}
+
+fn rebuild_tree_picker(mut s: State, select_id: str = "") {
+    let shown_rows = bloodpie.session.tree_rows_shown(s.tree_all_entries.clone(), s.leaf.clone(), s.tree_filter_active.clone())
+    // Hide descendants of folded rows.
+    let visible: Vec<bloodpie.session.TreeRow> = []
+    let skip_indent: u64 = std.u64.MAX
+    for row in shown_rows {
+        if skip_indent != std.u64.MAX {
+            if row.indent > skip_indent { continue }
+            skip_indent = std.u64.MAX
+        }
+        visible.push(move row.clone())
+        if s.tree_folded.contains(row.id.clone()) && row.forks > 1 {
+            skip_indent = row.indent
+        }
+    }
+    let labels: Vec<str> = []
+    let ids: Vec<str> = []
+    let cursor: u64 = 0
+    for i in 0..visible.len() {
+        let row = visible[i].clone()
+        let prefix = tree_connectors(visible, i)
+        labels.push(move tree_entry_label(row.clone(), i + 1, prefix, s.tree_folded.contains(row.id.clone()), s.tree_show_timestamps))
+        ids.push(move row.id.clone())
+        if !select_id.is_empty() && row.id == select_id { cursor = i }
+        else if select_id.is_empty() && (row.current || (s.fork_mode && row.role == "user")) { cursor = i }
+    }
+    if labels.is_empty() {
+        let was_fork = s.fork_mode
+        s.fork_mode = false
+        s.lines.push(move if was_fork { "No messages to fork from" } else { "no session history yet" })
+        return
+    }
+    let filter = s.picker_filter.clone()
+    open_picker(mut s, "tree", labels, ids.clone(), true)
+    s.picker_ids = ids
+    if !filter.is_empty() {
+        s.picker_filter = filter.clone()
+        s.picker_search_input.set_text(move filter.clone())
+        refilter_picker(mut s)
+    }
+    if cursor < s.picker.len() { s.picker_idx = cursor }
+    s.picker_note = "Filter: [${s.tree_filter_active}] · Ctrl+D/T/U/L/A filter · Ctrl+O cycle · Shift+L label · Shift+T time · Ctrl+X copy"
+}
+
+fn tree_filter_modes() -> Vec<str> { ["default", "no-tools", "user-only", "labeled-only", "all"] }
+
+fn tree_key(mut s: State, ev: terminal.Event) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if s.picker_kind != "tree" { return false }
+    let selected = s.picker_paths.get_cloned(s.picker_idx) ?? ""
+    let next_mode = ""
+    if s.keys.matches("app.tree.filter.default", ev) { next_mode = "default" }
+    else if s.keys.matches("app.tree.filter.noTools", ev) { next_mode = "no-tools" }
+    else if s.keys.matches("app.tree.filter.userOnly", ev) { next_mode = "user-only" }
+    else if s.keys.matches("app.tree.filter.labeledOnly", ev) { next_mode = "labeled-only" }
+    else if s.keys.matches("app.tree.filter.all", ev) { next_mode = "all" }
+    else if s.keys.matches("app.tree.filter.cycleForward", ev) || s.keys.matches("app.tree.filter.cycleBackward", ev) {
+        let modes = tree_filter_modes()
+        let at: u64 = 0
+        for i in 0..modes.len() { if modes[i] == s.tree_filter_active { at = i; break } }
+        let fwd = s.keys.matches("app.tree.filter.cycleForward", ev)
+        next_mode = modes[if fwd { (at + 1) % modes.len() } else { (at + modes.len() - 1) % modes.len() }].clone()
+    }
+    if !next_mode.is_empty() {
+        s.tree_filter_active = next_mode
+        rebuild_tree_picker(mut s, selected)
+        return true
+    }
+    if s.keys.matches("app.tree.toggleLabelTimestamp", ev) {
+        s.tree_show_timestamps = !s.tree_show_timestamps
+        rebuild_tree_picker(mut s, selected)
+        return true
+    }
+    if s.keys.matches("app.tree.foldOrUp", ev) && !selected.is_empty() {
+        if !s.tree_folded.contains(selected.clone()) {
+            s.tree_folded.push(move selected.clone())
+        }
+        rebuild_tree_picker(mut s, selected)
+        return true
+    }
+    if s.keys.matches("app.tree.unfoldOrDown", ev) && !selected.is_empty() {
+        let kept: Vec<str> = []
+        for id in s.tree_folded { if id != selected { kept.push(move id.clone()) } }
+        s.tree_folded = kept
+        rebuild_tree_picker(mut s, selected)
+        return true
+    }
+    if s.keys.matches("app.tree.editLabel", ev) && !selected.is_empty() {
+        s.tree_label_target = selected.clone()
+        let current = bloodpie.session.label_of(s.tree_all_entries.clone(), selected)
+        open_inline_prompt(mut s, "tree-label", "Label (empty to remove):", current, "Enter save · Esc cancel")
+        return true
+    }
+    if s.keys.matches("app.message.copy", ev) && !selected.is_empty() {
+        let idx = bloodpie.session.index_of_id(s.tree_all_entries.clone(), selected)
+        if idx < s.tree_all_entries.len() {
+            let preview = match s.tree_all_entries[idx].clone() {
+                .Message { text, .. } => text,
+                .CustomMessage { text, .. } => text,
+                .Compaction { summary, .. } => summary,
+                .BranchSummary { summary, .. } => summary,
+                .BashExecution { command, output, .. } => "$$ $command\n$output",
+                _ => "",
+            }
+            if !preview.is_empty() && bloodpie.tools.copy_to_clipboard(preview, ".") {
+                s.picker_note = "Copied entry text to clipboard"
+            } else {
+                s.picker_note = "Nothing to copy"
+            }
+        }
+        return true
+    }
+    false
+}
+
+fn finish_tree_label(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
+    let target = s.tree_label_target.clone()
+    let label = s.prompt_input.text().trim().clone()
+    close_inline_prompt(mut s)
+    let .Some(records) = records_on_disk(s.session_file, s.revision, s.unsaved) else {
+        s.picker_note = "Could not save label: session unavailable"
+        return
+    }
+    let had = records.len()
+    match bloodpie.session.label_entry(records.clone(), s.leaf.clone(), bloodpie.session.fresh_id(records.clone(), bloodpie.cli.now_ms()), target.clone(), label) {
+        .Some(labelled) => {
+            records.push(move labelled)
+            if extend_session(s.session_file.clone(), mut records, had, "", mut s.revision, s.leaf.clone()) {
+                s.leaf = ""
+                s.tree_all_entries = records
+                rebuild_tree_picker(mut s, target)
+            } else {
+                s.picker_note = "(the label could not be saved)"
+            }
+        },
+        .None => s.picker_note = "Entry not found",
+    }
+}
+
+// =========================================================================
+// /resume (scope, sort, named filter, path toggle, re:/phrase search, rename, confirm delete, missing cwd)
+// =========================================================================
+
+priv fn session_search_blob(entries: Vec<bloodpie.session.Entry>, name: str, id: str, cwd: str) -> str {
+    let parts: Vec<str> = [name.clone(), id.clone(), cwd.clone()]
+    for e in entries {
+        match e {
+            .Message { text, .. } => if !text.is_empty() { parts.push(move text.clone()) },
+            .CustomMessage { text, .. } => if !text.is_empty() { parts.push(move text.clone()) },
+            _ => {},
+        }
+    }
+    std.text.join(parts, "\n")
+}
+
+priv fn split_search_terms(query: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < query.len() {
+        while i < query.len() && query.byte(i) == ' ' { i += 1 }
+        if i >= query.len() { break }
+        if query.byte(i) == '"' {
+            let start = i + 1
+            let end = start
+            while end < query.len() && query.byte(end) != '"' { end += 1 }
+            if end > start { out.push(move query[start..end].clone()) }
+            i = if end < query.len() { end + 1 } else { end }
+        } else {
+            let start = i
+            while i < query.len() && query.byte(i) != ' ' { i += 1 }
+            if i > start { out.push(move query[start..i].clone()) }
+        }
+    }
+    out
+}
+
+priv fn resume_matches(item: ResumeItem, query: str) -> bool {
+    let q = query.trim().clone()
+    if q.is_empty() { return true }
+    if q.starts_with("re:") {
+        let pat = q[3..q.len()].clone()
+        if pat.is_empty() { return true }
+        let m = regex.Matcher.compile("(?i)$pat", regex.CompileOptions { budget: .Runtime }) catch { regex.Refused { .. } => return false }
+        return regex.is_match(m, item.search_text)
+    }
+    let hay = item.search_text.ascii_lower_str()
+    for term in split_search_terms(q) {
+        if term.starts_with("re:") {
+            let pat = term[3..term.len()].clone()
+            let m = regex.Matcher.compile("(?i)$pat", regex.CompileOptions { budget: .Runtime }) catch { regex.Refused { .. } => return false }
+            if !regex.is_match(m, item.search_text) { return false }
+        } else if !hay.contains(term.ascii_lower_str()) {
+            return false
+        }
+    }
+    true
+}
+
+fn load_resume_items(s: State) -> Vec<ResumeItem> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let root = sessions_root(s)
+    let now = bloodpie.cli.now_ms()
+    let items: Vec<ResumeItem> = []
+    for f in bloodpie.session.list_sessions(root) {
+        let read: Option<Vec<bloodpie.session.Entry>> = try bloodpie.session.load_for_update(f.clone(), false)
+        let .Some(entries) = move read else { continue }
+        let name = bloodpie.session.session_name(entries.clone())
+        let raw_label = if !name.is_empty() {
+            name.clone()
+        } else {
+            let first_user = ""
+            for e in entries {
+                if e is .Message { role: "user", text, .. } { first_user = text.clone(); break }
+            }
+            bloodpie.resources.display_text(first_user).replace("\n", " ")
+        }
+        let label = raw_label
+        let id = bloodpie.session.session_id_of_file(f.clone())
+        let parent = ""
+        if !entries.is_empty() {
+            if entries[0].clone() is .Header { id: hid, parent: hp, .. } {
+                if !hid.is_empty() { id = hid }
+                parent = hp
+            }
+        }
+        let cwd = bloodpie.session.header_cwd(entries.clone())
+        let used = bloodpie.session.last_used(entries.clone())
+        let count = bloodpie.session.message_count(entries.clone())
+        let age = bloodpie.session.age_detail(count, used, now)
+        let blob = session_search_blob(entries, name.clone(), id.clone(), cwd.clone())
+        items.push(move ResumeItem {
+            path: f.clone(), id, parent, name: name.clone(),
+            title: bloodpie.tui.fit(if label.is_empty() { "(empty)" } else { label }, 44),
+            cwd, used, count, age, search_text: blob, named: !name.is_empty(),
+        })
+    }
+    items
+}
+
+fn rebuild_resume_picker(mut s: State) {
+    let here = s.resume_here.clone()
+    let query = s.picker_filter.clone()
+    let filtered: Vec<ResumeItem> = []
+    for item in s.resume_items {
+        if !s.resume_all_scope && !item.cwd.is_empty() && item.cwd != "." && item.cwd != here { continue }
+        if s.resume_named_only && !item.named { continue }
+        if !resume_matches(item, query) { continue }
+        filtered.push(move item.clone())
+    }
+    if s.resume_sort == "fuzzy" && !query.is_empty() {
+        filtered.sort_by_key { item => (100000 - fuzzy_score(query.clone(), "${item.name} ${item.title}")).to_u64() }
+    } else {
+        filtered.sort_by_key { item => std.u64.MAX - item.used }
+    }
+    // Threaded ordering: place forks right under their parent session when present.
+    let ordered: Vec<(ResumeItem, str)> = []
+    if s.resume_sort == "threaded" {
+        let paths: Vec<str> = []
+        for it in filtered { paths.push(move it.path.clone()) }
+        for it in filtered {
+            if !it.parent.is_empty() && paths.contains(it.parent.clone()) { continue }
+            ordered.push(move (it.clone(), ""))
+            let kids: Vec<ResumeItem> = []
+            for child in filtered { if child.parent == it.path { kids.push(move child.clone()) } }
+            for ki in 0..kids.len() {
+                ordered.push(move (kids[ki].clone(), if ki + 1 < kids.len() { "├─ " } else { "└─ " }))
+            }
+        }
+        // Any orphaned cycles keep showing.
+        if ordered.len() < filtered.len() {
+            let placed: Vec<str> = []
+            for pair in ordered { placed.push(move pair.0.path.clone()) }
+            for it in filtered { if !placed.contains(it.path.clone()) { ordered.push(move (it.clone(), "")) } }
+        }
+    } else {
+        for it in filtered { ordered.push(move (it.clone(), "")) }
+    }
+    s.picker.clear()
+    s.picker_paths.clear()
+    s.picker_all.clear()
+    s.picker_all_paths.clear()
+    for pair in ordered {
+        let item = pair.0
+        let mark = if item.path == s.session_file { "● " } else if item.named { "★ " } else { "  " }
+        let elsewhere = if !s.resume_all_scope || item.cwd.is_empty() || item.cwd == here { "" } else { "  ·  in ${item.cwd[((item.cwd.rfind("/") ?? 0) + 1)..item.cwd.len()]}" }
+        let shown_path = if s.resume_show_path { "  ·  ${bloodpie.toolview.short_path(item.path, s.home)}" } else { "" }
+        let confirm = if s.resume_confirm_delete == item.path { "  [Delete? Enter confirm · Esc cancel]" } else { "" }
+        let row = "$mark${pair.1}${item.title}  ·  ${item.age}$elsewhere$shown_path$confirm"
+        s.picker.push(move row.clone())
+        s.picker_paths.push(move item.path.clone())
+        s.picker_all.push(move row)
+        s.picker_all_paths.push(move item.path.clone())
+    }
+    s.picker_filtered_for = s.picker_filter.clone()
+    if s.picker_idx >= s.picker.len() { s.picker_idx = if s.picker.is_empty() { 0 } else { s.picker.len() - 1 } }
+    if s.picker.is_empty() {
+        let cancel_n = one_key(s.keys.display("app.session.toggleNamedFilter"))
+        let tab_k = one_key(s.keys.display("tui.input.tab"))
+        s.picker_note = if s.resume_named_only && s.resume_all_scope {
+            "No named sessions found. Press $cancel_n to show all."
+        } else if s.resume_named_only {
+            "No named sessions in current folder. Press $cancel_n to show all, or $tab_k to view all."
+        } else if s.resume_all_scope {
+            "No sessions found"
+        } else {
+            "No sessions in current folder. Press $tab_k to view all."
+        }
+    } else if !s.resume_confirm_delete.is_empty() {
+        s.picker_note = "Delete session? Enter confirm · Esc cancel"
+    } else {
+        let scope = if s.resume_all_scope { "All" } else { "Current Folder" }
+        s.picker_note = "Scope: $scope · Sort: ${s.resume_sort}${if s.resume_named_only { " · Named only" } else { "" }} · Ctrl+S sort · Ctrl+N named · Ctrl+R rename · Ctrl+P path"
+    }
+}
+
+fn resume_key(mut s: State, ev: terminal.Event) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if s.picker_kind != "resume" { return false }
+    if !s.resume_confirm_delete.is_empty() {
+        if s.keys.matches("tui.select.confirm", ev) {
+            let victim = s.resume_confirm_delete.clone()
+            s.resume_confirm_delete = ""
+            if victim == s.session_file {
+                s.picker_note = "Cannot delete the active session"
+            } else if delete_session(victim.clone()) {
+                let kept: Vec<ResumeItem> = []
+                for it in s.resume_items { if it.path != victim { kept.push(move it.clone()) } }
+                s.resume_items = kept
+                rebuild_resume_picker(mut s)
+                s.picker_note = "Session deleted"
+            } else {
+                s.picker_note = "Could not delete session $victim"
+            }
+            return true
+        }
+        if s.keys.matches("tui.select.cancel", ev) {
+            s.resume_confirm_delete = ""
+            rebuild_resume_picker(mut s)
+            return true
+        }
+    }
+    if s.keys.matches("tui.input.tab", ev) {
+        s.resume_all_scope = !s.resume_all_scope
+        s.resume_confirm_delete = ""
+        rebuild_resume_picker(mut s)
+        return true
+    }
+    if s.keys.matches("app.session.toggleSort", ev) {
+        s.resume_sort = if s.resume_sort == "recent" { "threaded" } else if s.resume_sort == "threaded" { "fuzzy" } else { "recent" }
+        rebuild_resume_picker(mut s)
+        return true
+    }
+    if s.keys.matches("app.session.toggleNamedFilter", ev) {
+        s.resume_named_only = !s.resume_named_only
+        rebuild_resume_picker(mut s)
+        return true
+    }
+    if s.keys.matches("app.session.togglePath", ev) {
+        s.resume_show_path = !s.resume_show_path
+        rebuild_resume_picker(mut s)
+        return true
+    }
+    if s.keys.matches("app.session.rename", ev) {
+        let target = s.picker_paths.get_cloned(s.picker_idx) ?? ""
+        if !target.is_empty() {
+            s.resume_rename_path = target.clone()
+            let cur = ""
+            for it in s.resume_items { if it.path == target { cur = it.name.clone(); break } }
+            open_inline_prompt(mut s, "resume-rename", "Rename Session", cur, "Enter save · Esc cancel")
+        }
+        return true
+    }
+    let del = s.keys.matches("app.session.delete", ev) || (s.picker_filter.is_empty() && s.keys.matches("app.session.deleteNoninvasive", ev))
+    if del && !s.picker.is_empty() {
+        let victim = s.picker_paths.get_cloned(s.picker_idx) ?? ""
+        if victim == s.session_file {
+            s.picker_note = "Cannot delete the active session"
+        } else if !victim.is_empty() {
+            s.resume_confirm_delete = victim
+            rebuild_resume_picker(mut s)
+        }
+        return true
+    }
+    false
+}
+
+fn finish_resume_rename(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let target = s.resume_rename_path.clone()
+    let name = s.prompt_input.text().trim().clone()
+    close_inline_prompt(mut s)
+    if name.is_empty() { return }
+    if rename_session(mut s, target.clone(), name.clone()) {
+        let fitted = bloodpie.tui.fit(name.clone(), 44)
+        for it in mut s.resume_items {
+            if it.path == target {
+                it.name = name.clone()
+                it.title = fitted.clone()
+                it.named = true
+            }
+        }
+        rebuild_resume_picker(mut s)
+        s.picker_note = "Session renamed to $name"
+    } else {
+        s.picker_note = "Could not rename session"
+    }
+}
+
+/// Opens a session file chosen from `/resume`, prompting if its recorded cwd no longer exists.
+fn resume_open_path(mut s: State, path: str, force_mode: str = "") needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    if path.is_empty() { return }
+    let read_err = ""
+    let raw = bloodpie.session.snapshot(path.clone(), false) catch {
+        std.sys.IoError { kind, .. } => { read_err = kind.message(); "unreadable" },
+        std.Malformed { .. } => { read_err = "invalid UTF-8"; "unreadable" },
+    }
+    if !read_err.is_empty() {
+        s.fork_mode = false
+        s.lines.push(move "Cannot read session $path ($read_err); current history unchanged.")
+        return
+    }
+    let decode_err = ""
+    let entries = bloodpie.session.decode_for_update(raw.clone(), path.clone()) catch {
+        std.sys.IoError { kind, .. } => { decode_err = kind.message(); [] },
+    }
+    if !decode_err.is_empty() {
+        s.fork_mode = false
+        s.lines.push(move "Cannot open damaged session ($decode_err); current history unchanged.")
+        return
+    }
+    if entries.is_empty() {
+        s.fork_mode = false
+        s.lines.push(move "Cannot open damaged session; current history unchanged.")
+        return
+    }
+    let recorded = bloodpie.session.header_cwd(entries.clone())
+    let here = bloodpie.config.work_dir()
+    let gone = force_mode.is_empty() && !recorded.is_empty() && recorded != "." && recorded != here && !(std.sys.Fs.exists(recorded.clone()) catch { std.sys.IoError { .. } => false })
+    if gone {
+        s.resume_missing_cwd_path = path.clone()
+        s.resume_missing_cwd_dir = recorded.clone()
+        open_picker(mut s, "resume-missing-cwd", ["Continue here ($here)", "Fork here (new session)", "Cancel"], ["continue", "fork", "cancel"], false)
+        s.picker_note = "Session folder no longer exists: $recorded"
+        return
+    }
+    if force_mode == "fork" {
+        let stamp = bloodpie.cli.now_ms()
+        let next_id = bloodpie.cli.fresh_session_id() catch { std.os.Errno { .. } => "s-fork" }
+        let next_file = bloodpie.session.new_session_file(sessions_root(s), here.clone(), next_id.clone(), stamp)
+        let cloned = bloodpie.cli.clone_entries(entries.clone(), "", bloodpie.session.Entry.Header { id: next_id, cwd: here, timestamp: stamp, parent: path.clone() }, stamp).entries
+        let written = ""
+        if (try bloodpie.session.commit(next_file.clone(), cloned.clone(), mut written)) is .Err(_) {
+            s.lines.push(move "(fork failed; current session unchanged)")
+            return
+        }
+        apply_entries(mut s, cloned.clone(), 0)
+        restore_selection(mut s, cloned, false, false)
+        s.session_file = next_file
+        s.revision = written
+        s.lines.push(move "Forked to new session")
+        return
+    }
+    apply_entries(mut s, entries.clone(), 0)
+    restore_selection(mut s, entries, false, false)
+    s.session_file = path.clone()
+    s.revision = raw
+    status_note(mut s, "Resumed session")
+}
+
+test "settings catalogue, display settings, thinking tokens and fuzzy picker helpers" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bloodpie.ai.NoDeltas } {
+        std.sys.Env.Test.set("HOME", "/h")
+        std.sys.Fs.make_dir_all("/h/.bloodpie/agent")?
+        let s = State.new()
+        s.home = "/h"
+        s.agent_root = "/h/.bloodpie/agent"
+        open_settings_picker(mut s)
+        assert s.picker_kind == "settings" && s.picker.len() == 82
+        let err = save_setting_and_apply(mut s, "markdown.codeBlockIndent", "    ", false)
+        assert err.is_empty() && s.md_code_indent == "    "
+        let err2 = save_setting_and_apply(mut s, "terminal.showImages", "false", false)
+        assert err2.is_empty() && !s.show_images
+        let look = layout_of(s, 80, 1)
+        assert look.md_code_indent == "    " && look.pictures is .None
+        assert rows_text(md_rows("```sh\nls\n```", 40, Run {}, "    ", false)) == "```sh\n    ls\n```"
+        assert !rows_text(md_rows("[docs](https://example.com)", 40, Run {}, "  ", false)).contains("https://example.com")
+        // Thinking edge tokens + bashMode
+        assert thinking_edge_token(.Off) == "thinkingOff"
+        assert thinking_edge_token(.Minimal) == "thinkingMinimal"
+        assert thinking_edge_token(.Low) == "thinkingLow"
+        assert thinking_edge_token(.Medium) == "thinkingMedium"
+        assert thinking_edge_token(.High) == "thinkingHigh"
+        assert thinking_edge_token(.Xhigh) == "thinkingXhigh"
+        assert thinking_edge_token(.Max) == "thinkingMax"
+        s.edge_bash = true
+        s.theme_colors = [("bashMode", 0x112233u32), ("thinkingHigh", 0x445566u32)]
+        assert editor_border_color(s).raw() == tui.Color.rgb(0x11, 0x22, 0x33).raw()
+        s.edge_bash = false
+        s.model = bloodpie.ai.Model { id: "m", name: "m", provider: "p", api: .PiMessages, reasoning: true }
+        s.thinking = .High
+        assert editor_border_color(s).raw() == tui.Color.rgb(0x44, 0x55, 0x66).raw()
+        // Fuzzy score and wrap-around move
+        assert fuzzy_score("mark", "markdown") > fuzzy_score("mark", "my_ark")
+        assert fuzzy_score("md", "foo/md") > fuzzy_score("md", "amdd")
+        assert fuzzy_score("zzz", "alpha") == -1
+        s.picker = ["a", "b", "c"]
+        s.picker_idx = 0
+        picker_move(mut s, false, 1, true)
+        assert s.picker_idx == 2
+        picker_move(mut s, true, 1, true)
+        assert s.picker_idx == 0
+        // Quiet startup modes
+        s.quiet_startup_mode = "true"
+        let qrows: Vec<TranscriptRow> = []
+        header_rows(mut qrows, s, look)
+        let qtext = ""
+        for r in qrows { qtext.push(row_text(r)) }
+        assert qtext.contains("bloodpie") && !qtext.contains("Press ")
+        // Thinking picker + invalid level error
+        open_thinking_picker(mut s)
+        assert s.picker_kind == "thinking" && s.picker.len() > 1
+        apply_thinking_level(mut s, "bogus", false)
+        assert s.lines[s.lines.len() - 1].contains("Available levels:")
+        // Resume search with re: and quoted phrases + missing cwd prompt
+        s.resume_items = [
+            ResumeItem { path: "/s/1.jsonl", title: "fix auth bug", cwd: "/here", used: 100, search_text: "fix auth bug\nhello world", named: true },
+            ResumeItem { path: "/s/2.jsonl", title: "docs tweak", cwd: "/other", used: 200, search_text: "docs tweak", named: false },
+        ]
+        s.resume_here = "/here"
+        s.resume_all_scope = false
+        s.picker_kind = "resume"
+        s.picker_filter = ""
+        rebuild_resume_picker(mut s)
+        assert s.picker.len() == 1 && s.picker_paths[0] == "/s/1.jsonl"
+        s.resume_all_scope = true
+        s.picker_filter = "re:auth|docs"
+        rebuild_resume_picker(mut s)
+        assert s.picker.len() == 2
+        s.picker_filter = "\"hello world\""
+        rebuild_resume_picker(mut s)
+        assert s.picker.len() == 1 && s.picker_paths[0] == "/s/1.jsonl"
+        s.resume_named_only = true
+        s.picker_filter = ""
+        rebuild_resume_picker(mut s)
+        assert s.picker.len() == 1
+        std.sys.Fs.make_dir_all("/s")?
+        std.sys.write_text("/s/gone.jsonl", "{\"type\":\"session\",\"version\":3,\"id\":\"g\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"cwd\":\"/no/such/dir\"}\n{\"type\":\"message\",\"id\":\"1\",\"parentId\":null,\"timestamp\":\"2026-01-01T00:00:01Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}}\n")?
+        resume_open_path(mut s, "/s/gone.jsonl", "")
+        assert s.picker_kind == "resume-missing-cwd" && s.picker.len() == 3
+    }
+}
+
+test "model scope cycling and model thinking level overrides" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Stdio.Capture, bloodpie.ai.NoDeltas } {
+        std.sys.Env.Test.set("HOME", "/h")
+        std.sys.Fs.make_dir_all("/h/.bloodpie/agent")?
+        std.sys.write_text("/h/.bloodpie/agent/settings.json", "{\"modelThinkingLevels\":{\"p/b\":\"high\"}}")?
+        let s = State.new()
+        s.home = "/h"
+        s.agent_root = "/h/.bloodpie/agent"
+        let ma = bloodpie.ai.Model { id: "a", name: "a", provider: "p", api: .PiMessages, reasoning: true }
+        let mb = bloodpie.ai.Model { id: "b", name: "b", provider: "p", api: .PiMessages, reasoning: true }
+        let mc = bloodpie.ai.Model { id: "c", name: "c", provider: "p", api: .PiMessages, reasoning: true }
+        s.models = [ma, mb.clone(), mc]
+        s.session_scope = ["p/a", "p/b"]
+        s.session_scope_set = true
+        let pool = cycle_pool(s)
+        assert pool.len() == 2 && pool[0].id == "a" && pool[1].id == "b"
+        select_model(mut s, mb, "cycle", false)
+        assert s.model.id == "b" && s.thinking is .High
+    }
+}

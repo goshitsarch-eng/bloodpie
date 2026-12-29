@@ -37,7 +37,9 @@ def picker(binary, home, env):
             os.write(master, command + b"\r")
             wait(b"Select model")
             os.write(master, b"\x1b[200~" + key + b"\x1b[201~\r")
-            wait(b"model: " + key)
+            # status_note replaces the previous "model: ..." line in place, so
+            # differential redraws only emit the changed model suffix.
+            wait(key)
         os.write(master, b"\x04")
         assert proc.wait(timeout=5) == 0
     finally:

@@ -1,0 +1,406 @@
+/// Interactive `/login` and `/logout` flows driving `bloodpie.signin`'s state
+/// machine, `modelsfile.providers_in` / `provider_named`, Anthropic extra-usage
+/// warning gating (`warnings.anthropicExtraUsage`), and the Radius MCP offer.
+namespace bloodpie.tuiapp
+
+/// Status label for one provider row in `/login` (Pi D107).
+priv fn login_provider_status(s: State, provider: str, info: Option<bloodpie.modelsfile.ProviderInfo>, saved: Vec<str>, keys: Vec<(str, str)>) -> str needs { std.sys.Env, std.sys.Fs } {
+    if saved.contains(provider.clone()) {
+        if bloodpie.providers.stored_key_unresolved(keys, root_of(s), provider.clone()) {
+            return "  • stored key did not resolve"
+        }
+        return "  ✓ configured"
+    }
+    if info is .Some(pi) {
+        if !pi.key_source.is_empty() {
+            if pi.key_source == "environment" {
+                return if pi.key_ready { "  ✓ env: ${pi.key_label}" } else { "  • not configured (${pi.key_label})" }
+            }
+            return "  ✓ configured (${pi.key_source})"
+        }
+    }
+    let env = bloodpie.config.provider_env_key(provider.clone())
+    if !env.is_empty() && !(std.sys.Env.var(env.clone()) ?? "").is_empty() {
+        return "  ✓ env: $env"
+    }
+    "  • not configured"
+}
+
+/// Opens Pi's top-level `/login` authentication-method menu.
+fn open_login_method_menu(mut s: State) {
+    let labels: Vec<str> = [
+        "Sign in with an account",
+        "Sign in with an API key",
+        "✦ Sign in with Radius",
+    ]
+    let paths: Vec<str> = ["account", "api_key", "radius"]
+    open_picker(mut s, "login-type", labels, paths, false)
+    s.picker_note = "Select authentication method:"
+}
+
+/// Builds the searchable provider list for `/login`, filtered by `mode` ("all", "account", or "api_key").
+fn open_login_providers(mut s: State, mode: str = "all") needs { std.sys.Fs, std.sys.Env, std.sys.Process, http.Client, std.sys.Clock } {
+    let root = root_of(s)
+    let mf_providers = bloodpie.modelsfile.providers_in(root.clone())
+    let ids: Vec<str> = []
+    for p in bloodpie.config.known_providers() {
+        if p == "faux" { continue }
+        ids.push(move p.clone())
+    }
+    for mp in mf_providers {
+        if !ids.contains(mp.id.clone()) && mp.id != "faux" { ids.push(move mp.id.clone()) }
+    }
+    let ordered = bloodpie.signin.login_order(ids)
+    let saved = bloodpie.config.stored_auth_providers(s.home.clone())
+    let keys = bloodpie.providers.load_keys(false)
+    let labels: Vec<str> = []
+    let paths: Vec<str> = []
+    for p in ordered {
+        let info: Option<bloodpie.modelsfile.ProviderInfo> = .None
+        for mp in mf_providers { if mp.id == p { info = .Some(mp.clone()); break } }
+        let gw = bloodpie.signin.models_gateway(root, p)
+        let has_acct = !gw.is_empty() || bloodpie.signin.has_account_signin(p)
+        let takes_key = bloodpie.signin.api_key_login_problem(p).is_empty()
+        if mode == "account" && !has_acct { continue }
+        if mode == "api_key" && !takes_key { continue }
+        let display = match info { .Some(pi) => if pi.name.is_empty() { p.clone() } else { pi.name.clone() }, .None => p.clone() }
+        let partner = if bloodpie.signin.is_partner(p) { "✦ " } else { "" }
+        let method = if !gw.is_empty() { "Radius gateway" } else if has_acct && takes_key { bloodpie.signin.login_label(p) } else if has_acct { "account" } else { "API key" }
+        let status = login_provider_status(s, p, info, saved, keys)
+        labels.push(move "$partner$display  ·  $method$status")
+        paths.push(move p.clone())
+    }
+    open_picker(mut s, "login", labels, paths, true)
+}
+
+/// Resolves a provider name or display name after `/login`.
+fn resolve_login_provider(s: State, typed: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let mp = bloodpie.modelsfile.providers_in(root_of(s))
+    let matched = bloodpie.modelsfile.provider_named(mp, typed.clone())
+    if !matched.is_empty() { return matched }
+    typed.trim().clone()
+}
+
+/// Starts login for a specific provider (either a chosen method or auto-selection).
+fn begin_provider_login(mut s: State, typed: str, work_sink: std.sync.Sink<Work>, cancel_box: std.sync.Shared<std.sync.Mutex<std.tasks.CancelSource>>, steer_box: std.sync.Shared<std.sync.Mutex<Vec<str>>>, ui_box: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>, forced_mode: str = "") needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, http.Client, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Stdio, bloodpie.ai.Deltas } {
+    let provider = resolve_login_provider(s, typed)
+    if provider.contains(" ") || provider == "faux" || provider.is_empty() {
+        s.lines.push(move "Use /login followed by a provider name, then paste your key in the editor.")
+        return
+    }
+    let root = root_of(s)
+    let gw = bloodpie.signin.models_gateway(root.clone(), provider.clone())
+    let has_acct = !gw.is_empty() || bloodpie.signin.has_account_signin(provider.clone())
+    let takes_key = bloodpie.signin.api_key_login_problem(provider.clone()).is_empty()
+    let has_fields = bloodpie.signin.has_key_fields(provider.clone())
+    s.login_method_provider = provider.clone()
+    s.login_gateway = gw.clone()
+    s.login_answers.clear()
+    s.login_questions.clear()
+    s.login_question_idx = 0
+    s.login_is_key_fields = false
+    if forced_mode == "api_key" && (takes_key || has_fields) {
+        if has_fields { start_key_fields_login(mut s, provider) } else { begin_key(mut s, provider) }
+        return
+    }
+    if forced_mode == "account" && has_acct {
+        start_account_login(mut s, provider, gw, work_sink, cancel_box, steer_box, ui_box)
+        return
+    }
+    if has_acct && (takes_key || has_fields) {
+        let acct_lbl = bloodpie.signin.login_label(provider.clone())
+        let opts: Vec<str> = [if acct_lbl.is_empty() { "Sign in with an account" } else { acct_lbl }, "Sign in with an API key"]
+        let vals: Vec<str> = ["__account__", "__api_key__"]
+        open_picker(mut s, "login-method", opts, vals, false)
+        s.picker_note = "Select authentication method for $provider:"
+        return
+    }
+    if has_acct {
+        start_account_login(mut s, provider, gw, work_sink, cancel_box, steer_box, ui_box)
+        return
+    }
+    if has_fields {
+        start_key_fields_login(mut s, provider)
+        return
+    }
+    begin_key(mut s, provider)
+}
+
+fn start_key_fields_login(mut s: State, provider: str) {
+    s.login_method_provider = provider.clone()
+    s.login_is_key_fields = true
+    let methods = bloodpie.signin.key_methods(provider.clone())
+    if methods.len() > 1 {
+        let labels: Vec<str> = []
+        let vals: Vec<str> = []
+        for m in methods { labels.push(move m.label.clone()); vals.push(move m.id.clone()) }
+        open_picker(mut s, "login-method", labels, vals, false)
+        s.picker_note = bloodpie.signin.key_method_prompt(provider)
+        return
+    }
+    let mid = if methods.is_empty() { "" } else { methods[0].id.clone() }
+    begin_login_questions(mut s, provider, mid, true)
+}
+
+fn start_account_login(mut s: State, provider: str, gw: str, work_sink: std.sync.Sink<Work>, cancel_box: std.sync.Shared<std.sync.Mutex<std.tasks.CancelSource>>, steer_box: std.sync.Shared<std.sync.Mutex<Vec<str>>>, ui_box: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, http.Client, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Stdio, bloodpie.ai.Deltas } {
+    s.login_method_provider = provider.clone()
+    s.login_gateway = gw.clone()
+    s.login_is_key_fields = false
+    let methods = bloodpie.signin.methods(if !gw.is_empty() { "radius" } else { provider.clone() })
+    if methods.len() > 1 {
+        let labels: Vec<str> = []
+        let vals: Vec<str> = []
+        for m in methods { labels.push(move m.label.clone()); vals.push(move m.id.clone()) }
+        open_picker(mut s, "login-method", labels, vals, false)
+        s.picker_note = bloodpie.signin.method_prompt(if !gw.is_empty() { "radius" } else { provider })
+        return
+    }
+    let mid = if methods.is_empty() { "" } else { methods[0].id.clone() }
+    dispatch_account_login_method(mut s, provider, gw, mid, work_sink, cancel_box, steer_box, ui_box)
+}
+
+fn begin_login_questions(mut s: State, provider: str, method: str, is_key: bool) {
+    s.login_method_provider = provider.clone()
+    s.login_chosen_method = method.clone()
+    s.login_is_key_fields = is_key
+    s.login_answers.clear()
+    s.login_question_idx = 0
+    s.login_questions = if is_key { bloodpie.signin.key_questions(provider.clone(), method.clone()) } else { bloodpie.signin.questions(provider.clone(), method.clone()) }
+    if s.login_questions.is_empty() { return }
+    let q = s.login_questions[0].clone()
+    open_inline_prompt(mut s, "login-question", q.message.clone(), q.placeholder.clone(), "Enter next · Esc cancel")
+}
+
+fn dispatch_account_login_method(mut s: State, provider: str, gw: str, method: str, work_sink: std.sync.Sink<Work>, cancel_box: std.sync.Shared<std.sync.Mutex<std.tasks.CancelSource>>, steer_box: std.sync.Shared<std.sync.Mutex<Vec<str>>>, ui_box: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, http.Client, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Stdio, bloodpie.ai.Deltas } {
+    let qs = if !gw.is_empty() { [] } else { bloodpie.signin.questions(provider.clone(), method.clone()) }
+    if !qs.is_empty() {
+        begin_login_questions(mut s, provider, method, false)
+        return
+    }
+    launch_signin_worker(mut s, provider, gw, method, [], work_sink, cancel_box, steer_box, ui_box)
+}
+
+fn launch_signin_worker(mut s: State, provider: str, gw: str, method: str, answers: Vec<(str, str)>, work_sink: std.sync.Sink<Work>, cancel_box: std.sync.Shared<std.sync.Mutex<std.tasks.CancelSource>>, steer_box: std.sync.Shared<std.sync.Mutex<Vec<str>>>, ui_box: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks, http.Client, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Stdio, bloodpie.ai.Deltas } {
+    if (std.sys.Env.var("BLOODPIE_HTTP") ?? "") == "0" {
+        s.signing_in = false
+        s.lines.push(move "${bloodpie.signin.account_name(provider)} sign-in needs an online session. Unset BLOODPIE_HTTP=0.")
+        return
+    }
+    let root = root_of(s)
+    let started: Result<bloodpie.signin.Flow, bloodpie.signin.SigninError> = if !gw.is_empty() {
+        try bloodpie.signin.start_gateway(root.clone(), provider.clone(), gw.clone(), method.clone())
+    } else {
+        try bloodpie.signin.start(root.clone(), provider.clone(), method.clone(), answers)
+    }
+    let .Ok(flow) = started else {
+        let problem = match started { .Err(e) => e.message.clone(), _ => "Sign-in failed" }
+        s.signing_in = false
+        s.lines.push(move "error: $problem")
+        return
+    }
+    s.login_method_provider = provider.clone()
+    s.login_gateway = gw.clone()
+    s.login_chosen_method = method.clone()
+    s.login_url = flow.url.clone()
+    s.login_note = ""
+    s.login_flow = .Some(flow.clone())
+    s.login_is_device = !flow.user_code.is_empty()
+    if !flow.url.is_empty() {
+        let cmd = std.sys.command(if std.os.target() is .MacOs { "open" } else { "xdg-open" })
+        cmd.args = [flow.url.clone()]
+        cmd.timeout_ns = 3000000000
+        let _opened: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    }
+    if !flow.user_code.is_empty() {
+        s.lines.push(move "Enter code: ${flow.user_code} at ${flow.url}")
+    }
+    // Headless / copy-code flow: prompt the user to paste the code or redirect URL.
+    if flow.user_code.is_empty() && flow.listen_port == 0 {
+        s.signing_in = false
+        let prompt = if flow.paste_prompt.is_empty() { "Paste authorization code or redirect URL:" } else { flow.paste_prompt.clone() }
+        open_inline_prompt(mut s, "login-paste", prompt, flow.paste_placeholder.clone(), "Enter finish · Esc cancel")
+        return
+    }
+    s.signing_in = true
+    s.busy = true
+    let ultra_secret = std.sys.Env.var("BLOODPIE_GOOGLE_ULTRA_CLIENT_SECRET") ?? ""
+    let job = Work { kind: "signin", prompt: provider.clone(), system: ultra_secret, history: [], model: s.model.clone(), agent_root: root, home: s.home.clone(), signin_flow: .Some(flow.clone()), cancel: reset_cancel(cancel_box), steer: steer_box.share(), ui: ui_box.share() }
+    match work_sink.try_send(move job) {
+        .Ok(_) => {},
+        .Err(.Closed { item }) => {
+            let Work { cancel, steer, ui, .. } = item
+            std.tasks.CancelSource.close(move cancel)
+            std.sync.Shared.release_mutex(move steer)
+            std.sync.Shared.release_mutex(move ui)
+            s.signing_in = false
+            s.busy = false
+            s.lines.push(move "error: Sign-in worker unavailable")
+        },
+        .Err(.Full { item }) => {
+            let Work { cancel, steer, ui, .. } = item
+            std.tasks.CancelSource.close(move cancel)
+            std.sync.Shared.release_mutex(move steer)
+            std.sync.Shared.release_mutex(move ui)
+            s.signing_in = false
+            s.busy = false
+            s.lines.push(move "error: Sign-in worker unavailable")
+        },
+    }
+}
+
+/// Finishes a paste/copy-code sign-in flow initiated in `launch_signin_worker`.
+fn finish_login_paste(mut s: State) needs { std.sys.Fs, std.sys.Env, http.Client, std.sys.Clock, std.sys.Process } {
+    let pasted = s.prompt_input.text().trim().clone()
+    close_inline_prompt(mut s)
+    let .Some(flow) = s.login_flow.clone() else { return }
+    s.login_flow = .None
+    match try bloodpie.signin.finish(root_of(s), flow.clone(), pasted) {
+        .Ok(_) => after_account_login(mut s, flow.provider.clone()),
+        .Err(e) => s.lines.push(move "error: ${e.message}"),
+    }
+}
+
+/// Worker implementation for `kind == "signin"`, waiting on device poll or browser callback.
+fn run_signin_job(root: str, provider: str, ultra_secret: str, maybe_flow: Option<bloodpie.signin.Flow>, tok: std.tasks.CancelToken) -> (str, str) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Fs, std.sys.Process, http.Client } {
+    let .Some(flow) = maybe_flow else { return (provider.clone(), "Sign-in flow missing") }
+    if !flow.user_code.is_empty() {
+        let cur = flow.clone()
+        let outcome = "Sign-in timed out"
+        loop (g: u64 = 0) {
+            if g > 600 || tok.is_cancelled() { outcome = "Sign-in cancelled"; break }
+            match bloodpie.signin.poll(root, mut cur) {
+                .Pending => {
+                    let over = bloodpie.signin.deadline_problem(cur.clone(), (std.sys.Clock.wall().ns / 1000000).to_u64())
+                    if !over.is_empty() { outcome = over; break }
+                    let wait_ms: u64 = if cur.interval_ms > 0 { cur.interval_ms } else { 2000 }
+                    std.sys.Clock.sleep(std.time.millis(wait_ms.to_i64()))
+                },
+                .Done { .. } => { outcome = ""; break },
+                .Failed { message } => { outcome = message; break },
+            }
+            continue(g + 1)
+        }
+        return (provider.clone(), outcome)
+    }
+    if flow.listen_port != 0 {
+        let code = bloodpie.signin.wait_callback(flow.clone(), 180, .Some(tok)) catch {
+            bloodpie.signin.SigninError { message } => return (provider.clone(), message),
+        }
+        if tok.is_cancelled() { return (provider.clone(), "Sign-in cancelled") }
+        let fin = try bloodpie.signin.finish_with_secret(root.clone(), flow, code, ultra_secret)
+        if fin is .Err(e) { return (provider.clone(), e.message.clone()) }
+        return (provider.clone(), "")
+    }
+    (provider.clone(), "Use paste redirect URL or code to complete sign-in")
+}
+
+/// Runs post-sign-in notices: credential path, Anthropic extra-usage warning (if enabled),
+/// Radius catalog refresh, and Radius MCP server offer.
+fn after_account_login(mut s: State, provider: str) needs { std.sys.Fs, std.sys.Env, http.Client, std.sys.Clock } {
+    signed_in(mut s, provider.clone())
+    let settings = app_settings(s)
+    if settings.warn_anthropic_extra_usage {
+        let warn = bloodpie.signin.after_signin_warning(provider.clone())
+        if !warn.is_empty() { s.lines.push(move "Warning: $warn") }
+    }
+    if provider == "radius" || !s.login_gateway.is_empty() {
+        let note = bloodpie.radius.refresh_note(root_of(s), s.login_gateway.clone(), provider.clone())
+        if !note.is_empty() { s.lines.push(move note) }
+        if provider == "radius" && s.login_gateway.is_empty() {
+            let mcp_path = "${root_of(s)}/mcp.json"
+            let raw = ""
+            let can_plan = true
+            let exists = std.sys.Fs.exists(mcp_path.clone()) catch {
+                std.sys.IoError { kind, .. } => {
+                    s.lines.push(move "Warning: Could not inspect $mcp_path (${kind.message()}).")
+                    can_plan = false
+                    false
+                },
+            }
+            if exists {
+                raw = std.sys.Fs.read_text(mcp_path.clone()) catch {
+                    std.sys.IoError { kind, .. } => {
+                        s.lines.push(move "Warning: Could not read $mcp_path (${kind.message()}).")
+                        can_plan = false
+                        "unreadable"
+                    },
+                    std.Malformed { .. } => {
+                        s.lines.push(move "Warning: Could not decode $mcp_path as UTF-8.")
+                        can_plan = false
+                        "unreadable"
+                    },
+                }
+            }
+            if can_plan {
+                if bloodpie.radius.mcp_plan(raw) is .Some(plan) {
+                    s.radius_offer_plan = .Some(plan)
+                    open_picker(mut s, "radius-mcp-offer", ["Yes", "No"], ["yes", "no"], false)
+                    s.picker_note = "Configure the Radius MCP for the best experience within Bloodpie and to add web search?"
+                }
+            }
+        }
+    }
+}
+
+fn finish_login_question(mut s: State, work_sink: std.sync.Sink<Work>, cancel_box: std.sync.Shared<std.sync.Mutex<std.tasks.CancelSource>>, steer_box: std.sync.Shared<std.sync.Mutex<Vec<str>>>, ui_box: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, http.Client, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Stdio, bloodpie.ai.Deltas } {
+    let val = s.prompt_input.text().trim().clone()
+    let idx = s.login_question_idx
+    if idx < s.login_questions.len() {
+        let q = s.login_questions[idx].clone()
+        s.login_answers.push(move (q.id.clone(), val))
+    }
+    s.login_question_idx += 1
+    if s.login_question_idx < s.login_questions.len() {
+        let next_q = s.login_questions[s.login_question_idx].clone()
+        open_inline_prompt(mut s, "login-question", next_q.message.clone(), next_q.placeholder.clone(), "Enter next · Esc cancel")
+        return
+    }
+    close_inline_prompt(mut s)
+    let provider = s.login_method_provider.clone()
+    if s.login_is_key_fields {
+        match try bloodpie.signin.save_key(root_of(s), provider.clone(), s.login_answers.clone()) {
+            .Ok(_) => signed_in(mut s, provider),
+            .Err(e) => s.lines.push(move "error: ${e.message}"),
+        }
+        return
+    }
+    launch_signin_worker(mut s, provider, s.login_gateway.clone(), s.login_chosen_method.clone(), s.login_answers.clone(), work_sink, cancel_box, steer_box, ui_box)
+}
+
+fn apply_radius_mcp_offer(mut s: State) needs { std.sys.Fs, std.sys.Env } {
+    let .Some(plan) = s.radius_offer_plan.clone() else { return }
+    s.radius_offer_plan = .None
+    let mcp_path = "${root_of(s)}/mcp.json"
+    match try bloodpie.mcpcli.put_server(mcp_path.clone(), plan.name.clone(), plan.entry_json.clone()) {
+        .Ok(_) => {
+            let verb = if plan.replaces { "Updated" } else { "Added" }
+            status_note(mut s, "$verb MCP server \"${plan.name}\" in $mcp_path using the Radius login.")
+        },
+        .Err(e) => s.lines.push(move "error: Could not update $mcp_path: ${e.message}"),
+    }
+}
+
+test "login method menu, extra-usage warning gate, and Radius MCP offer" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        std.sys.Env.Test.set("HOME", "/h")
+        std.sys.Fs.make_dir_all("/h/.bloodpie/agent")?
+        let s = State.new()
+        s.home = "/h"
+        s.agent_root = "/h/.bloodpie/agent"
+        open_login_method_menu(mut s)
+        assert s.picker_kind == "login-type" && s.picker.len() == 3
+        assert s.picker[0].contains("account") && s.picker[1].contains("API key") && s.picker[2].contains("Radius")
+        // Extra-usage warning skipped when warn_anthropic_extra_usage is false.
+        std.sys.write_text("/h/.bloodpie/agent/settings.json", "{\"warnings\":{\"anthropicExtraUsage\":false}}")?
+        after_account_login(mut s, "anthropic")
+        let joined = std.text.join(s.lines, "\n")
+        assert !joined.contains("extra usage")
+        // Radius MCP offer writes mcp.json entry when accepted.
+        let plan = bloodpie.radius.mcp_plan("")
+        assert plan is .Some(_)
+        s.radius_offer_plan = plan
+        apply_radius_mcp_offer(mut s)
+        let mcp_text = std.sys.Fs.read_text("/h/.bloodpie/agent/mcp.json")?
+        assert mcp_text.contains("radius")
+    }
+}

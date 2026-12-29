@@ -81,6 +81,8 @@ def run(binary, home, provider):
     try:
         expect(b"Enter sends")
         os.write(master, b"/login\r")
+        expect(b"Sign in with an API key")
+        os.write(master, b"\x1b[B\r")
         expect(b"Connect provider")
         os.write(master, b"anthropic\r")
         expect(b"Enter save")
@@ -92,6 +94,8 @@ def run(binary, home, provider):
         saved = json.loads(auth.read_text())
         assert saved["anthropic"]["key"] == KEY and saved["opaque"] == other["opaque"]
         os.write(master, b"/login openai\r")
+        expect(b"Sign in with an API key")
+        os.write(master, b"\x1b[B\r")
         expect(b"Enter save")
         os.write(master, b"\x1b[200~dummy with spaces\x1b[201~")
         expect(b"without spaces")
@@ -113,6 +117,8 @@ def run(binary, home, provider):
             check.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             check.bind(("127.0.0.1", 1455))
         os.write(master, b"/login openai-codex\r")
+        expect(b"Browser login (default)")
+        os.write(master, b"\r")
         expect(b"Waiting for authorization")
         for _ in range(50):
             if (home / "url").exists():
@@ -127,7 +133,7 @@ def run(binary, home, provider):
         conn.request("GET", "/auth/callback?" + urlencode({"error": "access_denied", "state": query["state"][0]}))
         assert conn.getresponse().status == 400
         conn.close()
-        expect(b"denied or cancelled")
+        expect(b"authorization failed: access_denied")
         os.write(master, b"\x04")
         assert proc.wait(timeout=5) == 0
     finally:
