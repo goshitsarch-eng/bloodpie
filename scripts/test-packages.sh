@@ -14,8 +14,8 @@ smoke='
 cd /tmp
 export HOME=/tmp/home && mkdir -p $HOME
 bloodpie --version
-BLOODPIE_HTTP=0 bloodpie --offline -p "package smoke" | grep -q "package smoke"
-models=$(ANTHROPIC_API_KEY=not-a-real-key bloodpie --offline --list-models | grep -c anthropic)
+BLOODPIE_HTTP=0 bloodpie --echo -p "package smoke" | grep -q "package smoke"
+models=$(ANTHROPIC_API_KEY=not-a-real-key bloodpie --echo --list-models | grep -c anthropic)
 echo "anthropic models listed: $models"
 test "$models" -gt 3
 command -v bloodpie-tui bloodpie-chord >/dev/null

@@ -20,7 +20,7 @@ class Contracts(unittest.TestCase):
     def invoke(self, *args, cwd=None, stdin='', check=True):
         cwd = cwd or self.home
         return subprocess.run(
-            [BINARY, '--offline', *args], cwd=cwd, input=stdin,
+            [BINARY, '--echo', *args], cwd=cwd, input=stdin,
             env={'HOME': str(self.home), 'PWD': str(cwd), 'PATH': '/usr/bin:/bin',
                  'PI_OFFLINE': '1', 'BLOODPIE_HTTP': '0'},
             timeout=15, capture_output=True, text=True, check=check)
@@ -255,7 +255,7 @@ class Contracts(unittest.TestCase):
         self.invoke('-p', 'original')
         path, = self.home.rglob('*.jsonl')
         env = dict(HOME=str(self.home), PWD=str(self.home), PI_OFFLINE='1', BLOODPIE_HTTP='0')
-        with subprocess.Popen([BINARY, '--offline', '--repl'], cwd=self.home, env=env,
+        with subprocess.Popen([BINARY, '--echo', '--repl'], cwd=self.home, env=env,
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, text=True) as repl:
             try:
@@ -708,16 +708,22 @@ handlers = { probe = function(args) return "fixture-ran" end }
                 self.assertIn('no API key', result.stdout + result.stderr)
 
     def test_command_line_mistakes_do_not_reach_the_model(self):
-        for args, expected in ((('--no-sesion', '-p', 'hi'), 'unknown option --no-sesion'),
-                               (('-p',), 'there is no prompt'),
-                               (('--mode', 'yaml', 'hi'), 'unknown mode yaml'),
-                               (('--export', '/nonexistent.jsonl'), 'cannot read session')):
+        # Pi's words for each mistake.
+        for args, expected in ((('--no-sesion', '-p', 'hi'), 'Error: Unknown option: --no-sesion'),
+                               (('-x', '-p', 'hi'), 'Error: Unknown option: -x'),
+                               (('--mode', 'yaml', 'hi'), 'Error: Invalid mode "yaml". Valid values: text, json, rpc'),
+                               (('--export', '/nonexistent.jsonl'), 'Error: File not found: /nonexistent.jsonl')):
             with self.subTest(args=args):
                 result = self.invoke(*args, check=False)
                 self.assertEqual(result.returncode, 1, result.stdout)
                 self.assertIn(expected, result.stderr)
                 self.assertNotIn('faux(', result.stdout)
                 self.assertEqual(self.session_files(), set())
+        # As in Pi, a print run with nothing to say ends quietly: no request, no session.
+        result = self.invoke('-p', check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, '')
+        self.assertEqual(self.session_files(), set())
 
     def test_rpc_no_session_writes_nothing(self):
         self.rpc(dict(type='prompt', message='unsaved-turn'), dict(type='set_session_name', name='unsaved-name'),

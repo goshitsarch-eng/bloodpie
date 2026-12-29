@@ -14,7 +14,7 @@ def measure(binary, root):
     env = dict(HOME=str(root), PWD=str(root), PATH='/usr/bin:/bin', PI_OFFLINE='1', BLOODPIE_HTTP='0')
 
     def run(*args):
-        return subprocess.run([binary, '--offline', *args], env=env, cwd=root,
+        return subprocess.run([binary, '--echo', *args], env=env, cwd=root,
                               capture_output=True, check=True, timeout=20).stdout
 
     for name, prompt in [('text', 'tool:read big.txt'), ('image', 'tool:read big.png'),
@@ -61,7 +61,7 @@ def measure(binary, root):
                 path.write_bytes(prefix)
                 env['BLOODPIE_PROFILE_SAVE'] = mode
                 start = time.perf_counter_ns()
-                result = subprocess.run([binary, '--offline', '--session', path, '-p', 'benchmark'],
+                result = subprocess.run([binary, '--echo', '--session', path, '-p', 'benchmark'],
                                         env=env, cwd=root, capture_output=True, check=True, timeout=20)
                 turn_ns = time.perf_counter_ns() - start
                 metric, = [line for line in result.stderr.splitlines() if line.startswith(b'session_save ')]

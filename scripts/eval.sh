@@ -58,8 +58,7 @@ python3 "$ROOT/scripts/fake_llama.py" &
 LLAMA_PID=$!
 sleep 1
 llama_out=$(printf '/llama load m1\n/quit\n' | LLAMA_BASE_URL=http://127.0.0.1:18777 "$BIN" --repl -a 2>/dev/null | grep -c 'm1 \[loaded\]')
-llama_models=$(cd "$ROOT" && LLAMA_BASE_URL=http://127.0.0.1:18777 "$BIN" --list-models fake-llama | head -n 1)
-llama_models=${llama_models%% *}
+llama_models=$(cd "$ROOT" && LLAMA_BASE_URL=http://127.0.0.1:18777 "$BIN" --list-models fake-llama | awk 'NR==2 {print $1 "/" $2}')
 kill $LLAMA_PID 2>/dev/null
 check llama       "1"                         "$llama_out"
 check llama-cat   "llama.cpp/fake-llama-7b"   "$llama_models"
@@ -80,7 +79,7 @@ check rpc-editor "edited text: hello-edited"  "$(printf '%s\n%s\n' '{"id":"1","t
 check rpc-dialog "tool-result: confirmed=yes"   "$(printf '%s\n%s\n%s\n' '{"id":"1","type":"prompt","message":"tool:call ask {}"}' '{"id":"2","type":"get_state"}' '{"type":"extension_ui_response","id":"ui-1","confirmed":true}' | "$BIN" --mode rpc --no-session)"
 check repl-dialog "tool-result: confirmed=yes"  "$(printf '%s\n%s\n%s\n' 'tool:call ask {}' 'y' '/quit' | "$BIN" --repl --no-session)"
 check default-dialog "tool-result: confirmed=no" "$("$BIN" --no-session -p 'tool:call ask {}')"
-check models     "anthropic/claude-sonnet"     "$(cd "$ROOT" && "$BIN" --list-models claude-sonnet | head -n 1)"
+check models     "anthropic/claude-sonnet"     "$(cd "$ROOT" && "$BIN" --list-models claude-sonnet | awk 'NR==2 {print $1 "/" $2}')"
 
 echo "evals: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
