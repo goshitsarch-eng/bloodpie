@@ -5,11 +5,9 @@ pi.registerTool({
   name = "hello",
   label = "Hello",
   description = "A simple greeting tool",
-  parameters = {
-    type = "object",
-    properties = { name = { type = "string", description = "Name to greet" } },
-    required = { "name" },
-  },
+  -- `schema` builds JSON Schema, as Pi's examples do with TypeBox. `open`
+  -- leaves other properties allowed, which is what Type.Object does.
+  parameters = schema.obj({ name = schema.str({ description = "Name to greet" }) }, { open = true }),
   execute = function(toolCallId, params, signal, onUpdate, ctx)
     return {
       content = { { type = "text", text = "Hello, " .. params.name .. "!" } },

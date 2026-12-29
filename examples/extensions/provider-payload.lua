@@ -2,6 +2,11 @@
 -- headers of every response, to .bloodpie/provider-payload.log in the
 -- working directory.
 -- Port of Pi's examples/extensions/provider-payload.ts.
+--
+-- NOT ACTIVE YET: Bloodpie does not send `before_provider_request` or
+-- `after_provider_response` (see "Not sent by Bloodpie today" in
+-- EXTENSIONS.md). The file loads and its handlers answer when called, which
+-- is what its test does; in a real run nothing is logged.
 
 local function log_file()
   pi.fs.mkdir(pi.CONFIG_DIR_NAME)

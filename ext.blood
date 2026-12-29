@@ -326,7 +326,9 @@ priv fn from_info(path: str, info_json: str, provider_recs: Vec<str>) -> Extensi
         if name.is_empty() { continue }
         let params = bloodpie.extrt.field(t, "parameters")
         let params_json = if params.is_nil() { "{\"type\":\"object\"}" } else { bloodpie.extrt.value_json(params) }
-        decls.push(move bloodpie.ai.ToolDecl { name, description: bloodpie.extrt.field_text(t, "description"), parameters_json: params_json })
+        // The agent loop reads these two: how the tool may run beside others, and what its structured result looks like.
+        let out_schema = bloodpie.extrt.field(t, "outputSchema")
+        decls.push(move bloodpie.ai.ToolDecl { name, description: bloodpie.extrt.field_text(t, "description"), parameters_json: params_json, execution_mode: bloodpie.extrt.field_text(t, "executionMode"), output_schema: if out_schema is .Table(_) { bloodpie.extrt.value_json(out_schema) } else { "" } })
     }
     for d in parse_decls(bloodpie.extrt.field_text(info, "legacyDecls")) {
         let known = false
@@ -482,49 +484,6 @@ priv fn command_in(exts: Vec<Extension>, invoke: str, args: str, cwd: str, ui: s
     false
 }
 
-/// Runs the extension slash command typed as `/invoke args`. False when no
-/// extension has that command. A failing handler is reported and counts as run.
-pub fn run_command(exts: Vec<Extension>, invoke: str, args: str, cwd: str, move ui: Option<std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>> = .None) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, bloodpie.ai.Deltas, std.sys.Clock } {
-    let lasting = false
-    let ui_state = session_ui(move ui, mut lasting)
-    defer std.sync.Shared.release_mutex(move ui_state)
-    command_in(exts, invoke, args, cwd, ui_state, lasting)
-}
-
-/// One suggestion for a command argument or the editor (Pi `AutocompleteItem`).
-pub struct Completion { value: str, label: str = "", description: str = "" }
-
-priv fn completions_of(items: lua.Value) -> Vec<Completion> {
-    let out: Vec<Completion> = []
-    for item in bloodpie.extrt.list_of(items) {
-        if item is .Str(_) {
-            out.push(move Completion { value: bloodpie.extrt.value_text(item), label: bloodpie.extrt.value_text(item) })
-            continue
-        }
-        let value = bloodpie.extrt.field_text(item, "value")
-        let label = bloodpie.extrt.field_text(item, "label")
-        out.push(move Completion { value: value.clone(), label: if label.is_empty() { value } else { label }, description: bloodpie.extrt.field_text(item, "description") })
-    }
-    out
-}
-
-/// What an extension command suggests for its argument so far (Pi
-/// `getArgumentCompletions`). Empty when it suggests nothing.
-pub fn command_completions(exts: Vec<Extension>, invoke: str, prefix: str, cwd: str, move ui: Option<std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>> = .None) -> Vec<Completion> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, bloodpie.ai.Deltas, std.sys.Clock } {
-    let lasting = false
-    let ui_state = session_ui(move ui, mut lasting)
-    defer std.sync.Shared.release_mutex(move ui_state)
-    for c in commands(exts) {
-        if c.invoke != invoke || !c.completes { continue }
-        for ext in exts {
-            if ext.path != c.path { continue }
-            let reply = ask(ext, "completions", c.name, prefix, "", cwd, ui_state, exts, lasting)
-            return completions_of(bloodpie.extrt.field(bloodpie.extrt.json_value(reply.json), "items"))
-        }
-    }
-    []
-}
-
 /// A command-line flag with the extension that registered it.
 pub struct FlagRef { name: str, kind: str = "boolean", default_text: str = "", description: str = "", path: str = "" }
 
@@ -541,54 +500,38 @@ pub fn flags(exts: Vec<Extension>) -> Vec<FlagRef> {
     out
 }
 
-/// Takes the flags extensions registered out of the command-line arguments
-/// the parser did not know: `--name` for a boolean flag, `--name value` or
-/// `--name=value` for a string flag. Returns (name, value) pairs to hand to
-/// `set_flag`, and puts the arguments it did not use in `rest`.
-pub fn take_flags(exts: Vec<Extension>, args: Vec<str>, mut rest: Vec<str>) -> Vec<(str, str)> {
+/// The values the command line gives to registered flags (Pi
+/// `applyExtensionFlagValues`). `given` is what the argument parser kept for
+/// options it does not know: (name, value, whether a value came with it). A
+/// boolean flag is set to "true" whatever follows it; a string flag takes its
+/// value, and one without a value is a problem (`Extension flag "--name"
+/// requires a value`). Names no extension registered are left out: the
+/// caller reports those.
+pub fn flag_values(exts: Vec<Extension>, given: Vec<(str, str, bool)>, mut problems: Vec<str>) -> Vec<(str, str)> {
     let known = flags(exts)
     let found: Vec<(str, str)> = []
-    let i: u64 = 0
-    while i < args.len() {
-        let arg = args[i].clone()
-        let used = false
-        if arg.starts_with("--") {
-            let body = arg[2..arg.len()].clone()
-            let eq = body.find("=") ?? std.u64.MAX
-            let name = if eq == std.u64.MAX { body.clone() } else { body[0..eq].clone() }
-            let kind = ""
-            for f in known { if f.name == name { kind = f.kind.clone() } }
-            if kind == "boolean" {
-                found.push(move (name.clone(), if eq == std.u64.MAX { "true" } else { body[eq + 1..body.len()].clone() }))
-                used = true
-            } else if kind == "string" && eq != std.u64.MAX {
-                found.push(move (name.clone(), body[eq + 1..body.len()].clone()))
-                used = true
-            } else if kind == "string" && i + 1 < args.len() {
-                found.push(move (name.clone(), args[i + 1].clone()))
-                used = true
-                i += 1
-            }
+    for g in given {
+        let kind = ""
+        for f in known { if f.name == g.0 { kind = f.kind.clone() } }
+        if kind == "boolean" {
+            found.push(move (g.0.clone(), "true"))
+        } else if kind == "string" {
+            if g.2 { found.push(move (g.0.clone(), g.1.clone())) } else { problems.push(move "Extension flag \"--${g.0}\" requires a value") }
         }
-        if !used { rest.push(move arg) }
-        i += 1
     }
     found
+}
+
+/// The names of the flags extensions registered.
+pub fn flag_names(exts: Vec<Extension>) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in flags(exts) { out.push(move f.name.clone()) }
+    out
 }
 
 /// Gives a registered flag its value for the session (`pi.getFlag` reads it).
 pub fn set_flag(ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>, name: str, value: str) {
     bloodpie.extrt.set_flag(ui, name, value)
-}
-
-/// The `--help` lines for the flags extensions registered.
-pub fn flag_help(exts: Vec<Extension>) -> Vec<str> {
-    let out: Vec<str> = []
-    for f in flags(exts) {
-        let shape = if f.kind == "string" { "--${f.name} <value>" } else { "--${f.name}" }
-        out.push(move if f.description.is_empty() { "  $shape" } else { "  $shape  ${f.description}" })
-    }
-    out
 }
 
 /// A key shortcut with the extension that handles it.
@@ -712,7 +655,7 @@ pub fn files_in(dir: str) -> Vec<str> needs { std.sys.Fs } {
 pub fn load_extensions_in(root: str, home: str, cwd: str, trusted: bool) -> Vec<Extension> needs { std.sys.Fs, std.sys.Process , std.sys.Stdio, bloodpie.ai.Deltas, std.sys.Clock} {
     let agent = root.clone()
     let out: Vec<Extension> = []
-    let extra = bloodpie.config.extra_resources_in(root, home, bloodpie.config.load_settings_in(root).extensions)
+    let extra = bloodpie.config.resources_for_in(root.clone(), home.clone(), cwd.clone(), trusted, "extensions")
     let ext_dirs: Vec<str> = ["$agent/extensions"]
     // A project's extensions run with the user's rights: only once it is trusted.
     if trusted { ext_dirs.push(move "$cwd/.bloodpie/extensions") }
@@ -836,6 +779,152 @@ pub fn run_tool(ext: Extension, tool: str, args_json: str, cwd: str, move ui: Op
 /// `handlers[tool](args_json)`) in the extension's VM.
 pub fn run_extension(ext: Extension, tool: str, args_json: str, cwd: str, move ui: Option<std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>> = .None) -> bloodpie.tools.Result needs { std.sys.Fs, std.sys.Process, bloodpie.ai.Deltas, std.sys.Stdio , std.sys.Clock} {
     run_tool(ext, tool, args_json, cwd, move ui).result
+}
+
+/// True when an extension of the list listens for `event` (`pi.on(event, …)`),
+/// as it reported when it loaded or was last refreshed.
+pub fn hears(exts: Vec<Extension>, event: str) -> bool {
+    for ext in exts {
+        for e in bloodpie.extrt.texts_of(bloodpie.extrt.field(bloodpie.extrt.json_value(ext.info), "events")) {
+            if e == event { return true }
+        }
+    }
+    false
+}
+
+/// Start of a session in a host: gives the registered flags the values from
+/// the command line (`given`, see `flag_values`) and tells the extensions the
+/// session started (Pi `session_start`; `reason` is "startup", "new",
+/// "resume", "fork" or "reload"). Returns entry drafts.
+pub fn begin(exts: Vec<Extension>, given: Vec<(str, str, bool)>, reason: str, cwd: str, ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, bloodpie.ai.Deltas, std.sys.Clock } {
+    let ignored: Vec<str> = []
+    for fv in flag_values(exts, given, mut ignored) { set_flag(ui, fv.0, fv.1) }
+    emit(exts, "session_start", "{\"reason\":\"${bloodpie.rpc.esc(reason)}\"}", cwd, .Some(ui.share()))
+}
+
+/// What extensions asked the host to do since it last looked (see `settle`).
+/// `tools_set` says `tools` is the new list of active tools (Pi
+/// `setActiveTools`); `prompts` are user messages to run next (Pi
+/// `sendUserMessage` while idle); `shutdown` asks the program to end;
+/// `lines` are the same requests as a person would type them (`/name x`,
+/// `/model p/id`, a prompt), for a host that takes typed lines.
+pub struct Asked { tools: Vec<str> = [], tools_set: bool = false, prompts: Vec<str> = [], shutdown: bool = false, lines: Vec<str> = [] }
+
+/// Reads the actions `bloodpie.extrt.take_actions` handed over.
+pub fn asked(actions: Vec<str>) -> Asked {
+    let out = Asked {}
+    for a in actions {
+        let v = bloodpie.extrt.json_value(a)
+        let kind = bloodpie.extrt.field_text(v, "type")
+        if kind == "set_active_tools" {
+            out.tools = bloodpie.extrt.texts_of(bloodpie.extrt.field(v, "tools"))
+            out.tools_set = true
+        } else if kind == "user_message" || kind == "follow_up" {
+            let text = bloodpie.extrt.field_text(v, "text")
+            if !text.is_empty() {
+                out.prompts.push(move text.clone())
+                out.lines.push(move text)
+            }
+        } else {
+            if kind == "shutdown" { out.shutdown = true }
+            let line = bloodpie.extrt.typed_line(kind, v)
+            if !line.is_empty() { out.lines.push(move line) }
+        }
+    }
+    out
+}
+
+/// A host calls this when extension code may have run (after a prompt, a
+/// command, a typed line): timers that are due run, what extensions
+/// registered since they loaded is taken up (`exts` is replaced), and the
+/// actions they asked for come back. Entry drafts made meanwhile are kept
+/// for the next `emit`.
+pub fn settle(mut exts: Vec<Extension>, cwd: str, ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) -> Asked needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, bloodpie.ai.Deltas, std.sys.Clock } {
+    if exts.is_empty() { return Asked {} }
+    keep_drafts(ui, tick(exts, cwd, ui))
+    if bloodpie.extrt.take_changed(ui) {
+        let again = refresh(exts, cwd, ui)
+        exts = again
+    }
+    asked(bloodpie.extrt.take_actions(ui))
+}
+
+/// What extension work in the terminal app's worker came to. For a typed
+/// line: `handled` when an extension command ran or an `input` handler took
+/// it, otherwise `text` is what to send (changed or not). `lines` are
+/// requests to run next, as a person would type them.
+pub struct Typed { text: str = "", handled: bool = false, lines: Vec<str> = [] }
+
+/// Extension work the terminal app hands its worker, where a handler may
+/// open a dialog and wait for the answer. `kind` "start" begins the session
+/// (`begin` with the command line's flag values `given`); "typed" runs the
+/// line `text` past extension commands and `input` handlers; "key" runs the
+/// shortcut `text` (Pi `registerShortcut`).
+pub fn host_job(exts: Vec<Extension>, kind: str, text: str, given: Vec<(str, str, bool)>, cwd: str, ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) -> Typed needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, bloodpie.ai.Deltas, std.sys.Clock } {
+    let out = Typed { text: text.clone(), handled: true }
+    if kind == "start" {
+        keep_drafts(ui, begin(exts, given, "startup", cwd, ui))
+    } else if kind == "key" {
+        let notes: Vec<str> = []
+        for sc in shortcuts(exts, [], mut notes) {
+            if sc.key == text.lower() { let _ran = run_shortcut(exts, sc.path, sc.key, cwd, .Some(ui.share())) }
+        }
+    } else {
+        let hooked = input_hook(exts, text, "interactive", cwd, .Some(ui.share()))
+        out.text = hooked.0.clone()
+        out.handled = hooked.1
+    }
+    let live = exts.clone()
+    out.lines = settle(mut live, cwd, ui).lines.clone()
+    out
+}
+
+/// The keys of the shortcuts extensions registered that the interface should
+/// listen for (lower case, as `ctrl+shift+p`). `builtin` lists the
+/// interface's own keys, which an extension cannot take; each conflict is
+/// worded in `notes` as Pi words it.
+pub fn shortcut_keys(exts: Vec<Extension>, builtin: Vec<str>, mut notes: Vec<str>) -> Vec<str> {
+    let reserved: Vec<(str, str, bool)> = []
+    for b in builtin { reserved.push(move (b.clone(), "", true)) }
+    let out: Vec<str> = []
+    for sc in shortcuts(exts, reserved, mut notes) { out.push(move sc.key.clone()) }
+    out
+}
+
+/// True when a typed line should go past the extensions first: it names an
+/// extension command, or an extension listens for `input`.
+pub fn wants_typed(exts: Vec<Extension>, text: str) -> bool {
+    let typed = text.trim().clone()
+    if typed.is_empty() { return false }
+    if typed.starts_with("/") {
+        let space = typed.find(" ") ?? typed.len()
+        let invoke = typed[1..space].clone()
+        for c in commands(exts) { if c.invoke == invoke { return true } }
+    }
+    hears(exts, "input")
+}
+
+/// Extension slash commands as rows of the RPC `get_commands` answer (Pi
+/// `{ name, description, source: "extension", sourceInfo }`).
+pub fn command_rows(exts: Vec<Extension>) -> Vec<str> {
+    let rows: Vec<str> = []
+    for c in commands(exts) {
+        let said = if c.description.is_empty() { "" } else { ",\"description\":\"${bloodpie.rpc.esc(c.description)}\"" }
+        rows.push(move "{\"name\":\"${bloodpie.rpc.esc(c.invoke)}\"$said,\"source\":\"extension\",\"sourceInfo\":{\"path\":\"${bloodpie.rpc.esc(c.path)}\",\"source\":\"extension\"}}")
+    }
+    rows
+}
+
+/// What a host knows when a prompt starts, published in one call (see
+/// `publish`): the model, the thinking level by name, the session's file, id
+/// and name, the system prompt, whether the project is trusted, every model
+/// the host offers (left as they were when the list is empty), and the
+/// host's own slash commands as `get_commands` rows (prompt templates and
+/// skills: `pi.getCommands()` lists them after the extensions' commands).
+/// `context_tokens` is what the conversation holds now (0: not known), for
+/// `ctx.getContextUsage()`.
+pub fn publish_run(ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>, model: bloodpie.ai.Model, thinking: str, session_file: str, session_id: str, session_name: str, system: str, trusted: bool, models: Vec<bloodpie.ai.Model>, command_rows: Vec<str> = [], context_tokens: u64 = 0) {
+    publish(ui, SessionFacts { model_json: bloodpie.rpc.model_json(model), thinking: thinking.clone(), session_file: session_file.clone(), session_id: session_id.clone(), session_name: session_name.clone(), system_prompt: system.clone(), trusted, models_json: if models.is_empty() { "" } else { models_fact(models) }, context_tokens, context_window: model.context_window, commands_json: if command_rows.is_empty() { "" } else { "[${std.text.join(command_rows, ",")}]" } })
 }
 
 /// Facts a host knows about its session, for `publish`. Empty fields are left
@@ -983,7 +1072,7 @@ pub fn prepare_turn_plan(exts: Vec<Extension>, turn: u64, state_json: str, cwd: 
 }
 
 /// What extensions add when the user sends a prompt (Pi `before_agent_start`).
-pub struct AgentStart { system: str = "", messages: Vec<str> = [], drafts: Vec<str> = [] }
+pub struct AgentStart { system: str = "", messages: Vec<str> = [], drafts: Vec<str> = [], texts: Vec<str> = [] }
 
 /// Pi `before_agent_start`: once per user prompt, before the run. Handlers
 /// chain: each sees the system prompt as the one before left it and may
@@ -1007,7 +1096,17 @@ pub fn before_agent_start(exts: Vec<Extension>, prompt: str, images_json: str, s
             current = bloodpie.extrt.field_text(answer, "systemPrompt")
             out.system = current.clone()
         }
-        for m in bloodpie.extrt.list_of(bloodpie.extrt.field(answer, "messages")) { out.messages.push(move bloodpie.extrt.value_json(m)) }
+        for m in bloodpie.extrt.list_of(bloodpie.extrt.field(answer, "messages")) {
+            out.messages.push(move bloodpie.extrt.value_json(m))
+            // Stored as a custom message entry, and sent with the prompt as text.
+            let content = bloodpie.extrt.field(m, "content")
+            let text = if content is .Str(_) { bloodpie.extrt.value_text(content) } else { bloodpie.extrt.content_text(content) }
+            let details = bloodpie.extrt.field(m, "details")
+            let extra = if details.is_nil() { "" } else { ",\"details\":${bloodpie.extrt.value_json(details)}" }
+            let display = !(bloodpie.extrt.field(m, "display") is .Bool(false))
+            out.drafts.push(move "{\"type\":\"custom_message\",\"customType\":\"${bloodpie.rpc.esc(bloodpie.extrt.field_text(m, "customType"))}\",\"content\":${bloodpie.extrt.value_json(content)},\"display\":$display$extra}")
+            if !text.is_empty() { out.texts.push(move text) }
+        }
     }
     out
 }
@@ -1019,12 +1118,15 @@ pub fn context_hook(exts: Vec<Extension>, messages_json: str, system: str, cwd: 
     let lasting = false
     let ui_state = session_ui(move ui, mut lasting)
     defer std.sync.Shared.release_mutex(move ui_state)
-    let current = messages_json.clone()
+    if !hears(exts, "context") && !hears(exts, "context_with_system") { return "" }
+    // The agent loop hands over `{"messages":[...]}`; an array is taken as it is.
+    let current = if messages_json.trim().starts_with("{") { raw_field(messages_json, "messages") } else { messages_json.clone() }
+    let sys_text = if system.is_empty() { bloodpie.extrt.value_text(bloodpie.extrt.json_value(bloodpie.extrt.fact(ui_state, "systemPrompt"))) } else { system.clone() }
     let changed = false
     let names: Vec<str> = ["context", "context_with_system"]
     for name in names {
         for ext in exts {
-            let with_system = if name == "context_with_system" { ",\"systemPrompt\":\"${bloodpie.rpc.esc(system)}\"" } else { "" }
+            let with_system = if name == "context_with_system" { ",\"systemPrompt\":\"${bloodpie.rpc.esc(sys_text)}\"" } else { "" }
             let payload = "{\"messages\":$current$with_system}"
             let reply = ask(ext, "event", name, payload, "", cwd, ui_state, exts, lasting)
             keep_drafts(ui_state, reply.drafts)
@@ -1039,50 +1141,9 @@ pub fn context_hook(exts: Vec<Extension>, messages_json: str, system: str, cwd: 
     if changed { current } else { "" }
 }
 
-/// Pi `before_provider_request`: handlers see the request body about to be
-/// sent and may return a replacement. Returns the new body, or "" unchanged.
-pub fn before_provider_request(exts: Vec<Extension>, payload_json: str, cwd: str, move ui: Option<std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>> = .None) -> str needs { std.sys.Fs, std.sys.Process, bloodpie.ai.Deltas, std.sys.Stdio, std.sys.Clock } {
-    let lasting = false
-    let ui_state = session_ui(move ui, mut lasting)
-    defer std.sync.Shared.release_mutex(move ui_state)
-    let current = payload_json.clone()
-    let changed = false
-    for ext in exts {
-        let reply = ask(ext, "event", "before_provider_request", current, "", cwd, ui_state, exts, lasting)
-        keep_drafts(ui_state, reply.drafts)
-        if !reply.ran { continue }
-        let next = raw_field(reply.json, "payload")
-        if !next.trim().is_empty() && next.trim() != "null" {
-            current = next
-            changed = true
-        }
-    }
-    if changed { current } else { "" }
-}
-
-/// Pi `before_provider_headers`: handlers may add, change or remove request
-/// headers (a JSON object of name to value). Returns the new object, or "".
-pub fn before_provider_headers(exts: Vec<Extension>, headers_json: str, cwd: str, move ui: Option<std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>> = .None) -> str needs { std.sys.Fs, std.sys.Process, bloodpie.ai.Deltas, std.sys.Stdio, std.sys.Clock } {
-    let lasting = false
-    let ui_state = session_ui(move ui, mut lasting)
-    defer std.sync.Shared.release_mutex(move ui_state)
-    let current = headers_json.clone()
-    let changed = false
-    for ext in exts {
-        let reply = ask(ext, "event", "before_provider_headers", current, "", cwd, ui_state, exts, lasting)
-        if !reply.ran { continue }
-        let next = raw_field(reply.json, "headers")
-        if next.trim().starts_with("{") {
-            current = next
-            changed = true
-        }
-    }
-    if changed { current } else { "" }
-}
-
 /// Pi `message_end` with replacement: handlers see the finished message and
-/// may return another one of the same role. Returns (entry drafts, the new
-/// message JSON or "" when nobody replaced it).
+/// may return another one of the same role. Returns (entry drafts, the
+/// content blocks of the new message as JSON, or "" when nobody replaced it).
 pub fn message_end(exts: Vec<Extension>, message_json: str, cwd: str, move ui: Option<std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>> = .None) -> (Vec<str>, str) needs { std.sys.Fs, std.sys.Process, bloodpie.ai.Deltas, std.sys.Stdio, std.sys.Clock } {
     let lasting = false
     let ui_state = session_ui(move ui, mut lasting)
@@ -1100,7 +1161,11 @@ pub fn message_end(exts: Vec<Extension>, message_json: str, cwd: str, move ui: O
             changed = true
         }
     }
-    (drafts, if changed { current } else { "" })
+    if !changed { return (drafts, "") }
+    let content = raw_field(current, "content")
+    // A text content becomes one text block.
+    if content.trim().starts_with("\"") { return (drafts, "[{\"type\":\"text\",\"text\":${content.trim()}}]") }
+    (drafts, if content.trim().starts_with("[") { content } else { "" })
 }
 
 /// Project-trust decision hook (Pi `project_trust` extension event): the
@@ -1178,6 +1243,15 @@ pub fn before_tool_gate(exts: Vec<Extension>, name: str, args_json: str, cwd: st
         if bloodpie.extrt.field(verdict, "input") is .Str(_) { current = bloodpie.extrt.field_text(verdict, "input") }
     }
     ToolGate { args: current }
+}
+
+/// The line a host shows for an `extension_error` event (its JSON body):
+/// Pi's wording in print mode, or the one of its interactive screen.
+pub fn error_line(event_json: str, interactive: bool) -> str {
+    let event = bloodpie.extrt.json_value(event_json)
+    let path = bloodpie.extrt.field_text(event, "extensionPath")
+    let message = bloodpie.extrt.field_text(event, "error")
+    if interactive { "Extension \"$path\" error: $message" } else { "Extension error ($path): $message" }
 }
 
 /// Pi `extension_error`: a handler failed; the run goes on.
@@ -1357,170 +1431,25 @@ pub fn hook_cancelled(exts: Vec<Extension>, hook_name: str, payload_json: str, c
     bloodpie.extrt.field_true(bloodpie.extrt.json_value(verdict), "cancel")
 }
 
-/// A part of the screen an extension fills (Pi `setWidget`, `setHeader`,
-/// `setFooter`, `setEditorComponent`, `ctx.ui.custom`). `name` is
-/// `widget:KEY`, `header`, `footer`, `editor` or `custom:N`; `owner` is the
-/// extension's path; `lines` is what it shows now; `live` parts are
-/// components: ask `render_part` for their lines at a width and send them
-/// keys with `part_key`. `options` is the JSON the extension gave
-/// (`placement`, `overlay`, `overlayOptions`).
-pub struct Part { name: str, owner: str = "", lines: Vec<str> = [], placement: str = "aboveEditor", live: bool = false, overlay: bool = false, options: str = "{}" }
-
-/// The parts extensions are showing in this session.
-pub fn parts(ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) -> Vec<Part> {
-    let out: Vec<Part> = []
-    for p in bloodpie.extrt.shown(ui) {
-        let state = bloodpie.extrt.json_value(p.1)
-        if bloodpie.extrt.field(state, "lines").is_nil() { continue }
-        out.push(move Part { name: p.0.clone(), owner: bloodpie.extrt.field_text(state, "owner"), lines: bloodpie.extrt.texts_of(bloodpie.extrt.field(state, "lines")), placement: bloodpie.extrt.field_text(state, "placement"), live: bloodpie.extrt.field_true(state, "live"), overlay: bloodpie.extrt.field_true(state, "overlay"), options: raw_field(p.1, "options") })
-    }
-    out
-}
-
-/// A single value an extension set for the interface (Pi `setWorkingMessage`,
-/// `setWorkingVisible`, `setWorkingIndicator`, `setHiddenThinkingLabel`,
-/// `setToolsExpanded`): its JSON, or "" when unset. `name` is
-/// `workingMessage`, `workingVisible`, `workingIndicator`,
-/// `hiddenThinkingLabel` or `toolsExpanded`.
-pub fn ui_value(ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>, name: str) -> str {
-    for p in bloodpie.extrt.shown(ui) {
-        if p.0 == name { return raw_field(p.1, "value") }
-    }
-    ""
-}
-
-/// Draws a live part again at `width` columns: the component's `render(width)`.
-pub fn render_part(exts: Vec<Extension>, part: Part, width: u64, cwd: str, ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, bloodpie.ai.Deltas, std.sys.Clock } {
-    for ext in exts {
-        if ext.path != part.owner { continue }
-        let reply = ask(ext, "render", part.name, "$width", "", cwd, ui, exts, true)
-        let answer = bloodpie.extrt.json_value(reply.json)
-        if bloodpie.extrt.field(answer, "lines").is_nil() { return part.lines.clone() }
-        return bloodpie.extrt.texts_of(bloodpie.extrt.field(answer, "lines"))
-    }
-    part.lines.clone()
-}
-
-/// What a key did to a live part: `handled` false means the component takes
-/// no input; `closed` means it finished (`done(result)`), and is gone.
-pub struct KeyResult { handled: bool = false, closed: bool = false, lines: Vec<str> = [] }
-
-/// Sends terminal input to a live part: the component's `handleInput(data)`.
-pub fn part_key(exts: Vec<Extension>, part: Part, data: str, cwd: str, ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) -> KeyResult needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, bloodpie.ai.Deltas, std.sys.Clock } {
-    for ext in exts {
-        if ext.path != part.owner { continue }
-        let reply = ask(ext, "key", part.name, data, "", cwd, ui, exts, true)
-        keep_drafts(ui, reply.drafts)
-        let answer = bloodpie.extrt.json_value(reply.json)
-        return KeyResult { handled: bloodpie.extrt.field_true(answer, "handled"), closed: bloodpie.extrt.field_true(answer, "closed"), lines: bloodpie.extrt.texts_of(bloodpie.extrt.field(answer, "lines")) }
-    }
-    KeyResult {}
-}
-
-/// Raw terminal input, before the interface acts on it (Pi
-/// `ctx.ui.onTerminalInput`). Returns (consumed, data): a listener may
-/// swallow the input or replace it for the ones after it and the interface.
-pub fn terminal_input(exts: Vec<Extension>, data: str, cwd: str, ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) -> (bool, str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, bloodpie.ai.Deltas, std.sys.Clock } {
-    let current = data.clone()
-    for ext in exts {
-        let reply = ask(ext, "terminal_input", current, "", "", cwd, ui, exts, true)
-        let answer = bloodpie.extrt.json_value(reply.json)
-        if bloodpie.extrt.field_true(answer, "consume") { return (true, current) }
-        if bloodpie.extrt.field(answer, "data") is .Str(_) { current = bloodpie.extrt.field_text(answer, "data") }
-    }
-    (false, current)
-}
-
-/// Suggestions from extension autocomplete providers (Pi
-/// `ctx.ui.addAutocompleteProvider`) for the editor's lines and cursor.
-/// Returns (items, the prefix they replace); the first extension that
-/// suggests anything answers.
-pub fn autocomplete(exts: Vec<Extension>, lines: Vec<str>, cursor_line: u64, cursor_col: u64, cwd: str, ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) -> (Vec<Completion>, str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, bloodpie.ai.Deltas, std.sys.Clock } {
-    let quoted: Vec<str> = []
-    for l in lines { quoted.push(move "\"${bloodpie.rpc.esc(l)}\"") }
-    let request = "{\"lines\":[${std.text.join(quoted, ",")}],\"cursorLine\":$cursor_line,\"cursorCol\":$cursor_col}"
-    for ext in exts {
-        let reply = ask(ext, "autocomplete", request, "", "", cwd, ui, exts, true)
-        let answer = bloodpie.extrt.json_value(reply.json)
-        let items = completions_of(bloodpie.extrt.field(answer, "items"))
-        if !items.is_empty() { return (items, bloodpie.extrt.field_text(answer, "prefix")) }
-    }
-    ([], "")
-}
-
-/// Lines from an extension's renderer (Pi `registerMessageRenderer`,
-/// `registerEntryRenderer`, `registerToolRenderer`). `kind` is "message",
-/// "entry" or "tool"; `name` the custom type or tool name; `subject_json` the
-/// message, the entry, or `{"args":...}` / `{"result":...}` for a tool, with
-/// an optional `"expanded"` flag. Empty when no extension renders it.
-pub fn render_with(exts: Vec<Extension>, kind: str, name: str, subject_json: str, cwd: str, ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, bloodpie.ai.Deltas, std.sys.Clock } {
-    for ext in exts {
-        let reply = ask(ext, "render_with", kind, name, subject_json, cwd, ui, exts, true)
-        let lines = bloodpie.extrt.texts_of(bloodpie.extrt.field(bloodpie.extrt.json_value(reply.json), "lines"))
-        if !lines.is_empty() { return lines }
-    }
-    []
-}
-
-/// Passes Markdown text through every extension's transformers (Pi
-/// `registerMarkdownTransformer`) before it is drawn.
-pub fn markdown_transform(exts: Vec<Extension>, text: str, cwd: str, ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, bloodpie.ai.Deltas, std.sys.Clock } {
-    let current = text.clone()
-    for ext in exts {
-        let reply = ask(ext, "render_with", "markdown", "", current, cwd, ui, exts, true)
-        let answer = bloodpie.extrt.json_value(reply.json)
-        if bloodpie.extrt.field(answer, "text") is .Str(_) { current = bloodpie.extrt.field_text(answer, "text") }
-    }
-    current
-}
-
-/// The MCP servers extensions registered (Pi `registerMcpServer`): (name,
-/// configuration JSON). A later registration of a name replaces an earlier one.
-pub fn mcp_servers(exts: Vec<Extension>) -> Vec<(str, str)> {
-    let out: Vec<(str, str)> = []
-    for ext in exts {
-        for s in bloodpie.extrt.list_of(bloodpie.extrt.field(bloodpie.extrt.json_value(ext.info), "mcpServers")) {
-            let name = bloodpie.extrt.field_text(s, "name")
-            let config = bloodpie.extrt.value_json(bloodpie.extrt.field(s, "config"))
-            let at = out.len()
-            for i in 0..out.len() { if out[i].0 == name { at = i } }
-            if at < out.len() { out[at] = (name, config) } else { out.push(move (name, config)) }
-        }
-    }
-    out
-}
-
 /// What extension tools add to the system prompt (Pi `promptSnippet` and
-/// `promptGuidelines`): (one "name: snippet" line per tool that has one,
-/// every guideline line once).
-pub fn tool_prompt_lines(exts: Vec<Extension>) -> (Vec<str>, Vec<str>) {
-    let snippets: Vec<str> = []
-    let guidelines: Vec<str> = []
+/// `promptGuidelines`): (tool name, snippet) for each tool that has one, and
+/// (tool name, guideline) for every guideline line, each line once.
+pub fn tool_prompt_lines(exts: Vec<Extension>) -> (Vec<(str, str)>, Vec<(str, str)>) {
+    let snippets: Vec<(str, str)> = []
+    let guidelines: Vec<(str, str)> = []
     for ext in exts {
         for t in bloodpie.extrt.list_of(bloodpie.extrt.field(bloodpie.extrt.json_value(ext.info), "tools")) {
+            let name = bloodpie.extrt.field_text(t, "name")
             let snippet = bloodpie.extrt.field_text(t, "promptSnippet")
-            if !snippet.is_empty() { snippets.push(move "${bloodpie.extrt.field_text(t, "name")}: $snippet") }
+            if !snippet.is_empty() { snippets.push(move (name.clone(), snippet)) }
             for g in bloodpie.extrt.texts_of(bloodpie.extrt.field(t, "promptGuidelines")) {
-                if !guidelines.contains(g) { guidelines.push(move g.clone()) }
+                let known = false
+                for have in guidelines { if have.1 == g { known = true } }
+                if !known { guidelines.push(move (name.clone(), g.clone())) }
             }
         }
     }
     (snippets, guidelines)
-}
-
-/// One field Pi lets a tool declare beside name, description and parameters:
-/// `label`, `exposure`, `namespace`, `executionMode`, `defaultActive`,
-/// `annotations`, `outputSchema`. Returns its JSON, or "" when the tool did
-/// not set it.
-pub fn tool_field(exts: Vec<Extension>, tool: str, name: str) -> str {
-    for ext in exts {
-        for t in bloodpie.extrt.list_of(bloodpie.extrt.field(bloodpie.extrt.json_value(ext.info), "tools")) {
-            if bloodpie.extrt.field_text(t, "name") != tool { continue }
-            let v = bloodpie.extrt.field(t, name)
-            return if v.is_nil() { "" } else { bloodpie.extrt.value_json(v) }
-        }
-    }
-    ""
 }
 
 test "extensions resources" {

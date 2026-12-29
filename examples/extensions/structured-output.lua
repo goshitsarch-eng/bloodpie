@@ -13,15 +13,11 @@ pi.registerTool({
     "Use structured_output as your final action when the user asks for structured output, JSON-like output, or a machine-readable summary.",
     "After calling structured_output, do not emit another assistant response in the same turn.",
   },
-  parameters = {
-    type = "object",
-    properties = {
-      headline = { type = "string", description = "Short title for the result" },
-      summary = { type = "string", description = "One-paragraph summary" },
-      actionItems = { type = "array", items = { type = "string" }, description = "Concrete next steps or key bullets" },
-    },
-    required = { "headline", "summary", "actionItems" },
-  },
+  parameters = schema.obj({
+    headline = schema.str({ description = "Short title for the result" }),
+    summary = schema.str({ description = "One-paragraph summary" }),
+    actionItems = schema.arr(schema.str(), { description = "Concrete next steps or key bullets" }),
+  }, { open = true }),
   execute = function(toolCallId, params)
     return {
       content = { { type = "text", text = "Saved structured output: " .. params.headline } },

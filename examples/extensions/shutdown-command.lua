@@ -16,7 +16,7 @@ pi.registerTool({
   name = "finish_and_exit",
   label = "Finish and Exit",
   description = "Complete a task and exit bloodpie",
-  parameters = { type = "object", properties = {} },
+  parameters = schema.obj({}, { open = true }),
   execute = function(toolCallId, params, signal, onUpdate, ctx)
     -- Shutdown is put off until the agent is idle again.
     ctx.shutdown()
@@ -32,11 +32,9 @@ pi.registerTool({
   name = "deploy_and_exit",
   label = "Deploy and Exit",
   description = "Deploy the application and exit bloodpie",
-  parameters = {
-    type = "object",
-    properties = { environment = { type = "string", description = "Target environment (e.g., production, staging)" } },
-    required = { "environment" },
-  },
+  parameters = schema.obj({
+    environment = schema.str({ description = "Target environment (e.g., production, staging)" }),
+  }, { open = true }),
   execute = function(toolCallId, params, signal, onUpdate, ctx)
     if onUpdate then
       onUpdate({ content = { { type = "text", text = "Deploying to " .. params.environment .. "..." } }, details = {} })

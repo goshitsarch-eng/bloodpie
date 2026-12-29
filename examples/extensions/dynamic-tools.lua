@@ -5,11 +5,7 @@
 -- - more are registered at any time with /add-echo-tool <name>
 -- Port of Pi's examples/extensions/dynamic-tools.ts.
 
-local ECHO_PARAMS = {
-  type = "object",
-  properties = { message = { type = "string", description = "Message to echo" } },
-  required = { "message" },
-}
+local ECHO_PARAMS = schema.obj({ message = schema.str({ description = "Message to echo" }) }, { open = true })
 
 local function normalizeToolName(input)
   local trimmed = string.lower(string.match(input or "", "^%s*(.-)%s*$"))
