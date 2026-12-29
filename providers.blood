@@ -1164,6 +1164,10 @@ pub fn load_keys(include_stored: bool = true) -> Vec<(str, str)> needs { std.sys
             }
         }
     }
+    for name in fact_names() {
+        let value = if name == "PI_RADIUS_GATEWAY" { std.sys.Env.var("BLOODPIE_RADIUS_GATEWAY") ?? std.sys.Env.var("PI_RADIUS_GATEWAY") ?? "" } else { std.sys.Env.var(name.clone()) ?? "" }
+        if !value.trim().is_empty() { out.push(move ("env:$name".clone(), value.trim().clone())) }
+    }
     for p in bloodpie.config.known_providers() {
         // Pi precedence: stored credential (auth.json) beats environment.
         let entry = if include_stored { bloodpie.config.auth_entry(home, p) } else { ("", "") }
@@ -1180,7 +1184,7 @@ pub fn load_keys(include_stored: bool = true) -> Vec<(str, str)> needs { std.sys
             let oauth_token = std.sys.Env.var("ANTHROPIC_OAUTH_TOKEN") ?? ""
             if !oauth_token.is_empty() { out.push(move ("anthropic".clone(), oauth_token)); continue }
         }
-        let from_env = std.sys.Env.var(bloodpie.config.provider_env_key(p.clone())) ?? ""
+        let from_env = bloodpie.config.provider_env_value(p.clone())
         if !from_env.is_empty() {
             out.push(move (p.clone(), from_env))
         }
@@ -1283,26 +1287,93 @@ pub fn credentialed_provider_names(home: str) -> Vec<str> needs { std.sys.Env, s
     names
 }
 
-fn renew_codex(root: str, refresh: str) -> str needs { std.sys.Fs, std.sys.Clock, http.Client } fails { bloodpie.ai.ProviderError } {
-    let set = bloodpie.oauth.refresh_tokens("openai-codex", refresh) catch {
-        bloodpie.oauth.OAuthError { .. } => fail bloodpie.ai.ProviderError { message: "Codex refresh failed. Run /login openai-codex" },
-    }
-    bloodpie.oauth.save_codex(root, set) catch { bloodpie.oauth.OAuthError { message } => fail bloodpie.ai.ProviderError { message } }
-    set.access.clone()
+/// A fact from the environment that a request needs (an account id, a
+/// gateway address): never a secret. `load_keys` reads the process
+/// environment once into `env:NAME` entries, because the transport cannot;
+/// `request_keys` puts the stored credential's own `env` in front, so a
+/// stored value wins for that provider (Pi credential env).
+pub fn fact(keys: Vec<(str, str)>, name: str) -> str {
+    let want = "env:$name"
+    for kv in keys { if kv.0 == want && !kv.1.is_empty() { return kv.1.clone() } }
+    ""
 }
 
-// Stored keys override the environment and are re-read after login/logout.
+/// The environment names whose values requests need.
+fn fact_names() -> Vec<str> {
+    ["CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_GATEWAY_ID", "AZURE_OPENAI_API_VERSION", "PI_RADIUS_GATEWAY"]
+}
+
+/// `keys` with the provider's stored credential in place of its entry,
+/// keeping the environment facts.
+fn with_stored(keys: Vec<(str, str)>, root: str, provider: str, value: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    for name in fact_names() {
+        let stored = bloodpie.config.auth_env_in(root.clone(), provider.clone(), name.clone())
+        if !stored.is_empty() { out.push(move ("env:$name".clone(), stored)) }
+    }
+    for kv in keys { if kv.0.starts_with("env:") { out.push(move (kv.0.clone(), kv.1.clone())) } }
+    out.push(move (provider.clone(), value.clone()))
+    out
+}
+
+/// The provider's credential for this request. A stored credential wins
+/// over the environment and is re-read every time, so a sign-in or sign-out
+/// in another window takes effect at once. An account token with under five
+/// minutes left is renewed first and saved (Pi resolveStoredOAuth); when
+/// renewal fails the request fails, and no other key is sent in its place.
 fn request_keys(keys: Vec<(str, str)>, root: str, model: bloodpie.ai.Model, opts: bloodpie.ai.Options) -> Vec<(str, str)> needs { std.sys.Fs, std.sys.Clock, http.Client } fails { bloodpie.ai.ProviderError } {
     if root.is_empty() || !opts.api_key.is_empty() { return keys.clone() }
+    let account = bloodpie.signin.renew_if_due(root.clone(), model.provider.clone()) catch {
+        bloodpie.signin.SigninError { message } => fail bloodpie.ai.ProviderError { message },
+    }
+    if account is .Some(cred) {
+        if model.provider == "radius" {
+            // A Radius token goes to the gateway that issued it and to no other.
+            let problem = bloodpie.signin.radius_gateway_problem(cred.clone(), fact(keys.clone(), "PI_RADIUS_GATEWAY"))
+            if !problem.is_empty() { fail bloodpie.ai.ProviderError { message: problem } }
+        }
+        let out = with_stored(keys, root, model.provider.clone(), if cred.refresh.is_empty() { cred.access.clone() } else { "${cred.access}|${cred.refresh}".clone() })
+        let enterprise = bloodpie.signin.field(cred, "enterpriseUrl")
+        if !enterprise.is_empty() { out.push(move ("env:COPILOT_ENTERPRISE".clone(), enterprise)) }
+        return out
+    }
     let entry = bloodpie.config.auth_entry_in(root, model.provider)
     if entry.0.is_empty() { return keys.clone() }
-    if model.api == .OpenaiCodexResponses && !entry.1.is_empty() {
-        let exp = bloodpie.config.auth_expires_in(root, model.provider)
-        if exp > 0 && exp <= bloodpie.cli.now_ms() + 60000 {
-            return [(model.provider.clone(), renew_codex(root, entry.1)?)]
-        }
+    with_stored(keys, root, model.provider.clone(), if entry.1.is_empty() { entry.0.clone() } else { "${entry.0}|${entry.1}".clone() })
+}
+
+/// After a 401: renew the account token once (saved, under the store's
+/// lock) and return the new one, or "" when there is nothing to renew.
+fn renewed_after_401(keys: Vec<(str, str)>, root: str, model: bloodpie.ai.Model, opts: bloodpie.ai.Options) -> str needs { std.sys.Fs, std.sys.Clock, http.Client } fails { bloodpie.ai.ProviderError } {
+    if root.is_empty() || !opts.api_key.is_empty() { return "" }
+    let used = resolve_key(keys, model.clone(), opts)
+    let renewed = bloodpie.signin.renew_if_due(root, model.provider.clone(), true) catch {
+        bloodpie.signin.SigninError { message } => fail bloodpie.ai.ProviderError { message },
     }
-    [(model.provider.clone(), if entry.1.is_empty() { entry.0.clone() } else { "${entry.0}|${entry.1}" })]
+    match renewed {
+        .Some(cred) => if cred.access == used || cred.access.is_empty() { "".clone() } else { cred.access.clone() },
+        .None => "",
+    }
+}
+
+/// The model as this credential reaches it. GitHub Copilot serves each
+/// account from the address its token names; Cloudflare addresses carry
+/// the account and gateway ids. A placeholder nobody can fill stays, and
+/// `base_of` then refuses the request by name.
+pub fn route_model(keys: Vec<(str, str)>, model: bloodpie.ai.Model, key: str) -> bloodpie.ai.Model {
+    let out = model.clone()
+    if model.provider == "github-copilot" && (model.base_url.is_empty() || model.base_url == bloodpie.signin.COPILOT_DEFAULT_BASE) {
+        out.base_url = bloodpie.signin.copilot_base(key, fact(keys.clone(), "COPILOT_ENTERPRISE"))
+    }
+    loop (n: u64 = 0) {
+        let name = url_placeholder(out.base_url.clone())
+        if name.is_empty() || n > 4 { break }
+        let value = fact(keys.clone(), name.clone())
+        if value.is_empty() { break }
+        out.base_url = out.base_url.replace("{$name}", value)
+        continue(n + 1)
+    }
+    out
 }
 
 /// Real HTTP transport selection: BLOODPIE_HTTP=1 forces it on, =0 forces
@@ -1518,18 +1589,6 @@ fn url_host(url: str) -> str {
 pub fn bedrock_creds(composite: str) -> (str, str, str, str) {
     let parts = composite.split("|")
     (parts.get_cloned(0) ?? "", parts.get_cloned(1) ?? "", parts.get_cloned(2) ?? "", parts.get_cloned(3) ?? "")
-}
-
-fn refresh_part(keys: Vec<(str, str)>, provider: str) -> str {
-    for kv in keys {
-        if kv.0 == provider {
-            let parts = kv.1.split("|")
-            // bedrock composite is id|secret|token|region (4 parts), oauth is access|refresh (2)
-            if parts.len() == 2 { return parts.get_cloned(1) ?? "" }
-            return ""
-        }
-    }
-    ""
 }
 
 /// Full stored key value for a provider (Bedrock composite stays whole).
@@ -1997,6 +2056,7 @@ fn build_request(keys: Vec<(str, str)>, model: bloodpie.ai.Model, system: str, m
         fail bloodpie.ai.ProviderError { message: "${model.id} is a classifier model: use `bloodpie classify`, not chat" }
     }
     let key = resolve_key(keys.clone(), model.clone(), opts.clone())
+    let model = route_model(keys.clone(), model.clone(), key.clone())
     let (amzdate, datestamp) = if amzdate.is_empty() && model.api == .BedrockConverseStream { amz_now() } else { (amzdate.clone(), datestamp.clone()) }
     let bedrock_key = if model.api == .BedrockConverseStream { let raw = raw_key(keys.clone(), model.provider.clone()); if raw.contains("|") { raw } else { key.clone() } } else { key.clone() }
     // Keyless loopback servers (llama.cpp and local OpenAI-compatible
@@ -2061,6 +2121,10 @@ fn build_request(keys: Vec<(str, str)>, model: bloodpie.ai.Model, system: str, m
         let region_v = bedrock_creds(bedrock_key.clone()).3.clone()
         let base = if model.base_url.is_empty() { "https://bedrock-runtime.${if region_v.is_empty() { "us-east-1".clone() } else { region_v }}.amazonaws.com".clone() } else if model.base_url.ends_with("/") { model.base_url[0..model.base_url.len() - 1].clone() } else { model.base_url.clone() }
         "$base/model/${model.id}/${if streaming { "converse-stream" } else { "converse" }}".clone()
+    } else if model.api == .AzureOpenaiResponses {
+        // Pi resolveAzureConfig: AZURE_OPENAI_API_VERSION, "v1" by default.
+        let version = fact(keys.clone(), "AZURE_OPENAI_API_VERSION")
+        "${endpoint(model.clone())?}?api-version=${if version.is_empty() { "v1".clone() } else { version }}".clone()
     } else { endpoint(model.clone())? }
     let req = http.ClientRequest.post(url)
     req = req.with_timeout(http.ClientTimeout { total_ms: timeout_ms, idle_ms: if idle_ms > 0 { idle_ms } else { timeout_ms }, headers_ms: timeout_ms })
@@ -2101,8 +2165,20 @@ fn build_request(keys: Vec<(str, str)>, model: bloodpie.ai.Model, system: str, m
         if failed { fail bloodpie.ai.ProviderError { message: "invalid models.json header" } }
         r2
     }
+    let req = {
+        let r3 = req.clone()
+        for h in provider_headers(model.clone(), messages_in.clone(), opts.session_id.clone()) {
+            r3 = r3.with_header(h.0.clone(), h.1.clone()) catch { _ => fail bloodpie.ai.ProviderError { message: "invalid ${h.0} header" } }
+        }
+        r3
+    }
     if key.is_empty() {
         req
+    } else if model.provider == "cloudflare-ai-gateway" {
+        // Pi cloudflare-auth: the gateway takes its own key in its own
+        // header; the upstream's Authorization and x-api-key are not sent.
+        let r4 = req.with_header("cf-aig-authorization", "Bearer $key") catch { _ => fail bloodpie.ai.ProviderError { message: "invalid auth header" } }
+        if model.api == .AnthropicMessages { r4.with_header("anthropic-version", "2023-06-01") catch { _ => fail bloodpie.ai.ProviderError { message: "invalid auth header" } } } else { r4 }
     } else {
         try {
             match model.api {
@@ -2161,9 +2237,35 @@ fn build_request(keys: Vec<(str, str)>, model: bloodpie.ai.Model, system: str, m
     }
 }
 
+/// Headers a provider wants on every chat request beside its key (Pi
+/// github-copilot-headers.ts, opencode-headers.ts). A header of the same
+/// name configured for the model is kept.
+pub fn provider_headers(model: bloodpie.ai.Model, messages: Vec<bloodpie.ai.Message>, session_id: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let set: Vec<str> = []
+    for hk in model.hdr_keys { set.push(move hk.lower()) }
+    if model.provider == "github-copilot" {
+        // "user" when the user spoke last, "agent" for tool results and follow-ups.
+        let by_agent = !messages.is_empty() && !(messages[messages.len() - 1].role is .User)
+        let vision = false
+        for m in messages {
+            if m.role is .User || m.role is .ToolResult {
+                for c in m.content { if c is .Image { .. } { vision = true } }
+            }
+        }
+        if !set.contains("x-initiator") { out.push(move ("X-Initiator".clone(), if by_agent { "agent".clone() } else { "user".clone() })) }
+        if !set.contains("openai-intent") { out.push(move ("Openai-Intent".clone(), "conversation-edits".clone())) }
+        if vision && !set.contains("copilot-vision-request") { out.push(move ("Copilot-Vision-Request".clone(), "true".clone())) }
+    }
+    if (model.provider == "opencode" || model.provider == "opencode-go") && !session_id.is_empty() && !set.contains("x-opencode-session") {
+        out.push(move ("x-opencode-session".clone(), session_id.clone()))
+    }
+    out
+}
+
 pub fn retryable(status: u16) -> bool { status == 429 || status >= 500 }
 
-fn http_complete(keys: Vec<(str, str)>, model: bloodpie.ai.Model, system: str, messages: Vec<bloodpie.ai.Message>, tools: Vec<bloodpie.ai.ToolDecl>, opts: bloodpie.ai.Options, retry_max: u64 = 2, retry_delay_ms: u64 = 500, timeout_ms: u64 = 3600000, idle_ms: u64 = 0, retention: str = "") -> bloodpie.ai.Message needs { std.sys.Fs, http.Client, std.sys.Clock, bloodpie.ai.Deltas } fails { bloodpie.ai.ProviderError } {
+fn http_complete(keys: Vec<(str, str)>, model: bloodpie.ai.Model, system: str, messages: Vec<bloodpie.ai.Message>, tools: Vec<bloodpie.ai.ToolDecl>, opts: bloodpie.ai.Options, retry_max: u64 = 2, retry_delay_ms: u64 = 500, timeout_ms: u64 = 3600000, idle_ms: u64 = 0, retention: str = "", root: str = "") -> bloodpie.ai.Message needs { std.sys.Fs, http.Client, std.sys.Clock, bloodpie.ai.Deltas } fails { bloodpie.ai.ProviderError } {
     let api_key2 = opts.api_key.clone()
     let resp = loop (n: u64 = 0) {
         let now = amz_now()
@@ -2173,13 +2275,10 @@ fn http_complete(keys: Vec<(str, str)>, model: bloodpie.ai.Model, system: str, m
             e => fail bloodpie.ai.ProviderError { message: "http: ${http.ClientError.describe(e)}" },
         }
         if r.status == 401 && n == 0 {
-            let refresh = refresh_part(keys.clone(), model.provider.clone())
-            if !refresh.is_empty() {
-                let set = bloodpie.oauth.refresh_tokens(model.provider.clone(), refresh) catch { bloodpie.oauth.OAuthError { .. } => bloodpie.oauth.TokenSet {} }
-                if !set.access.is_empty() {
-                    api_key2 = set.access.clone()
-                    continue(n + 1)
-                }
+            let renewed = renewed_after_401(keys.clone(), root.clone(), model.clone(), opts.clone())?
+            if !renewed.is_empty() {
+                api_key2 = renewed
+                continue(n + 1)
             }
         }
         if retryable(r.status) && n < retry_max {
@@ -3287,7 +3386,7 @@ fn http_stream(keys: Vec<(str, str)>, model: bloodpie.ai.Model, system: str, mes
         .BedrockConverseStream => {},
         .MistralConversations => {},
         .PiMessages => {},
-        _ => return http_complete(keys, model, system, messages, tools, opts, retry_max, retry_delay_ms, timeout_ms, idle_ms)?,
+        _ => return http_complete(keys, model, system, messages, tools, opts, retry_max, retry_delay_ms, timeout_ms, idle_ms, retention, root)?,
     }
     // Retry the open on 429/5xx before any bytes stream (Pi retry semantics).
     let new_key = opts.api_key.clone()
@@ -3297,10 +3396,20 @@ fn http_stream(keys: Vec<(str, str)>, model: bloodpie.ai.Model, system: str, mes
             e => fail bloodpie.ai.ProviderError { message: "http: ${http.ClientError.describe(e)}" },
         }
         let opened_parts = candidate.into_parts()
-        if opened_parts.0 == 401 && n == 0 && model.api == .OpenaiCodexResponses && opts.api_key.is_empty() && !root.is_empty() && !refresh_part(keys, model.provider).is_empty() {
-            http.BodyHandle.close_quiet(move opened_parts.2)
-            new_key = renew_codex(root, refresh_part(keys, model.provider))?
-            continue(n + 1)
+        if opened_parts.0 == 401 && n == 0 {
+            match try renewed_after_401(keys.clone(), root.clone(), model.clone(), opts.clone()) {
+                .Err(e) => {
+                    http.BodyHandle.close_quiet(move opened_parts.2)
+                    fail e
+                },
+                .Ok(renewed) => {
+                    if !renewed.is_empty() {
+                        http.BodyHandle.close_quiet(move opened_parts.2)
+                        new_key = renewed
+                        continue(n + 1)
+                    }
+                },
+            }
         }
         if retryable(opened_parts.0) && n < retry_max {
             http.BodyHandle.close_quiet(move opened_parts.2)
@@ -3410,7 +3519,7 @@ pub layer Http(move keys: Vec<(str, str)>, retry_max: u64, retry_delay_ms: u64, 
         if model.api == .GoogleInteractions || model.api == .OpenaiCodexResponses || model.api == .PiMessages {
             stoppable_stream(keys, model, system, messages, tools, opts, retry_max, retry_delay_ms, timeout_ms, idle_ms, retention, root)?
         } else {
-            http_complete(keys, model, system, messages, tools, opts, retry_max, retry_delay_ms, timeout_ms, idle_ms, retention.clone())?
+            http_complete(keys, model, system, messages, tools, opts, retry_max, retry_delay_ms, timeout_ms, idle_ms, retention.clone(), root)?
         }
     }
     fn stream(model: bloodpie.ai.Model, system: str, messages: Vec<bloodpie.ai.Message>, tools: Vec<bloodpie.ai.ToolDecl>, opts: bloodpie.ai.Options) -> bloodpie.ai.Message fails { bloodpie.ai.ProviderError } {
@@ -3419,6 +3528,104 @@ pub layer Http(move keys: Vec<(str, str)>, retry_max: u64, retry_delay_ms: u64, 
         }
         let keys = request_keys(keys, root, model, opts)?
         stoppable_stream(keys, model, system, messages, tools, opts, retry_max, retry_delay_ms, timeout_ms, idle_ms, retention, root)?
+    }
+}
+
+priv fn ask(m: bloodpie.ai.Model, streamed: bool) -> bloodpie.ai.Message needs { bloodpie.ai.Transport } fails { bloodpie.ai.ProviderError } {
+    if streamed { bloodpie.ai.Transport.stream(m, "sys", [], [], bloodpie.ai.Options {})? } else { bloodpie.ai.Transport.complete(m, "sys", [], [], bloodpie.ai.Options {})? }
+}
+
+test "an account token is renewed before the request, and after a 401 in both paths" {
+    let m = bloodpie.ai.Model { provider: "anthropic", id: "claude-x", name: "X", api: .AnthropicMessages, base_url: "https://api.anthropic.com" }
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, bloodpie.ai.NoDeltas, std.tasks.PoolTasks, std.sys.MemFs, Http([("anthropic", "sk-env-key"), ("env:PI_RADIUS_GATEWAY", "https://other.example")], 0, 0, 60000, 0, "", "/agent", false) } {
+        std.sys.Fs.make_dir_all("/agent")?
+        // Under five minutes left: renewed and saved before anything is sent to the provider.
+        bloodpie.signin.save("/agent", "anthropic", bloodpie.signin.Credential { access: "sk-ant-oat-old", refresh: "rt-old", expires: 60000 })?
+        http.ClientStubCtrl.on_post("/v1/oauth/token", 200, "{\"access_token\":\"sk-ant-oat-new\",\"refresh_token\":\"rt-new\",\"expires_in\":3600}")
+        http.ClientStubCtrl.on_post("/v1/messages", 200, "{\"content\":[{\"type\":\"text\",\"text\":\"hi\"}],\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}")
+        let reply = bloodpie.ai.Transport.complete(m.clone(), "sys", [bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text("q")] }], [], bloodpie.ai.Options {})?
+        assert bloodpie.ai.message_text(reply) == "hi"
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 2 && sent[0].url == "https://platform.claude.com/v1/oauth/token" && sent[1].headers.get("authorization") == .Some("Bearer sk-ant-oat-new")
+        assert bloodpie.config.auth_entry_in("/agent", "anthropic") == ("sk-ant-oat-new", "rt-new")
+        // When renewal fails the request fails: the environment key is not sent in its place.
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        bloodpie.signin.save("/agent", "anthropic", bloodpie.signin.Credential { access: "sk-ant-oat-old", refresh: "rt-old", expires: 60000 })?
+        http.ClientStubCtrl.on_post("/v1/oauth/token", 400, "{\"error\":\"invalid_grant\"}")
+        http.ClientStubCtrl.on_post("/v1/messages", 200, "{}")
+        for streamed in [false, true] {
+            let said = match try ask(m.clone(), streamed) { .Ok(_) => "".clone(), .Err(e) => e.message.clone() }
+            assert said.starts_with("OAuth refresh failed for anthropic:") && !said.contains("rt-old") && !said.contains("sk-")
+        }
+        for r in http.ClientStubCtrl.requests() { assert r.url == "https://platform.claude.com/v1/oauth/token" }
+    }
+    // A 401 for a token that did not look expired: renewed once, saved, and the request sent again.
+    for streamed in [false, true] {
+        provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, bloodpie.ai.NoDeltas, std.tasks.PoolTasks, std.sys.MemFs, Http([], 0, 0, 60000, 0, "", "/agent", false) } {
+            std.sys.Fs.make_dir_all("/agent")?
+            bloodpie.signin.save("/agent", "xai", bloodpie.signin.Credential { access: "xai-old", refresh: "xai-rt", expires: 9000000 })?
+            let x = bloodpie.ai.Model { provider: "xai", id: "grok-x", name: "G", api: .OpenaiCompletions, base_url: "https://api.x.ai/v1" }
+            http.ClientStubCtrl.on_post("/v1/chat/completions", 401, "{\"error\":{\"message\":\"token expired\"}}")
+            http.ClientStubCtrl.on_post("/oauth2/token", 200, "{\"access_token\":\"xai-new\",\"expires_in\":3600}")
+            let said = match try ask(x.clone(), streamed) { .Ok(_) => "".clone(), .Err(e) => e.message.clone() }
+            assert said.contains("401") && said.contains("token expired")
+            let sent = http.ClientStubCtrl.requests()
+            assert sent.len() == 3 && sent[0].headers.get("authorization") == .Some("Bearer xai-old") && sent[1].url == "https://auth.x.ai/oauth2/token" && sent[2].headers.get("authorization") == .Some("Bearer xai-new")
+            assert bloodpie.config.auth_entry_in("/agent", "xai") == ("xai-new", "xai-rt")
+        }
+    }
+}
+
+test "a Radius token is sent to the gateway that issued it and to no other" {
+    let m = bloodpie.ai.Model { provider: "radius", id: "auto", name: "Auto", api: .PiMessages, base_url: "https://radius.pi.dev/v1" }
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, bloodpie.ai.NoDeltas, std.tasks.PoolTasks, std.sys.MemFs, Http([], 0, 0, 60000, 0, "", "/agent", false) } {
+        std.sys.Fs.make_dir_all("/agent")?
+        bloodpie.signin.save("/agent", "radius", bloodpie.signin.Credential { access: "rad-token", refresh: "rad-rt", expires: 9000000, fields: [("gateway", "https://gw.example.com")] })?
+        let said = match try bloodpie.ai.Transport.stream(m.clone(), "sys", [], [], bloodpie.ai.Options {}) { .Ok(_) => "".clone(), .Err(e) => e.message.clone() }
+        assert said == "This Radius sign-in is from https://gw.example.com, not https://radius.pi.dev. Sign in to Radius again."
+        assert http.ClientStubCtrl.request_count() == 0
+        bloodpie.signin.save("/agent", "radius", bloodpie.signin.Credential { access: "rad-token", refresh: "rad-rt", expires: 9000000, fields: [("gateway", "https://radius.pi.dev")] })?
+        http.ClientStubCtrl.on_post("/v1/messages", 200, "data: {\"type\":\"text_delta\",\"delta\":\"ok\"}\n\ndata: {\"type\":\"done\",\"reason\":\"stop\"}\n\n")
+        assert bloodpie.ai.message_text(bloodpie.ai.Transport.stream(m, "sys", [], [], bloodpie.ai.Options {})?) == "ok"
+        assert http.ClientStubCtrl.requests()[0].headers.get("authorization") == .Some("Bearer rad-token")
+    }
+}
+
+test "GitHub Copilot, Cloudflare, OpenCode and Azure requests carry what Pi sends" {
+    provide { std.sys.Clock.Fixed } {
+        // Copilot: the account's address comes from the token; the fixed and per-request headers are sent.
+        let cop = bloodpie.ai.Model { provider: "github-copilot", id: "gpt-5.4", name: "G", api: .OpenaiCompletions, base_url: "https://api.individual.githubcopilot.com", hdr_keys: ["User-Agent", "Editor-Version", "Editor-Plugin-Version", "Copilot-Integration-Id"], hdr_vals: ["GitHubCopilotChat/0.35.0", "vscode/1.107.0", "copilot-chat/0.35.0", "vscode-chat"] }
+        let token = "tid=1;exp=2;proxy-ep=proxy.business.githubcopilot.com;sku=x"
+        let user: Vec<bloodpie.ai.Message> = [bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text("hi")] }]
+        let req = build_request([("github-copilot", "$token|ghu_x")], cop.clone(), "sys", user.clone(), [], bloodpie.ai.Options {}, true)?
+        assert req.url == "https://api.business.githubcopilot.com/chat/completions" && req.headers.get("authorization") == .Some("Bearer $token")
+        assert req.headers.get("x-initiator") == .Some("user") && req.headers.get("openai-intent") == .Some("conversation-edits") && req.headers.get("copilot-vision-request") is .None
+        assert req.headers.get("editor-version") == .Some("vscode/1.107.0") && req.headers.get("copilot-integration-id") == .Some("vscode-chat") && req.headers.get("user-agent") == .Some("GitHubCopilotChat/0.35.0")
+        let tooling: Vec<bloodpie.ai.Message> = [bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text("look"), bloodpie.ai.Content.Image { data: "AAAA", mime: "image/png" }] }, bloodpie.ai.Message { role: .Assistant, content: [bloodpie.ai.Content.Text("ok")] }]
+        let agent = build_request([("github-copilot", "tid=1;exp=2"), ("env:COPILOT_ENTERPRISE", "company.ghe.com")], cop.clone(), "sys", tooling, [], bloodpie.ai.Options {}, true)?
+        assert agent.url == "https://copilot-api.company.ghe.com/chat/completions" && agent.headers.get("x-initiator") == .Some("agent") && agent.headers.get("copilot-vision-request") == .Some("true")
+        assert build_request([("github-copilot", "tid=1")], cop.clone(), "sys", user.clone(), [], bloodpie.ai.Options {}, true)?.url == "https://api.individual.githubcopilot.com/chat/completions"
+        // Cloudflare: ids from the stored credential or the environment fill the address; the gateway key has its own header.
+        let workers = bloodpie.ai.Model { provider: "cloudflare-workers-ai", id: "@cf/x", name: "W", api: .OpenaiCompletions, base_url: "https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/ai/v1" }
+        let wreq = build_request([("env:CLOUDFLARE_ACCOUNT_ID", "acct-stored"), ("env:CLOUDFLARE_ACCOUNT_ID", "acct-env"), ("cloudflare-workers-ai", "cf-key")], workers.clone(), "sys", user.clone(), [], bloodpie.ai.Options {}, true)?
+        assert wreq.url == "https://api.cloudflare.com/client/v4/accounts/acct-stored/ai/v1/chat/completions" && wreq.headers.get("authorization") == .Some("Bearer cf-key")
+        let missing = match try build_request([("cloudflare-workers-ai", "cf-key")], workers, "sys", user.clone(), [], bloodpie.ai.Options {}, true) { .Ok(_) => "".clone(), .Err(e) => e.message.clone() }
+        assert missing.contains("needs CLOUDFLARE_ACCOUNT_ID") && !missing.contains("cf-key")
+        let gateway = bloodpie.ai.Model { provider: "cloudflare-ai-gateway", id: "claude-x", name: "C", api: .AnthropicMessages, base_url: "https://gateway.ai.cloudflare.com/v1/{CLOUDFLARE_ACCOUNT_ID}/{CLOUDFLARE_GATEWAY_ID}/anthropic" }
+        let greq = build_request([("env:CLOUDFLARE_ACCOUNT_ID", "acct"), ("env:CLOUDFLARE_GATEWAY_ID", "gw"), ("cloudflare-ai-gateway", "cf-key")], gateway, "sys", user.clone(), [], bloodpie.ai.Options {}, true)?
+        assert greq.url == "https://gateway.ai.cloudflare.com/v1/acct/gw/anthropic/v1/messages"
+        assert greq.headers.get("cf-aig-authorization") == .Some("Bearer cf-key") && greq.headers.get("authorization") is .None && greq.headers.get("x-api-key") is .None && greq.headers.get("anthropic-version") == .Some("2023-06-01")
+        // OpenCode: the session id travels unless the model configures that header itself.
+        let oc = bloodpie.ai.Model { provider: "opencode", id: "big-pickle", name: "O", api: .OpenaiCompletions, base_url: "https://opencode.ai/zen/v1" }
+        assert build_request([("opencode", "oc-key")], oc.clone(), "sys", user.clone(), [], bloodpie.ai.Options { session_id: "sess-1" }, true)?.headers.get("x-opencode-session") == .Some("sess-1")
+        assert build_request([("opencode", "oc-key")], oc.clone(), "sys", user.clone(), [], bloodpie.ai.Options {}, true)?.headers.get("x-opencode-session") is .None
+        let own = bloodpie.ai.Model { provider: "opencode-go", id: "big-pickle", name: "O", api: .OpenaiCompletions, base_url: "https://opencode.ai/zen/go/v1", hdr_keys: ["X-OpenCode-Session"], hdr_vals: ["mine"] }
+        assert build_request([("opencode-go", "oc-key")], own, "sys", user.clone(), [], bloodpie.ai.Options { session_id: "sess-1" }, true)?.headers.get("x-opencode-session") == .Some("mine")
+        // Azure: the API version is sent, "v1" unless AZURE_OPENAI_API_VERSION says otherwise.
+        let az = bloodpie.ai.Model { provider: "azure", id: "gpt-5.4", name: "A", api: .AzureOpenaiResponses, base_url: "https://res.openai.azure.com/openai/v1" }
+        assert build_request([("azure", "az-key")], az.clone(), "sys", user.clone(), [], bloodpie.ai.Options {}, true)?.url == "https://res.openai.azure.com/openai/v1/responses?api-version=v1"
+        assert build_request([("azure", "az-key"), ("env:AZURE_OPENAI_API_VERSION", "2025-04-01-preview")], az, "sys", user, [], bloodpie.ai.Options {}, true)?.url == "https://res.openai.azure.com/openai/v1/responses?api-version=2025-04-01-preview"
     }
 }
 
