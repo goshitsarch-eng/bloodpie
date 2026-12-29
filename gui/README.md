@@ -82,7 +82,7 @@ at the top for the rest.
 
 - **Replies** are drawn as Markdown: headings, bold, italic, struck-out text,
   inline code, links (a click opens the browser), bullet, numbered and task
-  lists, quotes, rules, tables with wrapping cells, and code blocks with
+  lists (a numbered list counts on from its first number), quotes, rules, tables with wrapping cells, and code blocks with
   syntax colours and their own **Copy**. **Copy** under a reply takes all of
   it, as does Ctrl+Shift+C.
 - **Your messages** are drawn as Markdown too. One that called a skill shows
@@ -264,6 +264,6 @@ events on Linux, so use **Paste**, `@` or Tab. The clipboard is read as text
 by the library; copied files and pictures are read with `wl-paste` or `xclip`
 when one is installed. Italic text needs IBM Plex Sans Italic (shipped in the
 release packages; found through fontconfig in a source build) and is upright
-without it. A Mermaid block is shown as its source, and LaTeX as written. There is no system file dialog, so folders are chosen on
+without it. A Mermaid block is shown as its source, and LaTeX as written; HTML is shown as text, without its comments. There is no system file dialog, so folders are chosen on
 the app's own project screen. GitHub Copilot and Google AI Ultra sign in from a
 terminal (`bloodpie auth login NAME`); the Accounts tab copies the command.
