@@ -52,7 +52,7 @@ If the footer shows `faux/faux-1`, the offline test provider is active. Check th
 
 ## Work in chat
 
-**Enter** sends a message or queues your next message. **Esc** interrupts a running turn; what had already arrived stays on screen. **Up** and **Down** recall prompts, **Tab** completes commands and **Page Up** and **Page Down** scroll the transcript.
+**Enter** sends a message or queues your next message. **Esc** interrupts a running turn; what had already arrived stays on screen, and the model keeps your message and any finished tool calls. **Up** and **Down** recall prompts, **Tab** completes commands and **Page Up** and **Page Down** scroll the transcript.
 
 **What the model did:** each tool call shows whether it worked and, where it helps, what came of it: the changed lines of an edit, or the last lines of a command's output. **Ctrl+O** shows all of every call's output and hides it again (`expand-tools` in `keybindings.json`).
 

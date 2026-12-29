@@ -19,6 +19,7 @@ Work happens on `claude/mission` and is fast-forwarded into `main` (which anothe
 - Linux ARM64 cross-compiled from x86-64, command line and desktop. On real ARM hardware (Fedora, aarch64) the command-line build passed the session, provider and terminal tests, and a trial desktop build rendered a reply with software rendering (the GPU driver was not picked up).
 - Desktop toolchain on the build machine: Clang 21, wgpu-native 29.0.1.1, software Vulkan, IBM Plex.
 - Transcript, both apps: each tool call shows whether it worked, a summary, an edit's diff or the end of a command's output, and Ctrl+O shows all of it (`toolview.blood`); a resumed session shows the same. Text written before a tool call and the partial reply after Esc stay on screen. A provider's refusal reads as a sentence.
+- A turn stopped with Esc is kept in the terminal and desktop apps, with its prompt and finished tool calls. RPC and print mode still discard it.
 - `@` lists project files as it is typed. Code blocks are highlighted (`syntax.blood`), the desktop shows inline code and bold, and both show the git branch and how full the context is.
 
 ## Security fixes
@@ -144,7 +145,7 @@ pkg/ui draws no title bar. GNOME's compositor (checked on Mutter 50.1, headless)
 
 ## Next
 
-1. Keep an interrupted turn in the conversation: after Esc the screen shows the prompt and any finished tool calls, but the model and the session file do not have them.
+1. Keep the words of a stopped reply too: the model is told it was stopped but not what it had said.
 2. Desktop on a real GPU and a physical desktop session (only software rendering on headless X11 and Wayland servers has run).
 3. Desktop memory: about 175 MB resident with software rendering, 219 MB after listing a 4 MB session.
 
