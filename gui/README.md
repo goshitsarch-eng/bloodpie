@@ -81,6 +81,21 @@ of the command on the `Exec=` line of a copy of `bloodpie.desktop` in
 untested by its own account and may draw wrongly. On an Apple M5 under Fedora the
 GPU drew the same picture as the software renderer, to within one colour step.
 
+## Icons
+
+The drawings are the SVG files in `assets/` and `assets/icons/`; the small ones
+are simpler versions for 32 px and below. `python3 scripts/make-icons.py`
+(ImageMagick with librsvg) renders them into `assets/icons/`:
+
+| System | File |
+| --- | --- |
+| Linux | `assets/bloodpie.svg` and `png/bloodpie-<size>.png`, installed by the deb and rpm |
+| Windows | `bloodpie.ico` |
+| macOS | `bloodpie.icns` |
+
+The Windows and macOS files are ready for use, but no desktop app is built for
+either system yet.
+
 ## Build
 
 The desktop app needs native libraries that the command-line programs do not.

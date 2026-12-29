@@ -248,6 +248,9 @@ def main():
         licences = sorted((ROOT / "gui/assets/licenses").glob("*"))
         portable += [(f, f"licenses/{f.name}", 0o644) for f in licences]
         files = [(s, f"{system}/{r}", m) for s, r, m in own]
+        # Drawn for their size, the small PNGs stay sharper than a scaled-down SVG.
+        files += [(ROOT / f"gui/assets/icons/png/bloodpie-{n}.png", f"usr/share/icons/hicolor/{n}x{n}/apps/bloodpie.png", 0o644)
+                  for n in (16, 22, 24, 32, 48, 64, 128, 256, 512)]
         files += [(icon, "usr/share/icons/hicolor/scalable/apps/bloodpie.svg", 0o644),
                   (entry, "usr/share/applications/bloodpie.desktop", 0o644),
                   (ROOT / "gui/README.md", "usr/share/doc/bloodpie-desktop/README.md", 0o644)]
