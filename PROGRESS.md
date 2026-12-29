@@ -158,7 +158,7 @@ pkg/ui draws no title bar. GNOME's compositor (checked on Mutter 50.1, headless)
 
 ## Next
 
-1. Desktop on a physical desktop session, and with hardware rendering. On an Apple M5 under Fedora the window ran in a headless Mutter but drew in software: its Vulkan driver reports conformance 0.0.0.0, and the bundled wgpu hides such adapters. No run has used a GPU.
+1. Desktop in a physical desktop session, with input. On an Apple M5 under Fedora the released ARM64 app ran in a headless Mutter. Its Vulkan driver reports conformance 0.0.0.0, so wgpu hides the GPU unless `WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER=1` is set (`gui/native/wgpu_env.c` makes wgpu-native read it). With it, a 2560x1600 start and first frame took 0.24 s of CPU against 1.34 s in software, and the picture matched to within one colour step. Deciding whether to allow such a GPU without being asked needs more machines.
 2. Desktop memory: about 200 MB resident idle with software rendering (measured by the interaction script at `ce4abf8`), 219 MB after listing a 4 MB session (measured earlier).
 
 ## Platform status
@@ -168,7 +168,7 @@ pkg/ui draws no title bar. GNOME's compositor (checked on Mutter 50.1, headless)
 | Linux x86-64, command line | yes | yes (Ubuntu 22.04 and 26.04) | containers: Ubuntu 22.04 and 24.04, Debian 12, Fedora, Rocky 9 | tar.gz, deb, rpm | no |
 | Linux x86-64, desktop | yes | yes | X11 (Xvfb) and Wayland (Weston, Mutter) with software rendering; one frame in Ubuntu 22.04 and Fedora containers. Not yet on a real GPU | tar.gz, deb, rpm | no |
 | Linux ARM64, command line | yes (cross) | session, provider and terminal tests on ARM hardware; no unit tests | ARM hardware; same distributions under QEMU | tar.gz, deb, rpm | no |
-| Linux ARM64, desktop | yes (cross) | no | one frame on ARM hardware (trial build) and in Ubuntu 22.04 and Fedora under QEMU | tar.gz, deb, rpm | no |
+| Linux ARM64, desktop | yes (cross) | no | Apple M5 under Fedora, headless Mutter: software rendering by default, the GPU when allowed (see below); one frame in Ubuntu 22.04 and Fedora under QEMU | tar.gz, deb, rpm | no |
 | macOS arm64 / Intel, command line and terminal | code generation only (LLVM IR); not linked (needs a Mac) | no | no | no | no |
 | Windows x64 / ARM64, terminal | code generation only (LLVM IR); not linked | no | no | no | no |
 | Windows x64 / ARM64, command line | no: `poll` in `watch_controls` (`rpc_dispatch.blood`) is Unix-only | no | no | no | no |
@@ -178,7 +178,7 @@ Release: `scripts/release-linux.sh`, then `scripts/test-packages.sh dist/release
 
 Stopping a reply used to tell the model only `(aborted)`, so a follow-up such as "go on" had nothing to go on from. The words that had arrived are now kept in the conversation, ahead of the mark; a resumed session shows them, and `/copy` leaves the mark out.
 
-Last release: `26798ee`, x86-64 and ARM64 (2026-12-29). Unit tests 158 and desktop 19 passed in the release container, eight install checks passed for each architecture (ARM64 under QEMU), 21 checks passed driving the released desktop in a real window and 6 stopping a reply in the released terminal. At the earlier release `ce4abf8`, on ARM hardware the released command line passed 43 session and 40 provider scenarios and the terminal test, and the released desktop rendered a reply off-screen.
+Last release: `68fa889`, x86-64 and ARM64 (2026-12-29). Unit tests 158 and desktop 19 passed in the release container, eight install checks passed for each architecture (ARM64 under QEMU), 21 checks passed driving the released desktop in a real window and 6 stopping a reply in the released terminal. At the earlier release `ce4abf8`, on ARM hardware the released command line passed 43 session and 40 provider scenarios and the terminal test, and the released desktop rendered a reply off-screen.
 
 ## Known limits from Blood 0.0.25 `ui` on Linux
 
