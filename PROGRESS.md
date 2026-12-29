@@ -158,9 +158,8 @@ pkg/ui draws no title bar. GNOME's compositor (checked on Mutter 50.1, headless)
 
 ## Next
 
-1. Keep the words of a stopped reply too: the model is told it was stopped but not what it had said.
-2. Desktop on a physical desktop session, and with hardware rendering. On an Apple M5 under Fedora the window ran in a headless Mutter but drew in software: its Vulkan driver reports conformance 0.0.0.0, and the bundled wgpu hides such adapters. No run has used a GPU.
-3. Desktop memory: about 200 MB resident idle with software rendering (measured by the interaction script at `ce4abf8`), 219 MB after listing a 4 MB session (measured earlier).
+1. Desktop on a physical desktop session, and with hardware rendering. On an Apple M5 under Fedora the window ran in a headless Mutter but drew in software: its Vulkan driver reports conformance 0.0.0.0, and the bundled wgpu hides such adapters. No run has used a GPU.
+2. Desktop memory: about 200 MB resident idle with software rendering (measured by the interaction script at `ce4abf8`), 219 MB after listing a 4 MB session (measured earlier).
 
 ## Platform status
 
