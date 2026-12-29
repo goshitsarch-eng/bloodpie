@@ -84,6 +84,8 @@ Every earlier test used the offline echo provider, so the real wire formats had 
 
 - In the desktop app, Chinese, Japanese and Korean text showed as empty boxes, and italics and links appeared as raw markup. The CJK fix picks one font by the locale: under a non-Korean locale, Hangul still shows as boxes if that font lacks it (Droid Sans Fallback does). This is a limit of the UI library's single fallback font, worth reporting upstream.
 
+- When a session could not be saved (another process had changed it, or the file was not writable), RPC clients were told only on stderr and print mode dropped the finished reply. RPC now emits `session_save_failed`; print mode writes the reply and exits 1. The process that lost the race still saves nothing further to that file; `/clone` keeps its conversation.
+
 Not exercised against the real services, and Bedrock's and Google Interactions' framing have unit tests only.
 
 ## File and shell tools
