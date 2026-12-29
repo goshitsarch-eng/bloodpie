@@ -14,6 +14,7 @@ pub struct Job {
     thinking: bloodpie.ai.ThinkingLevel = bloodpie.ai.ThinkingLevel.Off,
     api_key: str = "",
     thinking_budgets: Option<bloodpie.ai.ThinkingBudgets> = .None,
+    ttl_ms: u64 = 0,
     delay_ms: u64 = 0,
     horizon_ms: u64 = 0,
     gen: u64 = 0,
@@ -21,18 +22,93 @@ pub struct Job {
     idle: bool = false,
     exts: Vec<bloodpie.ext.Extension> = [],
     cwd: str = ".",
+    user_agent: str = "detailed",
+    attribution: bool = true,
 }
 
-/// Cancellation generation + pending jobs, shared host <-> refresh tasks.
-pub struct State { generation: u64 = 0, pending: Vec<Job> = [], usages: Vec<(str, u64, u64, u64, u64, u64)> = [] }
+/// Cancellation generation, pending jobs, status and usage records shared host <-> refresh tasks.
+pub struct State {
+    generation: u64 = 0,
+    pending: Vec<Job> = [],
+    usages: Vec<(str, u64, u64, u64, u64, u64)> = [],
+    /// "inactive", "scheduled", or "refreshing".
+    status: str = "inactive",
+    /// Why nothing is scheduled (Pi `CacheWarmingStatus.reason`).
+    stop_reason: str = "waiting for first request",
+    next_warm_at: u64 = 0,
+    last_decision: Option<bloodpie.ai.WarmingDecision> = .None,
+    extension_override: bool = false,
+    active_idle: bool = false,
+    active_started: u64 = 0,
+}
 
 pub fn new_state() -> std.sync.Shared<std.sync.Mutex<State>> {
     std.sync.Shared.new_mutex(State {})
 }
 
 /// Invalidate any pending refresh (new prompt, model switch, shutdown).
-pub fn cancel(w: std.sync.Shared<std.sync.Mutex<State>>) {
-    std.sync.Shared.with_mutex<State, ()>(w, { mut st => st.generation += 1 })
+pub fn cancel(w: std.sync.Shared<std.sync.Mutex<State>>, reason: str = "inactive") {
+    std.sync.Shared.with_mutex<State, ()>(w, { mut st =>
+        st.generation += 1
+        st.status = "inactive"
+        st.stop_reason = reason.clone()
+        st.next_warm_at = 0
+        st.extension_override = false
+    })
+}
+
+/// Reconcile an active run when the agent run settles (Pi `CacheWarmer.onAgentSettled`).
+/// In `streaming` mode warming stops immediately; in `idle` mode the phase moves
+/// to idle and enforces the 30-minute safety limit.
+pub fn on_settled(w: std.sync.Shared<std.sync.Mutex<State>>, mode: str, now_ms: u64 = 0) -> bool {
+    if mode == "off" {
+        cancel(w, "cache warming disabled")
+        return true
+    }
+    if mode == "streaming" {
+        cancel(w, "agent run settled")
+        return true
+    }
+    let expired = false
+    std.sync.Shared.with_mutex<State, ()>(w, { mut st =>
+        if st.status != "inactive" {
+            st.active_idle = true
+            let deadline = st.active_started + 1800000
+            if (st.next_warm_at > 0 && st.next_warm_at > deadline) || (now_ms > 0 && now_ms >= deadline) {
+                st.generation += 1
+                st.status = "inactive"
+                st.stop_reason = "30-minute idle safety limit reached"
+                st.next_warm_at = 0
+                st.extension_override = false
+                expired = true
+            }
+        }
+    })
+    expired
+}
+
+/// Reconcile an active run after `cacheWarming` mode changes (Pi `CacheWarmer.onModeChanged`).
+/// Returns true when the active run was stopped.
+pub fn on_mode_changed(w: std.sync.Shared<std.sync.Mutex<State>>, mode: str) -> bool {
+    if mode == "off" {
+        cancel(w, "cache warming disabled")
+        return true
+    }
+    if mode == "streaming" {
+        let stop = false
+        std.sync.Shared.with_mutex<State, ()>(w, { mut st =>
+            if st.status != "inactive" && st.active_idle {
+                st.generation += 1
+                st.status = "inactive"
+                st.stop_reason = "agent run settled"
+                st.next_warm_at = 0
+                st.extension_override = false
+                stop = true
+            }
+        })
+        return stop
+    }
+    false
 }
 
 fn generation(w: std.sync.Shared<std.sync.Mutex<State>>) -> u64 {
@@ -64,16 +140,19 @@ pub fn snapshot_tools(exts: Vec<bloodpie.ext.Extension>, mcp_clients: bloodpie.m
 /// ("off"|"streaming"|"idle") and queue it for `run_popped`. False when
 /// disabled, not replayable, no known cache lifetime, or economics stop.
 /// Bumps the generation so any older refresh task ends at its next wake.
-pub fn plan(w: std.sync.Shared<std.sync.Mutex<State>>, mode: str, model: bloodpie.ai.Model, system: str, messages: Vec<bloodpie.ai.Message>, tools: Vec<bloodpie.ai.ToolDecl>, thinking: bloodpie.ai.ThinkingLevel, api_key: str, thinking_budgets: Option<bloodpie.ai.ThinkingBudgets>, prompt_tokens: u64, exts: Vec<bloodpie.ext.Extension> = [], cwd: str = ".", retention: str = "") -> bool {
-    if mode == "off" { return false }
-    if !bloodpie.ai.cache_warming_replayable(model.clone(), !(thinking is .Off)) { return false }
+pub fn plan(w: std.sync.Shared<std.sync.Mutex<State>>, mode: str, model: bloodpie.ai.Model, system: str, messages: Vec<bloodpie.ai.Message>, tools: Vec<bloodpie.ai.ToolDecl>, thinking: bloodpie.ai.ThinkingLevel, api_key: str, thinking_budgets: Option<bloodpie.ai.ThinkingBudgets>, prompt_tokens: u64, exts: Vec<bloodpie.ext.Extension> = [], cwd: str = ".", retention: str = "", user_agent: str = "detailed", attribution: bool = true) -> bool {
+    if mode == "off" { cancel(w, "cache warming disabled"); return false }
+    if !bloodpie.ai.cache_warming_replayable(model.clone(), !(thinking is .Off)) { cancel(w, "request cannot be replayed safely"); return false }
     let ttl_ms = match bloodpie.ai.prompt_cache_ttl_ms(model.clone(), retention.clone()) {
         .Some(t) => t,
-        .None => return false,
+        .None => {
+            cancel(w, if retention == "none" { "request disabled prompt caching" } else { "cache lifetime unavailable" })
+            return false
+        },
     }
     let delay_ms = match bloodpie.ai.cache_warming_delay_ms(ttl_ms) {
         .Some(d) => d,
-        .None => return false,
+        .None => { cancel(w, "cache lifetime unavailable"); return false },
     }
     let idle = mode == "idle"
     // Pi schedules first and evaluates economics at refresh time, where an
@@ -83,25 +162,43 @@ pub fn plan(w: std.sync.Shared<std.sync.Mutex<State>>, mode: str, model: bloodpi
         // The same prompt the agent sends: it lists the declared tools.
         model: model.clone(), system: bloodpie.resources.for_run(system, tools, exts), messages: messages.clone(), tools: tools.clone(),
         thinking, api_key: api_key.clone(), thinking_budgets,
-        delay_ms, horizon_ms: if idle { 1800000 } else { 3600000 }, gen: generation(w),
-        prompt_tokens, idle, exts: exts.clone(), cwd: cwd.clone(),
+        ttl_ms, delay_ms, horizon_ms: if idle { 1800000 } else { 3600000 }, gen: generation(w),
+        prompt_tokens, idle, exts: exts.clone(), cwd: cwd.clone(), user_agent: user_agent.clone(), attribution,
     }
-    std.sync.Shared.with_mutex<State, ()>(w, { mut st => st.pending.push(move job.clone()) })
+    std.sync.Shared.with_mutex<State, ()>(w, { mut st =>
+        st.status = "scheduled"
+        st.stop_reason = ""
+        st.active_idle = idle
+        st.pending.push(move job.clone())
+    })
     true
 }
 
 /// Mid-run (streaming-phase) plan: queue a streaming-phase refresh for
 /// the about-to-run request prefix (Pi warms during active runs too).
 /// The post-run plan replaces it via generation invalidation.
-pub fn plan_midrun(w: std.sync.Shared<std.sync.Mutex<State>>, mode: str, model: bloodpie.ai.Model, system: str, messages: Vec<bloodpie.ai.Message>, tools: Vec<bloodpie.ai.ToolDecl>, thinking: bloodpie.ai.ThinkingLevel, api_key: str, thinking_budgets: Option<bloodpie.ai.ThinkingBudgets>, exts: Vec<bloodpie.ext.Extension> = [], cwd: str = ".", retention: str = "") -> bool {
-    if mode == "off" { return false }
+pub fn plan_midrun(w: std.sync.Shared<std.sync.Mutex<State>>, mode: str, model: bloodpie.ai.Model, system: str, messages: Vec<bloodpie.ai.Message>, tools: Vec<bloodpie.ai.ToolDecl>, thinking: bloodpie.ai.ThinkingLevel, api_key: str, thinking_budgets: Option<bloodpie.ai.ThinkingBudgets>, exts: Vec<bloodpie.ext.Extension> = [], cwd: str = ".", retention: str = "", user_agent: str = "detailed", attribution: bool = true) -> bool {
+    if mode == "off" { cancel(w, "cache warming disabled"); return false }
     let est = bloodpie.providers.estimate_context_tokens(system.clone(), messages.clone(), tools.clone())
-    plan(w, "streaming", model, system, messages, tools, thinking, api_key, thinking_budgets, est, exts, cwd, retention)
+    plan(w, "streaming", model, system, messages, tools, thinking, api_key, thinking_budgets, est, exts, cwd, retention, user_agent, attribution)
+}
+
+priv fn stop_job(w: std.sync.Shared<std.sync.Mutex<State>>, gen: u64, reason: str, decision: Option<bloodpie.ai.WarmingDecision> = .None, override: bool = false) {
+    std.sync.Shared.with_mutex<State, ()>(w, { mut st =>
+        if st.generation == gen {
+            st.status = "inactive"
+            st.stop_reason = reason.clone()
+            st.next_warm_at = 0
+            st.last_decision = decision
+            st.extension_override = override
+        }
+    })
 }
 
 /// Refresh loop body: pop the queued job, sleep to 90% of TTL, replay at
-/// one output token, repeat until the generation changes or the safety
-/// horizon passes (Pi: 60 min streaming / 30 min idle). Hosts fork it as
+/// one output token without provider retries, repeat until the generation
+/// changes, the deadline is missed, or the safety horizon passes
+/// (Pi: 60 min streaming / 30 min idle). Hosts fork it as
 /// `fork { bloodpie.warming.run_popped(warm_state.share()) }`.
 pub fn run_popped(move w: std.sync.Shared<std.sync.Mutex<State>>) needs { bloodpie.ai.Transport, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, bloodpie.ai.Deltas } {
     defer std.sync.Shared.release_mutex(move w)
@@ -116,28 +213,159 @@ pub fn run_popped(move w: std.sync.Shared<std.sync.Mutex<State>>) needs { bloodp
     if jobs.is_empty() { return }
     let job = jobs[0].clone()
     let started: u64 = (std.sys.Clock.wall().ns / 1000000).to_u64()
+    std.sync.Shared.with_mutex<State, ()>(w, { mut st =>
+        if st.generation == job.gen { st.active_started = started }
+    })
     loop {
+        let now0: u64 = (std.sys.Clock.wall().ns / 1000000).to_u64()
+        let next_warm_at = now0 + job.delay_ms
+        // Keep half of the planned pre-expiry margin for timer jitter and dispatch.
+        let margin = if job.ttl_ms > job.delay_ms { (job.ttl_ms - job.delay_ms) / 2 } else { 0 }
+        let refresh_deadline_at = next_warm_at + margin
+        let horizon_deadline = started + job.horizon_ms
+        if next_warm_at > horizon_deadline || now0 >= horizon_deadline {
+            stop_job(w, job.gen, if job.idle { "30-minute idle safety limit reached" } else { "one-hour safety limit reached" })
+            break
+        }
+        std.sync.Shared.with_mutex<State, ()>(w, { mut st =>
+            if st.generation == job.gen {
+                st.status = "scheduled"
+                st.next_warm_at = next_warm_at
+                st.stop_reason = ""
+                st.extension_override = false
+            }
+        })
         let slept: Option<()> = try std.tasks.sleep(std.time.millis(job.delay_ms.to_i64()))
         if slept is .None { break }
         if generation(w) != job.gen { break }
         let now: u64 = (std.sys.Clock.wall().ns / 1000000).to_u64()
-        if now >= started && now - started >= job.horizon_ms { break }
+        if job.ttl_ms > 0 && now > refresh_deadline_at {
+            stop_job(w, job.gen, "cache refresh deadline missed")
+            break
+        }
+        if now >= started && now - started >= job.horizon_ms {
+            stop_job(w, job.gen, if job.idle { "30-minute idle safety limit reached" } else { "one-hour safety limit reached" })
+            break
+        }
         let dec = bloodpie.ai.evaluate_cache_warming(job.model.clone(), job.prompt_tokens, job.idle)
         let do_warm = dec.warm
+        let ext_override = false
         if !job.exts.is_empty() {
             let payload = "{\"action\":\"${if dec.warm { "warm" } else { "stop" }}\",\"phase\":\"${if job.idle { "idle" } else { "streaming" }}\",\"prompt_tokens\":${job.prompt_tokens},\"warm_cost_micro\":${(dec.warm_cost * 1000000.0).to_u64()},\"miss_cost_micro\":${(dec.miss_cost * 1000000.0).to_u64()},\"model\":\"${bloodpie.rpc.esc(job.model.id.clone())}\"}"
             let ov = bloodpie.ext.decide_warming(job.exts.clone(), payload, job.cwd.clone())
-            if ov == "stop" { break }
-            if ov == "warm" { do_warm = true }
-        }
-        if !do_warm { break }
-        let _warmed: Option<bloodpie.ai.Message> = try bloodpie.ai.Transport.complete(job.model.clone(), job.system.clone(), job.messages.clone(), job.tools.clone(), bloodpie.ai.Options { thinking: job.thinking, max_tokens: 1, api_key: job.api_key.clone(), thinking_budgets: job.thinking_budgets })
-        if _warmed is .Some(wmsg) {
-            let rec = ("${job.model.provider}/${job.model.id}".clone(), wmsg.usage.input, wmsg.usage.output, wmsg.usage.cache_read, wmsg.usage.cache_write, now)
-            std.sync.Shared.with_mutex<State, ()>(w, { mut st => st.usages.push(move rec.clone()) })
+            if ov == "stop" { ext_override = dec.warm; do_warm = false }
+            if ov == "warm" { ext_override = !dec.warm; do_warm = true }
         }
         if generation(w) != job.gen { break }
+        let now_after: u64 = (std.sys.Clock.wall().ns / 1000000).to_u64()
+        if job.ttl_ms > 0 && now_after > refresh_deadline_at {
+            stop_job(w, job.gen, "cache refresh deadline missed")
+            break
+        }
+        if !do_warm {
+            let why = if ext_override { "stopped by extension" } else if dec.economics { "expected savings below threshold" } else { "cache economics unavailable" }
+            stop_job(w, job.gen, why, .Some(dec), ext_override)
+            break
+        }
+        std.sync.Shared.with_mutex<State, ()>(w, { mut st =>
+            if st.generation == job.gen {
+                st.status = "refreshing"
+                st.last_decision = .Some(dec)
+                st.extension_override = ext_override
+            }
+        })
+        let _warmed: Option<bloodpie.ai.Message> = try bloodpie.ai.Transport.complete(job.model.clone(), job.system.clone(), job.messages.clone(), job.tools.clone(), bloodpie.ai.Options { thinking: job.thinking, max_tokens: 1, api_key: job.api_key.clone(), thinking_budgets: job.thinking_budgets, user_agent: job.user_agent.clone(), attribution: job.attribution, max_retries: .Some(0) })
+        if generation(w) != job.gen { break }
+        if _warmed is .Some(wmsg) {
+            if !(wmsg.stop is .Error) && !(wmsg.stop is .Aborted) {
+                let rec = ("${job.model.provider}/${job.model.id}".clone(), wmsg.usage.input, wmsg.usage.output, wmsg.usage.cache_read, wmsg.usage.cache_write, now_after)
+                std.sync.Shared.with_mutex<State, ()>(w, { mut st => st.usages.push(move rec.clone()) })
+            }
+        }
     }
+}
+
+priv fn fmt_dollars3(value: f64) -> str {
+    let neg = value < 0.0
+    let abs_v = if neg { -value } else { value }
+    let milli = (abs_v * 1000.0 + 0.5).to_u64()
+    let whole = milli / 1000
+    let frac = milli % 1000
+    let pad = if frac < 10 { "00" } else if frac < 100 { "0" } else { "" }
+    "${if neg { "-" } else { "" }}$$$whole.$pad$frac"
+}
+
+priv fn fmt_decision(dec: bloodpie.ai.WarmingDecision, idle: bool) -> str {
+    if !dec.economics { return "cache economics unavailable" }
+    let prob = if idle { "15% continuation probability" } else { "100% continuation probability while agent is running" }
+    let cmp = if dec.warm { ">=" } else { "<" }
+    "$prob, expected savings ${fmt_dollars3(dec.expected_savings)} $cmp $$0.050"
+}
+
+priv fn fmt_countdown(next_warm_at: u64, now_ms: u64) -> str {
+    if next_warm_at <= now_ms { return "Decision now" }
+    let secs = (next_warm_at - now_ms + 999) / 1000
+    let h = secs / 3600
+    let m = (secs % 3600) / 60
+    let s = secs % 60
+    let parts: Vec<str> = []
+    if h > 0 { parts.push(move "${h}h".clone()) }
+    if m > 0 { parts.push(move "${m}m".clone()) }
+    if s > 0 || parts.is_empty() { parts.push(move "${s}s".clone()) }
+    "Decision in ${std.text.join(parts, " ")}"
+}
+
+/// One-line status for `/session` (Pi `formatCacheWarmingStatus`).
+pub fn status_text(w: std.sync.Shared<std.sync.Mutex<State>>, mode: str, now_ms: u64) -> str {
+    if mode == "off" { return "Inactive (cache warming disabled)" }
+    let snap: Vec<(str, str, u64, Option<bloodpie.ai.WarmingDecision>, bool, bool)> = []
+    std.sync.Shared.with_mutex<State, ()>(w, { st =>
+        snap.push(move (st.status.clone(), st.stop_reason.clone(), st.next_warm_at, st.last_decision, st.extension_override, st.active_idle))
+    })
+    let (status, reason, next_at, dec_opt, ext_ov, idle) = snap[0].clone()
+    let .Some(dec) = dec_opt else {
+        let why = if reason.is_empty() { "unknown reason" } else { reason }
+        return if status == "scheduled" { "${fmt_countdown(next_at, now_ms)} (scheduled)" } else if status == "refreshing" { "Warming cache" } else { "Inactive ($why)" }
+    }
+    if status == "inactive" && !dec.economics && !ext_ov {
+        return "Inactive (${if reason.is_empty() { "unknown reason" } else { reason }})"
+    }
+    let act = if dec.warm { "warm" } else { "stop" }
+    let details = if ext_ov { "extension override, ${fmt_decision(dec, idle)}" } else { "${fmt_decision(dec, idle)} -> $act" }
+    if status == "inactive" { return "Stopped ($details)" }
+    if status == "refreshing" { return "Warming cache ($details)" }
+    "${fmt_countdown(next_at, now_ms)} ($details)"
+}
+
+/// One-line transcript notice for `notices.cacheWarming` (Pi `formatCacheWarmingUsage`).
+pub fn format_warmed(total_cost: f64, note: str = "") -> str {
+    let micro = (total_cost * 1000000.0 + 0.5).to_u64()
+    let whole = micro / 1000000
+    let frac = micro % 1000000
+    let digits = "${if frac < 10 { "00000" } else if frac < 100 { "0000" } else if frac < 1000 { "000" } else if frac < 10000 { "00" } else if frac < 100000 { "0" } else { "" }}$frac"
+    let end = digits.len()
+    while end > 3 && digits.byte(end - 1) == 48u8 { end -= 1 }
+    let note_text = if note.is_empty() { "" } else { " ($note)" }
+    "Cache warmed$note_text: $$$whole.${digits[0..end]}"
+}
+
+test "cache warming mode changes, settle, status text and warmed notice match Pi" {
+    let w = new_state()
+    defer std.sync.Shared.release_mutex(move w)
+    let m = bloodpie.ai.Model { id: "claude-x", name: "X", provider: "anthropic", api: .AnthropicMessages, prompt_cache_short: 300, cost: bloodpie.ai.ModelCost { input_micro: 3000000, output_micro: 15000000, cache_read_micro: 300000, cache_write_micro: 3750000 } }
+    assert status_text(w, "off", 0) == "Inactive (cache warming disabled)"
+    assert status_text(w, "streaming", 0) == "Inactive (waiting for first request)"
+    assert plan(w, "streaming", m.clone(), "sys", [], [], .Off, "k", .None, 100000, [], ".", "", "off", false)
+    assert on_settled(w, "streaming")
+    assert status_text(w, "streaming", 0) == "Inactive (agent run settled)"
+    assert plan(w, "idle", m, "sys", [], [], .Off, "k", .None, 100000, [], ".", "", "short", false)
+    assert !on_mode_changed(w, "idle")
+    assert on_mode_changed(w, "streaming")
+    assert status_text(w, "streaming", 0) == "Inactive (agent run settled)"
+    assert format_warmed(0.012) == "Cache warmed: $$0.012"
+    assert format_warmed(0.012340, "extension override") == "Cache warmed (extension override): $$0.01234"
+    assert fmt_dollars3(0.312) == "$$0.312"
+    assert fmt_dollars3(-1.25) == "-$$1.250"
 }
 
 
