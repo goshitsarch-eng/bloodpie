@@ -49,6 +49,7 @@ pub fn catalogue() -> Vec<(str, str)> {
         ("tools_ls", "tools_ls(path) -> list a directory"),
         ("tools_search", "tools_search(query) -> list host functions matching query"),
         ("tool_call", "tool_call(name, args_json) -> call any connected MCP/extension tool by name, returns result text"),
+        ("events_emit", "events_emit(channel, data_json) -> send a message to every extension's on_bus(channel, data_json) and to the program that runs bloodpie"),
         ("store", "store(key, value) -> persist a string across scripts"),
         ("load", "load(key) -> read a persisted string (empty if unset)"),
         ("text", "text(value) -> emit output to the model"),
@@ -59,16 +60,16 @@ pub fn catalogue() -> Vec<(str, str)> {
         ("models_images", "models_images() -> JSON list of image-generation models"),
         ("models_generate_images", "models_generate_images(provider, id, input_json, options_json) -> generated output blocks JSON (options: aspectRatio, size)"),
         ("image", "image(block_json|data_url) -> attach an image to this result (saved to a temp file named in the output)"),
-        ("ui_notify", "ui_notify(text) -> show a notification in the user interface"),
-        ("ui_confirm", "ui_confirm(title, message) -> bool user confirmation dialog"),
-        ("ui_input", "ui_input(title, placeholder) -> string user text input dialog"),
-        ("ui_select", "ui_select(title, \"a,b,c\") -> chosen option string"),
+        ("ui_notify", "ui_notify(text, type) -> show a notification in the user interface (type: info, warning or error; info when left out)"),
+        ("ui_confirm", "ui_confirm(title, message, timeout_ms) -> bool user confirmation dialog (false when the time runs out)"),
+        ("ui_input", "ui_input(title, placeholder, timeout_ms) -> string user text input dialog (empty when the time runs out)"),
+        ("ui_select", "ui_select(title, \"a,b,c\", timeout_ms) -> chosen option string (empty when the time runs out)"),
         ("ui_editor", "ui_editor(title, prefill) -> edited text dialog"),
         ("ui_set_status", "ui_set_status(key, text) -> footer status (empty text clears)"),
         ("ui_set_header", "ui_set_header(text) -> header lines above the transcript (empty clears; TUI only)"),
         ("ui_set_footer", "ui_set_footer(text) -> footer lines below the editor (empty clears; TUI only)"),
         ("ui_set_title", "ui_set_title(title) -> terminal/session title"),
-        ("ui_set_widget", "ui_set_widget(key, lines) -> widget lines above the editor (empty clears)"),
+        ("ui_set_widget", "ui_set_widget(key, lines, placement) -> widget lines above the editor, or below it with placement belowEditor (empty lines clear)"),
         ("ui_set_editor_text", "ui_set_editor_text(text) -> replace the input editor contents"),
     ]
 }
@@ -136,6 +137,8 @@ pub struct UiState {
     rpc_done: bool = true,
     rpc_steering: Vec<str> = [],
     rpc_follow: Vec<str> = [],
+    /// The images that came with a queued message, by that message's text.
+    rpc_images: Vec<(str, Vec<(str, str)>)> = [],
     rpc_follow_all: bool = false,
     /// The session of the turn that is running, which the run writes as it goes.
     journal: bloodpie.cli.Journal = bloodpie.cli.Journal { on: false },
@@ -145,6 +148,9 @@ pub struct UiState {
     seq: u64 = 0,
     question: str = "",
     answer: Option<str> = .None,
+    /// What was sent on the shared event bus and is not delivered yet: channel
+    /// and data.
+    bus: Vec<(str, str)> = [],
     /// While a script's tool calls run: the id of the script's own call.
     nested_parent: str = "",
     /// What scripts stored that the session file may not hold yet, as
@@ -185,7 +191,34 @@ pub fn rpc_clear(mut st: UiState) -> str {
     let removed = rpc_queues(st)
     st.rpc_steering.clear()
     st.rpc_follow.clear()
+    st.rpc_images.clear()
     removed
+}
+
+/// Queues one message for the run in progress or the next one (Pi `steer` and
+/// `followUp`), with the images that came with it. False when the queue is full.
+pub fn rpc_queue(mut st: UiState, follow: bool, text: str, images: Vec<(str, str)>) -> bool {
+    if st.rpc_steering.len() + st.rpc_follow.len() >= 256 { return false }
+    if follow { st.rpc_follow.push(move text.clone()) } else { st.rpc_steering.push(move text.clone()) }
+    if !images.is_empty() { st.rpc_images.push(move (text.clone(), images.clone())) }
+    true
+}
+
+/// The images queued with `text`, handed over once.
+pub fn rpc_take_images(mut st: UiState, text: str) -> Vec<(str, str)> {
+    let found: Vec<(str, str)> = []
+    let rest: Vec<(str, Vec<(str, str)>)> = []
+    let taken = false
+    for item in st.rpc_images {
+        if !taken && item.0 == text {
+            taken = true
+            for image in item.1 { found.push(move image.clone()) }
+        } else {
+            rest.push(move item.clone())
+        }
+    }
+    st.rpc_images = rest
+    found
 }
 
 /// Called under the intake lock. Closing intake and observing an empty
@@ -221,7 +254,7 @@ fn ui_bump(ui: std.sync.Shared<std.sync.Mutex<UiState>>) -> u64 {
 /// Fire-and-forget extension UI presentation (Pi setStatus/setTitle/
 /// setWidget/setEditorText/notify): RPC emits Pi's extension_ui_request,
 /// the TUI receives Deltas events, the terminal prints, inert mode notes.
-pub fn ui_present(ui: std.sync.Shared<std.sync.Mutex<UiState>>, notes: std.sync.Shared<std.sync.Mutex<Vec<str>>>, method: str, a: str, b: str) needs { std.sys.Stdio, bloodpie.ai.Deltas } {
+pub fn ui_present(ui: std.sync.Shared<std.sync.Mutex<UiState>>, notes: std.sync.Shared<std.sync.Mutex<Vec<str>>>, method: str, a: str, b: str, c: str = "") needs { std.sys.Stdio, bloodpie.ai.Deltas } {
     // Pi RPC extension UI: setHeader/setFooter are no-ops over RPC.
     let mode = ui_mode(ui)
     if mode == "rpc" && (method == "setHeader" || method == "setFooter") { return }
@@ -232,13 +265,15 @@ pub fn ui_present(ui: std.sync.Shared<std.sync.Mutex<UiState>>, notes: std.sync.
         } else if method == "setTitle" {
             ",\"title\":\"${bloodpie.rpc.esc(a.clone())}\""
         } else if method == "setWidget" {
+            // Pi: aboveEditor unless the extension asks for belowEditor.
+            let placed = if c == "aboveEditor" || c == "belowEditor" { ",\"widgetPlacement\":\"$c\"" } else { "" }
             if b.is_empty() {
-                ",\"widgetKey\":\"${bloodpie.rpc.esc(a.clone())}\""
+                ",\"widgetKey\":\"${bloodpie.rpc.esc(a.clone())}\"$placed"
             } else {
                 let ls = ""
                 let lf = true
                 for line in b.split("\n") { if !lf { ls.push(",") }; lf = false; ls.push("\"${bloodpie.rpc.esc(line.clone())}\"") }
-                ",\"widgetKey\":\"${bloodpie.rpc.esc(a.clone())}\",\"widgetLines\":[$ls]"
+                ",\"widgetKey\":\"${bloodpie.rpc.esc(a.clone())}\",\"widgetLines\":[$ls]$placed"
             }
         } else if method == "set_editor_text" {
             ",\"text\":\"${bloodpie.rpc.esc(a.clone())}\""
@@ -286,6 +321,23 @@ pub fn ui_pending(ui: std.sync.Shared<std.sync.Mutex<UiState>>) -> str {
 /// Deliver the user's answer to a waiting TUI dialog.
 pub fn ui_answer(ui: std.sync.Shared<std.sync.Mutex<UiState>>, text: str) {
     std.sync.Shared.with_mutex<UiState, ()>(ui, { mut st => st.answer = .Some(text.clone()) })
+}
+
+/// Puts a message on the shared event bus (Pi `pi.events.emit`). It is
+/// delivered when the extension handler that is running has returned; a
+/// message without a channel goes nowhere.
+pub fn bus_post(ui: std.sync.Shared<std.sync.Mutex<UiState>>, channel: str, data: str) {
+    if channel.is_empty() { return }
+    std.sync.Shared.with_mutex<UiState, ()>(ui, { mut st => st.bus.push(move (channel.clone(), data.clone())) })
+}
+
+/// Takes what is waiting on the shared event bus, oldest first.
+pub fn take_bus(ui: std.sync.Shared<std.sync.Mutex<UiState>>) -> Vec<(str, str)> {
+    std.sync.Shared.with_mutex<UiState, Vec<(str, str)>>(ui, { mut st =>
+        let waiting = st.bus.clone()
+        st.bus.clear()
+        waiting
+    })
 }
 
 pub fn ui_take(move ui: Option<std.sync.Shared<std.sync.Mutex<UiState>>>) -> std.sync.Shared<std.sync.Mutex<UiState>> {
@@ -382,10 +434,34 @@ fn ui_read_raw(ui: std.sync.Shared<std.sync.Mutex<UiState>>) -> str needs { std.
     got.get_cloned(0) ?? ""
 }
 
+/// The time limit a Lua extension gave a dialog, in milliseconds; 0 for none.
+fn dialog_timeout(text: str) -> u64 {
+    // No number means no time limit.
+    let limit: Option<u64> = try std.num.parse_u64(text.trim().clone())
+    limit ?? 0
+}
+
+/// What a dialog returns when nobody answers it: "no" for a confirmation,
+/// nothing for the others (Pi: `false` and `undefined`).
+fn dialog_default(method: str) -> str {
+    if method == "confirm" { "false" } else { "" }
+}
+
+/// What a client's `extension_ui_response` line says, read as JSON: a
+/// cancelled dialog gives the default, a confirmation its `confirmed` member,
+/// any other dialog its `value`.
+pub fn dialog_answer(method: str, line: str) -> str {
+    if bloodpie.rpc.bool_field(line.clone(), "cancelled") ?? false { return dialog_default(method) }
+    if method == "confirm" {
+        return if bloodpie.rpc.bool_field(line.clone(), "confirmed") ?? false { "true" } else { "false" }
+    }
+    bloodpie.rpc.str_field(line, "value")
+}
+
 /// Blocking dialog request/response over the shared line source. RPC mode
 /// speaks Pi's extension_ui_request/response JSON; terminal mode prompts.
-pub fn ui_dialog(ui: std.sync.Shared<std.sync.Mutex<UiState>>, method: str, title: str, message: str, options: Vec<str>) -> str needs { std.sys.Stdio, std.sys.Clock, bloodpie.ai.Deltas } {
-    ui_ask(ui, method, title, message, options, 0).0
+pub fn ui_dialog(ui: std.sync.Shared<std.sync.Mutex<UiState>>, method: str, title: str, message: str, options: Vec<str>, timeout_ms: u64 = 0) -> str needs { std.sys.Stdio, std.sys.Clock, bloodpie.ai.Deltas } {
+    ui_ask(ui, method, title, message, options, timeout_ms).0
 }
 
 /// A dialog that also says whether it was answered: (answer, answered).
@@ -410,11 +486,16 @@ pub fn ui_ask(ui: std.sync.Shared<std.sync.Mutex<UiState>>, method: str, title: 
         } else if method == "editor" {
             if message.is_empty() { "" } else { ",\"prefill\":\"${bloodpie.rpc.esc(message.clone())}\"" }
         } else { "" }
+        // Pi: a dialog with a timeout is answered here with the default (no
+        // choice, no text, "no") when the client has not answered in time.
         let limit = if timeout_ms > 0 && method != "editor" { ",\"timeout\":$timeout_ms" } else { "" }
+        let asked = std.sys.Clock.now()
         let _sent: Option<()> = try std.sys.Stdio.write_out("{\"type\":\"extension_ui_request\",\"id\":\"ui-$id\",\"method\":\"$method\",\"title\":\"${bloodpie.rpc.esc(title.clone())}\"$extra$limit}\n")
         let waited_ms: u64 = 0
         loop (guard: u64 = 0) {
-            if guard > 64 { return ("", false) }
+            // Lines for someone else wait in the backlog, which holds 256.
+            if guard > 256 { return (dialog_default(method), false) }
+            if timeout_ms > 0 && (waited_ms >= timeout_ms || (std.sys.Clock.now() - asked) / 1000000 >= timeout_ms) { return (dialog_default(method), false) }
             // During an operation only the watcher may read stdin. Never hold
             // the mutex while waiting for a response or cancellation.
             let waiting = false
@@ -431,18 +512,15 @@ pub fn ui_ask(ui: std.sync.Shared<std.sync.Mutex<UiState>>, method: str, title: 
                 }
             })
             if waiting {
-                if timeout_ms > 0 && waited_ms >= timeout_ms { return ("", false) }
+                if timeout_ms > 0 && (waited_ms >= timeout_ms || (std.sys.Clock.now() - asked) / 1000000 >= timeout_ms) { return (dialog_default(method), false) }
                 std.sys.Clock.sleep(std.time.millis(5))
                 waited_ms += 5
                 continue(guard)
             }
-            if line.is_empty() { return ("", false) }
-            if line.contains("\"extension_ui_response\"") && line.contains("\"ui-$id\"") {
-                if line.contains("\"cancelled\":true") { return ("", false) }
-                if method == "confirm" {
-                    return (if line.contains("\"confirmed\":true") { "true" } else { "false" }, true)
-                }
-                return (bloodpie.tools.json_str(line.clone(), "value"), true)
+            if line.is_empty() { return (dialog_default(method), false) }
+            if bloodpie.rpc.command_of(line.clone()) == "extension_ui_response" && bloodpie.rpc.str_field(line.clone(), "id") == "ui-$id" {
+                let cancelled = bloodpie.rpc.bool_field(line.clone(), "cancelled") ?? false
+                return (dialog_answer(method, line), !cancelled)
             }
             std.sync.Shared.with_mutex<UiState, ()>(ui, { mut st => st.backlog.push(move line.clone()) })
             continue(guard + 1)
@@ -597,17 +675,17 @@ pub layer ToolsHost(out: std.sync.Shared<std.sync.Mutex<Vec<str>>>, cwd: str, st
         for a in args { argv.push(move a.clone()) }
         if name.starts_with("__cm_") { return script_host(name, argv, bridge, store, ui)? }
         if name == "ui_confirm" {
-            let ans = ui_dialog(ui, "confirm", arg(argv.clone(), 0), arg(argv.clone(), 1), [])
+            let ans = ui_dialog(ui, "confirm", arg(argv.clone(), 0), arg(argv.clone(), 1), [], dialog_timeout(arg(argv.clone(), 2)))
             return [lua.Value.Bool(ans == "true")]
         }
         if name == "ui_input" {
-            let ans = ui_dialog(ui, "input", arg(argv.clone(), 0), arg(argv.clone(), 1), [])
+            let ans = ui_dialog(ui, "input", arg(argv.clone(), 0), arg(argv.clone(), 1), [], dialog_timeout(arg(argv.clone(), 2)))
             return [lua.Value.from_str(ans)]
         }
         if name == "ui_select" {
             let opts: Vec<str> = []
             for o in arg(argv.clone(), 1).split(",") { opts.push(move o.trim().clone()) }
-            let ans = ui_dialog(ui, "select", arg(argv.clone(), 0), "", opts)
+            let ans = ui_dialog(ui, "select", arg(argv.clone(), 0), "", opts, dialog_timeout(arg(argv.clone(), 2)))
             return [lua.Value.from_str(ans)]
         }
         if name == "ui_set_status" {
@@ -619,7 +697,7 @@ pub layer ToolsHost(out: std.sync.Shared<std.sync.Mutex<Vec<str>>>, cwd: str, st
             return []
         }
         if name == "ui_set_widget" {
-            ui_present(ui, notes, "setWidget", arg(argv.clone(), 0), arg(argv.clone(), 1))
+            ui_present(ui, notes, "setWidget", arg(argv.clone(), 0), arg(argv.clone(), 1), arg(argv.clone(), 2))
             return []
         }
         if name == "ui_set_header" {
@@ -768,7 +846,7 @@ pub layer ToolsHost(out: std.sync.Shared<std.sync.Mutex<Vec<str>>>, cwd: str, st
             return []
         }
         if name == "ui_notify" {
-            ui_present(ui, notes, "notify", arg(argv.clone(), 0), "")
+            ui_present(ui, notes, "notify", arg(argv.clone(), 0), arg(argv.clone(), 1))
             return []
         }
         if name == "text" {
@@ -798,6 +876,10 @@ pub layer ToolsHost(out: std.sync.Shared<std.sync.Mutex<Vec<str>>>, cwd: str, st
                 if std.sys.Clock.wall().ns > deadline { return [lua.Value.from_str("tool_call timed out: $want")] }
             }
             return [lua.Value.from_str(got)]
+        }
+        if name == "events_emit" {
+            bus_post(ui, arg(argv.clone(), 0), arg(argv.clone(), 1))
+            return []
         }
         if name == "store" {
             let key = arg(argv.clone(), 0)
@@ -853,7 +935,7 @@ pub layer ToolsHost(out: std.sync.Shared<std.sync.Mutex<Vec<str>>>, cwd: str, st
 }
 
 pub fn tool_fn_names() -> Vec<str> {
-    ["tools_read", "tools_write", "tools_edit", "tools_bash", "tools_grep", "tools_find", "tools_ls", "tools_search", "tool_call", "tools_call", "store", "load", "text", "ui_notify", "ui_confirm", "ui_input", "ui_select", "ui_editor", "ui_set_status", "ui_set_title", "ui_set_widget", "ui_set_editor_text", "ui_set_header", "ui_set_footer", "append_entry", "append_usage", "append_context_edit", "append_custom_message", "set_details", "models_classifiers", "models_classify", "register_provider", "models_images", "models_generate_images", "image"]
+    ["tools_read", "tools_write", "tools_edit", "tools_bash", "tools_grep", "tools_find", "tools_ls", "tools_search", "tool_call", "tools_call", "store", "load", "text", "ui_notify", "ui_confirm", "ui_input", "ui_select", "ui_editor", "ui_set_status", "ui_set_title", "ui_set_widget", "ui_set_editor_text", "ui_set_header", "ui_set_footer", "append_entry", "append_usage", "append_context_edit", "append_custom_message", "set_details", "models_classifiers", "models_classify", "register_provider", "models_images", "models_generate_images", "image", "events_emit"]
 }
 
 pub fn register_all(mut vm: lua.Vm) {
@@ -1078,4 +1160,64 @@ pub fn bridge_usage(bridge: std.sync.Shared<std.sync.Mutex<ToolBridge>>) -> bloo
         u.cost_in_micro = b.usage_cost_in; u.cost_out_micro = b.usage_cost_out
     })
     u
+}
+test "a dialog answer is read as JSON, however the client spaces it" {
+    assert dialog_answer("confirm", "{\"type\":\"extension_ui_response\",\"id\":\"ui-1\",\"confirmed\": true}") == "true"
+    assert dialog_answer("confirm", "{ \"confirmed\" : false , \"id\":\"ui-1\" }") == "false"
+    assert dialog_answer("confirm", "{\"id\":\"ui-1\",\"cancelled\": true,\"confirmed\":true}") == "false"
+    assert dialog_answer("select", "{\"id\":\"ui-2\",\"value\": \"Allow \\\"all\\\"\"}") == "Allow \"all\""
+    assert dialog_answer("input", "{\"id\":\"ui-3\",\"cancelled\" :true,\"value\":\"x\"}") == ""
+    // A value that merely contains the words is not a cancellation.
+    assert dialog_answer("input", "{\"id\":\"ui-3\",\"value\":\"\\\"cancelled\\\":true\"}") == "\"cancelled\":true"
+    assert dialog_timeout("2500") == 2500 && dialog_timeout(" 40 ") == 40 && dialog_timeout("") == 0 && dialog_timeout("soon") == 0
+}
+
+test "a dialog carries its time limit and answers itself when the limit passes" {
+    provide { std.sys.Stdio.Capture, bloodpie.ai.NoDeltas, std.sys.Clock.Live } {
+        let ui = ui_new("rpc")
+        defer std.sync.Shared.release_mutex(move ui)
+        // A run is in progress: its watcher, not the dialog, reads the client's lines.
+        std.sync.Shared.with_mutex<UiState, ()>(ui, { mut st => st.rpc_done = false })
+        assert ui_dialog(ui, "confirm", "Sure?", "really", [], 30) == "false"
+        assert ui_dialog(ui, "select", "Pick", "", ["a", "b"], 30) == ""
+        // An answer that is already there wins over the limit.
+        std.sync.Shared.with_mutex<UiState, ()>(ui, { mut st => st.rpc_answers.push(move "{\"type\":\"extension_ui_response\",\"id\":\"ui-3\",\"value\":\"b\"}") })
+        assert ui_dialog(ui, "select", "Pick", "", ["a", "b"], 30) == "b"
+        let lines: Vec<str> = []
+        for line in std.sys.Stdio.Capture.stdout_text()?.lines() { if !line.is_empty() { lines.push(move line.clone()) } }
+        assert lines.len() == 3
+        let first = std.json.Cursor.new(std.bytes.of_str(lines[0].clone()).view_of())
+        assert (first.opt_str("type")? ?? "") == "extension_ui_request" && (first.opt_str("method")? ?? "") == "confirm" && (first.opt_u64("timeout")? ?? 0) == 30
+        assert (first.opt_str("id")? ?? "") == "ui-1" && (first.opt_str("message")? ?? "") == "really"
+        let second = std.json.Cursor.new(std.bytes.of_str(lines[1].clone()).view_of())
+        assert (second.field("options")?.index(1)?.as_str()?) == "b" && (second.opt_u64("timeout")? ?? 0) == 30
+    }
+}
+
+test "a notification says how serious it is and a widget where it goes" {
+    provide { std.sys.Stdio.Capture, bloodpie.ai.NoDeltas } {
+        let ui = ui_new("rpc")
+        defer std.sync.Shared.release_mutex(move ui)
+        let notes = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move notes)
+        ui_present(ui, notes, "notify", "disk \"full\"", "error")
+        ui_present(ui, notes, "notify", "saved", "")
+        ui_present(ui, notes, "notify", "odd", "shout")
+        ui_present(ui, notes, "setWidget", "k", "one\ntwo", "belowEditor")
+        ui_present(ui, notes, "setWidget", "k", "one", "")
+        ui_present(ui, notes, "setWidget", "k", "", "sideways")
+        let lines: Vec<str> = []
+        for line in std.sys.Stdio.Capture.stdout_text()?.lines() { if !line.is_empty() { lines.push(move line.clone()) } }
+        assert lines.len() == 6
+        for line in lines {
+            let parsed: Option<std.json.Value> = try std.json.Value.parse(line.clone())
+            assert parsed is .Some(.Object { .. })
+        }
+        let serious = std.json.Cursor.new(std.bytes.of_str(lines[0].clone()).view_of())
+        assert (serious.opt_str("notifyType")? ?? "") == "error" && (serious.opt_str("message")? ?? "") == "disk \"full\""
+        assert lines[1].contains("\"notifyType\":\"info\"") && lines[2].contains("\"notifyType\":\"info\"")
+        let below = std.json.Cursor.new(std.bytes.of_str(lines[3].clone()).view_of())
+        assert (below.opt_str("widgetPlacement")? ?? "") == "belowEditor" && (below.field("widgetLines")?.index(1)?.as_str()?) == "two"
+        assert !lines[4].contains("widgetPlacement") && !lines[5].contains("widgetPlacement") && !lines[5].contains("widgetLines")
+    }
 }

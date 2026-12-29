@@ -556,8 +556,14 @@ def main():
         print(show(seen))
         kitty = [p for p in app.screen.pictures if p[0] == "kitty"]
         assert kitty, "Kitty was sent no picture"
+        uploads = [b for _, _, _, b in kitty if b.startswith("Ga=T,f=100,q=2,C=1,c=")]
+        assert uploads, kitty
+        uploaded_id = re.search(r",i=(\d+)", uploads[-1].split(";", 1)[0])
+        assert uploaded_id, uploads[-1][:120]
         _, row, column, body = kitty[-1]
-        assert body.startswith("Ga=T,f=100,q=2,C=1,c="), body
+        assert body == uploads[-1] or (
+            body.startswith("Ga=p,") and f",i={uploaded_id.group(1)}," in body
+        ), body
         lines = seen.split("\n")
         header = max(i for i, line in enumerate(lines) if "read dot.png" in line)
         assert row == header + 1 and column == 1, (row, column, header)

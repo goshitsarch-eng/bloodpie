@@ -35,56 +35,256 @@ pub fn event_json(kind: str, text: str) -> str {
     "{\"type\":\"${esc(kind)}\",\"text\":\"${esc(text)}\"}"
 }
 
-/// Pi AgentMessage JSON (message-types.md) for JSON/RPC event streams.
-pub fn message_json(m: bloodpie.ai.Message, provider: str, model_id: str, ts: u64) -> str {
-    if m.role is .User && m.is_compaction {
-        let txt = bloodpie.ai.message_text(m.clone())
-        let summary = bloodpie.agent.summary_in(txt)
-        return "{\"role\":\"compactionSummary\",\"summary\":\"${esc(summary)}\",\"tokensBefore\":${m.compact_tokens_before},\"timestamp\":$ts}"
-    }
-    if m.role is .User && !m.bash_command.is_empty() {
-        let fop = if m.bash_full_path.is_empty() { "".clone() } else { ",\"fullOutputPath\":\"${esc(m.bash_full_path.clone())}\"".clone() }
-        let exc = if m.bash_excluded { ",\"excludeFromContext\":true".clone() } else { "".clone() }
-        return "{\"role\":\"bashExecution\",\"command\":\"${esc(m.bash_command.clone())}\",\"output\":\"${esc(m.bash_output.clone())}\",\"exitCode\":${m.bash_exit},\"cancelled\":${m.bash_cancelled},\"truncated\":${m.bash_truncated}$fop$exc,\"timestamp\":$ts}"
-    }
-    if m.role is .User {
-        let has_image = false
-        for c in m.content { if c is .Image { .. } { has_image = true } }
-        if has_image {
-            return "{\"role\":\"user\",\"content\":${bloodpie.session.content_json(m.content.clone())},\"timestamp\":$ts}"
-        }
-        return "{\"role\":\"user\",\"content\":\"${esc(bloodpie.ai.message_text(m.clone()))}\",\"timestamp\":$ts}"
-    }
-    if m.role is .ToolResult {
-        let nc = if m.nested_calls.is_empty() { "".clone() } else { ",\"nestedCalls\":${m.nested_calls}".clone() }
-        return "{\"role\":\"toolResult\",\"toolCallId\":\"${esc(m.tool_call_id.clone())}\",\"toolName\":\"${esc(m.tool_name.clone())}\",\"content\":${bloodpie.session.content_json(m.content.clone())},\"isError\":${m.is_error}$nc,\"timestamp\":$ts}"
-    }
-    let u = m.usage
+/// Pi `Usage` (message-types.md): `cost` is always present, the optional
+/// token splits only when the provider reported them.
+pub fn usage_json(u: bloodpie.ai.Usage) -> str {
     let sub = ""
     if u.cache_write_1h > 0 { sub.push(",\"cacheWrite1h\":${u.cache_write_1h}") }
     if u.reasoning > 0 { sub.push(",\"reasoning\":${u.reasoning}") }
-    let tc = u.cost_in_micro + u.cost_out_micro + u.cost_cr_micro + u.cost_cw_micro
-    if tc > 0 { sub.push(",\"cost\":{\"input\":${bloodpie.session.dollars_str(u.cost_in_micro)},\"output\":${bloodpie.session.dollars_str(u.cost_out_micro)},\"cacheRead\":${bloodpie.session.dollars_str(u.cost_cr_micro)},\"cacheWrite\":${bloodpie.session.dollars_str(u.cost_cw_micro)},\"total\":${bloodpie.session.dollars_str(tc)}}") }
-    let rm = if m.response_model.is_empty() { "".clone() } else { ",\"responseModel\":\"${esc(m.response_model.clone())}\"".clone() }
-    let ri = if m.response_id.is_empty() { "".clone() } else { ",\"responseId\":\"${esc(m.response_id.clone())}\"".clone() }
-    let total_tok = if u.total > 0 { u.total } else { u.input + u.output + u.cache_read + u.cache_write }
-    let tl = if m.thinking_level.is_empty() { "".clone() } else { ",\"thinkingLevel\":\"${esc(m.thinking_level.clone())}\"".clone() }
-    let em = if m.error_message.is_empty() { "".clone() } else { ",\"errorMessage\":\"${esc(m.error_message.clone())}\"".clone() }
-    "{\"role\":\"assistant\",\"content\":${bloodpie.session.content_json(m.content.clone())},\"api\":\"${esc(m.api.clone())}\",\"provider\":\"${esc(provider)}\",\"model\":\"${esc(model_id)}\"$rm$ri$tl$em,\"usage\":{\"input\":${u.input},\"output\":${u.output},\"cacheRead\":${u.cache_read},\"cacheWrite\":${u.cache_write},\"totalTokens\":$total_tok$sub},\"stopReason\":\"${bloodpie.ai.stop_name(m.stop)}\",\"timestamp\":$ts}"
+    let total_cost = u.cost_in_micro + u.cost_out_micro + u.cost_cr_micro + u.cost_cw_micro
+    let total_tokens = if u.total > 0 { u.total } else { u.input + u.output + u.cache_read + u.cache_write }
+    "{\"input\":${u.input},\"output\":${u.output},\"cacheRead\":${u.cache_read},\"cacheWrite\":${u.cache_write}$sub,\"totalTokens\":$total_tokens,\"cost\":{\"input\":${bloodpie.session.dollars_str(u.cost_in_micro)},\"output\":${bloodpie.session.dollars_str(u.cost_out_micro)},\"cacheRead\":${bloodpie.session.dollars_str(u.cost_cr_micro)},\"cacheWrite\":${bloodpie.session.dollars_str(u.cost_cw_micro)},\"total\":${bloodpie.session.dollars_str(total_cost)}}}"
 }
 
-/// Pi RPC response envelope: {"type":"response","command":...,"success":...}.
+/// A raw JSON value as stored, or "" when it is not a whole object or array.
+fn stored_json(raw: str) -> str {
+    let text = raw.trim().clone()
+    if !text.starts_with("{") && !text.starts_with("[") { return "" }
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(text.clone())
+    if parsed is .Some(_) { text } else { "" }
+}
+
+/// Tool-call arguments as a JSON value: what the model sent when that is whole
+/// JSON, `{}` otherwise (a reply that was cut short can end inside them).
+pub fn args_json(arguments: str) -> str {
+    let whole = stored_json(arguments)
+    if whole.is_empty() { "{}" } else { whole }
+}
+
+/// Content blocks with every tool call's arguments whole JSON, so that the
+/// message they are written into is whole JSON too.
+fn whole_calls(content: Vec<bloodpie.ai.Content>) -> Vec<bloodpie.ai.Content> {
+    let out: Vec<bloodpie.ai.Content> = []
+    for block in content {
+        match block.clone() {
+            .ToolCall { id, name, arguments, thought_sig } => out.push(move bloodpie.ai.Content.ToolCall { id, name, arguments: args_json(arguments), thought_sig }),
+            other => out.push(move other),
+        }
+    }
+    out
+}
+
+/// Pi `tool_execution_start` payload. `parent` names the model's call that a
+/// nested call (one made by a tool while it runs) belongs to.
+pub fn tool_start_json(id: str, name: str, arguments: str, parent: str = "") -> str {
+    let nested = if parent.is_empty() { "" } else { ",\"parentToolCallId\":\"${esc(parent)}\"".clone() }
+    "{\"toolCallId\":\"${esc(id)}\",\"toolName\":\"${esc(name)}\"$nested,\"args\":${args_json(arguments)}}"
+}
+
+/// Pi `tool_execution_end` payload: the result as the model receives it
+/// (`content`, and the tool's `details` when it has any), the
+/// `structuredContent` a tool with an output schema returned for programs,
+/// whether it failed, and how long the tool ran. `took_ms` is `.None` for a
+/// call that never ran (refused or blocked).
+pub fn tool_end_json(result: bloodpie.ai.Message, took_ms: Option<u64>, parent: str = "") -> str {
+    let details = if stored_json(result.details.clone()).is_empty() { "" } else { ",\"details\":${stored_json(result.details.clone())}".clone() }
+    // Left out unless it is whole JSON: a text here would not be what the tool returned.
+    let structured_ok: Option<std.json.Value> = if result.structured.trim().is_empty() { .None } else { try std.json.Value.parse(result.structured.trim().clone()) }
+    let structured = if structured_ok is .Some(_) { ",\"structuredContent\":${result.structured.trim()}".clone() } else { "" }
+    let took = match took_ms { .Some(ms) => ",\"durationMs\":$ms".clone(), .None => "" }
+    let nested = if parent.is_empty() { "" } else { ",\"parentToolCallId\":\"${esc(parent)}\"".clone() }
+    "{\"toolCallId\":\"${esc(result.tool_call_id.clone())}\",\"toolName\":\"${esc(result.tool_name.clone())}\"$nested,\"result\":{\"content\":${bloodpie.session.content_json(result.content.clone())}$details$structured},\"isError\":${result.is_error}$took}"
+}
+
+/// Pi `entry_appended` payload for an entry that joined the session, or ""
+/// for an entry that cannot be written as whole JSON.
+pub fn entry_appended_json(entry: bloodpie.session.Entry) -> str {
+    let written = stored_json(bloodpie.session.entry_to_pi_json(entry.clone()))
+    if !written.is_empty() { return "{\"entry\":$written}" }
+    // Extension data that only looks like JSON is given as the text it is.
+    if entry is .Custom { id, parent, kind, data, timestamp } {
+        return "{\"entry\":{\"type\":\"custom\",\"id\":\"${esc(id.clone())}\",\"parentId\":\"${esc(parent.clone())}\",\"timestamp\":\"${bloodpie.session.iso_from_ms(timestamp)}\",\"customType\":\"${esc(kind.clone())}\",\"data\":\"${esc(data.clone())}\"}}"
+    }
+    ""
+}
+
+/// Pi AgentMessage JSON (message-types.md) for JSON/RPC event streams. A
+/// message that carries its own creation time keeps it; `ts` stands in for one
+/// that does not.
+pub fn message_json(m: bloodpie.ai.Message, provider: str, model_id: str, ts: u64) -> str {
+    let at = if m.timestamp > 0 { m.timestamp } else { ts }
+    if m.role is .User && m.is_compaction {
+        let txt = bloodpie.ai.message_text(m.clone())
+        let summary = bloodpie.agent.summary_in(txt)
+        return "{\"role\":\"compactionSummary\",\"summary\":\"${esc(summary)}\",\"tokensBefore\":${m.compact_tokens_before},\"timestamp\":$at}"
+    }
+    if m.role is .User && !m.bash_command.is_empty() {
+        let fop = if m.bash_full_path.is_empty() { "" } else { ",\"fullOutputPath\":\"${esc(m.bash_full_path.clone())}\"".clone() }
+        let exc = if m.bash_excluded { ",\"excludeFromContext\":true".clone() } else { "" }
+        let code = if m.bash_exit < 0 { "null" } else { "${m.bash_exit}".clone() }
+        return "{\"role\":\"bashExecution\",\"command\":\"${esc(m.bash_command.clone())}\",\"output\":\"${esc(m.bash_output.clone())}\",\"exitCode\":$code,\"cancelled\":${m.bash_cancelled},\"truncated\":${m.bash_truncated}$fop$exc,\"timestamp\":$at}"
+    }
+    if m.role is .User {
+        // Pi builds a user message as a list of blocks, text first, also
+        // when there is only text.
+        return "{\"role\":\"user\",\"content\":${bloodpie.session.content_json(m.content.clone())},\"timestamp\":$at}"
+    }
+    if m.role is .System {
+        return "{\"role\":\"system\",\"content\":\"${esc(bloodpie.ai.message_text(m.clone()))}\",\"timestamp\":$at}"
+    }
+    if m.role is .ToolResult {
+        let nc = if stored_json(m.nested_calls.clone()).is_empty() { "" } else { ",\"nestedCalls\":${stored_json(m.nested_calls.clone())}".clone() }
+        let det = if stored_json(m.details.clone()).is_empty() { "" } else { ",\"details\":${stored_json(m.details.clone())}".clone() }
+        let tu = m.usage
+        let used = if tu.input + tu.output + tu.cache_read + tu.cache_write == 0 { "" } else { ",\"usage\":${usage_json(tu)}".clone() }
+        return "{\"role\":\"toolResult\",\"toolCallId\":\"${esc(m.tool_call_id.clone())}\",\"toolName\":\"${esc(m.tool_name.clone())}\",\"content\":${bloodpie.session.content_json(m.content.clone())}$det$used$nc,\"isError\":${m.is_error},\"timestamp\":$at}"
+    }
+    let rm = if m.response_model.is_empty() { "" } else { ",\"responseModel\":\"${esc(m.response_model.clone())}\"".clone() }
+    let ri = if m.response_id.is_empty() { "" } else { ",\"responseId\":\"${esc(m.response_id.clone())}\"".clone() }
+    let tl = if m.thinking_level.is_empty() { "" } else { ",\"thinkingLevel\":\"${esc(m.thinking_level.clone())}\"".clone() }
+    let em = if m.error_message.is_empty() { "" } else { ",\"errorMessage\":\"${esc(m.error_message.clone())}\"".clone() }
+    "{\"role\":\"assistant\",\"content\":${bloodpie.session.content_json(whole_calls(m.content.clone()))},\"api\":\"${esc(m.api.clone())}\",\"provider\":\"${esc(provider)}\",\"model\":\"${esc(model_id)}\"$rm$ri$tl$em,\"usage\":${usage_json(m.usage)},\"stopReason\":\"${bloodpie.ai.stop_name(m.stop)}\",\"timestamp\":$at}"
+}
+
+/// The Pi AgentMessage a stored entry stands for in `get_messages`, or "" for
+/// an entry that is not a message. Summaries, extension messages and shell
+/// runs keep their own roles (`compactionSummary`, `branchSummary`, `custom`,
+/// `bashExecution`) instead of being flattened to user text.
+pub fn entry_message_json(e: bloodpie.session.Entry) -> str {
+    match e.clone() {
+        .Message { role, text, timestamp, input_tokens, output_tokens, cache_read, cache_write, model_key, blocks, tool_call_id, tool_name, is_error, extra, api, stop_reason, thinking_level, cost_in_micro, cost_out_micro, cost_cr_micro, cost_cw_micro, cache_write_1h, reasoning, response_model, response_id, nested_calls, details, .. } => {
+            let content: Vec<bloodpie.ai.Content> = if blocks.is_empty() { move [bloodpie.ai.Content.Text(text.clone())] } else { bloodpie.session.content_from_blocks(blocks.clone()) }
+            let usage = bloodpie.ai.Usage { input: input_tokens, output: output_tokens, cache_read, cache_write, cache_write_1h, reasoning, cost_in_micro, cost_out_micro, cost_cr_micro, cost_cw_micro }
+            if role == "system" {
+                let more = if extra.is_empty() { "" } else { ",$extra".clone() }
+                return "{\"role\":\"system\",\"content\":\"${esc(text.clone())}\"$more,\"timestamp\":$timestamp}"
+            }
+            if role == "assistant" {
+                let slash = model_key.find("/") ?? std.u64.MAX
+                let (provider, model_id) = if slash == std.u64.MAX { ("", model_key.clone()) } else { (model_key[0..slash].clone(), model_key[slash + 1..model_key.len()].clone()) }
+                let stop = match stop_reason { "length" => bloodpie.ai.StopReason.Length, "toolUse" => bloodpie.ai.StopReason.ToolUse, "error" => bloodpie.ai.StopReason.Error, "aborted" => bloodpie.ai.StopReason.Aborted, _ => bloodpie.ai.StopReason.Stop }
+                return message_json(bloodpie.ai.Message { role: .Assistant, content, api: api.clone(), response_model: response_model.clone(), response_id: response_id.clone(), thinking_level: thinking_level.clone(), stop, usage, timestamp }, provider, model_id, timestamp)
+            }
+            if role == "toolResult" {
+                return message_json(bloodpie.ai.Message { role: .ToolResult, content, tool_call_id: tool_call_id.clone(), tool_name: tool_name.clone(), is_error, nested_calls: nested_calls.clone(), details: details.clone(), usage, timestamp }, "", "", timestamp)
+            }
+            message_json(bloodpie.ai.Message { role: .User, content, timestamp }, "", "", timestamp)
+        },
+        .BashExecution { command, output, exit_code, cancelled, truncated, full_output_path, excluded, timestamp, .. } => message_json(bloodpie.ai.Message { role: .User, content: [], bash_command: command.clone(), bash_output: output.clone(), bash_exit: exit_code, bash_cancelled: cancelled, bash_truncated: truncated, bash_full_path: full_output_path.clone(), bash_excluded: excluded, timestamp }, "", "", timestamp),
+        .CustomMessage { kind, text, blocks, display, details, timestamp, .. } => {
+            let content = if stored_json(blocks.clone()).is_empty() { "\"${esc(text.clone())}\"".clone() } else { stored_json(blocks.clone()) }
+            let det = if stored_json(details.clone()).is_empty() { "" } else { ",\"details\":${stored_json(details.clone())}".clone() }
+            "{\"role\":\"custom\",\"customType\":\"${esc(kind.clone())}\",\"content\":$content,\"display\":$display$det,\"timestamp\":$timestamp}"
+        },
+        .BranchSummary { parent, summary, timestamp, from_id, .. } => {
+            let from = if from_id.is_empty() { parent.clone() } else { from_id.clone() }
+            let from_json = if from.is_empty() { "null" } else { "\"${esc(from)}\"".clone() }
+            "{\"role\":\"branchSummary\",\"summary\":\"${esc(summary.clone())}\",\"fromId\":$from_json,\"timestamp\":$timestamp}"
+        },
+        .Compaction { summary, timestamp, tokens_before, .. } => "{\"role\":\"compactionSummary\",\"summary\":\"${esc(summary.clone())}\",\"tokensBefore\":$tokens_before,\"timestamp\":$timestamp}",
+        _ => "",
+    }
+}
+
+/// The conversation as `get_messages` returns it: every message entry in
+/// order, with what a compaction summarised replaced by its summary and
+/// messages an extension took out of the context left out.
+pub fn messages_json(entries: Vec<bloodpie.session.Entry>) -> str {
+    let edits = bloodpie.session.context_edits(entries.clone())
+    let ids: Vec<str> = []
+    let parts: Vec<str> = []
+    let results: Vec<bool> = []
+    for e in entries {
+        let id = bloodpie.session.entry_id(e.clone())
+        if e is .Compaction { first_kept, .. } {
+            let cut = parts.len()
+            for i in 0u64..ids.len() { if ids[i] == first_kept && cut == parts.len() { cut = i } }
+            // A tool result never opens the kept part without its call.
+            while cut > 0 && cut < parts.len() && results[cut] { cut -= 1 }
+            let kept_ids: Vec<str> = [id.clone()]
+            let kept_parts: Vec<str> = [entry_message_json(e.clone())]
+            let kept_results: Vec<bool> = [false]
+            for i in cut..parts.len() {
+                kept_ids.push(move ids[i].clone())
+                kept_parts.push(move parts[i].clone())
+                kept_results.push(move results[i])
+            }
+            ids = kept_ids
+            parts = kept_parts
+            results = kept_results
+            continue
+        }
+        let edit = bloodpie.session.context_edit_for(edits, id.clone())
+        if edit.0 && edit.1 { continue }
+        let shown = if edit.0 { replaced_entry(e.clone(), edit.2.clone()) } else { e.clone() }
+        let json = entry_message_json(shown)
+        if json.is_empty() { continue }
+        ids.push(move id)
+        parts.push(move json)
+        results.push(move (e is .Message { role: "toolResult", .. }))
+    }
+    "[${std.text.join(parts, ",")}]"
+}
+
+/// A message entry with the content an extension replaced it with.
+fn replaced_entry(e: bloodpie.session.Entry, replacement: str) -> bloodpie.session.Entry {
+    let content = bloodpie.session.replacement_content(replacement)
+    match e.clone() {
+        .Message { id, parent, role, timestamp, input_tokens, output_tokens, cache_read, cache_write, model_key, tool_call_id, tool_name, is_error, extra, api, stop_reason, thinking_level, cost_in_micro, cost_out_micro, cost_cr_micro, cost_cw_micro, cache_write_1h, reasoning, response_model, response_id, nested_calls, details, .. } => bloodpie.session.Entry.Message { id, parent, role, text: content.0.clone(), timestamp, input_tokens, output_tokens, cache_read, cache_write, model_key, blocks: content.1.clone(), tool_call_id, tool_name, is_error, extra, api, stop_reason, thinking_level, cost_in_micro, cost_out_micro, cost_cr_micro, cost_cw_micro, cache_write_1h, reasoning, response_model, response_id, nested_calls, details },
+        other => other.clone(),
+    }
+}
+
+/// The `id` member of a reply: echoed only when the command carried one (Pi
+/// rpc-types `RpcResponse`).
+fn id_member(id: str) -> str {
+    if id.is_empty() { "" } else { "\"id\":\"${esc(id)}\",".clone() }
+}
+
+/// Pi RPC response envelope: {"id"?,"type":"response","command":...,"success":...}.
 pub fn response_json(id: str, command: str, ok: bool, text: str) -> str {
     if ok {
-        "{\"type\":\"response\",\"command\":\"${esc(command)}\",\"id\":\"${esc(id)}\",\"success\":true}"
+        "{${id_member(id)}\"type\":\"response\",\"command\":\"${esc(command)}\",\"success\":true}"
     } else {
-        "{\"type\":\"response\",\"command\":\"${esc(command)}\",\"id\":\"${esc(id)}\",\"success\":false,\"error\":\"${esc(text)}\"}"
+        "{${id_member(id)}\"type\":\"response\",\"command\":\"${esc(command)}\",\"success\":false,\"error\":\"${esc(text)}\"}"
     }
 }
 
 /// Success response with a raw JSON `data` payload (Pi rpc-types).
 pub fn response_data(id: str, command: str, data: str) -> str {
-    "{\"type\":\"response\",\"command\":\"${esc(command)}\",\"id\":\"${esc(id)}\",\"success\":true,\"data\":$data}"
+    "{${id_member(id)}\"type\":\"response\",\"command\":\"${esc(command)}\",\"success\":true,\"data\":$data}"
+}
+
+/// The reply to a line that is not a JSON command (Pi rpc-mode: command "parse").
+pub fn parse_error_json(line: str) -> str {
+    let shown = line[0..line.floor_char_boundary(if line.len() > 80 { 80 } else { line.len() })].clone()
+    "{\"type\":\"response\",\"command\":\"parse\",\"success\":false,\"error\":\"Failed to parse command: ${esc(shown)}\"}"
+}
+
+/// The reply to a command this version does not have (Pi rpc-mode default case).
+pub fn unknown_command(id: str, command: str) -> str {
+    response_json(id, command, false, "Unknown command: $command")
+}
+
+/// The text of the last assistant reply as a JSON string, or `null` when
+/// there is none. A reply without text from a turn that did not end normally
+/// (stopped, failed, or only calling tools) is skipped (Pi
+/// `getLastAssistantText`).
+pub fn last_assistant_text_json(entries: Vec<bloodpie.session.Entry>) -> str {
+    let found = false
+    let last = ""
+    for e in entries {
+        if e is .Message { role: "assistant", text, blocks, stop_reason, .. } {
+            let said = ""
+            if blocks.is_empty() { said = text.clone() } else {
+                for block in bloodpie.session.content_from_blocks(blocks.clone()) { if block is .Text { text: part } { said.push(part.clone()) } }
+            }
+            if stop_reason != "stop" && said.trim().is_empty() { continue }
+            found = true
+            last = said.trim().clone()
+        }
+    }
+    if !found || last.is_empty() { "null" } else { "\"${esc(last)}\"".clone() }
 }
 
 /// Pi Model object shape (subset) for RPC model responses.
@@ -147,30 +347,267 @@ pub fn thinking_name(level: bloodpie.ai.ThinkingLevel) -> str {
     if n.is_empty() { "off" } else { n }
 }
 
-/// RPC command names (Pi rpc-commands.md subset; full list in README).
-pub fn commands() -> Vec<str> {
-    ["prompt", "steer", "follow_up", "abort", "new_session", "switch_session", "fork", "clone", "set_model", "cycle_model", "get_available_models", "set_thinking_level", "compact", "get_state", "get_messages", "bash", "abort_bash", "get_session_stats", "export_html", "get_commands"]
+/// Whether the size of the context is known. After a compaction only a later
+/// assistant reply that reported usage says how large the context is (Pi
+/// `getContextUsage`).
+pub fn context_known(entries: Vec<bloodpie.session.Entry>) -> bool {
+    let known = true
+    for e in entries {
+        match e {
+            .Compaction { .. } => { known = false },
+            .Message { role, stop_reason, input_tokens, output_tokens, cache_read, cache_write, .. } => {
+                if role == "assistant" && stop_reason != "aborted" && stop_reason != "error" && input_tokens + output_tokens + cache_read + cache_write > 0 { known = true }
+            },
+            _ => {}
+        }
+    }
+    known
 }
 
+/// A share of a whole as a JSON number with at most two decimals.
+fn percent_json(part: u64, whole: u64) -> str {
+    let hundredths = part * 10000 / whole
+    let frac = hundredths % 100
+    if frac == 0 { "${hundredths / 100}" } else if frac < 10 { "${hundredths / 100}.0$frac" } else if frac % 10 == 0 { "${hundredths / 100}.${frac / 10}" } else { "${hundredths / 100}.$frac" }
+}
+
+/// Pi `SessionStats` (agent-session.ts `getSessionStats`), counted from the
+/// stored entries. `sessionFile` is left out until the session has a file, and
+/// `contextUsage` when the model has no context window; its `tokens` and
+/// `percent` are null while the size is unknown after a compaction.
+pub fn session_stats_json(entries: Vec<bloodpie.session.Entry>, session_file: str, context_window: u64, context_tokens: u64) -> str {
+    let users: u64 = 0
+    let assistants: u64 = 0
+    let calls: u64 = 0
+    let results: u64 = 0
+    let messages: u64 = 0
+    let tok_in: u64 = 0
+    let tok_out: u64 = 0
+    let tok_cr: u64 = 0
+    let tok_cw: u64 = 0
+    let cost: u64 = 0
+    let session_id = ""
+    for e in entries {
+        match e {
+            .Header { id, .. } => { session_id = id.clone() },
+            .Usage { input_tokens, output_tokens, cache_read, cache_write, cost_in_micro, cost_out_micro, cost_cr_micro, cost_cw_micro, .. } => {
+                tok_in += input_tokens
+                tok_out += output_tokens
+                tok_cr += cache_read
+                tok_cw += cache_write
+                cost += cost_in_micro + cost_out_micro + cost_cr_micro + cost_cw_micro
+            },
+            .Compaction { usage_input, usage_output, .. } => {
+                tok_in += usage_input
+                tok_out += usage_output
+            },
+            .BranchSummary { usage_input, usage_output, .. } => {
+                tok_in += usage_input
+                tok_out += usage_output
+            },
+            .BashExecution { .. } => { messages += 1 },
+            .Message { role, input_tokens, output_tokens, cache_read, cache_write, blocks, cost_in_micro, cost_out_micro, cost_cr_micro, cost_cw_micro, .. } => {
+                messages += 1
+                if role == "user" { users += 1 }
+                if role == "toolResult" { results += 1 }
+                if role == "assistant" {
+                    assistants += 1
+                    for block in bloodpie.session.content_from_blocks(blocks.clone()) { if block is .ToolCall { .. } { calls += 1 } }
+                }
+                if role == "assistant" || role == "toolResult" {
+                    tok_in += input_tokens
+                    tok_out += output_tokens
+                    tok_cr += cache_read
+                    tok_cw += cache_write
+                    cost += cost_in_micro + cost_out_micro + cost_cr_micro + cost_cw_micro
+                }
+            },
+            _ => {}
+        }
+    }
+    let file = if session_file.is_empty() { "" } else { "\"sessionFile\":\"${esc(session_file.clone())}\",".clone() }
+    let usage = if context_window == 0 { "" }
+        else if !context_known(entries.clone()) { ",\"contextUsage\":{\"tokens\":null,\"contextWindow\":$context_window,\"percent\":null}".clone() }
+        else { ",\"contextUsage\":{\"tokens\":$context_tokens,\"contextWindow\":$context_window,\"percent\":${percent_json(context_tokens, context_window)}}".clone() }
+    "{$file\"sessionId\":\"${esc(session_id)}\",\"userMessages\":$users,\"assistantMessages\":$assistants,\"toolCalls\":$calls,\"toolResults\":$results,\"totalMessages\":$messages,\"tokens\":{\"input\":$tok_in,\"output\":$tok_out,\"cacheRead\":$tok_cr,\"cacheWrite\":$tok_cw,\"total\":${tok_in + tok_out + tok_cr + tok_cw}},\"cost\":${bloodpie.session.dollars_str(cost)}$usage}"
+}
+
+/// Every RPC command this version answers (Pi rpc-types `RpcCommand`). A
+/// `type` outside this list is answered "Unknown command".
+pub fn commands() -> Vec<str> {
+    [
+        "prompt", "steer", "follow_up", "abort", "new_session", "get_state",
+        "set_model", "cycle_model", "get_available_models",
+        "set_thinking_level", "cycle_thinking_level", "get_available_thinking_levels",
+        "set_steering_mode", "set_follow_up_mode", "clear_queue",
+        "compact", "set_auto_compaction", "set_auto_retry", "abort_retry",
+        "bash", "abort_bash",
+        "get_session_stats", "export_html", "switch_session", "fork", "clone",
+        "get_fork_messages", "get_entries", "get_tree", "get_last_assistant_text",
+        "set_session_name", "set_label", "get_messages", "get_commands",
+        // For programs that embed bloodpie: what Pi offers through its SDK.
+        "list_sessions", "import_session", "export_jsonl", "get_system_prompt",
+        "get_tools", "get_active_tools", "set_active_tools", "reload", "emit_event",
+    ]
+}
+
+/// Any text as one JSON value: the text itself when it is whole JSON,
+/// otherwise a JSON string that holds it, and `null` for no text.
+pub fn value_json(raw: str) -> str {
+    let text = raw.trim().clone()
+    if text.is_empty() { return "null" }
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(text.clone())
+    if parsed is .Some(_) { text } else { "\"${esc(raw.clone())}\"" }
+}
+
+/// A list of strings as a JSON array.
+pub fn strings_json(items: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    for item in items { parts.push(move "\"${esc(item.clone())}\"") }
+    "[${std.text.join(parts, ",")}]"
+}
+
+/// The tools of a session as JSON (Pi `getAllTools`): name, description and
+/// parameter schema, and whether the tool is declared to the model now.
+pub fn tools_json(all: Vec<bloodpie.ai.ToolDecl>, active: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    for tool in all {
+        parts.push(move "{\"name\":\"${esc(tool.name.clone())}\",\"description\":\"${esc(tool.description.clone())}\",\"parameters\":${args_json(tool.parameters_json.clone())},\"active\":${active.contains(tool.name.clone())}}")
+    }
+    "[${std.text.join(parts, ",")}]"
+}
+
+/// One row of a session listing (Pi `SessionInfo`), "" for entries that do
+/// not start with a session header. `modified` is when the session last
+/// gained a message; `allMessagesText` is only written when asked for.
+pub fn session_info_json(path: str, entries: Vec<bloodpie.session.Entry>, with_text: bool = false) -> str {
+    if entries.is_empty() { return "" }
+    let head = match entries[0].clone() {
+        .Header { id, cwd, timestamp, parent } => (id, cwd, timestamp, parent),
+        _ => return "",
+    }
+    let first = ""
+    let texts: Vec<str> = []
+    for e in entries {
+        if e is .Message { role, text, .. } && (role == "user" || role == "assistant") && !text.is_empty() {
+            if first.is_empty() && role == "user" { first = text.clone() }
+            if with_text { texts.push(move text.clone()) }
+        }
+    }
+    let name = bloodpie.session.session_name(entries.clone())
+    let shown = if first.is_empty() { "(no messages)" } else { first }
+    let out = "{\"path\":\"${esc(path.clone())}\",\"id\":\"${esc(head.0.clone())}\",\"cwd\":\"${esc(head.1.clone())}\""
+    if !name.is_empty() { out.push(",\"name\":\"${esc(name)}\"") }
+    if !head.3.is_empty() { out.push(",\"parentSessionPath\":\"${esc(head.3.clone())}\"") }
+    out.push(",\"created\":\"${bloodpie.session.iso_from_ms(head.2)}\",\"modified\":\"${bloodpie.session.iso_from_ms(bloodpie.session.last_used(entries.clone()))}\"")
+    out.push(",\"messageCount\":${bloodpie.session.message_count(entries.clone())},\"firstMessage\":\"${esc(shown)}\"")
+    if with_text { out.push(",\"allMessagesText\":\"${esc(std.text.join(texts, " "))}\"") }
+    out.push("}")
+    out
+}
+
+/// A session listing as a JSON array (Pi `SessionManager.list`): one row for
+/// each session file that could be read, the most recently used first.
+pub fn sessions_json(found: Vec<(str, Vec<bloodpie.session.Entry>)>, with_text: bool = false) -> str {
+    let rows: Vec<(u64, str)> = []
+    for session in found {
+        let row = session_info_json(session.0.clone(), session.1.clone(), with_text)
+        if !row.is_empty() { rows.push(move (bloodpie.session.last_used(session.1.clone()), row)) }
+    }
+    let taken: Vec<bool> = []
+    while taken.len() < rows.len() { taken.push(false) }
+    let parts: Vec<str> = []
+    loop (placed: u64 = 0) {
+        if placed >= rows.len() { break }
+        let best: u64 = std.u64.MAX
+        let i: u64 = 0
+        while i < rows.len() {
+            if !taken[i] && (best == std.u64.MAX || rows[i].0 > rows[best].0) { best = i }
+            i += 1
+        }
+        taken[best] = true
+        parts.push(move rows[best].1.clone())
+        continue(placed + 1)
+    }
+    "[${std.text.join(parts, ",")}]"
+}
+
+fn raw_member(line: str, key: str) -> str fails { std.json.Bad, std.Malformed } {
+    let cur = std.json.Cursor.new(std.bytes.of_str(line.clone()).view_of())
+    match cur.get_field(key.clone())? {
+        .Some(found) => std.bytes.to_str(found.raw()?)?,
+        .None => "",
+    }
+}
+
+/// Member `key` of a command line as raw JSON, "" when the line has none.
+pub fn raw_field(line: str, key: str) -> str {
+    let got: Option<str> = try raw_member(line, key)
+    got ?? ""
+}
+
+fn member_strings(line: str, key: str) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    let cur = std.json.Cursor.new(std.bytes.of_str(line.clone()).view_of())
+    let walk = cur.field(key.clone())?
+    loop (seen: u64 = 0) {
+        if seen >= 4096 { break }
+        match walk.next_elem()? {
+            .Some(el) => { out.push(move el.as_str()?) },
+            .None => break,
+        }
+        continue(seen + 1)
+    }
+    out
+}
+
+/// The strings of array member `key` of a command line; `.None` when the
+/// line has no such member or it is not an array of strings.
+pub fn str_list_field(line: str, key: str) -> Option<Vec<str>> {
+    try member_strings(line, key)
+}
+
+/// The command a line names: the `type` of a whole JSON object, else "".
 pub fn command_of(line: str) -> str {
-    // The field readers are lenient: a cut-off line must not run as a command.
+    // A cut-off line must not run as a command.
     let parsed: Option<std.json.Value> = try std.json.Value.parse(line.clone())
     match move parsed {
-        .Some(.Object { .. }) => bloodpie.tools.json_str(line, "type"),
+        .Some(.Object { .. }) => str_field(line, "type"),
         _ => "",
     }
 }
 
-/// Pure RPC dispatch for state-free commands (hosted loop owns prompt/steer/abort).
-pub fn dispatch(line: str, model_id: str, message_count: u64) -> str {
-    let cmd = command_of(line.clone())
-    let id = bloodpie.tools.json_str(line.clone(), "id")
-    match cmd {
-        "get_state" => "{\"type\":\"response\",\"id\":\"${esc(id)}\",\"success\":true,\"data\":{\"model\":\"${esc(model_id)}\",\"messages\":$message_count}}",
-        "get_commands" => "{\"type\":\"response\",\"id\":\"${esc(id)}\",\"success\":true,\"data\":{\"commands\":${commands().len()}}}",
-        "get_available_models" => "{\"type\":\"response\",\"id\":\"${esc(id)}\",\"success\":true,\"data\":{\"models\":[]}}",
-        _ => response_json(id, cmd.clone(), false, "handled by hosted loop: $cmd"),
+/// A string member of a command object, unescaped; "" when it is absent or
+/// not a string. Members of nested objects (an image's `type`) are not taken
+/// for the command's own.
+pub fn str_field(line: str, key: str) -> str {
+    let cur = std.json.Cursor.new(std.bytes.of_str(line.clone()).view_of())
+    let got: Option<Option<str>> = try cur.opt_str(key.clone())
+    match move got {
+        .Some(.Some(value)) => value,
+        _ => "",
     }
+}
+
+/// A boolean member of a command object, or nothing when it is absent or not
+/// a boolean.
+pub fn bool_field(line: str, key: str) -> Option<bool> {
+    let cur = std.json.Cursor.new(std.bytes.of_str(line.clone()).view_of())
+    let got: Option<Option<bool>> = try cur.opt_bool(key.clone())
+    match move got {
+        .Some(.Some(value)) => .Some(value),
+        _ => .None,
+    }
+}
+
+test "command members are read as JSON, not by scanning" {
+    // An image's own type must not be taken for the command.
+    let line = "{\"images\":[{\"type\":\"image\",\"data\":\"QUJD\",\"mimeType\":\"image/png\"}],\"id\":\"a\\\"b\",\"type\":\"prompt\",\"message\":\"say \\\"hi\\\"\\nthen stop\",\"flag\":true}"
+    assert command_of(line.clone()) == "prompt"
+    assert str_field(line.clone(), "message") == "say \"hi\"\nthen stop"
+    assert str_field(line.clone(), "id") == "a\"b"
+    assert str_field(line.clone(), "missing") == "" && str_field(line.clone(), "flag") == ""
+    assert (bool_field(line.clone(), "flag") ?? false) && bool_field(line.clone(), "message") is .None && bool_field(line, "absent") is .None
 }
 
 test "only a whole JSON object names a command" {
@@ -184,7 +621,7 @@ test "pi event and message shapes" {
     assert event_json("turn_end", "{\"message\":1}") == "{\"type\":\"turn_end\",\"message\":1}"
     assert event_json("llama_progress", "loading") == "{\"type\":\"llama_progress\",\"text\":\"loading\"}"
     let u = message_json(bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text("hi there")] }, "", "", 42)
-    assert u == "{\"role\":\"user\",\"content\":\"hi there\",\"timestamp\":42}"
+    assert u == "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi there\"}],\"timestamp\":42}"
     let a = message_json(bloodpie.ai.Message { role: .Assistant, content: [bloodpie.ai.Content.Text("yo")], api: "openai-completions", stop: .Stop, usage: bloodpie.ai.Usage { input: 3, output: 2, total: 5 } }, "openai", "gpt-x", 7)
     assert a.contains("\"content\":[{\"type\":\"text\",\"text\":\"yo\"}]")
     assert a.contains("\"provider\":\"openai\"")
@@ -198,6 +635,296 @@ test "pi event and message shapes" {
 test "rpc json" {
     assert event_json("agent_settled", "hi") == "{\"type\":\"agent_settled\",\"text\":\"hi\"}"
     assert command_of("{\"type\":\"prompt\",\"message\":\"x\"}") == "prompt"
-    assert commands().len() == 20
-    assert dispatch("{\"id\":\"1\",\"type\":\"get_state\"}", "faux-1", 3).contains("\"model\":\"faux-1\"")
+    assert commands().contains("get_tree") && !commands().contains("nope")
+}
+
+test "a reply echoes the id only when the command had one" {
+    assert response_json("", "abort", true, "") == "{\"type\":\"response\",\"command\":\"abort\",\"success\":true}"
+    assert response_json("r-1", "abort", true, "") == "{\"id\":\"r-1\",\"type\":\"response\",\"command\":\"abort\",\"success\":true}"
+    let failed = response_json("", "set_model", false, "Model not found: \"a\"\n")
+    assert json_ok(failed) && !failed.contains("\"id\"")
+    let data = response_data("", "get_state", "{\"a\":1}")
+    assert json_ok(data) && data == "{\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{\"a\":1}}"
+    assert json_ok(response_data("q\"1", "get_state", "null"))
+}
+
+test "an unknown command and an unreadable line get Pi's errors" {
+    let unknown = unknown_command("4", "frobnicate")
+    assert json_ok(unknown)
+    let cur = std.json.Cursor.new(std.bytes.of_str(unknown.clone()).view_of())
+    assert (cur.opt_str("error")? ?? "") == "Unknown command: frobnicate"
+    assert (cur.opt_str("command")? ?? "") == "frobnicate" && !(cur.opt_bool("success")? ?? true)
+    let long = "{\"type\":\"prompt\",\"message\":\"${"é".repeat(60)}"
+    let parse = parse_error_json(long)
+    assert json_ok(parse)
+    assert (std.json.Cursor.new(std.bytes.of_str(parse.clone()).view_of()).opt_str("error")? ?? "").starts_with("Failed to parse command: {\"type\":\"prompt\"")
+    assert json_ok(parse_error_json("\u{01}\t\\ \"quoted\""))
+}
+
+test "the last assistant text skips replies that said nothing" {
+    let entries: Vec<bloodpie.session.Entry> = [bloodpie.session.Entry.Header { id: "s", cwd: "/", timestamp: 1 }]
+    assert last_assistant_text_json(entries.clone()) == "null"
+    entries.push(move bloodpie.session.Entry.Message { id: "e1", parent: "s", role: "assistant", text: "  the \"answer\"\n", stop_reason: "stop" })
+    assert last_assistant_text_json(entries.clone()) == "\"the \\\"answer\\\"\""
+    // A turn that only called a tool, and one that was stopped, do not replace it.
+    entries.push(move bloodpie.session.Entry.Message { id: "e2", parent: "e1", role: "assistant", text: "", stop_reason: "toolUse", blocks: "[{\"type\":\"toolCall\",\"id\":\"c\",\"name\":\"read\",\"arguments\":{}}]" })
+    entries.push(move bloodpie.session.Entry.Message { id: "e3", parent: "e2", role: "assistant", text: "", stop_reason: "aborted" })
+    assert last_assistant_text_json(entries.clone()) == "\"the \\\"answer\\\"\""
+    // A stopped reply that did say something counts.
+    entries.push(move bloodpie.session.Entry.Message { id: "e4", parent: "e3", role: "assistant", text: "half", stop_reason: "aborted" })
+    assert last_assistant_text_json(entries.clone()) == "\"half\""
+    // A reply that ended normally with no text is the last reply, and has none.
+    entries.push(move bloodpie.session.Entry.Message { id: "e5", parent: "e4", role: "assistant", text: "", stop_reason: "stop" })
+    assert last_assistant_text_json(entries) == "null"
+}
+
+/// Whether `text` is one whole JSON value.
+priv fn json_ok(text: str) -> bool {
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(text.clone())
+    parsed is .Some(_)
+}
+
+priv fn stats_entries() -> Vec<bloodpie.session.Entry> {
+    [
+        bloodpie.session.Entry.Header { id: "s-1", cwd: "/w", timestamp: 1 },
+        bloodpie.session.Entry.Message { id: "e1", parent: "s-1", role: "user", text: "read it" },
+        bloodpie.session.Entry.Message { id: "e2", parent: "e1", role: "assistant", text: "", input_tokens: 10, output_tokens: 5, cache_read: 2, cache_write: 1, blocks: "[{\"type\":\"toolCall\",\"id\":\"c1\",\"name\":\"read\",\"arguments\":{}},{\"type\":\"toolCall\",\"id\":\"c2\",\"name\":\"read\",\"arguments\":{}}]", stop_reason: "toolUse", cost_in_micro: 1500000 },
+        bloodpie.session.Entry.Message { id: "e3", parent: "e2", role: "toolResult", text: "ok", tool_call_id: "c1", tool_name: "read", input_tokens: 4, cost_out_micro: 250000 },
+        bloodpie.session.Entry.Message { id: "e4", parent: "e3", role: "toolResult", text: "ok", tool_call_id: "c2", tool_name: "read" },
+        bloodpie.session.Entry.BashExecution { id: "e5", parent: "e4", command: "ls", output: "a" },
+        bloodpie.session.Entry.Usage { id: "e6", parent: "e5", input_tokens: 100, cache_read: 50, cost_cr_micro: 250000 },
+        bloodpie.session.Entry.Custom { id: "e7", parent: "e6", kind: "session_name", data: "n" },
+    ]
+}
+
+test "session stats are whole JSON with and without a session file" {
+    let with_file = response_data("7", "get_session_stats", session_stats_json(stats_entries(), "/s/a \"b\".jsonl", 1000, 255))
+    assert json_ok(with_file)
+    let data = std.json.Cursor.new(std.bytes.of_str(with_file.clone()).view_of()).field("data")?
+    assert (data.opt_str("sessionFile")? ?? "") == "/s/a \"b\".jsonl"
+    assert (data.opt_str("sessionId")? ?? "") == "s-1"
+    assert (data.opt_u64("userMessages")? ?? 99) == 1
+    assert (data.opt_u64("assistantMessages")? ?? 99) == 1
+    assert (data.opt_u64("toolCalls")? ?? 99) == 2
+    assert (data.opt_u64("toolResults")? ?? 99) == 2
+    assert (data.opt_u64("totalMessages")? ?? 99) == 5
+    let tokens = data.field("tokens")?
+    assert (tokens.opt_u64("input")? ?? 0) == 114
+    assert (tokens.opt_u64("output")? ?? 0) == 5
+    assert (tokens.opt_u64("cacheRead")? ?? 0) == 52
+    assert (tokens.opt_u64("cacheWrite")? ?? 0) == 1
+    assert (tokens.opt_u64("total")? ?? 0) == 172
+    assert with_file.contains("\"cost\":2,")
+    let usage = data.field("contextUsage")?
+    assert (usage.opt_u64("tokens")? ?? 0) == 255
+    assert (usage.opt_u64("contextWindow")? ?? 0) == 1000
+    assert with_file.contains("\"percent\":25.5}")
+    let without = session_stats_json(stats_entries(), "", 1000, 50)
+    assert json_ok(without)
+    assert !without.contains("sessionFile") && without.starts_with("{\"sessionId\":\"s-1\"")
+    assert without.contains("\"percent\":5}")
+}
+
+test "session stats leave out or null the context size when it is unknown" {
+    let no_window = session_stats_json(stats_entries(), "", 0, 50)
+    assert json_ok(no_window) && !no_window.contains("contextUsage")
+    let compacted = stats_entries()
+    compacted.push(move bloodpie.session.Entry.Compaction { id: "e8", parent: "e7", summary: "s", first_kept: "e4" })
+    let unknown = session_stats_json(compacted.clone(), "/s/f.jsonl", 1000, 50)
+    assert json_ok(unknown)
+    assert unknown.contains("\"contextUsage\":{\"tokens\":null,\"contextWindow\":1000,\"percent\":null}")
+    compacted.push(move bloodpie.session.Entry.Message { id: "e9", parent: "e8", role: "assistant", text: "x", stop_reason: "aborted", input_tokens: 9 })
+    assert !context_known(compacted.clone())
+    compacted.push(move bloodpie.session.Entry.Message { id: "e10", parent: "e9", role: "assistant", text: "x", stop_reason: "stop", input_tokens: 9 })
+    assert context_known(compacted.clone())
+    assert session_stats_json(compacted, "", 1000, 33).contains("\"contextUsage\":{\"tokens\":33,\"contextWindow\":1000,\"percent\":3.3}")
+}
+
+priv fn role_at(messages: str, i: u64) -> str fails { std.json.Bad } {
+    std.json.Cursor.new(std.bytes.of_str(messages.clone()).view_of()).index(i)?.opt_str("role")? ?? ""
+}
+
+priv fn elem_count(list: str) -> u64 fails { std.json.Bad } {
+    let walk = std.json.Cursor.new(std.bytes.of_str(list.clone()).view_of())
+    let n: u64 = 0
+    loop (guard: u64 = 0) {
+        if guard > 100000 { break }
+        match walk.next_elem()? {
+            .Some(_) => { n += 1 },
+            .None => break,
+        }
+        continue(guard + 1)
+    }
+    n
+}
+
+priv fn shaped_entries() -> Vec<bloodpie.session.Entry> {
+    [
+        bloodpie.session.Entry.Header { id: "s-1", cwd: "/w", timestamp: 1 },
+        bloodpie.session.Entry.Message { id: "e1", parent: "s-1", role: "system", text: "", timestamp: 5, extra: "\"sections\":{\"tone\":\"brief\"}" },
+        bloodpie.session.Entry.Message { id: "e2", parent: "e1", role: "user", text: "read \"it\"", timestamp: 10 },
+        bloodpie.session.Entry.Message { id: "e3", parent: "e2", role: "assistant", text: "", timestamp: 20, input_tokens: 7, output_tokens: 3, model_key: "anthropic/claude-x", api: "anthropic-messages", stop_reason: "toolUse", thinking_level: "high", response_id: "r-1", blocks: "[{\"type\":\"thinking\",\"thinking\":\"hm\",\"thinkingSignature\":\"sig\"},{\"type\":\"toolCall\",\"id\":\"c1\",\"name\":\"read\",\"arguments\":{\"path\":\"a\"}}]" },
+        bloodpie.session.Entry.Message { id: "e4", parent: "e3", role: "toolResult", text: "body", timestamp: 30, tool_call_id: "c1", tool_name: "read", details: "{\"lines\":2}", input_tokens: 4, cost_in_micro: 500000 },
+        bloodpie.session.Entry.BashExecution { id: "e5", parent: "e4", command: "ls", output: "a\n", exit_code: 0, excluded: true, timestamp: 40 },
+        bloodpie.session.Entry.CustomMessage { id: "e6", parent: "e5", kind: "note", text: "from an extension", display: false, details: "{\"k\":1}", timestamp: 50 },
+        bloodpie.session.Entry.BranchSummary { id: "e7", parent: "e6", summary: "the other branch", from_id: "e2", timestamp: 60 },
+        bloodpie.session.Entry.Custom { id: "e8", parent: "e7", kind: "session_name", data: "n" },
+    ]
+}
+
+test "get_messages keeps roles, content blocks, usage and timestamps" {
+    let all = messages_json(shaped_entries())
+    assert json_ok(all)
+    let cur = std.json.Cursor.new(std.bytes.of_str(all.clone()).view_of())
+    assert role_at(all.clone(), 0)? == "system" && all.contains("\"sections\":{\"tone\":\"brief\"}")
+    assert role_at(all.clone(), 1)? == "user"
+    assert (cur.index(1)?.field("content")?.index(0)?.opt_str("text")? ?? "") == "read \"it\""
+    assert (cur.index(1)?.opt_u64("timestamp")? ?? 0) == 10
+    let assistant = cur.index(2)?
+    assert (assistant.opt_str("role")? ?? "") == "assistant"
+    assert (assistant.opt_str("provider")? ?? "") == "anthropic" && (assistant.opt_str("model")? ?? "") == "claude-x"
+    assert (assistant.opt_str("stopReason")? ?? "") == "toolUse" && (assistant.opt_str("thinkingLevel")? ?? "") == "high"
+    assert (assistant.field("content")?.index(0)?.opt_str("thinkingSignature")? ?? "") == "sig"
+    assert (assistant.field("content")?.index(1)?.field("arguments")?.opt_str("path")? ?? "") == "a"
+    // Cost is part of every assistant usage, also when it is zero.
+    assert (assistant.field("usage")?.field("cost")?.opt_u64("total")? ?? 9) == 0
+    assert (assistant.field("usage")?.opt_u64("totalTokens")? ?? 0) == 10
+    assert (assistant.opt_u64("timestamp")? ?? 0) == 20
+    let result = cur.index(3)?
+    assert (result.opt_str("role")? ?? "") == "toolResult" && (result.opt_str("toolCallId")? ?? "") == "c1"
+    assert (result.field("details")?.opt_u64("lines")? ?? 0) == 2
+    assert (result.field("usage")?.opt_u64("input")? ?? 0) == 4
+    assert all.contains("\"cost\":{\"input\":0.5,")
+    let shell = cur.index(4)?
+    assert (shell.opt_str("role")? ?? "") == "bashExecution" && (shell.opt_bool("excludeFromContext")? ?? false)
+    let custom = cur.index(5)?
+    assert (custom.opt_str("role")? ?? "") == "custom" && (custom.opt_str("customType")? ?? "") == "note"
+    assert (custom.opt_str("content")? ?? "") == "from an extension" && !(custom.opt_bool("display")? ?? true)
+    let branch = cur.index(6)?
+    assert (branch.opt_str("role")? ?? "") == "branchSummary" && (branch.opt_str("fromId")? ?? "") == "e2"
+    assert elem_count(all.clone())? == 7
+}
+
+test "get_messages shows a compaction as its summary and honours context edits" {
+    let entries = shaped_entries()
+    entries.push(move bloodpie.session.Entry.Compaction { id: "e9", parent: "e8", summary: "so far", first_kept: "e4", tokens_before: 900, timestamp: 70 })
+    entries.push(move bloodpie.session.Entry.Message { id: "e10", parent: "e9", role: "user", text: "next", timestamp: 80 })
+    entries.push(move bloodpie.session.Entry.ContextEdit { id: "e11", parent: "e10", target: "e6", omit: true })
+    entries.push(move bloodpie.session.Entry.ContextEdit { id: "e12", parent: "e11", target: "e10", replacement: "{\"content\":\"shorter\"}" })
+    let all = messages_json(entries)
+    assert json_ok(all)
+    let cur = std.json.Cursor.new(std.bytes.of_str(all.clone()).view_of())
+    assert role_at(all.clone(), 0)? == "compactionSummary"
+    assert (cur.index(0)?.opt_str("summary")? ?? "") == "so far" && (cur.index(0)?.opt_u64("tokensBefore")? ?? 0) == 900
+    // The kept part opens with the call, not with its orphaned result.
+    assert role_at(all.clone(), 1)? == "assistant" && role_at(all.clone(), 2)? == "toolResult"
+    assert !all.contains("from an extension")
+    assert all.contains("\"content\":[{\"type\":\"text\",\"text\":\"shorter\"}]") && !all.contains("\"text\":\"next\"")
+}
+
+test "a message keeps its own time across events" {
+    let m = bloodpie.ai.Message { role: .Assistant, content: [bloodpie.ai.Content.Text("x")], timestamp: 111 }
+    assert message_json(m, "p", "m", 999).ends_with("\"timestamp\":111}")
+    let unstamped = bloodpie.ai.Message { role: .ToolResult, content: [bloodpie.ai.Content.Text("x")], details: "not json", nested_calls: "{\"calls\":[],\"complete\":true}" }
+    let json = message_json(unstamped, "", "", 5)
+    assert json_ok(json) && json.ends_with("\"timestamp\":5}")
+    assert !json.contains("details") && json.contains("\"nestedCalls\":{\"calls\":[],\"complete\":true}")
+}
+
+test "tool events are whole JSON whatever the model sent as arguments" {
+    assert args_json("{\"path\":\"a\"}") == "{\"path\":\"a\"}" && args_json("{\"path\":\"a") == "{}" && args_json("") == "{}" && args_json("plain") == "{}"
+    let start = tool_start_json("c\"1", "read", "{\"path\":\"/a")
+    assert json_ok(start.clone()) && start == "{\"toolCallId\":\"c\\\"1\",\"toolName\":\"read\",\"args\":{}}"
+    let nested = tool_start_json("c1/2", "bash", "{\"command\":\"ls\"}", "c1")
+    assert json_ok(nested.clone()) && nested == "{\"toolCallId\":\"c1/2\",\"toolName\":\"bash\",\"parentToolCallId\":\"c1\",\"args\":{\"command\":\"ls\"}}"
+
+    let result = bloodpie.ai.Message { role: .ToolResult, content: [bloodpie.ai.Content.Text("line \"one\"\n"), bloodpie.ai.Content.Image { data: "QUJD", mime: "image/png" }], tool_call_id: "c1", tool_name: "read", details: "{\"truncated\":false}" }
+    let end = tool_end_json(result, .Some(12))
+    assert json_ok(end.clone())
+    let cur = std.json.Cursor.new(std.bytes.of_str(end.clone()).view_of())
+    assert (cur.opt_u64("durationMs")? ?? 0) == 12 && !(cur.opt_bool("isError")? ?? true)
+    assert (cur.field("result")?.field("content")?.index(0)?.opt_str("text")? ?? "") == "line \"one\"\n"
+    assert (cur.field("result")?.field("content")?.index(1)?.opt_str("mimeType")? ?? "") == "image/png"
+    assert !(cur.field("result")?.field("details")?.opt_bool("truncated")? ?? true)
+    // What a tool returned for programs travels with the result, when it is whole JSON.
+    let shaped = tool_end_json(bloodpie.ai.Message { role: .ToolResult, content: [bloodpie.ai.Content.Text("2 rows")], tool_call_id: "c4", tool_name: "query", structured: " {\"rows\":[1,2],\"count\":2}\n" }, .Some(3))
+    assert json_ok(shaped.clone())
+    assert (std.json.Cursor.new(std.bytes.of_str(shaped.clone()).view_of()).field("result")?.field("structuredContent")?.opt_u64("count")? ?? 0) == 2
+    let unshaped = tool_end_json(bloodpie.ai.Message { role: .ToolResult, content: [bloodpie.ai.Content.Text("2 rows")], tool_call_id: "c4", tool_name: "query", structured: "{\"rows\":[1," }, .Some(3))
+    assert json_ok(unshaped.clone()) && !unshaped.contains("structuredContent")
+    // A call that never ran has no duration; details that are not JSON are left out.
+    let refused = tool_end_json(bloodpie.ai.Message { role: .ToolResult, content: [bloodpie.ai.Content.Text("blocked")], tool_call_id: "c2", tool_name: "bash", is_error: true, details: "{oops" }, .None, "c1")
+    assert json_ok(refused.clone()) && !refused.contains("durationMs") && !refused.contains("details") && refused.contains("\"toolName\":\"bash\",\"parentToolCallId\":\"c1\",\"result\":") && refused.ends_with("\"isError\":true}")
+
+    // A reply cut off inside a tool call's arguments is still a whole message.
+    let cut = bloodpie.ai.Message { role: .Assistant, content: [bloodpie.ai.Content.ToolCall { id: "c3", name: "write", arguments: "{\"path\":\"a\",\"content\":\"unfinis" }], stop: .Length }
+    let written = message_json(cut, "p", "m", 5)
+    assert json_ok(written.clone()) && written.contains("\"arguments\":{}") && written.contains("\"stopReason\":\"length\"")
+}
+
+test "an appended entry is announced as whole JSON, whatever an extension stored" {
+    let usage = entry_appended_json(bloodpie.session.Entry.Usage { id: "e4", parent: "e3", kind: "extension", provider: "p", model: "m", input_tokens: 3, output_tokens: 4, timestamp: 1000 })
+    assert json_ok(usage.clone())
+    let cur = std.json.Cursor.new(std.bytes.of_str(usage).view_of()).field("entry")?
+    assert (cur.opt_str("type")? ?? "") == "usage" && (cur.opt_str("id")? ?? "") == "e4" && (cur.field("usage")?.opt_u64("totalTokens")? ?? 0) == 7
+    let edit = entry_appended_json(bloodpie.session.Entry.ContextEdit { id: "e5", parent: "e4", target: "e2", omit: true })
+    assert json_ok(edit.clone()) && edit.contains("\"type\":\"context_edit\"") && edit.contains("\"targetId\":\"e2\"")
+    let state = entry_appended_json(bloodpie.session.Entry.Custom { id: "vs-1", parent: "e5", kind: "virtual_state", data: "sticky \"fast\"" })
+    assert json_ok(state.clone()) && state.contains("\"customType\":\"virtual_state\"")
+    // Data that starts like JSON but is not: still one whole line, given as text.
+    let broken = entry_appended_json(bloodpie.session.Entry.Custom { id: "e6", parent: "e5", kind: "note", data: "{broken" })
+    assert json_ok(broken.clone())
+    assert (std.json.Cursor.new(std.bytes.of_str(broken).view_of()).field("entry")?.opt_str("data")? ?? "") == "{broken"
+}
+
+test "a session listing is whole JSON, newest first, whatever the sessions hold" {
+    let old: Vec<bloodpie.session.Entry> = [
+        bloodpie.session.Entry.Header { id: "s-old", cwd: "/w \"x\"", timestamp: 1000 },
+        bloodpie.session.Entry.Message { id: "e1", parent: "s-old", role: "system", text: "prompt", timestamp: 1000 },
+        bloodpie.session.Entry.Message { id: "e2", parent: "e1", role: "user", text: "first \"question\"\n", timestamp: 2000 },
+        bloodpie.session.Entry.Message { id: "e3", parent: "e2", role: "assistant", text: "answer\ttab", timestamp: 3000 },
+        bloodpie.session.Entry.Custom { id: "e4", parent: "e3", kind: "session_name", data: "Named \\ one" },
+    ]
+    let recent: Vec<bloodpie.session.Entry> = [
+        bloodpie.session.Entry.Header { id: "s-new", cwd: "/w", timestamp: 5000, parent: "/sessions/old.jsonl" },
+    ]
+    let not_a_session: Vec<bloodpie.session.Entry> = [bloodpie.session.Entry.Message { id: "e1", parent: "", role: "user", text: "stray" }]
+    let listed = sessions_json([("/s/old.jsonl", old.clone()), ("/s/stray.jsonl", not_a_session), ("/s/new.jsonl", recent)], true)
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(listed.clone())
+    assert parsed is .Some(_) && listed.starts_with("[")
+    let rows = std.json.Cursor.new(std.bytes.of_str(listed.clone()).view_of())
+    let newest = rows.index(0)?
+    assert (newest.opt_str("id")? ?? "") == "s-new" && (newest.opt_str("parentSessionPath")? ?? "") == "/sessions/old.jsonl"
+    assert (newest.opt_str("firstMessage")? ?? "") == "(no messages)" && (newest.opt_u64("messageCount")? ?? 9) == 0
+    assert (newest.opt_str("created")? ?? "") == "1970-01-01T00:00:05.000Z" && newest.get_field("name")? is .None
+    let older = rows.index(1)?
+    assert (older.opt_str("path")? ?? "") == "/s/old.jsonl" && (older.opt_str("cwd")? ?? "") == "/w \"x\"" && (older.opt_str("name")? ?? "") == "Named \\ one"
+    assert (older.opt_u64("messageCount")? ?? 0) == 2 && (older.opt_str("firstMessage")? ?? "") == "first \"question\"\n"
+    assert (older.opt_str("modified")? ?? "") == "1970-01-01T00:00:03.000Z" && (older.opt_str("allMessagesText")? ?? "") == "first \"question\"\n answer\ttab"
+    // The stray file is left out, and the text is only there when asked for.
+    assert !listed.contains("stray")
+    assert !session_info_json("/s/old.jsonl", old).contains("allMessagesText")
+}
+
+test "tool lists and loose values are whole JSON" {
+    let tools: Vec<bloodpie.ai.ToolDecl> = [
+        bloodpie.ai.ToolDecl { name: "read", description: "Read a \"file\"\n", parameters_json: "{\"type\":\"object\"}" },
+        bloodpie.ai.ToolDecl { name: "odd", description: "", parameters_json: "{\"type\":" },
+    ]
+    let listed = tools_json(tools, ["odd"])
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(listed.clone())
+    assert parsed is .Some(_) && listed.starts_with("[")
+    let rows = std.json.Cursor.new(std.bytes.of_str(listed.clone()).view_of())
+    assert (rows.index(0)?.opt_str("description")? ?? "") == "Read a \"file\"\n" && !(rows.index(0)?.opt_bool("active")? ?? true)
+    assert (rows.index(0)?.field("parameters")?.opt_str("type")? ?? "") == "object"
+    // A schema that is not whole JSON becomes an empty object.
+    assert (rows.index(1)?.opt_bool("active")? ?? false) && rows.index(1)?.field("parameters")?.kind()? == .Object
+    assert strings_json(["a \"b\"", "c"]) == "[\"a \\\"b\\\"\",\"c\"]" && strings_json([]) == "[]"
+    assert value_json("{\"ok\":true}") == "{\"ok\":true}" && value_json(" 12 ") == "12" && value_json("") == "null"
+    assert value_json("plain \"text\"") == "\"plain \\\"text\\\"\"" && value_json("{\"cut\":") == "\"{\\\"cut\\\":\""
+    let line = "{\"type\":\"emit_event\",\"channel\":\"c\",\"data\":{\"n\":[1,2]},\"toolNames\":[\"read\",\"bash\"],\"bad\":[1]}"
+    assert raw_field(line, "data") == "{\"n\":[1,2]}" && raw_field(line, "absent").is_empty() && raw_field("{\"cut", "data").is_empty()
+    let names: Vec<str> = str_list_field(line, "toolNames") ?? []
+    assert names.len() == 2 && names[0] == "read" && names[1] == "bash"
+    assert str_list_field(line, "bad") is .None && str_list_field(line, "absent") is .None && str_list_field(line, "channel") is .None
 }
