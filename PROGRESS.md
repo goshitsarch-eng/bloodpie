@@ -161,10 +161,14 @@ pkg/ui draws no title bar. GNOME's compositor (checked on Mutter 50.1, headless)
 | Linux x86-64, desktop | yes | yes | X11 (Xvfb) and Wayland (Weston, Mutter) with software rendering; one frame in Ubuntu 22.04 and Fedora containers. Not yet on a real GPU | tar.gz, deb, rpm | no |
 | Linux ARM64, command line | yes (cross) | session, provider and terminal tests on ARM hardware; no unit tests | ARM hardware; same distributions under QEMU | tar.gz, deb, rpm | no |
 | Linux ARM64, desktop | yes (cross) | no | one frame on ARM hardware (trial build) and in Ubuntu 22.04 and Fedora under QEMU | tar.gz, deb, rpm | no |
-| macOS arm64 / Intel | not tried (needs a rented Mac) | | | | |
-| Windows x64 / ARM64 | not tried (experimental in Blood) | | | | |
+| macOS arm64 / Intel, command line and terminal | code generation only (LLVM IR); not linked (needs a Mac) | no | no | no | no |
+| Windows x64 / ARM64, terminal | code generation only (LLVM IR); not linked | no | no | no | no |
+| Windows x64 / ARM64, command line | no: `poll` in `watch_controls` (`rpc_dispatch.blood`) is Unix-only | no | no | no | no |
+| macOS and Windows desktop | not tried | | | | |
 
 Release: `scripts/release-linux.sh`, then `scripts/test-packages.sh dist/release` and `dist/release-arm64`. Binaries need glibc 2.34.
+
+Last release: `ce4abf8`, x86-64 and ARM64 (2026-12-29). Unit tests 145 and desktop 16 passed in the release container, and eight install checks passed for each architecture (ARM64 under QEMU). On ARM hardware the released command line passed 43 session and 40 provider scenarios and the terminal test, and the released desktop rendered a reply off-screen.
 
 ## Known limits from Blood 0.0.25 `ui` on Linux
 
