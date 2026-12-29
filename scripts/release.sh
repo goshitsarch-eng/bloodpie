@@ -1,5 +1,6 @@
 #!/bin/sh
-# Build and exercise a local release candidate. This never uploads files.
+# Build and exercise a local release-candidate tarball (-rc-). This never uploads files.
+# Published release archives, deb/rpm packages and SHA256SUMS come from scripts/package.py.
 set -eu
 cd "$(dirname "$0")/.."
 export PATH="$PATH:$HOME/.blood/bin"
@@ -21,19 +22,25 @@ version="$(printf '%s\n' "$reported" | awk 'NR==1 && $1=="bloodpie" {print $2}')
 case "$version" in ''|*[!0-9A-Za-z.-]*) echo "Invalid binary version" >&2; exit 1;; esac
 name="bloodpie-$version-rc-$(uname -s | tr '[:upper:]' '[:lower:]')-$(uname -m)"
 stage="$work/$name"
-mkdir "$stage"
+mkdir -p "$stage/examples/extensions"
 mv "$work/bloodpie" "$work/bloodpie-tui" "$work/bloodpie-chord" "$stage/"
-cp catalog.json bloodpie-goal.py bloodpie_memory.py README.md GUIDE.md CHANGELOG.md PARITY.md RELEASE-AUDIT.md LICENSE "$stage/"
+ln -sf bloodpie "$stage/bloodpie-rpc"
+cp catalog.json bloodpie-goal.py bloodpie_memory.py README.md GUIDE.md CHANGELOG.md EXTENSIONS.md NOTICE.md PARITY.md RELEASE-AUDIT.md LICENSE "$stage/"
+cp examples/extensions/*.lua "$stage/examples/extensions/"
 cat >"$stage/INSTALL" <<'EOF'
 Bloodpie preview build
 Read RELEASE-AUDIT.md before connecting accounts. Use a compatible native
 runtime. On Linux the binaries require glibc. No Blood compiler is needed.
 
-Run locally with BLOODPIE_HTTP=0 ./bloodpie or install from this directory
+Run locally with ./bloodpie --echo (or BLOODPIE_HTTP=0 ./bloodpie), or install
+from this directory:
     mkdir -p "$HOME/.local/bin" "$HOME/.bloodpie/agent"
-    cp bloodpie bloodpie-tui bloodpie-chord bloodpie-goal.py bloodpie_memory.py "$HOME/.local/bin/"
+    cp bloodpie bloodpie-tui bloodpie-chord bloodpie-goal.py bloodpie_memory.py CHANGELOG.md "$HOME/.local/bin/"
+    ln -sf bloodpie "$HOME/.local/bin/bloodpie-rpc"
     test -e "$HOME/.bloodpie/agent/catalog.json" || cp catalog.json "$HOME/.bloodpie/agent/"
 Add ~/.local/bin to PATH. If an older catalog exists, review before replacing.
+Keep GUIDE.md and LICENSE out of ~/.local/bin so `bloodpie update` treats that
+copy as a local install rather than an unpacked release archive.
 EOF
 
 python3 scripts/test-session-contracts.py "$stage/bloodpie"
@@ -57,7 +64,8 @@ tar -czf "$work/$name.tar.gz" -C "$work" "$name"
     fi
     cd home
     tar -xzf "../$name.tar.gz"
-    env -i HOME="$PWD" PATH="$PATH" BLOODPIE_HTTP=0 "./$name/bloodpie" --echo -p "release smoke" | grep -F "release smoke"
+    env -i HOME="$PWD" PATH="$PATH" PI_OFFLINE=1 BLOODPIE_HTTP=0 "./$name/bloodpie" --echo -p "release smoke" | grep -F "release smoke"
+    printf '{"id":"1","type":"get_state"}\n' | env -i HOME="$PWD" PATH="$PATH" PI_OFFLINE=1 BLOODPIE_HTTP=0 "./$name/bloodpie-rpc" --echo --no-session | grep -F '"command":"get_state"'
 )
 mv "$work/$name.tar.gz" "$work/$name.tar.gz.sha256" dist/
 echo "dist/$name.tar.gz"
