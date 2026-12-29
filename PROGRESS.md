@@ -72,6 +72,14 @@ The sidebar shows how long ago each session was used and lists other projects; c
 - With no credential configured, print, REPL and RPC modes **answered any model with the offline echo provider, under the real model's name**. It now stands in only for `--offline` or `BLOODPIE_HTTP=0`; otherwise the request fails with `no API key for provider …`.
 - Unknown options went to the model as prompt text, `-p` without a prompt opened the REPL, and bad `--mode`/`--thinking` values were ignored. All are errors now.
 
+## Shell commands typed into the apps
+
+`!command` and `!!command` **never ran** in the terminal or desktop apps: the text went to the model as a prompt. Only the line-mode REPL ran them, and the tests called the handler directly, past the check that skipped it. They now run in the background, Esc stops them and the programs they started, prompts typed meanwhile wait their turn, and the result is saved. `scripts/test-tui.py` types them into a real terminal.
+
+## Window decorations on Linux
+
+pkg/ui draws no title bar. GNOME's compositor (checked on Mutter 50.1, headless) offers none to Wayland apps, so under GNOME the desktop app opens through XWayland; `BLOODPIE_WAYLAND=1` opts out. It runs as a native Wayland client elsewhere (checked on Weston). No run on a physical GNOME or KDE desktop.
+
 ## Long sessions, large histories
 
 | Measure | Result |
@@ -84,7 +92,7 @@ The sidebar shows how long ago each session was used and lists other projects; c
 
 ## Next
 
-1. Desktop on a real GPU and under Wayland (software rendering under X11 is all that has run).
+1. Desktop on a real GPU and a physical desktop session (only software rendering on headless X11 and Wayland servers has run).
 2. Desktop memory: about 175 MB resident with software rendering, 219 MB after listing a 4 MB session.
 
 ## Platform status
