@@ -88,9 +88,11 @@ To drive bloodpie from another program, `--mode rpc` reads JSON commands on stan
 
 ## Open Roam
 
-Run `bloodpie-chord` and open [Roam](http://127.0.0.1:8734/). Create a document, edit it and press **Ctrl+S** or **⌘S** to save. If another tab saves first, copy your changes before reloading.
+Run `bloodpie-chord` and open the link it prints (`http://127.0.0.1:8734/?token=…`). The link signs your browser in; without it the host answers nothing. Create a document, edit it and press **Ctrl+S** or **⌘S** to save. If another tab saves first, copy your changes before reloading.
 
 Chord stores documents in `chord-store.json` in the directory where you start it. Set `CHORD_STORE` to choose a different file or `CHORD_PORT` to change the port.
+
+The host makes a new secret each time it starts and keeps it beside the store, in `chord-store.json.token`, readable only by you. A script sends it with each request: `curl -H "Authorization: Bearer $(cat chord-store.json.token)" http://127.0.0.1:8734/docs`. To federate with another host, `POST /federate` takes `{"peer": "<address>", "token": "<that host's secret>"}`; the peer must be an `https://` address or `http://` on this machine.
 
 ## Recover a damaged session
 
