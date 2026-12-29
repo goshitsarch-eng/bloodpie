@@ -52,7 +52,7 @@ If the footer shows `faux/faux-1`, the offline test provider is active. Check th
 
 ## Work in chat
 
-**Enter** sends a message or queues your next message. **Esc** interrupts a running turn; what had already arrived stays on screen, and the model keeps your message and any finished tool calls. **Up** and **Down** recall prompts, **Tab** completes commands and **Page Up** and **Page Down** scroll the transcript.
+**Enter** sends a message or queues your next message. **Esc** interrupts a running turn; what had already arrived stays on screen, and the model keeps your message and any finished tool calls. **Up** and **Down** move through a long message and then recall earlier prompts, **Tab** completes commands and **Page Up** and **Page Down** scroll the transcript.
 
 **What the model did:** each tool call shows whether it worked and, where it helps, what came of it: the changed lines of an edit, or the last lines of a command's output. **Ctrl+O** shows all of every call's output and hides it again (`expand-tools` in `keybindings.json`).
 
@@ -62,7 +62,7 @@ If the footer shows `faux/faux-1`, the offline test provider is active. Check th
 
 **Copy part of a reply:** drag across visible text, then use your terminal's Copy shortcut (**Ctrl+Shift+C** on most Linux terminals, **Cmd+C** on macOS) or its right-click menu. Use `/copy` to copy the entire last reply when a clipboard tool is available. Plain **Ctrl+C** is a Bloodpie shortcut, not Copy.
 
-Mouse tracking is off by default so the terminal can highlight text. For mouse-wheel scrolling within Bloodpie, launch `BLOODPIE_MOUSE=1 bloodpie` or `BLOODPIE_MOUSE=1 bloodpie-tui`. With tracking on, many terminals let you select by holding **Shift** while dragging.
+Mouse tracking is off by default so the terminal can highlight text; scroll with **PgUp**/**PgDn**. For mouse-wheel scrolling within Bloodpie, launch `BLOODPIE_MOUSE=1 bloodpie` or `BLOODPIE_MOUSE=1 bloodpie-tui`. With tracking on, many terminals let you select by holding **Shift** while dragging.
 
 **Pick up where you left off:** `bloodpie -c` continues the last session in this folder and `bloodpie -r` lets you choose one. `--session FILE`, `--session-id`, `--fork`, `--name`, `--model`, `--provider` and `--thinking` also open the terminal app. Any other flag, such as `--no-tools` or `--repl`, opens the plain line mode, which honours all of them.
 
