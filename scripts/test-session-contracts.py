@@ -655,8 +655,11 @@ handlers = { probe = function(args) return "fixture-ran" end }
         """Settings and a summarising hook under which one long turn compacts."""
         root = self.home / '.bloodpie/agent'
         (root / 'extensions').mkdir(parents=True)
-        # A 6,000 token budget. Keeping one token keeps just the new prompt: the
-        # offline provider echoes prompts, so an older reply would stay large.
+        # A 6,000 token budget. Pi's cut keeps the newest message whole, however
+        # few tokens are to be kept. When the long turn ends that message is the
+        # offline provider's echo of the long prompt: the first checkpoint
+        # summarises the prompt, and the second, at the end of the next turn,
+        # the echo. From then on the conversation is short and stays as it is.
         (root / 'settings.json').write_text(json.dumps(dict(compaction=dict(
             enabled=True, reserveTokens=122000, keepRecentTokens=1))))
         (root / 'extensions/short.lua').write_text(
@@ -664,37 +667,42 @@ handlers = { probe = function(args) return "fixture-ran" end }
             'function on_session_before_compact(payload) return \'{"summary":"SHORT-SUMMARY"}\' end\n')
         return 'BULK ' * 8000
 
-    def assert_summarised_once(self, output):
-        self.assertEqual(output.count('"type":"compaction_start"'), 1, 'it summarised again')
+    def assert_summarised_until_short(self, output):
+        self.assertEqual(output.count('"type":"compaction_start"'), 2, 'the long turn takes two checkpoints, no more')
+        self.assertEqual(output.count('"type":"compaction_end"'), 2, 'a checkpoint was announced and not finished')
         self.assertIn('SHORT-SUMMARY', output, 'the extension summary was not used')
 
-    def test_rpc_compaction_shortens_the_conversation_once(self):
+    def test_rpc_compaction_stops_once_the_conversation_is_short(self):
         bulk = self.compaction_setup()
         prompts = [dict(type='prompt', message=m) for m in (bulk, 'second', 'third', 'fourth')]
         result = self.invoke('--mode', 'rpc', stdin=''.join(json.dumps(p) + '\n' for p in prompts))
-        self.assert_summarised_once(result.stdout)
+        self.assert_summarised_until_short(result.stdout)
         messages, = self.rpc(dict(type='get_messages'), flags=('--continue',))
         text = json.dumps(messages['data'])
         self.assertIn('SHORT-SUMMARY', text)
         self.assertIn('fourth', text)
         self.assertNotIn('BULK', text, 'resuming brought back what was summarised')
 
-    def test_repl_compaction_shortens_the_conversation_once(self):
+    def test_repl_compaction_stops_once_the_conversation_is_short(self):
         bulk = self.compaction_setup()
         result = self.invoke('--repl', stdin=f'{bulk}\nsecond\nthird\nfourth\n/quit\n')
         session, = self.session_files()
-        self.assertEqual(session.read_text().count('"type":"compaction"'), 1)
+        self.assertEqual(session.read_text().count('"type":"compaction"'), 2)
         self.assertIn('SHORT-SUMMARY', session.read_text())
         result = self.invoke('--repl', stdin='fifth\n/quit\n')
-        self.assertEqual(session.read_text().count('"type":"compaction"'), 1, 'resuming summarised again')
+        self.assertEqual(session.read_text().count('"type":"compaction"'), 2, 'resuming summarised again')
+        self.assertNotIn('BULK', json.dumps(self.rpc(dict(type='get_messages'), flags=('--continue',))[0]['data']),
+                         'resuming brought back what was summarised')
 
-    def test_print_compaction_shortens_the_conversation_once(self):
+    def test_print_compaction_stops_once_the_conversation_is_short(self):
         bulk = self.compaction_setup()
         self.invoke('-p', bulk)
-        for prompt in ('second', 'third', 'fourth'):
-            self.invoke('--continue', '-p', prompt)
+        self.invoke('--continue', '-p', 'second')
         session, = self.session_files()
-        self.assertEqual(session.read_text().count('"type":"compaction"'), 1)
+        self.assertEqual(session.read_text().count('"type":"compaction"'), 2)
+        for prompt in ('third', 'fourth'):
+            self.invoke('--continue', '-p', prompt)
+        self.assertEqual(session.read_text().count('"type":"compaction"'), 2, 'a short conversation was summarised again')
 
     def test_a_model_without_a_key_is_never_answered_by_the_echo_provider(self):
         env = dict(HOME=str(self.home), PWD=str(self.home), PATH='/usr/bin:/bin', PI_OFFLINE='1')
