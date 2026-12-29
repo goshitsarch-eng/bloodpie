@@ -30,7 +30,15 @@ def run(binary, tmp, browser):
                     break
             except OSError:
                 time.sleep(.05)
-        page.goto(base)
+        # Every request needs the secret the host made at its start: without
+        # it there is no page and no data, with the sign-in link there is.
+        token_file = Path(str(store) + ".token")
+        signin = f"{base}/?token={token_file.read_text().strip()}"
+        assert token_file.stat().st_mode & 0o777 == 0o600
+        assert page.request.get(base + "/docs").status == 401
+        assert page.goto(base).status == 401
+        assert page.goto(signin).status == 200
+        assert page.url == base + "/"
         page.click("#first")
         name = "Launch notes + café"
         page.fill("#newid", name)
@@ -50,7 +58,7 @@ def run(binary, tmp, browser):
         page.emulate_media(color_scheme="dark")
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
         other = browser.new_page()
-        other.goto(base)
+        other.goto(signin)
         other.click(".item")
         other.fill("#body", "Second draft")
         other.click("#save")
