@@ -314,8 +314,13 @@ def main():
             failures.append(f"overflow recovery: exit {r.returncode}, {r.stdout.strip()!r} {r.stderr.strip()!r}")
         elif hits.get("openai:overflow") != 2:
             failures.append(f"overflow recovery: {hits.get('openai:overflow')} requests, wanted refusal then retry")
+        # The summary is what was saved: resuming is not refused again.
+        r = subprocess.run([binary, "--model", "openai/mock", "--continue", "-p", "overflow openai:overflow"],
+                           cwd=home, env=env, capture_output=True, text=True, timeout=90, stdin=subprocess.DEVNULL)
+        if r.returncode != 0 or hits.get("openai:overflow") != 3:
+            failures.append(f"overflow resume: exit {r.returncode}, {hits.get('openai:overflow')} requests, wanted 3")
     server.shutdown()
-    total = sum(len(p) for p in PLANS.values()) + 1
+    total = sum(len(p) for p in PLANS.values()) + 2
     for failure in sorted(failures):
         print("FAIL", failure)
     print(f"{total - len(failures)}/{total} provider scenarios passed")
