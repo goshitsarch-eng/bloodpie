@@ -1,0 +1,1306 @@
+/// The Lua extension runtime (Pi extensions are TypeScript, Bloodpie's are
+/// Lua): one VM per extension kept for the session, and the host functions
+/// behind the `pi` and `ctx` objects of `bloodpie.extlua`.
+namespace bloodpie.extrt
+
+/// One extension's VM, kept between handler calls so its state survives.
+pub struct Slot {
+    path: str = "",
+    src: str = "",
+    vm: Vec<lua.Vm> = [],
+    busy: bool = false,
+}
+
+/// What a session and its extensions tell each other. One per `UiState`.
+pub struct Hub {
+    slots: Vec<Slot> = [],
+    /// Facts about the session by name, each a JSON value (`set_fact`).
+    facts: Vec<(str, str)> = [],
+    /// Values of the command-line flags extensions registered.
+    flags: Vec<(str, str)> = [],
+    /// What extensions asked the front end to do, oldest first (JSON objects).
+    actions: Vec<str> = [],
+    /// Session entry drafts made where no caller collects them.
+    drafts: Vec<str> = [],
+    /// User messages for the next model round of the running turn.
+    steer: Vec<str> = [],
+    /// Event bus messages on their way to the other extensions.
+    bus: Vec<(str, str, str)> = [],
+    /// On-screen parts extensions filled, by name (JSON objects).
+    shown: Vec<(str, str)> = [],
+    depth: u64 = 0,
+    /// Set when an extension registered something after it loaded.
+    changed: bool = false,
+    /// Every extension of the session, as the last caller that named them
+    /// all gave them: the gates a tool called from a handler must pass.
+    known: Vec<bloodpie.ext.Extension> = [],
+}
+
+/// How many VM steps one handler call may take.
+const MAX_STEPS: u64 = 5_000_000
+
+/// What one call into an extension gave back.
+pub struct Reply {
+    /// False when the extension could not be loaded or its dispatcher failed.
+    ran: bool = false,
+    /// The dispatcher's answer, a JSON object.
+    json: str = "{}",
+    error: str = "",
+    drafts: Vec<str> = [],
+    printed: Vec<str> = [],
+    details: str = "",
+    usage: bloodpie.ai.Usage = bloodpie.ai.Usage {},
+    images: Vec<(str, str)> = [],
+    /// `register_provider` records made during the call.
+    providers: Vec<str> = [],
+}
+
+priv fn put(mut pairs: Vec<(str, str)>, key: str, value: str) {
+    for i in 0..pairs.len() {
+        if pairs[i].0 == key {
+            pairs[i] = (key.clone(), value.clone())
+            return
+        }
+    }
+    pairs.push(move (key.clone(), value.clone()))
+}
+
+priv fn get(pairs: Vec<(str, str)>, key: str) -> str {
+    for p in pairs {
+        if p.0 == key { return p.1.clone() }
+    }
+    ""
+}
+
+/// Tells extensions one fact about the session. `value_json` is JSON text:
+/// `"\"high\""`, `"true"`, an object. Names in use: model, thinkingLevel,
+/// sessionFile, sessionId, sessionName, sessionDir, leafId, cwd, idle,
+/// trusted, systemPrompt, systemPromptOptions, contextUsage, settings,
+/// activeTools, allTools, models, availableModels, scopedModels, commands,
+/// editorText, toolsExpanded, themes, themeColors, width, keybindings, mode.
+pub fn set_fact(ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>, name: str, value_json: str) {
+    std.sync.Shared.with_mutex<bloodpie.codemode.UiState, ()>(ui, { mut st => put(mut st.hub.facts, name, value_json) })
+}
+
+/// A fact as JSON text ("" when nobody set it).
+pub fn fact(ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>, name: str) -> str {
+    std.sync.Shared.with_mutex<bloodpie.codemode.UiState, str>(ui, { mut st => get(st.hub.facts, name) })
+}
+
+/// A fact that is a JSON string, as text.
+priv fn fact_text(ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>, name: str) -> str {
+    value_text(json_value(fact(ui, name)))
+}
+
+/// Gives a registered command-line flag its value ("true"/"false" for a boolean flag).
+pub fn set_flag(ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>, name: str, value: str) {
+    std.sync.Shared.with_mutex<bloodpie.codemode.UiState, ()>(ui, { mut st => put(mut st.hub.flags, name, value) })
+}
+
+/// Hands over what extensions asked the front end to do since the last call.
+pub fn take_actions(ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) -> Vec<str> {
+    std.sync.Shared.with_mutex<bloodpie.codemode.UiState, Vec<str>>(ui, { mut st => std.mem.take(mut st.hub.actions) })
+}
+
+/// Hands over entry drafts made where no caller collected them.
+pub fn take_drafts(ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) -> Vec<str> {
+    std.sync.Shared.with_mutex<bloodpie.codemode.UiState, Vec<str>>(ui, { mut st => std.mem.take(mut st.hub.drafts) })
+}
+
+/// Hands over the messages extensions queued for the next model round.
+pub fn take_steer(ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) -> Vec<str> {
+    std.sync.Shared.with_mutex<bloodpie.codemode.UiState, Vec<str>>(ui, { mut st => std.mem.take(mut st.hub.steer) })
+}
+
+/// The on-screen parts extensions filled: (name, JSON object). Names are
+/// `widget:KEY`, `header`, `footer`, `editor`, `custom:N`, and the single
+/// values `workingMessage`, `workingVisible`, `workingIndicator`,
+/// `hiddenThinkingLabel`, `toolsExpanded`, `paste`.
+pub fn shown(ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) -> Vec<(str, str)> {
+    std.sync.Shared.with_mutex<bloodpie.codemode.UiState, Vec<(str, str)>>(ui, { mut st => st.hub.shown.clone() })
+}
+
+/// True once after an extension registered something past its load.
+pub fn take_changed(ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) -> bool {
+    std.sync.Shared.with_mutex<bloodpie.codemode.UiState, bool>(ui, { mut st => std.mem.replace(mut st.hub.changed, false) })
+}
+
+/// Forgets every extension VM, so the next call loads the files again (Pi `/reload`).
+pub fn reset(ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) {
+    std.sync.Shared.with_mutex<bloodpie.codemode.UiState, ()>(ui, { mut st =>
+        let kept: Vec<Slot> = []
+        for i in 0..st.hub.slots.len() {
+            if st.hub.slots[i].busy { kept.push(move Slot { path: st.hub.slots[i].path.clone(), src: "", busy: true }) }
+        }
+        st.hub.slots = kept
+        st.hub.shown.clear()
+    })
+}
+
+/// The facts object handlers see as `ctx`: what was set, plus mode, hasUI and cwd.
+pub fn facts_json(ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>, cwd: str) -> str {
+    let mode = ""
+    let pairs: Vec<(str, str)> = []
+    std.sync.Shared.with_mutex<bloodpie.codemode.UiState, ()>(ui, { mut st =>
+        mode = st.mode.clone()
+        for p in st.hub.facts { pairs.push(move p.clone()) }
+    })
+    // Bloodpie's line REPL has no Pi counterpart; it is its own mode.
+    let pi_mode = if mode == "rpc" { "rpc" } else if mode == "tui" { "tui" } else if mode == "term" { "line" } else { "print" }
+    let out = "{\"hasUI\":${!mode.is_empty()}"
+    if get(pairs, "mode").is_empty() { out.push(",\"mode\":\"$pi_mode\"") }
+    if get(pairs, "cwd").is_empty() { out.push(",\"cwd\":\"${bloodpie.rpc.esc(cwd)}\"") }
+    if get(pairs, "idle").is_empty() { out.push(",\"idle\":true") }
+    for p in pairs {
+        if p.1.trim().is_empty() { continue }
+        out.push(",\"${bloodpie.rpc.esc(p.0)}\":${p.1}")
+    }
+    out.push("}")
+    out
+}
+
+// ---- JSON and Lua values ----------------------------------------------------
+
+priv fn null_value() -> lua.Value {
+    lua.Value.Table([lua.Entry { key: lua.Value.from_str("__null"), value: lua.Value.Bool(true) }])
+}
+
+priv fn cursor_value(cur: std.json.Cursor, depth: u64, in_list: bool) -> lua.Value fails { std.json.Bad } {
+    if depth > 96 { return lua.Value.Nil }
+    match cur.kind()? {
+        .Null => if in_list { null_value() } else { lua.Value.Nil },
+        .Bool => lua.Value.Bool(cur.as_bool()?),
+        .Number => lua.Value.Num(cur.as_f64()?),
+        .Str => lua.Value.from_str(cur.as_str()?),
+        .Array => {
+            let items: Vec<lua.Entry> = []
+            let walk = cur
+            let n: i64 = 0
+            loop {
+                match walk.next_elem()? {
+                    .Some(el) => {
+                        n += 1
+                        items.push(move lua.Entry { key: lua.Value.from_i64(n), value: cursor_value(el, depth + 1, true)? })
+                    },
+                    .None => break,
+                }
+            }
+            // An empty array stays an array when it is written out again.
+            if items.is_empty() { items.push(move lua.Entry { key: lua.Value.from_str("__array"), value: lua.Value.Bool(true) }) }
+            lua.Value.Table(items)
+        },
+        .Object => {
+            let items: Vec<lua.Entry> = []
+            let walk = cur
+            loop {
+                match walk.next_field()? {
+                    .Some(f) => {
+                        let value = cursor_value(f.value, depth + 1, false)?
+                        if !value.is_nil() { items.push(move lua.Entry { key: lua.Value.from_str(f.key_str()?), value }) }
+                    },
+                    .None => break,
+                }
+            }
+            lua.Value.Table(items)
+        },
+    }
+}
+
+/// JSON text as a Lua value: objects and arrays become tables, null is nil
+/// (a `{__null = true}` table inside an array, so positions stay), an empty
+/// array is a table holding only `__array = true`. Text that is not JSON is nil.
+pub fn json_value(text: str) -> lua.Value {
+    if text.trim().is_empty() { return lua.Value.Nil }
+    let bytes = std.bytes.of_str(text)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let got: Option<lua.Value> = try cursor_value(cur, 0, false)
+    match move got {
+        .Some(v) => v,
+        .None => lua.Value.Nil,
+    }
+}
+
+priv fn write_num(x: f64, mut out: str) {
+    if !std.f64.is_finite(x) {
+        out.push("null")
+        return
+    }
+    if std.f64.trunc(x) == x && x > -9000000000000000.0 && x < 9000000000000000.0 {
+        out.push_i64(x.to_i64())
+        return
+    }
+    out.push("$x")
+}
+
+priv fn write_table(entries: Vec<lua.Entry>, mut out: str, depth: u64) {
+    if depth > 96 {
+        out.push("null")
+        return
+    }
+    let marked_list = false
+    let marked_null = false
+    let count: u64 = 0
+    let all_index = true
+    for e in entries {
+        match e.key {
+            .Str(kb) => {
+                if std.bytes.eq(kb, "__array") { marked_list = true }
+                else if std.bytes.eq(kb, "__null") { marked_null = true }
+                else {
+                    all_index = false
+                    count += 1
+                }
+            },
+            .Num(_) => { count += 1 },
+            _ => { all_index = false },
+        }
+    }
+    if marked_null && count == 0 {
+        out.push("null")
+        return
+    }
+    if count == 0 {
+        out.push(if marked_list { "[]" } else { "{}" })
+        return
+    }
+    if all_index {
+        // A list when the keys are exactly 1..count.
+        let order: Vec<u64> = []
+        while order.len() < count { order.push(move std.u64.MAX) }
+        let dense = true
+        for i in 0..entries.len() {
+            if entries[i].key is .Num(_) {
+                let k = entries[i].key.as_i64() ?? 0
+                if k < 1 || k.to_u64() > count { dense = false } else { order[k.to_u64() - 1] = i }
+            }
+        }
+        for slot in order {
+            if slot == std.u64.MAX { dense = false }
+        }
+        if dense {
+            out.push("[")
+            let first = true
+            for slot in order {
+                if !first { out.push(",") }
+                first = false
+                write_value(entries[slot].value, mut out, depth + 1)
+            }
+            out.push("]")
+            return
+        }
+    }
+    // An object, keys in order so the text does not depend on hashing.
+    let keys: Vec<(str, u64)> = []
+    for i in 0..entries.len() {
+        if entries[i].value is .Function { continue }
+        match entries[i].key {
+            .Str(kb) => {
+                let name = std.text.from_utf8_lossy(kb)
+                if name != "__array" && name != "__null" { keys.push(move (name, i)) }
+            },
+            .Num(x) => {
+                let name = ""
+                write_num(x, mut name)
+                keys.push(move (name, i))
+            },
+            _ => {},
+        }
+    }
+    keys.sort_by { a, b => std.text.cmp(a.0, b.0) }
+    out.push("{")
+    let first = true
+    for k in keys {
+        if !first { out.push(",") }
+        first = false
+        out.push("\"")
+        out.push(bloodpie.rpc.esc(k.0))
+        out.push("\":")
+        write_value(entries[k.1].value, mut out, depth + 1)
+    }
+    out.push("}")
+}
+
+priv fn write_value(v: lua.Value, mut out: str, depth: u64) {
+    match v {
+        .Nil => out.push("null"),
+        .Bool(b) => out.push(if b { "true" } else { "false" }),
+        .Num(x) => write_num(x, mut out),
+        .Str(bs) => {
+            out.push("\"")
+            out.push(bloodpie.rpc.esc(std.text.from_utf8_lossy(bs)))
+            out.push("\"")
+        },
+        .Table(entries) => write_table(entries, mut out, depth),
+        .Function => out.push("null"),
+    }
+}
+
+/// A Lua value as JSON text. A table whose keys are 1..n is an array, an
+/// empty table is `{}` (`[]` when it carries `__array`), functions are left
+/// out, object keys come sorted.
+pub fn value_json(v: lua.Value) -> str {
+    let out = ""
+    write_value(v, mut out, 0)
+    out
+}
+
+pub fn value_text(v: lua.Value) -> str {
+    match v {
+        .Str(bs) => std.text.from_utf8_lossy(bs),
+        .Num(x) => {
+            let s = ""
+            write_num(x, mut s)
+            s
+        },
+        .Bool(b) => if b { "true" } else { "false" },
+        _ => "",
+    }
+}
+
+priv fn at(args: [lua.Value], i: u64) -> lua.Value {
+    if i < args.len() { args[i].clone() } else { lua.Value.Nil }
+}
+
+priv fn text_at(args: [lua.Value], i: u64) -> str {
+    value_text(at(args, i))
+}
+
+pub fn field(v: lua.Value, key: str) -> lua.Value {
+    if v is .Table(entries) {
+        for e in entries {
+            if e.key is .Str(kb) {
+                if std.bytes.eq(kb, key) { return e.value.clone() }
+            }
+        }
+    }
+    lua.Value.Nil
+}
+
+pub fn field_text(v: lua.Value, key: str) -> str {
+    value_text(field(v, key))
+}
+
+pub fn field_true(v: lua.Value, key: str) -> bool {
+    field(v, key).as_bool() ?? false
+}
+
+/// The values of a list table, in order.
+pub fn list_of(v: lua.Value) -> Vec<lua.Value> {
+    let out: Vec<lua.Value> = []
+    if v is .Table(entries) {
+        // Where each index 1..n sits among the entries.
+        let place: Vec<u64> = []
+        while place.len() < entries.len() { place.push(move std.u64.MAX) }
+        for i in 0..entries.len() {
+            if entries[i].key is .Num(_) {
+                let k = entries[i].key.as_i64() ?? 0
+                if k >= 1 && k.to_u64() <= entries.len() { place[k.to_u64() - 1] = i }
+            }
+        }
+        for at in place {
+            if at == std.u64.MAX { break }
+            out.push(move entries[at].value.clone())
+        }
+    }
+    out
+}
+
+pub fn texts_of(v: lua.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in list_of(v) { out.push(move value_text(item)) }
+    out
+}
+
+/// The text of a Pi content value: a string, or the text blocks of a list.
+pub fn content_text(v: lua.Value) -> str {
+    if v is .Str(_) { return value_text(v) }
+    let parts: Vec<str> = []
+    for block in list_of(v) {
+        if block is .Str(_) { parts.push(move value_text(block)) }
+        else if field_text(block, "type") == "text" { parts.push(move field_text(block, "text")) }
+    }
+    std.text.join(parts, "\n")
+}
+
+// ---- Host functions ---------------------------------------------------------
+
+priv fn push_action(ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>, kind: str, args_json: str) {
+    let body = if args_json.trim().starts_with("{") && args_json.trim().len() > 2 { ",${args_json.trim()[1..args_json.trim().len()]}" } else { "}" }
+    let action = "{\"type\":\"${bloodpie.rpc.esc(kind)}\"$body"
+    std.sync.Shared.with_mutex<bloodpie.codemode.UiState, ()>(ui, { mut st =>
+        if st.hub.actions.len() < 256 { st.hub.actions.push(move action.clone()) }
+    })
+}
+
+/// Puts a typed line in front of the REPL or the RPC loop, as if it had been read.
+priv fn push_line(ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>, line: str) {
+    std.sync.Shared.with_mutex<bloodpie.codemode.UiState, ()>(ui, { mut st =>
+        if st.backlog.len() < 256 { st.backlog.push(move line.clone()) }
+    })
+}
+
+priv fn is_idle(ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) -> bool {
+    fact(ui, "idle").trim() != "false"
+}
+
+/// A user message from an extension: typed for the user when the session is
+/// idle, otherwise queued for the running turn.
+priv fn deliver_user(ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>, text: str, deliver_as: str, strict: bool) fails { lua.Error } {
+    let mode = bloodpie.codemode.ui_mode(ui)
+    if is_idle(ui) {
+        push_action(ui, "user_message", "{\"text\":\"${bloodpie.rpc.esc(text)}\"}")
+        if mode == "term" { push_line(ui, text) }
+        if mode == "rpc" { push_line(ui, "{\"type\":\"prompt\",\"message\":\"${bloodpie.rpc.esc(text)}\"}") }
+        return
+    }
+    if strict && deliver_as != "steer" && deliver_as != "followUp" {
+        fail lua.Error.host("Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.")
+    }
+    if deliver_as == "followUp" {
+        push_action(ui, "follow_up", "{\"text\":\"${bloodpie.rpc.esc(text)}\"}")
+        if mode == "rpc" {
+            std.sync.Shared.with_mutex<bloodpie.codemode.UiState, ()>(ui, { mut st => if st.rpc_follow.len() < 256 { st.rpc_follow.push(move text.clone()) } })
+        } else if mode == "term" {
+            push_line(ui, text)
+        }
+        return
+    }
+    std.sync.Shared.with_mutex<bloodpie.codemode.UiState, ()>(ui, { mut st => if st.hub.steer.len() < 256 { st.hub.steer.push(move text.clone()) } })
+}
+
+/// What an action means in the front end the session runs in. The REPL and
+/// the RPC loop read these as if the user had sent them; the terminal app
+/// and the desktop app take them with `take_actions`.
+priv fn act(ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>, kind: str, args: lua.Value) {
+    push_action(ui, kind, value_json(args))
+    let mode = bloodpie.codemode.ui_mode(ui)
+    if mode == "term" {
+        let line = match kind {
+            "set_session_name" => "/name ${field_text(args, "name")}",
+            "set_thinking_level" => "/thinking ${field_text(args, "level")}",
+            "set_model" => "/model ${field_text(args, "provider")}/${field_text(args, "id")}",
+            "new_session" => "/new",
+            "compact" => if field_text(args, "customInstructions").is_empty() { "/compact" } else { "/compact ${field_text(args, "customInstructions")}" },
+            "reload" => "/reload",
+            "shutdown" => "/quit",
+            "fork" => "/fork",
+            "switch_session" => "/resume ${field_text(args, "sessionPath")}",
+            _ => "",
+        }
+        if !line.is_empty() { push_line(ui, line) }
+    }
+    if mode == "rpc" {
+        let line = match kind {
+            "set_session_name" => "{\"type\":\"set_session_name\",\"name\":\"${bloodpie.rpc.esc(field_text(args, "name"))}\"}",
+            "set_thinking_level" => "{\"type\":\"set_thinking_level\",\"level\":\"${bloodpie.rpc.esc(field_text(args, "level"))}\"}",
+            "set_model" => "{\"type\":\"set_model\",\"provider\":\"${bloodpie.rpc.esc(field_text(args, "provider"))}\",\"modelId\":\"${bloodpie.rpc.esc(field_text(args, "id"))}\"}",
+            "new_session" => "{\"type\":\"new_session\"}",
+            "compact" => if field_text(args, "customInstructions").is_empty() { "{\"type\":\"compact\"}" } else { "{\"type\":\"compact\",\"customInstructions\":\"${bloodpie.rpc.esc(field_text(args, "customInstructions"))}\"}" },
+            "abort" => "{\"type\":\"abort\"}",
+            "fork" => "{\"type\":\"fork\",\"entryId\":\"${bloodpie.rpc.esc(field_text(args, "entryId"))}\"}",
+            "switch_session" => "{\"type\":\"switch_session\",\"sessionPath\":\"${bloodpie.rpc.esc(field_text(args, "sessionPath"))}\"}",
+            _ => "",
+        }
+        if !line.is_empty() { push_line(ui, line) }
+    }
+}
+
+priv fn shown_put(ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>, name: str, state_json: str) {
+    std.sync.Shared.with_mutex<bloodpie.codemode.UiState, ()>(ui, { mut st =>
+        if state_json.is_empty() {
+            let kept: Vec<(str, str)> = []
+            for p in st.hub.shown {
+                if p.0 != name { kept.push(move p.clone()) }
+            }
+            st.hub.shown = kept
+        } else {
+            put(mut st.hub.shown, name, state_json)
+        }
+    })
+}
+
+/// A widget: Pi's RPC request carries the placement, the other hosts show the lines.
+priv fn present_widget(ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>, notes: std.sync.Shared<std.sync.Mutex<Vec<str>>>, key: str, lines: Vec<str>, cleared: bool, placement: str) needs { std.sys.Stdio, bloodpie.ai.Deltas } {
+    if bloodpie.codemode.ui_mode(ui) == "rpc" && !cleared && !placement.is_empty() {
+        let id = bloodpie.codemode.ui_bump(ui)
+        let quoted: Vec<str> = []
+        for l in lines { quoted.push(move "\"${bloodpie.rpc.esc(l)}\"") }
+        let _sent: Option<()> = try std.sys.Stdio.write_out("{\"type\":\"extension_ui_request\",\"id\":\"ui-$id\",\"method\":\"setWidget\",\"widgetKey\":\"${bloodpie.rpc.esc(key)}\",\"widgetLines\":[${std.text.join(quoted, ",")}],\"widgetPlacement\":\"${bloodpie.rpc.esc(placement)}\"}\n")
+        return
+    }
+    bloodpie.codemode.ui_present(ui, notes, "setWidget", key, if cleared { "" } else { std.text.join(lines, "\n") })
+}
+
+priv fn ui_op(ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>, notes: std.sync.Shared<std.sync.Mutex<Vec<str>>>, ext_path: str, args: [lua.Value]) -> Vec<lua.Value> needs { std.sys.Stdio, bloodpie.ai.Deltas } {
+    let what = text_at(args, 1)
+    let mode = bloodpie.codemode.ui_mode(ui)
+    if what == "notify" {
+        let kind = text_at(args, 3)
+        bloodpie.codemode.ui_present(ui, notes, "notify", text_at(args, 2), if kind == "warning" || kind == "error" { kind } else { "info" })
+        return []
+    }
+    if what == "setStatus" {
+        bloodpie.codemode.ui_present(ui, notes, "setStatus", text_at(args, 2), text_at(args, 3))
+        return []
+    }
+    if what == "setTitle" {
+        bloodpie.codemode.ui_present(ui, notes, "setTitle", text_at(args, 2), "")
+        return []
+    }
+    if what == "setEditorText" {
+        bloodpie.codemode.ui_present(ui, notes, "set_editor_text", text_at(args, 2), "")
+        return []
+    }
+    if what == "pasteToEditor" {
+        // Pi's RPC mode falls back to replacing the editor text; so does the line REPL.
+        if mode == "tui" {
+            shown_put(ui, "paste", "{\"text\":\"${bloodpie.rpc.esc(text_at(args, 2))}\"}")
+            bloodpie.ai.Deltas.event("ui_paste", text_at(args, 2))
+        } else {
+            bloodpie.codemode.ui_present(ui, notes, "set_editor_text", text_at(args, 2), "")
+        }
+        return []
+    }
+    if what == "getToolsExpanded" {
+        return [lua.Value.Bool(fact(ui, "toolsExpanded").trim() == "true")]
+    }
+    if what == "setWorkingMessage" || what == "setWorkingVisible" || what == "setWorkingIndicator" || what == "setHiddenThinkingLabel" || what == "setToolsExpanded" {
+        // Pi draws these in its terminal app only; the state is kept for the interface.
+        let name = match what {
+            "setWorkingMessage" => "workingMessage",
+            "setWorkingVisible" => "workingVisible",
+            "setWorkingIndicator" => "workingIndicator",
+            "setHiddenThinkingLabel" => "hiddenThinkingLabel",
+            _ => "toolsExpanded",
+        }
+        let value = value_json(at(args, 2))
+        shown_put(ui, name, if at(args, 2).is_nil() { "" } else { "{\"value\":$value}" })
+        if what == "setToolsExpanded" { set_fact(ui, "toolsExpanded", value) }
+        if mode == "tui" { bloodpie.ai.Deltas.event("ui_state", "{\"name\":\"$name\",\"value\":$value}") }
+        return []
+    }
+    if what == "requestRender" {
+        if mode == "tui" { bloodpie.ai.Deltas.event("ui_render", text_at(args, 2)) }
+        return []
+    }
+    if what == "part" {
+        let slot = text_at(args, 2)
+        let cleared = at(args, 3).is_nil()
+        let lines = texts_of(at(args, 3))
+        let options = at(args, 4)
+        let placement = field_text(options, "placement")
+        let live = at(args, 5).as_bool() ?? false
+        let state = if cleared { "" } else {
+            "{\"owner\":\"${bloodpie.rpc.esc(ext_path)}\",\"lines\":${value_json(at(args, 3))},\"placement\":\"${bloodpie.rpc.esc(if placement.is_empty() { "aboveEditor" } else { placement.clone() })}\",\"live\":$live,\"overlay\":${field_true(options, "overlay")},\"options\":${if options.is_nil() { "{}" } else { value_json(options) }}}"
+        }
+        shown_put(ui, slot, state)
+        if slot.starts_with("widget:") {
+            present_widget(ui, notes, slot[7..slot.len()].clone(), lines, cleared, placement)
+        } else if slot == "header" {
+            bloodpie.codemode.ui_present(ui, notes, "setHeader", std.text.join(lines, "\n"), "")
+        } else if slot == "footer" {
+            bloodpie.codemode.ui_present(ui, notes, "setFooter", std.text.join(lines, "\n"), "")
+        } else if mode == "tui" {
+            bloodpie.ai.Deltas.event("ui_part", "{\"name\":\"${bloodpie.rpc.esc(slot)}\",\"state\":${if state.is_empty() { "null" } else { state.clone() }}}")
+        }
+        return []
+    }
+    []
+}
+
+/// Pi `truncateHead` / `truncateTail`: keep whole lines within both limits.
+priv fn truncate_op(text: str, options: lua.Value, tail: bool) -> lua.Value {
+    let max_lines = match field(options, "maxLines").as_i64() { .Some(n) => if n > 0 { n.to_u64() } else { 2000 }, .None => 2000 }
+    let max_bytes = match field(options, "maxBytes").as_i64() { .Some(n) => if n > 0 { n.to_u64() } else { 51200 }, .None => 51200 }
+    let lines = text.split("\n")
+    let total_lines = lines.len()
+    let kept: Vec<str> = []
+    let bytes: u64 = 0
+    let by = ""
+    let i: u64 = 0
+    while i < total_lines {
+        let line = if tail { lines[total_lines - 1 - i].clone() } else { lines[i].clone() }
+        if kept.len() >= max_lines {
+            by = "lines"
+            break
+        }
+        let cost = line.len() + if kept.is_empty() { 0 } else { 1 }
+        if bytes + cost > max_bytes {
+            by = "bytes"
+            break
+        }
+        bytes += cost
+        kept.push(move line)
+        i += 1
+    }
+    if tail { kept.reverse() }
+    let content = std.text.join(kept, "\n")
+    let truncated = !by.is_empty()
+    json_value("{\"content\":\"${bloodpie.rpc.esc(content)}\",\"truncated\":$truncated,\"truncatedBy\":${if truncated { "\"$by\"" } else { "null" }},\"totalLines\":$total_lines,\"totalBytes\":${text.len()},\"outputLines\":${kept.len()},\"outputBytes\":${content.len()},\"maxLines\":$max_lines,\"maxBytes\":$max_bytes}")
+}
+
+/// Pi `pi.exec(command, args, options)`: no shell, separate output streams.
+priv fn exec_op(cwd: str, command: str, args: lua.Value, options: lua.Value) -> lua.Value needs { std.sys.Process } {
+    let cmd = std.sys.command(command)
+    cmd.args = texts_of(args)
+    let dir = field_text(options, "cwd")
+    if !dir.is_empty() { cmd.cwd = dir } else if !cwd.is_empty() && cwd != "." { cmd.cwd = cwd.clone() }
+    let timeout_ms = field(options, "timeout").as_i64() ?? 0
+    if timeout_ms > 0 { cmd.timeout_ns = timeout_ms.to_u64() * 1_000_000 }
+    let ran: Option<std.sys.Output> = try std.sys.Process.run_status(cmd)
+    let .Some(o) = ran else {
+        return json_value("{\"stdout\":\"\",\"stderr\":\"${bloodpie.rpc.esc(command)}: could not be run\",\"code\":127,\"killed\":false}")
+    }
+    let code: i64 = match o.status {
+        .Code(c) => c.to_i64(),
+        .Signal(n) => 128 + n.to_i64(),
+        _ => 1,
+    }
+    json_value("{\"stdout\":\"${bloodpie.rpc.esc(o.stdout)}\",\"stderr\":\"${bloodpie.rpc.esc(o.stderr)}\",\"code\":$code,\"killed\":${o.timed_out}}")
+}
+
+/// Read-only session access for `ctx.sessionManager`, from the session file.
+priv fn session_op(ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>, what: str, arg: str) -> lua.Value needs { std.sys.Fs } {
+    let file = fact_text(ui, "sessionFile")
+    if file.is_empty() { return lua.Value.Nil }
+    let loaded: Option<Vec<bloodpie.session.Entry>> = try bloodpie.session.load(file)
+    let .Some(entries) = loaded else { return lua.Value.Nil }
+    let leaf_fact = fact_text(ui, "leafId")
+    let leaf = if !leaf_fact.is_empty() { leaf_fact } else if entries.is_empty() { "" } else { bloodpie.session.entry_id(entries[entries.len() - 1].clone()) }
+    if what == "leafId" { return if leaf.is_empty() { lua.Value.Nil } else { lua.Value.from_str(leaf) } }
+    if what == "label" {
+        for l in bloodpie.session.labels_of(entries) {
+            if l.0 == arg { return lua.Value.from_str(l.1) }
+        }
+        return lua.Value.Nil
+    }
+    if what == "header" {
+        for e in entries {
+            if e is .Header { .. } { return json_value(bloodpie.session.entry_to_pi_json(e)) }
+        }
+        return lua.Value.Nil
+    }
+    if what == "entry" || what == "leafEntry" {
+        let want = if what == "leafEntry" { leaf.clone() } else { arg.clone() }
+        for e in entries {
+            if bloodpie.session.entry_id(e) == want { return json_value(bloodpie.session.entry_to_pi_json(e)) }
+        }
+        return lua.Value.Nil
+    }
+    let picked = entries.clone()
+    if what == "branch" {
+        // `branch_path` walks from the leaf up; Pi's getBranch() starts at the root.
+        picked = bloodpie.session.branch_path(entries, if arg.is_empty() { leaf.clone() } else { arg.clone() })
+        picked.reverse()
+    }
+    let rows: Vec<str> = []
+    for e in picked {
+        if what != "tree" && e is .Header { .. } { continue }
+        rows.push(move bloodpie.session.entry_to_pi_json(e))
+    }
+    json_value("[${std.text.join(rows, ",")}]")
+}
+
+/// Files for extension code (`pi.fs`; Pi extensions use Node's `fs`). A path
+/// is taken from the working directory unless it starts with `/`.
+priv fn fs_op(cwd: str, what: str, given: str, text: str) -> lua.Value needs { std.sys.Fs } {
+    let path = bloodpie.tools.resolve_path(cwd, given)
+    if what == "read" {
+        let got: Option<str> = try std.sys.Fs.read_text(path)
+        return match got {
+            .Some(t) => lua.Value.from_str(t),
+            .None => lua.Value.Nil,
+        }
+    }
+    if what == "exists" { return lua.Value.Bool(std.sys.Fs.exists(path) ?? false) }
+    if what == "mkdir" {
+        let made: Option<()> = try std.sys.Fs.make_dir_all(path)
+        return lua.Value.Bool(made is .Some(_))
+    }
+    if what == "list" {
+        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(path) ?? []
+        let found: Vec<(str, str)> = []
+        for e in entries {
+            let kind = match e.kind {
+                .File => "file",
+                .Dir => "dir",
+                .Symlink => "symlink",
+                .Other => "other",
+            }
+            found.push(move (e.name.clone(), kind))
+        }
+        found.sort_by { a, b => std.text.cmp(a.0, b.0) }
+        let rows: Vec<str> = []
+        for f in found { rows.push(move "{\"name\":\"${bloodpie.rpc.esc(f.0)}\",\"type\":\"${f.1}\"}") }
+        return json_value("[${std.text.join(rows, ",")}]")
+    }
+    if what == "write" || what == "append" {
+        let before: str = if what == "append" { std.sys.Fs.read_text(path) ?? "" } else { "" }
+        let wrote: Option<()> = try std.sys.write_text(path, "$before$text")
+        return lua.Value.Bool(wrote is .Some(_))
+    }
+    lua.Value.Nil
+}
+
+priv fn tools_op(ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>, exts: Vec<bloodpie.ext.Extension>, what: str) -> lua.Value {
+    let published = fact(ui, if what == "active" { "activeTools" } else { "allTools" })
+    if !published.trim().is_empty() { return json_value(published) }
+    let rows: Vec<str> = []
+    for d in bloodpie.tools.declarations() {
+        if what == "active" { rows.push(move "\"${bloodpie.rpc.esc(d.name)}\"") }
+        else { rows.push(move "{\"name\":\"${bloodpie.rpc.esc(d.name)}\",\"description\":\"${bloodpie.rpc.esc(d.description)}\",\"parameters\":${if d.parameters_json.trim().starts_with("{") { d.parameters_json.clone() } else { "{}" }},\"sourceInfo\":{\"source\":\"builtin\"}}") }
+    }
+    for x in exts {
+        for d in x.decls {
+            if what == "active" { rows.push(move "\"${bloodpie.rpc.esc(d.name)}\"") }
+            else { rows.push(move "{\"name\":\"${bloodpie.rpc.esc(d.name)}\",\"description\":\"${bloodpie.rpc.esc(d.description)}\",\"parameters\":${if d.parameters_json.trim().starts_with("{") { d.parameters_json.clone() } else { "{}" }},\"sourceInfo\":{\"source\":\"extension\",\"path\":\"${bloodpie.rpc.esc(x.path)}\"}}") }
+        }
+    }
+    json_value("[${std.text.join(rows, ",")}]")
+}
+
+priv fn store_path(cwd: str) -> str {
+    "$cwd/.bloodpie/extension-store.json"
+}
+
+/// The extensions' own store: one JSON object per extension file, apart from
+/// the store model-written code mode scripts can write.
+priv fn store_op(cwd: str, ext_path: str, key: str, value: lua.Value, write: bool) -> lua.Value needs { std.sys.Fs } fails { lua.Error } {
+    let text: str = std.sys.Fs.read_text(store_path(cwd)) ?? ""
+    let all = json_value(text)
+    let mine = field(all, ext_path)
+    if !write { return field(mine, key) }
+    let entries: Vec<lua.Entry> = []
+    if mine is .Table(old) {
+        for e in old {
+            if value_text(e.key) != key { entries.push(move lua.Entry { key: e.key.clone(), value: e.value.clone() }) }
+        }
+    }
+    if !value.is_nil() { entries.push(move lua.Entry { key: lua.Value.from_str(key), value: value.clone() }) }
+    let rest: Vec<lua.Entry> = []
+    if all is .Table(others) {
+        for e in others {
+            if value_text(e.key) != ext_path { rest.push(move lua.Entry { key: e.key.clone(), value: e.value.clone() }) }
+        }
+    }
+    rest.push(move lua.Entry { key: lua.Value.from_str(ext_path), value: lua.Value.Table(entries) })
+    let next = value_json(lua.Value.Table(rest))
+    if next.len() > 4_194_304 { fail lua.Error.host("pi.store: the store is full") }
+    let made: Option<()> = try std.sys.Fs.make_dir_all("$cwd/.bloodpie")
+    let wrote: Option<()> = try std.sys.write_text(store_path(cwd), next)
+    if made is .None || wrote is .None { fail lua.Error.host("pi.store: could not save") }
+    lua.Value.Nil
+}
+
+/// The built-in tool an extension-facing `tools_*` function runs, with its arguments.
+priv fn builtin_call(name: str, args: [lua.Value]) -> (str, str) {
+    let tool = match name {
+        "tools_read" => "read",
+        "tools_write" => "write",
+        "tools_edit" => "edit",
+        "tools_bash" => "bash",
+        "tools_grep" => "grep",
+        "tools_find" => "find",
+        "tools_ls" => "ls",
+        _ => "",
+    }
+    let args_json = match tool {
+        "read" => "{\"path\":\"${bloodpie.rpc.esc(text_at(args, 0))}\"}",
+        "ls" => "{\"path\":\"${bloodpie.rpc.esc(text_at(args, 0))}\"}",
+        "write" => "{\"path\":\"${bloodpie.rpc.esc(text_at(args, 0))}\",\"content\":\"${bloodpie.rpc.esc(text_at(args, 1))}\"}",
+        "edit" => "{\"path\":\"${bloodpie.rpc.esc(text_at(args, 0))}\",\"oldText\":\"${bloodpie.rpc.esc(text_at(args, 1))}\",\"newText\":\"${bloodpie.rpc.esc(text_at(args, 2))}\"}",
+        "bash" => "{\"command\":\"${bloodpie.rpc.esc(text_at(args, 0))}\"}",
+        _ => "{\"pattern\":\"${bloodpie.rpc.esc(text_at(args, 0))}\"}",
+    }
+    (tool, args_json)
+}
+
+priv fn is_builtin(tool: str) -> bool {
+    tool == "read" || tool == "write" || tool == "edit" || tool == "bash" || tool == "grep" || tool == "find" || tool == "ls"
+}
+
+/// A tool call an extension handler makes. The other extensions' `tool_call`
+/// handlers may block or rewrite it and their `tool_result` handlers see the
+/// result, as for a call the model made; the calling extension's own handlers
+/// are not asked about its own call. Returns (text, is_error).
+priv fn nested_tool(ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>, cwd: str, ext_path: str, exts: Vec<bloodpie.ext.Extension>, tool: str, args_json: str, parent_id: str) -> (str, bool) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, bloodpie.ai.Deltas } {
+    let gate = bloodpie.ext.before_tool_gate(exts, tool, args_json, cwd, .Some(ui.share()), "", parent_id, ext_path)
+    if gate.blocked { return (if gate.reason.is_empty() { "Tool execution was blocked" } else { gate.reason.clone() }, true) }
+    let run = if is_builtin(tool) {
+        let done: Option<bloodpie.tools.Result> = try bloodpie.tools.execute(tool, gate.args, cwd)
+        match move done {
+            .Some(r) => r,
+            .None => bloodpie.tools.Result { text: "$tool: io error", is_error: true },
+        }
+    } else {
+        match bloodpie.ext.find_extension(exts, tool) {
+            .Some(owner) => bloodpie.ext.run_tool(owner, tool, gate.args, cwd, .Some(ui.share()), "", exts).result,
+            .None => bloodpie.tools.Result { text: "Tool $tool not found", is_error: true },
+        }
+    }
+    let after = bloodpie.ext.after_tool_patch(exts, tool, gate.args, bloodpie.ext.ToolPatch { text: run.text.clone(), is_error: run.is_error }, cwd, .Some(ui.share()), "", ext_path)
+    (after.text.clone(), after.is_error)
+}
+
+priv fn host_op(ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>, cwd: str, ext_path: str, exts: Vec<bloodpie.ext.Extension>, notes: std.sync.Shared<std.sync.Mutex<Vec<str>>>, appended: std.sync.Shared<std.sync.Mutex<Vec<str>>>, args: [lua.Value]) -> Vec<lua.Value> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, bloodpie.ai.Deltas } fails { lua.Error } {
+    let op = text_at(args, 0)
+    if op == "json_encode" { return [lua.Value.from_str(value_json(at(args, 1)))] }
+    if op == "json_decode" { return [json_value(text_at(args, 1))] }
+    if op == "facts" { return [json_value(facts_json(ui, cwd))] }
+    if op == "fact" { return [field(json_value(facts_json(ui, cwd)), text_at(args, 1))] }
+    if op == "now" { return [lua.Value.from_i64(std.sys.Clock.wall().ns / 1_000_000)] }
+    if op == "mono" { return [lua.Value.from_i64((std.sys.Clock.now() / 1_000_000).to_i64())] }
+    if op == "registered" {
+        std.sync.Shared.with_mutex<bloodpie.codemode.UiState, ()>(ui, { mut st => st.hub.changed = true })
+        return []
+    }
+    if op == "flag" {
+        let name = text_at(args, 1)
+        let found: Vec<str> = []
+        std.sync.Shared.with_mutex<bloodpie.codemode.UiState, ()>(ui, { mut st =>
+            for p in st.hub.flags {
+                if p.0 == name { found.push(move p.1.clone()) }
+            }
+        })
+        if found.is_empty() { return [lua.Value.Nil] }
+        return [lua.Value.from_str(found[0].clone())]
+    }
+    if op == "dialog" {
+        let method = text_at(args, 1)
+        let options = texts_of(at(args, 4))
+        let timeout_ms = at(args, 5).as_i64() ?? 0
+        let asked = bloodpie.codemode.ui_ask(ui, method, text_at(args, 2), text_at(args, 3), options, if timeout_ms > 0 { timeout_ms.to_u64() } else { 0 })
+        if method == "confirm" { return [lua.Value.Bool(asked.1 && asked.0 == "true")] }
+        if !asked.1 { return [lua.Value.Nil] }
+        if method == "select" {
+            // A typed answer is an option or its number.
+            let answer = asked.0.trim().clone()
+            for o in options {
+                if o == answer { return [lua.Value.from_str(o)] }
+            }
+            let n = std.text.parse_u64(answer) ?? 0
+            if n >= 1 && n <= options.len() { return [lua.Value.from_str(options[n - 1].clone())] }
+            return [lua.Value.Nil]
+        }
+        return [lua.Value.from_str(asked.0)]
+    }
+    if op == "ui" { return ui_op(ui, notes, ext_path, args) }
+    if op == "append_entry" {
+        let data = at(args, 2)
+        bloodpie.codemode.push_draft(appended, move "{\"type\":\"custom\",\"customType\":\"${bloodpie.rpc.esc(text_at(args, 1))}\",\"data\":${value_json(data)}}")
+        return []
+    }
+    if op == "append_usage" {
+        bloodpie.codemode.push_draft(appended, move "{\"type\":\"usage\",\"record\":${value_json(at(args, 1))}}")
+        return []
+    }
+    if op == "set_label" {
+        let label = text_at(args, 2)
+        bloodpie.codemode.push_draft(appended, move "{\"type\":\"label\",\"targetId\":\"${bloodpie.rpc.esc(text_at(args, 1))}\",\"label\":\"${bloodpie.rpc.esc(label)}\"}")
+        return []
+    }
+    if op == "send_message" {
+        let message = at(args, 1)
+        let options = at(args, 2)
+        let deliver_as = field_text(options, "deliverAs")
+        let text = content_text(field(message, "content"))
+        let idle = is_idle(ui)
+        // Stored as a custom message unless it is handed to the model as a turn of its own.
+        if (idle && field_true(options, "triggerTurn")) || (!idle && deliver_as != "nextTurn") {
+            deliver_user(ui, text, if deliver_as.is_empty() { "steer" } else { deliver_as.clone() }, false)?
+            return []
+        }
+        let details = field(message, "details")
+        let content = field(message, "content")
+        let shown_flag = field(message, "display").as_bool() ?? true
+        bloodpie.codemode.push_draft(appended, move "{\"type\":\"custom_message\",\"customType\":\"${bloodpie.rpc.esc(field_text(message, "customType"))}\",\"content\":${value_json(content)},\"display\":$shown_flag${if details.is_nil() { "" } else { ",\"details\":${value_json(details)}" }}}")
+        return []
+    }
+    if op == "send_user_message" {
+        deliver_user(ui, content_text(at(args, 1)), field_text(at(args, 2), "deliverAs"), true)?
+        return []
+    }
+    if op == "action" {
+        act(ui, text_at(args, 1), at(args, 2))
+        return []
+    }
+    if op == "set_model" {
+        let model = at(args, 1)
+        let named = value_text(model)
+        let slash = named.find("/") ?? std.u64.MAX
+        let provider = if model is .Table(_) { field_text(model, "provider") } else if slash == std.u64.MAX { "" } else { named[0..slash].clone() }
+        let id = if model is .Table(_) { field_text(model, "id") } else if slash == std.u64.MAX { named.clone() } else { named[slash + 1..named.len()].clone() }
+        if id.is_empty() { return [lua.Value.Bool(false)] }
+        act(ui, "set_model", json_value("{\"provider\":\"${bloodpie.rpc.esc(provider)}\",\"id\":\"${bloodpie.rpc.esc(id)}\"}"))
+        return [lua.Value.Bool(true)]
+    }
+    if op == "fs" { return [fs_op(cwd, text_at(args, 1), text_at(args, 2), text_at(args, 3))] }
+    if op == "exec" { return [exec_op(cwd, text_at(args, 1), at(args, 2), at(args, 3))] }
+    if op == "tools" { return [tools_op(ui, exts, text_at(args, 1))] }
+    if op == "commands" {
+        let rows: Vec<str> = []
+        for c in bloodpie.ext.commands(exts) {
+            rows.push(move "{\"name\":\"${bloodpie.rpc.esc(c.invoke)}\",\"description\":\"${bloodpie.rpc.esc(c.description)}\",\"source\":\"extension\",\"sourceInfo\":{\"source\":\"extension\",\"path\":\"${bloodpie.rpc.esc(c.path)}\"}}")
+        }
+        let listed = json_value("[${std.text.join(rows, ",")}]")
+        let more = json_value(fact(ui, "commands"))
+        let all: Vec<lua.Entry> = []
+        let n: i64 = 0
+        for v in list_of(listed) {
+            n += 1
+            all.push(move lua.Entry { key: lua.Value.from_i64(n), value: v.clone() })
+        }
+        for v in list_of(more) {
+            n += 1
+            all.push(move lua.Entry { key: lua.Value.from_i64(n), value: v.clone() })
+        }
+        return [lua.Value.Table(all)]
+    }
+    if op == "session" { return [session_op(ui, text_at(args, 1), text_at(args, 2))] }
+    if op == "pending" {
+        let waiting = std.sync.Shared.with_mutex<bloodpie.codemode.UiState, bool>(ui, { mut st => !st.hub.steer.is_empty() || !st.rpc_steering.is_empty() || !st.rpc_follow.is_empty() })
+        return [lua.Value.Bool(waiting)]
+    }
+    if op == "execute_tool" {
+        let tool = text_at(args, 1)
+        let done = nested_tool(ui, cwd, ext_path, exts, tool, value_json(at(args, 2)), text_at(args, 3))
+        return [json_value("{\"content\":[{\"type\":\"text\",\"text\":\"${bloodpie.rpc.esc(done.0)}\"}],\"isError\":${done.1}}")]
+    }
+    if op == "tool_update" {
+        bloodpie.ai.Deltas.event("tool_execution_update", "{\"toolCallId\":\"${bloodpie.rpc.esc(text_at(args, 1))}\",\"toolName\":\"${bloodpie.rpc.esc(text_at(args, 2))}\",\"partialResult\":${value_json(at(args, 3))}}")
+        return []
+    }
+    if op == "bus_emit" {
+        let channel = text_at(args, 1)
+        let data = value_json(at(args, 2))
+        std.sync.Shared.with_mutex<bloodpie.codemode.UiState, ()>(ui, { mut st =>
+            if st.hub.bus.len() < 256 { st.hub.bus.push(move (ext_path.clone(), channel.clone(), data.clone())) }
+        })
+        return []
+    }
+    if op == "truncate" { return [truncate_op(text_at(args, 1), at(args, 2), at(args, 3).as_bool() ?? false)] }
+    if op == "store_get" { return [store_op(cwd, ext_path, text_at(args, 1), lua.Value.Nil, false)?] }
+    if op == "store_set" { return [store_op(cwd, ext_path, text_at(args, 1), at(args, 2), true)?] }
+    fail lua.Error.host("unknown host call $op")
+}
+
+/// The host an extension VM runs under: the `__pi_host` door, and the
+/// `tools_*` functions routed through the other extensions' gates. Everything
+/// else goes to the layer below (`bloodpie.codemode.ToolsHost`).
+pub layer ExtHost(ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>, cwd: str, ext_path: str, exts: Vec<bloodpie.ext.Extension>, notes: std.sync.Shared<std.sync.Mutex<Vec<str>>>, appended: std.sync.Shared<std.sync.Mutex<Vec<str>>>): lua.Host needs { lua.Host, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, bloodpie.ai.Deltas } {
+    fn call(name: str, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+        if name == "__pi_host" { return host_op(ui, cwd, ext_path, exts, notes, appended, args)? }
+        if name == "tool_call" || name == "tools_call" {
+            // Nothing serves the code mode bridge for an extension: run the call here.
+            let done = nested_tool(ui, cwd, ext_path, exts, text_at(args, 0), text_at(args, 1), "")
+            return [lua.Value.from_str(done.0)]
+        }
+        let asked = builtin_call(name, args)
+        if !asked.0.is_empty() {
+            let done = nested_tool(ui, cwd, ext_path, exts, asked.0, asked.1, "")
+            if done.1 { fail lua.Error.host(done.0) }
+            return [lua.Value.from_str(done.0)]
+        }
+        lua.Host.call(name, args)?
+    }
+    fn print(line: str) {
+        lua.Host.print(line)
+    }
+}
+
+// ---- Loading and calling ------------------------------------------------------
+
+priv fn dir_of(path: str) -> str {
+    let cut = path.rfind("/") ?? std.u64.MAX
+    if cut == std.u64.MAX { "." } else if cut == 0 { "/" } else { path[0..cut].clone() }
+}
+
+/// The names in `require("name")` / `require 'name'` calls of a Lua source.
+priv fn required_names(src: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let parts = src.split("require")
+    for i in 1..parts.len() {
+        let rest = parts[i].trim_start().clone()
+        let body = if rest.starts_with("(") { rest[1..rest.len()].trim_start().clone() } else { rest }
+        if !(body.starts_with("\"") || body.starts_with("'")) { continue }
+        let quote = body[0..1].clone()
+        let tail = body[1..body.len()].clone()
+        let end = tail.find(quote) ?? std.u64.MAX
+        if end == std.u64.MAX || end == 0 || end > 128 { continue }
+        let name = tail[0..end].clone()
+        if name.contains("\n") || name.contains("..") || name.starts_with("/") { continue }
+        if !out.contains(name) { out.push(move name) }
+    }
+    out
+}
+
+/// The Lua files an extension requires, found beside it: (name, source).
+/// Only `name.lua` and `name/init.lua` under the extension's directory load.
+pub fn modules_of(path: str, src: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let dir = dir_of(path)
+    let found: Vec<(str, str)> = []
+    let queue = required_names(src)
+    let at: u64 = 0
+    while at < queue.len() && found.len() < 64 {
+        let name = queue[at].clone()
+        at += 1
+        let rel = name.replace(".", "/")
+        let direct: Option<str> = try std.sys.Fs.read_text("$dir/$rel.lua")
+        let text = match direct {
+            .Some(t) => t.clone(),
+            .None => {
+                let nested: Option<str> = try std.sys.Fs.read_text("$dir/$rel/init.lua")
+                match nested {
+                    .Some(t) => t.clone(),
+                    .None => continue,
+                }
+            },
+        }
+        for more in required_names(text) {
+            if !queue.contains(more) { queue.push(move more.clone()) }
+        }
+        found.push(move (name, text))
+    }
+    found
+}
+
+priv struct Ran {
+    loaded: bool = true,
+    answered: bool = false,
+    json: str = "{}",
+    started: str = "",
+    error: str = "",
+}
+
+priv fn dispatch_args(kind: str, a: str, b: str, c: str) -> Vec<lua.Value> {
+    [lua.Value.from_str(kind), lua.Value.from_str(a), lua.Value.from_str(b), lua.Value.from_str(c)]
+}
+
+priv fn run_in(mut vm: lua.Vm, fresh: bool, path: str, src: str, kind: str, a: str, b: str, c: str, start: bool) -> Ran needs { lua.Host, std.sys.Fs } {
+    let started = ""
+    if fresh {
+        bloodpie.codemode.register_all(mut vm)
+        let reg: Option<()> = try vm.register_fn("__pi_host")
+        if reg is .None { return Ran { loaded: false, error: "could not register the extension host" } }
+        let pre = try vm.eval_with_host("${bloodpie.codemode.prelude()}\n${bloodpie.extlua.prelude()}")
+        if pre is .Err(e) { return Ran { loaded: false, error: "extension runtime: ${e.message}" } }
+        for m in modules_of(path, src) {
+            // The name goes in as a value; only the module's own source is code.
+            let named: Option<()> = try vm.set_global("__pi_module_name", lua.Value.from_str(m.0))
+            if named is .None { return Ran { loaded: false, error: "${m.0}: could not be loaded" } }
+            let got = try vm.eval_with_host("__pi.modules[__pi_module_name] = function(...) ${m.1}\nend")
+            if got is .Err(e) { return Ran { loaded: false, error: "${m.0}: ${e.message}" } }
+        }
+        let body = try vm.eval_with_host(src)
+        if body is .Err(e) { return Ran { loaded: false, error: e.message.clone() } }
+        // A VM built in the middle of a session has missed its start.
+        if start && kind != "info" && !(kind == "event" && a == "session_start") {
+            let first = try vm.call_with_host("__pi_dispatch", dispatch_args("event", "session_start", "{\"reason\":\"startup\"}", ""))
+            if first is .Ok(v) { started = v.to_str() ?? "" }
+        }
+    }
+    let answer = try vm.call_with_host("__pi_dispatch", dispatch_args(kind, a, b, c))
+    match answer {
+        .Ok(v) => Ran { answered: true, json: v.to_str() ?? "{}", started },
+        .Err(e) => Ran { error: e.message.clone(), started },
+    }
+}
+
+/// Takes the extension's VM out of its slot for one call. `held` stays empty
+/// when there is none yet or the file changed. False when the VM is already
+/// in use further up the stack: the caller then runs a VM of its own.
+priv fn slot_take(mut hub: Hub, path: str, src: str, mut held: Vec<lua.Vm>) -> bool {
+    for i in 0..hub.slots.len() {
+        if hub.slots[i].path == path {
+            if hub.slots[i].busy { return false }
+            hub.slots[i].busy = true
+            if hub.slots[i].src != src {
+                hub.slots[i].src = src.clone()
+                hub.slots[i].vm.clear()
+                return true
+            }
+            std.mem.swap(mut hub.slots[i].vm, mut held)
+            return true
+        }
+    }
+    hub.slots.push(move Slot { path: path.clone(), src: src.clone(), busy: true })
+    true
+}
+
+priv fn slot_put(mut hub: Hub, path: str, mut held: Vec<lua.Vm>, keep: bool) {
+    for i in 0..hub.slots.len() {
+        if hub.slots[i].path == path {
+            hub.slots[i].busy = false
+            if keep { std.mem.swap(mut hub.slots[i].vm, mut held) } else { hub.slots[i].vm.clear() }
+            return
+        }
+    }
+}
+
+priv fn leave(ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) {
+    std.sync.Shared.with_mutex<bloodpie.codemode.UiState, ()>(ui, { mut st => if st.hub.depth > 0 { st.hub.depth -= 1 } })
+}
+
+/// Reports the handler errors a dispatcher answer lists (Pi `extension_error`).
+priv fn report_errors(path: str, json: str) needs { bloodpie.ai.Deltas } {
+    if !json.contains("\"errors\"") { return }
+    for item in list_of(field(json_value(json), "errors")) {
+        bloodpie.ext.report_error(path, field_text(item, "event"), field_text(item, "error"))
+    }
+}
+
+priv fn call_one(path: str, kind: str, a: str, b: str, c: str, cwd: str, ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>, exts: Vec<bloodpie.ext.Extension>, lasting: bool) -> Reply needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, bloodpie.ai.Deltas } {
+    let read: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(src) = read else { return Reply { error: "extension gone: $path" } }
+    let depth = std.sync.Shared.with_mutex<bloodpie.codemode.UiState, u64>(ui, { mut st =>
+        st.hub.depth += 1
+        st.hub.depth
+    })
+    defer leave(ui)
+    if depth > 12 { return Reply { error: "extension calls nested too deeply" } }
+    let held: Vec<lua.Vm> = []
+    let owned = std.sync.Shared.with_mutex<bloodpie.codemode.UiState, bool>(ui, { mut st => slot_take(mut st.hub, path, src, mut held) })
+    let fresh = held.is_empty()
+    if fresh {
+        let made: Option<lua.Vm> = try lua.Vm.with_limits(lua.Limits { max_steps: MAX_STEPS })
+        match move made {
+            .Some(v) => held.push(move v),
+            .None => {},
+        }
+    }
+    if held.is_empty() {
+        if owned { std.sync.Shared.with_mutex<bloodpie.codemode.UiState, ()>(ui, { mut st => slot_put(mut st.hub, path, mut held, false) }) }
+        return Reply { error: "extension: vm init failed" }
+    }
+    let out = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move out)
+    let notes = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move notes)
+    let before = bloodpie.codemode.load_store(cwd)
+    let store = std.sync.Shared.new_mutex<Vec<(str, str)>>(before.clone())
+    defer std.sync.Shared.release_mutex(move store)
+    let bridge = std.sync.Shared.new_mutex(bloodpie.codemode.ToolBridge {})
+    defer std.sync.Shared.release_mutex(move bridge)
+    let appended = bloodpie.codemode.appended_box()
+    defer std.sync.Shared.release_mutex(move appended)
+    let popped: Option<lua.Vm> = try held.pop()
+    let .Some(vm) = move popped else { return Reply { error: "extension: vm init failed" } }
+    let ran = provide { bloodpie.codemode.ToolsHost(out, cwd.clone(), store, notes, ui, bridge, appended), ExtHost(ui, cwd.clone(), path.clone(), exts, notes, appended) } {
+        run_in(mut vm, fresh, path, src, kind, a, b, c, lasting && owned)
+    }
+    vm.collect()
+    held.push(move vm)
+    // A VM whose call was cut short (the step limit, say) is not trusted
+    // again: the next call builds a new one from the file.
+    let sound = ran.loaded && ran.answered
+    if owned { std.sync.Shared.with_mutex<bloodpie.codemode.UiState, ()>(ui, { mut st => slot_put(mut st.hub, path, mut held, sound) }) }
+    // The store model-written scripts share: saved only when a handler changed it.
+    let after: Vec<(str, str)> = []
+    std.sync.Shared.with_mutex<Vec<(str, str)>, ()>(store, { mut v => for e in v { after.push(move e.clone()) } })
+    if after != before { bloodpie.codemode.save_store(cwd, after) }
+    let noted: Vec<str> = []
+    std.sync.Shared.with_mutex<Vec<str>, ()>(notes, { mut v =>
+        for n in v { noted.push(move n.clone()) }
+        v.clear()
+    })
+    for n in noted { bloodpie.ai.Deltas.event("extension_ui", n) }
+    let printed: Vec<str> = []
+    std.sync.Shared.with_mutex<Vec<str>, ()>(out, { mut items => for s in items { printed.push(move s.clone()) } })
+    let details = ""
+    std.sync.Shared.with_mutex<bloodpie.codemode.ToolBridge, ()>(bridge, { mut bx => details = bx.details.clone() })
+    report_errors(path, ran.started)
+    report_errors(path, ran.json)
+    Reply { ran: ran.answered, json: ran.json.clone(), error: ran.error.clone(), drafts: bloodpie.codemode.take_appended(appended), printed, details, usage: bloodpie.codemode.bridge_usage(bridge), images: bloodpie.codemode.bridge_images(bridge), providers: bloodpie.codemode.take_providers(bridge) }
+}
+
+/// Keeps the session's extension list when it is not the one already kept.
+priv fn remember(ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>, exts: Vec<bloodpie.ext.Extension>) {
+    std.sync.Shared.with_mutex<bloodpie.codemode.UiState, ()>(ui, { mut st =>
+        let same = st.hub.known.len() == exts.len()
+        if same {
+            for i in 0..exts.len() {
+                if st.hub.known[i].path != exts[i].path || st.hub.known[i].decls.len() != exts[i].decls.len() { same = false }
+            }
+        }
+        if !same { st.hub.known = exts.clone() }
+    })
+}
+
+/// The session's extensions as last named in full (empty when never).
+pub fn known(ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) -> Vec<bloodpie.ext.Extension> {
+    std.sync.Shared.with_mutex<bloodpie.codemode.UiState, Vec<bloodpie.ext.Extension>>(ui, { mut st => st.hub.known.clone() })
+}
+
+/// Runs the dispatcher of one extension: `__pi_dispatch(kind, a, b, c)` in
+/// its VM, which is built on first use and kept in `ui` when `lasting`. The
+/// answer is a JSON object; handler errors in it have been reported.
+/// Messages the extension put on the event bus reach the others afterwards.
+pub fn call(path: str, kind: str, a: str, b: str, c: str, cwd: str, ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>, exts: Vec<bloodpie.ext.Extension>, lasting: bool) -> Reply needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, bloodpie.ai.Deltas } {
+    if lasting && !exts.is_empty() { remember(ui, exts) }
+    let reply = call_one(path, kind, a, b, c, cwd, ui, exts, lasting)
+    loop (round: u64 = 0) {
+        if round >= 16 { break }
+        let outer = std.sync.Shared.with_mutex<bloodpie.codemode.UiState, bool>(ui, { mut st => st.hub.depth == 0 })
+        if !outer { break }
+        let mail: Vec<(str, str, str)> = std.sync.Shared.with_mutex<bloodpie.codemode.UiState, Vec<(str, str, str)>>(ui, { mut st => std.mem.take(mut st.hub.bus) })
+        if mail.is_empty() { break }
+        for m in mail {
+            for x in exts {
+                if x.path == m.0 { continue }
+                let got = call_one(x.path, "bus", m.1, m.2, "", cwd, ui, exts, lasting)
+                for d in got.drafts { reply.drafts.push(move d.clone()) }
+            }
+        }
+        continue(round + 1)
+    }
+    reply
+}
+
+/// A `Deltas` sink that keeps what it is sent, for tests.
+pub layer Recorder(seen: std.sync.Shared<std.sync.Mutex<Vec<str>>>): bloodpie.ai.Deltas {
+    fn delta(text: str) {}
+    fn event(kind: str, text: str) {
+        std.sync.Shared.with_mutex<Vec<str>, ()>(seen, { mut v => v.push(move "$kind $text") })
+    }
+}
+
+test "json and lua values convert both ways" {
+    let v = json_value("{\"a\":[1,2,{\"b\":null}],\"c\":\"x\\ny\",\"d\":true,\"e\":1.5,\"f\":{},\"g\":[],\"h\":[null]}")
+    assert value_json(v) == "{\"a\":[1,2,{}],\"c\":\"x\\ny\",\"d\":true,\"e\":1.5,\"f\":{},\"g\":[],\"h\":[null]}"
+    assert json_value("not json").is_nil()
+    assert json_value("").is_nil()
+    assert value_json(lua.Value.Nil) == "null"
+    assert value_json(json_value("[\"a\",\"b\"]")) == "[\"a\",\"b\"]"
+    assert value_json(lua.Value.Table([lua.Entry { key: lua.Value.from_str("__array"), value: lua.Value.Bool(true) }])) == "[]"
+    assert value_json(lua.Value.Table([lua.Entry { key: lua.Value.from_i64(2), value: lua.Value.from_str("b") }, lua.Entry { key: lua.Value.from_i64(1), value: lua.Value.from_str("a") }])) == "[\"a\",\"b\"]"
+    assert value_json(lua.Value.Table([lua.Entry { key: lua.Value.from_i64(2), value: lua.Value.from_str("b") }])) == "{\"2\":\"b\"}"
+    assert texts_of(json_value("[\"x\",\"y\"]")).len() == 2
+    assert content_text(json_value("[{\"type\":\"text\",\"text\":\"one\"},{\"type\":\"image\",\"data\":\"\"},{\"type\":\"text\",\"text\":\"two\"}]")) == "one\ntwo"
+}
+
+test "required sibling modules are found" {
+    assert required_names("local a = require(\"util\")\nlocal b = require 'sub.mod'\nrequire(name)\nrequire('../evil')") == ["util", "sub.mod"]
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/x/sub")?
+        std.sys.write_text("/x/util.lua", "return { n = 1, more = require('sub.mod') }")?
+        std.sys.write_text("/x/sub/mod.lua", "return 2")?
+        let found = modules_of("/x/main.lua", "local u = require('util')\nrequire('missing')")
+        assert found.len() == 2
+        assert found[0].0 == "util"
+        assert found[1].0 == "sub.mod"
+    }
+}
+
+test "truncation keeps whole lines within the limits" {
+    let head = truncate_op("a\nb\nc\nd", json_value("{\"maxLines\":2}"), false)
+    assert field_text(head, "content") == "a\nb"
+    assert field_true(head, "truncated")
+    assert field_text(head, "truncatedBy") == "lines"
+    let tail = truncate_op("a\nb\nc\nd", json_value("{\"maxLines\":2}"), true)
+    assert field_text(tail, "content") == "c\nd"
+    let whole = truncate_op("a\nb", lua.Value.Nil, false)
+    assert !field_true(whole, "truncated")
+    let small = truncate_op("aaaa\nbbbb\ncccc", json_value("{\"maxBytes\":9}"), false)
+    assert field_text(small, "content") == "aaaa\nbbbb"
+    assert field_text(small, "truncatedBy") == "bytes"
+}
