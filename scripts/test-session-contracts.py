@@ -681,6 +681,29 @@ handlers = { probe = function(args) return "fixture-ran" end }
         session, = self.session_files()
         self.assertEqual(session.read_text().count('"type":"compaction"'), 1)
 
+    def test_a_model_without_a_key_is_never_answered_by_the_echo_provider(self):
+        env = dict(HOME=str(self.home), PWD=str(self.home), PATH='/usr/bin:/bin', PI_OFFLINE='1')
+        prompt = json.dumps(dict(type='prompt', message='hi')) + '\n'
+        for args, stdin in ((('-p', 'hi'), ''), (('--repl',), 'hi\n/quit\n'), (('--mode', 'rpc'), prompt)):
+            with self.subTest(args=args):
+                result = subprocess.run(
+                    [BINARY, '--no-session', '--model', 'anthropic/claude-sonnet-4-5', *args], cwd=self.home,
+                    env=env, input=stdin, timeout=30, capture_output=True, text=True)
+                self.assertNotIn('faux(', result.stdout)
+                self.assertIn('no API key', result.stdout + result.stderr)
+
+    def test_command_line_mistakes_do_not_reach_the_model(self):
+        for args, expected in ((('--no-sesion', '-p', 'hi'), 'unknown option --no-sesion'),
+                               (('-p',), 'there is no prompt'),
+                               (('--mode', 'yaml', 'hi'), 'unknown mode yaml'),
+                               (('--export', '/nonexistent.jsonl'), 'cannot read session')):
+            with self.subTest(args=args):
+                result = self.invoke(*args, check=False)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn(expected, result.stderr)
+                self.assertNotIn('faux(', result.stdout)
+                self.assertEqual(self.session_files(), set())
+
     def test_rpc_no_session_writes_nothing(self):
         self.rpc(dict(type='prompt', message='unsaved-turn'), dict(type='set_session_name', name='unsaved-name'),
                  flags=('--no-session',))
