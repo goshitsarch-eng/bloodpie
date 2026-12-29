@@ -131,12 +131,15 @@ def run(binary, home, count, track_mouse=False):
         assert [m["output"].strip() for m in ran] == ["shell-42"], ran
         assert not any('faux(faux-1): !sleep' in line for line in copies())
         # Escape stops a running command instead of waiting it out.
-        os.write(master, b"!sleep 40; echo outlived-escape\r")
+        os.write(master, b"!sleep 41.25; echo outlived-escape\r")
         for _ in range(100):
             if select.select([master], [], [], .01)[0]:
                 os.read(master, 65536)
         os.write(master, b"\x1b")
         wait_for_reply(master, sessions, b'bash: cancelled')
+        # The programs the shell started go with it.
+        left = subprocess.run(["pgrep", "-f", "sleep 41[.]25"], capture_output=True, text=True).stdout.split()
+        assert not left, f"still running after Escape: {left}"
         os.write(master, b"after escape\r")
         wait_for_reply(master, sessions, b'faux(faux-1): after escape"')
         os.write(master, b"\x04")
