@@ -53,6 +53,8 @@ Compiler memory can be capped further: `BLOOD_JOBS=1 BLOOD_THREADS=1 BLOOD_WORKE
 
 A native window over the same core as the terminal UI. Clicks and keys become terminal events handled by `tuiapp.handle_event`, and worker messages go through `tuiapp.step`, so commands, pickers, steering and sign-in are not written twice. Build with `python3 scripts/build-gui.py` (assembles a workspace under `dist/`; the root package stays standalone).
 
+The sidebar shows how long ago each session was used and lists other projects; clicking one, or `/open DIR`, opens it in a new window with its own trust decision.
+
 `tuiapp.blood` changed only by moving code into `boot_state`, `step` and `handle_event`. It was reindented, so merge with `git merge -Xignore-space-change`.
 
 ## RPC sessions
@@ -68,7 +70,7 @@ A native window over the same core as the terminal UI. Clicks and keys become te
 ## Next
 
 1. TUI and CLI improvements.
-2. Desktop: opening another project from the window; long-session soak test; memory use (about 175 MB resident with software rendering).
+2. Desktop: long-session soak test; memory use (about 175 MB resident with software rendering; 219 MB after listing a 4 MB session).
 
 ## Platform status
 
