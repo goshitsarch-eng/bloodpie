@@ -37,27 +37,27 @@ Still read from a project without trust, judged low risk: `AGENTS.md`/`CLAUDE.md
 
 ## Measurements (cold build, 4 vCPU)
 
-`9a9ba71` and `29024b9` built the same way on the same day, with the compile cache set aside and `blood check` run first.
+`9a9ba71` (2026-12-28) and `68fa889` (2026-12-29) built the same way on the same machine, with the compile cache set aside and `blood check` run first.
 
 | Target | Peak memory, before → after | Time, before → after | Size, before → after |
 |---|---|---|---|
-| `bloodpie` | 20.50 → 10.46 GiB | 127 → 46 s | 13.12 → 10.32 MB |
-| `bloodpie-tui` | 2.53 → 2.03 GiB | 12 → 9 s | 9.15 → 8.85 MB |
-| `bloodpie-chord` | 0.74 → 0.73 GiB | 4 → 4 s | 2.58 → 2.58 MB |
+| `bloodpie` | 20.50 → 9.23 GiB | 127 → 44 s | 13.12 → 10.47 MB |
+| `bloodpie-tui` | 2.53 → 2.31 GiB | 12 → 9 s | 9.15 → 9.02 MB |
+| `bloodpie-chord` | 0.74 → 0.73 GiB | 4 → 5 s | 2.58 → 2.58 MB |
 
-Type check 14 s / 1.6 GiB. Unit tests: 114 at the baseline, 155 now, plus 19 for the desktop app. Session contracts, provider scenarios, 24 offline scenarios, model picker, login and a 1,003-turn terminal session all pass.
+Type check 15 s / 1.6 GiB. Unit tests: 114 at the baseline, 158 now, plus 19 for the desktop app. Session contracts, provider scenarios, 24 offline scenarios, model picker, login and a 1,003-turn terminal session all pass.
 
-`BLOOD_JOBS=1 BLOOD_THREADS=1 BLOOD_WORKERS=1` builds `bloodpie` with a 5.8 GiB peak, at more than twice the time. What is left is inherent size: 26k functions, with only `agent.run_tools` and `agent.run_hosted_traced` still compiled twice.
+`BLOOD_JOBS=1 BLOOD_THREADS=1 BLOOD_WORKERS=1` built `bloodpie` with a 5.8 GiB peak at `29024b9`, at more than twice the time. What is left is inherent size: 26k functions, with only `agent.run_tools` and `agent.run_hosted_traced` still compiled twice.
 
 ### Runtime (offline provider, full model catalog), before → after
 
 | Measure | Result |
 |---|---|
 | `--version` | 0.5 ms |
-| One print-mode turn | 13.5 → 13.5 ms |
-| RPC idle memory | 17.4 → 16.8 MiB; 0 ms CPU over 10 s; `get_state` median 0.03 ms |
-| RPC after 500 turns | 19.3 → 17.4 MiB |
-| TUI idle | 17.5 → 16.6 MiB, no CPU, nothing written |
+| One print-mode turn | 13.5 → 13.7 ms |
+| RPC idle memory | 17.4 → 17.0 MiB; 0 ms CPU over 10 s; `get_state` median 0.03 ms |
+| RPC after 500 turns | 19.3 → 17.9 MiB |
+| TUI idle | 17.5 → 17.2 MiB, no CPU, nothing written |
 
 ## Desktop app (`gui/`)
 
