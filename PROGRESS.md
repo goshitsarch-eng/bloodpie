@@ -62,12 +62,16 @@ A native window over the same core as the terminal UI. Clicks and keys become te
 
 ## Platform status
 
-| Platform | Compiles | Tests | Runs natively | Packaged | Signed |
+| Platform | Compiles | Tests | Runs | Packaged | Signed |
 |---|---|---|---|---|---|
-| Linux x86-64 | yes | yes | yes (Ubuntu 26.04) | no | no |
-| Linux ARM64 | yes (cross) | no | QEMU `--version` only | no | no |
+| Linux x86-64, command line | yes | yes (Ubuntu 22.04 and 26.04) | containers: Ubuntu 22.04 and 24.04, Debian 12, Fedora, Rocky 9 | tar.gz, deb, rpm | no |
+| Linux x86-64, desktop | yes | yes | X11 under Xvfb with software rendering; one frame in Ubuntu 22.04 and Fedora containers. Not yet on a real GPU or under Wayland | tar.gz, deb, rpm | no |
+| Linux ARM64, command line | yes (cross) | no | QEMU emulation only, same distributions | tar.gz, deb, rpm | no |
+| Linux ARM64, desktop | no (needs ARM64 windowing libraries) | | | | |
 | macOS arm64 / Intel | not tried (needs a rented Mac) | | | | |
 | Windows x64 / ARM64 | not tried (experimental in Blood) | | | | |
+
+Release: `scripts/release-linux.sh`, then `scripts/test-packages.sh dist/release` and `dist/release-arm64`. Binaries need glibc 2.34.
 
 ## Known limits from Blood 0.0.25 `ui` on Linux
 
