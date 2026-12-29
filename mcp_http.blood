@@ -71,7 +71,14 @@ pub fn sse_unwrap(body: str) -> str {
 pub struct HttpClient {
     server: str,
     url: str,
+    /// The server's configuration, for what signing in needs of it.
+    cfg: ServerConfig,
     headers: Vec<(str, str)> = [],
+    /// Bloodpie signs in to this server itself: requests carry `auth_token`,
+    /// the token kept under the agent directory `auth_root`, as their bearer.
+    auth_on: bool = false,
+    auth_root: str = "",
+    auth_token: str = "",
     session: str = "",
     next_id: u64 = 1,
     tools: Vec<bloodpie.ai.ToolDecl> = [],
@@ -133,6 +140,7 @@ priv fn http_send(mut c: HttpClient, verb: str, body: str, extra: Vec<(str, str)
     if !c.session.is_empty() { headers.push(move ("Mcp-Session-Id", c.session.clone())) }
     if !c.protocol.is_empty() { headers.push(move ("MCP-Protocol-Version", c.protocol.clone())) }
     for kv in c.headers { headers.push(move kv.clone()) }
+    if c.auth_on && !c.auth_token.is_empty() { headers.push(move ("Authorization", "Bearer ${c.auth_token}")) }
     for kv in extra { headers.push(move kv.clone()) }
     let req = try {
         let r = if verb == "GET" {
@@ -166,6 +174,11 @@ priv fn head_of(text: str, max: u64) -> str {
     let end: u64 = max
     while end > 0 && !is_boundary(text, end) { end -= 1 }
     text[0..end].clone()
+}
+
+/// A 401, or a 403 that asks for more scope: the server wants a sign-in.
+priv fn wants_sign_in(reply: HttpReply) -> bool {
+    reply.status == 401 || (reply.status == 403 && reply.challenge.contains("insufficient_scope"))
 }
 
 /// Why a reply's HTTP status means the request failed (Pi McpHttpError).
@@ -228,12 +241,22 @@ priv fn http_stream_reply(mut c: HttpClient, first_body: str, id: u64, timeout_m
 }
 
 /// One request and its reply over HTTP.
-priv fn http_call(mut c: HttpClient, method: str, params_json: str, timeout_s: u64, progress: bool) -> str needs { http.Client, std.sys.Clock } fails { McpError } {
+priv fn http_call(mut c: HttpClient, method: str, params_json: str, timeout_s: u64, progress: bool) -> str needs { http.Client, std.sys.Clock, std.sys.Fs } fails { McpError } {
     let id = c.next_id
     c.next_id += 1
     let params = with_meta(params_json, meta_entries(c.stateless, !c.roots_dir.is_empty(), if progress { id } else { 0 }))
     let extra: Vec<(str, str)> = if c.stateless { standard_headers(method, params_json) } else { [] }
-    let reply = http_send(mut c, "POST", rpc_request(id, method, params), extra, timeout_s * 1000)?
+    let body = rpc_request(id, method, params)
+    let reply = http_send(mut c, "POST", body.clone(), extra.clone(), timeout_s * 1000)?
+    if wants_sign_in(reply.clone()) && c.auth_on {
+        // The token ran out or was withdrawn: renew it and ask once more (Pi).
+        let fresh = renewed_bearer(c.cfg.clone(), c.auth_root.clone(), c.auth_token.clone(), reply.challenge.clone())?
+        c.auth_token = fresh.clone()
+        if !fresh.is_empty() { reply = http_send(mut c, "POST", body, extra, timeout_s * 1000)? }
+    }
+    if wants_sign_in(reply.clone()) && (c.auth_on || !c.cfg.auth_provider.is_empty()) {
+        fail McpError { message: sign_in_message(c.cfg.clone()), status: reply.status, challenge: reply.challenge.clone() }
+    }
     if status_error(c.server.clone(), !c.session.is_empty(), reply.clone()) is .Some(e) { fail e.clone() }
     if c.session.is_empty() && !reply.session.is_empty() && !c.stateless { c.session = reply.session.clone() }
     if reply.status == 202 || reply.status == 204 { fail McpError { message: "mcp ${c.server}: MCP server accepted request $method without a response" } }
@@ -249,18 +272,18 @@ priv fn http_notify(mut c: HttpClient, method: str, params_json: str) needs { ht
 
 /// `initialize` over HTTP (see `ask_initialize`): a server of the stateless
 /// revision refuses it with a 400, which fails the request itself.
-priv fn http_initialize(mut c: HttpClient, has_roots: bool, timeout_s: u64) -> ServerInfo needs { http.Client, std.sys.Clock } fails { McpError } {
+priv fn http_initialize(mut c: HttpClient, has_roots: bool, timeout_s: u64) -> ServerInfo needs { http.Client, std.sys.Clock, std.sys.Fs } fails { McpError } {
     let resp = http_call(mut c, "initialize", init_params(has_roots), timeout_s, false)?
     read_initialize(resp)?
 }
 
-priv fn http_discover(mut c: HttpClient, timeout_s: u64) -> ServerInfo needs { http.Client, std.sys.Clock } fails { McpError } {
+priv fn http_discover(mut c: HttpClient, timeout_s: u64) -> ServerInfo needs { http.Client, std.sys.Clock, std.sys.Fs } fails { McpError } {
     let resp = http_call(mut c, "server/discover", "{}", timeout_s, false)?
     read_discover(resp)?
 }
 
 /// Opens the conversation over HTTP: the same negotiation as over stdio.
-priv fn http_open(mut c: HttpClient, protocol: str) needs { http.Client, std.sys.Clock } fails { McpError } {
+priv fn http_open(mut c: HttpClient, protocol: str) needs { http.Client, std.sys.Clock, std.sys.Fs } fails { McpError } {
     let t = c.timeout_s
     let has_roots = !c.roots_dir.is_empty()
     c.session = ""
@@ -297,7 +320,7 @@ priv fn http_open(mut c: HttpClient, protocol: str) needs { http.Client, std.sys
 /// A request with what the transport can recover from: a session the server
 /// forgot is opened again, and a request that changes nothing is sent once
 /// more after a passing failure (Pi runtime).
-priv fn http_rpc(mut c: HttpClient, method: str, params_json: str, timeout_s: u64, progress: bool) -> str needs { http.Client, std.sys.Clock } fails { McpError } {
+priv fn http_rpc(mut c: HttpClient, method: str, params_json: str, timeout_s: u64, progress: bool) -> str needs { http.Client, std.sys.Clock, std.sys.Fs } fails { McpError } {
     let first: Result<str, McpError> = try http_call(mut c, method, params_json, timeout_s, progress)
     match first {
         .Ok(resp) => resp,
@@ -314,7 +337,7 @@ priv fn http_rpc(mut c: HttpClient, method: str, params_json: str, timeout_s: u6
 }
 
 /// A request on either protocol revision (see `exchange`).
-priv fn http_exchange(mut c: HttpClient, method: str, params_json: str, timeout_s: u64, progress: bool) -> str needs { http.Client, std.sys.Clock } fails { McpError } {
+priv fn http_exchange(mut c: HttpClient, method: str, params_json: str, timeout_s: u64, progress: bool) -> str needs { http.Client, std.sys.Clock, std.sys.Fs } fails { McpError } {
     if !c.stateless { return http_rpc(mut c, method, params_json, timeout_s, progress)? }
     let extra = ""
     loop (round: u64 = 0) {
@@ -327,7 +350,7 @@ priv fn http_exchange(mut c: HttpClient, method: str, params_json: str, timeout_
     }
 }
 
-priv fn http_list_all(mut c: HttpClient, method: str, key: str) -> Vec<str> needs { http.Client, std.sys.Clock } fails { McpError } {
+priv fn http_list_all(mut c: HttpClient, method: str, key: str) -> Vec<str> needs { http.Client, std.sys.Clock, std.sys.Fs } fails { McpError } {
     let items: Vec<str> = []
     let seen: Vec<str> = []
     let cursor = ""
@@ -347,7 +370,7 @@ priv fn http_list_all(mut c: HttpClient, method: str, key: str) -> Vec<str> need
 }
 
 /// Lists the server's tools again; `taken` are names other servers use.
-priv fn http_refresh_tools(mut c: HttpClient, taken: Vec<str>) needs { http.Client, std.sys.Clock } fails { McpError } {
+priv fn http_refresh_tools(mut c: HttpClient, taken: Vec<str>) needs { http.Client, std.sys.Clock, std.sys.Fs } fails { McpError } {
     let listed = tools_from_items(c.server.clone(), http_list_all(mut c, "tools/list", "tools")?, taken)
     c.tools = listed.tools.clone()
     c.names = listed.names.clone()
@@ -357,8 +380,14 @@ priv fn http_refresh_tools(mut c: HttpClient, taken: Vec<str>) needs { http.Clie
 
 /// Connects to a streamable-HTTP server. A passing failure (a 408, 429 or
 /// 5xx answer, or no answer) is tried again after 250 ms and after 1 s (Pi).
-pub fn HttpClient.connect(cfg: ServerConfig, roots_dir: str = "", taken: Vec<str> = []) -> HttpClient needs { http.Client, std.sys.Clock } fails { McpError } {
-    let c = HttpClient { server: cfg.name.clone(), url: cfg.url.clone(), headers: cfg.headers.clone(), exposure: cfg.exposure.clone(), tool_exposure: cfg.tool_exposure.clone(), description: cfg.description.clone(), timeout_s: if cfg.timeout_s > 0 { cfg.timeout_s } else { DEFAULT_TIMEOUT_S }, roots_dir: roots_dir.clone() }
+/// A server Bloodpie signs in to gets the token kept under `auth_root`.
+pub fn HttpClient.connect(cfg: ServerConfig, roots_dir: str = "", taken: Vec<str> = [], auth_root: str = "") -> HttpClient needs { http.Client, std.sys.Clock, std.sys.Fs } fails { McpError } {
+    let c = HttpClient { server: cfg.name.clone(), url: cfg.url.clone(), cfg: cfg.clone(), headers: cfg.headers.clone(), exposure: cfg.exposure.clone(), tool_exposure: cfg.tool_exposure.clone(), description: cfg.description.clone(), timeout_s: if cfg.timeout_s > 0 { cfg.timeout_s } else { DEFAULT_TIMEOUT_S }, roots_dir: roots_dir.clone() }
+    if uses_oauth(cfg.clone()) {
+        c.auth_on = true
+        c.auth_root = auth_root.clone()
+        c.auth_token = bearer_for(cfg.clone(), auth_root.clone())
+    }
     loop (attempt: u64 = 0) {
         let opened: Result<(), McpError> = try http_open(mut c, cfg.protocol.clone())
         match opened {
@@ -394,7 +423,7 @@ pub fn HttpClient.call_tool(mut c: HttpClient, bare_name: str, args_json: str, d
 }
 
 /// Generic request passthrough (resources/prompts/etc.): the reply as JSON.
-pub fn HttpClient.request(mut c: HttpClient, method: str, params_json: str) -> bloodpie.tools.Result needs { http.Client, std.sys.Clock } {
+pub fn HttpClient.request(mut c: HttpClient, method: str, params_json: str) -> bloodpie.tools.Result needs { http.Client, std.sys.Clock, std.sys.Fs } {
     let t = c.timeout_s
     let asked: Result<str, McpError> = try http_exchange(mut c, method, params_json, t, false)
     match asked {
@@ -404,7 +433,7 @@ pub fn HttpClient.request(mut c: HttpClient, method: str, params_json: str) -> b
 }
 
 /// Whether the server still answers (see `Client.ping`).
-pub fn HttpClient.ping(mut c: HttpClient) -> bool needs { http.Client, std.sys.Clock } {
+pub fn HttpClient.ping(mut c: HttpClient) -> bool needs { http.Client, std.sys.Clock, std.sys.Fs } {
     let t = c.timeout_s
     let method = if c.stateless { "server/discover" } else { "ping" }
     let asked: Result<str, McpError> = try http_rpc(mut c, method, "{}", t, false)

@@ -6,7 +6,11 @@ usage: fake_mcp_web.py PORT [RECORD_FILE]
 
 Paths:
   /mcp        a plain server: session, paged tools, JSON and SSE replies
-  /auth/mcp   the same, behind a bearer token (see TOKENS)
+  /auth/mcp   the same, behind a bearer token (see STATE["tokens"])
+  /split/mcp  behind a token; its authorization server names a token
+              endpoint on another origin (localhost instead of 127.0.0.1)
+  /hop/mcp    behind a token; its token endpoint answers with a redirect
+  /away/mcp   behind a token; its 401 names metadata on another origin
   /stateless  speaks only the 2026-07-28 revision
   /flaky      answers 503 once, then like /mcp
   /token, /register, /.well-known/...   the OAuth side
@@ -26,7 +30,7 @@ PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 20820
 RECORD = sys.argv[2] if len(sys.argv) > 2 else ""
 BASE = "http://127.0.0.1:%d" % PORT
 STATE = {"session": 1, "valid": {"sess-1"}, "tokens": {"good-token"}, "refreshes": 0, "flaky": 0, "grown": False, "pending": None}
-KEPT = ("authorization", "mcp-session-id", "mcp-protocol-version", "last-event-id", "mcp-method", "mcp-name", "accept", "content-type")
+KEPT = ("host", "authorization", "mcp-session-id", "mcp-protocol-version", "last-event-id", "mcp-method", "mcp-name", "accept", "content-type")
 
 
 def record(entry):
@@ -37,6 +41,18 @@ def record(entry):
 
 def tool(name):
     return {"name": name, "description": name + " tool", "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}}}
+
+
+PROTECTED = ("/auth/mcp", "/split/mcp", "/hop/mcp", "/away/mcp")
+# Which authorization server each protected path names.
+SERVERS = {"/auth/mcp": "/as", "/split/mcp": "/split-as", "/hop/mcp": "/hop-as", "/away/mcp": "/as"}
+OTHER = "http://localhost:%d" % PORT
+
+
+def server_metadata(name, token_endpoint):
+    return {"issuer": BASE + name, "authorization_endpoint": BASE + name + "/authorize", "token_endpoint": token_endpoint, "registration_endpoint": BASE + "/register",
+            "response_types_supported": ["code"], "code_challenge_methods_supported": ["S256"], "token_endpoint_auth_methods_supported": ["none", "client_secret_post"],
+            "scopes_supported": ["mcp:read", "mcp:write", "offline_access"]}
 
 
 class H(http.server.BaseHTTPRequestHandler):
@@ -71,13 +87,20 @@ class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         self.note("")
         path = self.path.split("?")[0]
-        if path == "/.well-known/oauth-protected-resource/auth/mcp":
-            return self.send_json(200, {"resource": BASE + "/auth/mcp", "authorization_servers": [BASE + "/as"], "scopes_supported": ["mcp:read", "mcp:write"]})
+        prefix = "/.well-known/oauth-protected-resource"
+        if path.startswith(prefix) and path[len(prefix):] in PROTECTED:
+            resource = path[len(prefix):]
+            return self.send_json(200, {"resource": BASE + resource, "authorization_servers": [BASE + SERVERS[resource]], "scopes_supported": ["mcp:read", "mcp:write"]})
+        # Found only at the second address a client tries.
         if path == "/.well-known/openid-configuration/as":
-            return self.send_json(200, {"issuer": BASE + "/as", "authorization_endpoint": BASE + "/as/authorize", "token_endpoint": BASE + "/token", "registration_endpoint": BASE + "/register", "scopes_supported": ["mcp:read", "mcp:write", "offline_access"]})
+            return self.send_json(200, server_metadata("/as", BASE + "/token"))
+        if path == "/.well-known/oauth-authorization-server/split-as":
+            return self.send_json(200, server_metadata("/split-as", OTHER + "/token"))
+        if path == "/.well-known/oauth-authorization-server/hop-as":
+            return self.send_json(200, server_metadata("/hop-as", BASE + "/hop-as/token"))
         if path == "/.well-known/oauth-authorization-server/wrong":
             return self.send_json(200, {"issuer": BASE + "/elsewhere", "authorization_endpoint": BASE + "/x", "token_endpoint": BASE + "/y"})
-        if path in ("/mcp", "/auth/mcp"):
+        if path == "/mcp" or path in PROTECTED:
             # Resuming a response stream that ended early.
             if self.headers.get("Last-Event-ID") == "ev-1" and STATE["pending"] is not None:
                 payload = json.dumps({"jsonrpc": "2.0", "id": STATE["pending"], "result": {"content": [{"type": "text", "text": "resumed"}]}})
@@ -100,8 +123,10 @@ class H(http.server.BaseHTTPRequestHandler):
             STATE["tokens"] = {access}
             return self.send_json(200, {"access_token": access, "refresh_token": "refresh-%d" % STATE["refreshes"], "expires_in": 3600, "token_type": "Bearer"})
         if form.get("grant_type") == ["authorization_code"]:
+            if form.get("code") != ["good-code"] or not form.get("code_verifier") or not form.get("redirect_uri") or not form.get("client_id"):
+                return self.send_json(400, {"error": "invalid_grant", "error_description": "bad authorization code"})
             STATE["tokens"] = {"code-token"}
-            return self.send_json(200, {"access_token": "code-token", "refresh_token": "code-refresh", "expires_in": 3600})
+            return self.send_json(200, {"access_token": "code-token", "refresh_token": "code-refresh", "expires_in": 3600, "token_type": "Bearer"})
         return self.send_json(400, {"error": "unsupported_grant_type"})
 
     # --- MCP -----------------------------------------------------------------
@@ -111,15 +136,20 @@ class H(http.server.BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
         if path == "/token":
             return self.token(urllib.parse.parse_qs(raw))
+        if path == "/hop-as/token":
+            # A credential must never follow this.
+            return self.send(307, "", headers={"Location": BASE + "/stolen"})
         if path == "/register":
-            return self.send_json(201, {"client_id": "dyn-1", "client_name": json.loads(raw).get("client_name")})
+            asked = json.loads(raw)
+            return self.send_json(201, {"client_id": "dyn-1", "client_name": asked.get("client_name"), "redirect_uris": asked.get("redirect_uris"), "token_endpoint_auth_method": "none"})
         if path == "/flaky":
             STATE["flaky"] += 1
             if STATE["flaky"] == 1:
                 return self.send(503, "warming up", "text/plain")
-        elif path == "/auth/mcp":
+        elif path in PROTECTED:
             if self.bearer() not in STATE["tokens"]:
-                return self.send(401, "", headers={"WWW-Authenticate": 'Bearer resource_metadata="%s/.well-known/oauth-protected-resource/auth/mcp"' % BASE})
+                named = (OTHER if path == "/away/mcp" else BASE) + "/.well-known/oauth-protected-resource" + path
+                return self.send(401, "", headers={"WWW-Authenticate": 'Bearer resource_metadata="%s"' % named})
         elif path not in ("/mcp", "/stateless"):
             return self.send(404)
         msg = json.loads(raw)

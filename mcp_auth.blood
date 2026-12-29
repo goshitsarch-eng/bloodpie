@@ -1,0 +1,1545 @@
+/// Signing in to MCP servers (Pi `packages/mcp/src/oauth`): finding the
+/// authorization server, registering a client, the round trip through the
+/// browser, exchanging and renewing tokens, and keeping them in auth.json.
+///
+/// An MCP server names most of the addresses used here, in its 401 challenge
+/// and in the metadata it serves. Each one is checked before anything is sent
+/// to it (`check_endpoint`), and no answer that redirects is followed. Tokens,
+/// codes and client secrets are never written to a log or an error message.
+namespace bloodpie.mcp
+
+/// Milliseconds one request of a sign-in may take (Pi OAUTH_REQUEST_TIMEOUT_MS).
+const OAUTH_TIMEOUT_MS: u64 = 15000
+/// A token this close to its end is renewed before it is used (Pi: 30 s).
+const REFRESH_SKEW_MS: u64 = 30000
+/// Seconds the browser has to come back (Pi: five minutes).
+const CALLBACK_TIMEOUT_S: u64 = 300
+/// The marker `McpError.oauth` carries when an address was refused.
+const ENDPOINT_REFUSED: str = "endpoint_refused"
+
+// --- Addresses ---------------------------------------------------------------
+
+/// An http or https address taken apart. `host` is lower case, with its
+/// brackets when it is an IPv6 address; `path` is never empty.
+pub struct UrlParts { scheme: str = "", host: str = "", port: u64 = 0, path: str = "/", query: str = "" }
+
+/// Takes an http or https address apart. `.None` for anything else, and for
+/// an address with a user name, a backslash, a space or a bad port.
+pub fn split_url(url: str) -> Option<UrlParts> {
+    let text = url.trim().clone()
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c <= 32 || c == 127 || c == 92 { return .None }
+    }
+    let low = text.lower()
+    let scheme = if low.starts_with("https://") { "https".clone() } else if low.starts_with("http://") { "http".clone() } else { "".clone() }
+    if scheme.is_empty() { return .None }
+    let rest = text[scheme.len() + 3..text.len()].clone()
+    let end: u64 = rest.len()
+    for i in 0..rest.len() {
+        let c = rest.byte(i)
+        if c == '/' || c == '?' || c == '#' {
+            end = i
+            break
+        }
+    }
+    let authority = rest[0..end].lower()
+    if authority.is_empty() || authority.contains("@") { return .None }
+    let tail = rest[end..rest.len()].clone()
+    let host = authority.clone()
+    let port_text = ""
+    if authority.starts_with("[") {
+        let close = authority.find("]") ?? std.u64.MAX
+        if close == std.u64.MAX { return .None }
+        host = authority[0..close + 1].clone()
+        let after = authority[close + 1..authority.len()].clone()
+        if !after.is_empty() {
+            if !after.starts_with(":") { return .None }
+            port_text = after[1..after.len()].clone()
+        }
+    } else {
+        let colon = authority.rfind(":") ?? std.u64.MAX
+        if colon != std.u64.MAX {
+            host = authority[0..colon].clone()
+            port_text = authority[colon + 1..authority.len()].clone()
+        }
+        if host.contains(":") { return .None }
+    }
+    if host.is_empty() || host == "[]" { return .None }
+    let port: u64 = if scheme == "https" { 443 } else { 80 }
+    if !port_text.is_empty() {
+        if !all_digits(port_text.clone()) || port_text.len() > 5 { return .None }
+        port = std.text.parse_u64(port_text.clone()) catch { _ => 0 }
+        if port == 0 || port > 65535 { return .None }
+    }
+    let hash = tail.find("#") ?? tail.len()
+    let no_fragment = tail[0..hash].clone()
+    let mark = no_fragment.find("?") ?? std.u64.MAX
+    let path = if mark == std.u64.MAX { no_fragment.clone() } else { no_fragment[0..mark].clone() }
+    let query = if mark == std.u64.MAX { "".clone() } else { no_fragment[mark + 1..no_fragment.len()].clone() }
+    .Some(UrlParts { scheme, host, port, path: if path.is_empty() { "/".clone() } else { path.clone() }, query })
+}
+
+/// Scheme, host and port: what two addresses must share to be the same place.
+pub fn origin_of(u: UrlParts) -> str {
+    let standard: u64 = if u.scheme == "https" { 443 } else { 80 }
+    if u.port == standard { "${u.scheme}://${u.host}" } else { "${u.scheme}://${u.host}:${u.port}" }
+}
+
+priv fn trim_slash(s: str) -> str {
+    if s.ends_with("/") { s[0..s.len() - 1].clone() } else { s.clone() }
+}
+
+/// The hosts that are this machine (Pi LOOPBACK_HOSTS).
+priv fn loopback_host(host: str) -> bool {
+    host == "localhost" || host == "127.0.0.1" || host == "[::1]"
+}
+
+/// The four numbers of a dotted IPv4 address; empty when `host` is not one.
+priv fn ipv4_parts(host: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let parts = host.split(".")
+    if parts.len() != 4 { return out }
+    for p in parts {
+        if p.len() > 3 || !all_digits(p.clone()) { return [] }
+        let n: u64 = std.text.parse_u64(p.clone()) catch { _ => 999 }
+        if n > 255 { return [] }
+        out.push(n)
+    }
+    out
+}
+
+/// Whether `host` is this machine or a private network: loopback, the
+/// private, link-local, shared and reserved IPv4 ranges and their IPv6
+/// counterparts, names that only resolve locally, and numbers written in a
+/// way that hides which address they are.
+pub fn private_host(name: str) -> bool {
+    let host = if name.ends_with(".") { name[0..name.len() - 1].clone() } else { name.clone() }
+    if loopback_host(host.clone()) { return true }
+    if host.starts_with("[") {
+        return host.starts_with("[::") || host.starts_with("[0:") || host.starts_with("[fc") || host.starts_with("[fd") || host.starts_with("[fe8") || host.starts_with("[fe9") || host.starts_with("[fea") || host.starts_with("[feb") || host.starts_with("[64:ff9b:")
+    }
+    let v4 = ipv4_parts(host.clone())
+    if v4.len() == 4 {
+        let a = v4.get_cloned(0) ?? 0
+        let b = v4.get_cloned(1) ?? 0
+        return a == 0 || a == 10 || a == 127 || (a == 169 && b == 254) || (a == 172 && b >= 16 && b <= 31) || (a == 192 && b == 168) || (a == 100 && b >= 64 && b <= 127) || a >= 224
+    }
+    // A name whose last part is a number is an address in another notation
+    // (2130706433, 0x7f.1, 127.1).
+    let labels = host.split(".")
+    let last = labels.get_cloned(labels.len() - 1) ?? ""
+    if all_digits(last.clone()) || last.starts_with("0x") { return true }
+    // A name of one part resolves on the local network only.
+    if labels.len() < 2 { return true }
+    host.ends_with(".localhost") || host.ends_with(".local") || host.ends_with(".internal") || host.ends_with(".lan") || host.ends_with(".home.arpa")
+}
+
+/// What an address named by a server is judged against: the MCP server the
+/// user configured and, when they configured one, the address of the
+/// authorization server's metadata.
+pub struct Trust {
+    server: UrlParts = UrlParts {},
+    server_url: str = "",
+    /// The user named the metadata address, so its endpoints are theirs to trust.
+    pinned: bool = false,
+    /// Plain http to this machine is allowed.
+    http_ok: bool = false,
+    loopback_ok: bool = false,
+    private_ok: bool = false,
+}
+
+priv fn refusal(message: str) -> McpError {
+    McpError { message: message.clone(), oauth: ENDPOINT_REFUSED }
+}
+
+/// How far the configuration of `cfg` lets its server send the client.
+pub fn trust_for(cfg: ServerConfig) -> Trust fails { McpError } {
+    let .Some(server) = split_url(cfg.url.clone()) else { fail refusal("Invalid MCP server URL ${cfg.url}") }
+    let t = Trust { server: server.clone(), server_url: cfg.url.clone() }
+    t.loopback_ok = loopback_host(server.host.clone())
+    t.private_ok = private_host(server.host.clone())
+    t.http_ok = t.loopback_ok && server.scheme == "http"
+    if !cfg.oauth_metadata_url.is_empty() {
+        t.pinned = true
+        if split_url(cfg.oauth_metadata_url.clone()) is .Some(m) {
+            if loopback_host(m.host.clone()) {
+                t.loopback_ok = true
+                if m.scheme == "http" { t.http_ok = true }
+            }
+            if private_host(m.host.clone()) { t.private_ok = true }
+        }
+    }
+    t
+}
+
+/// Refuses an address before anything is sent to it. Pi only refuses a token
+/// endpoint that is not https or loopback; here every address a server names
+/// must also:
+///  - be https, or http on this machine when the MCP server itself is a
+///    plain-http server on this machine;
+///  - not be on this machine or a private network unless the MCP server is;
+///  - when `issuer` is given, be on the issuer's own origin, unless the user
+///    named the metadata address with `oauth.authServerMetadataUrl`.
+pub fn check_endpoint(what: str, url: str, trust: Trust, issuer: str = "") -> UrlParts fails { McpError } {
+    let .Some(u) = split_url(url.clone()) else { fail refusal("Invalid $what $url") }
+    let on_this_machine = loopback_host(u.host.clone())
+    if u.scheme != "https" && !(on_this_machine && trust.http_ok) {
+        fail refusal("Refusing to send OAuth credentials to non-HTTPS endpoint $url")
+    }
+    if on_this_machine && !trust.loopback_ok {
+        fail refusal("Refusing to use $what $url: it is on this machine and MCP server ${trust.server_url} is not")
+    }
+    if private_host(u.host.clone()) && !trust.private_ok {
+        fail refusal("Refusing to use $what $url: it is on a private network and MCP server ${trust.server_url} is not")
+    }
+    if !issuer.is_empty() && !trust.pinned {
+        let same = match split_url(issuer.clone()) {
+            .Some(i) => origin_of(i) == origin_of(u.clone()),
+            .None => false,
+        }
+        if !same { fail refusal("OAuth $what $url is not on the authorization server $issuer. To trust it, set oauth.authServerMetadataUrl for this server.") }
+    }
+    u
+}
+
+// --- Small helpers -----------------------------------------------------------
+
+/// One value as `application/x-www-form-urlencoded` writes it (what
+/// URLSearchParams produces).
+priv fn form_enc(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if name_char_ok(c) || c == '*' || c == '-' || c == '.' {
+            out.push_byte(c)
+        } else if c == ' ' {
+            out.push_byte('+')
+        } else {
+            out.push_byte('%')
+            out.push_byte(std.enc.hex_digit_upper((c / 16).to_u64()))
+            out.push_byte(std.enc.hex_digit_upper((c % 16).to_u64()))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn form_of(pairs: Vec<(str, str)>) -> str {
+    let out = ""
+    for kv in pairs {
+        if !out.is_empty() { out = "$out&" }
+        out = "$out${form_enc(kv.0.clone())}=${form_enc(kv.1.clone())}"
+    }
+    out
+}
+
+/// The value of `key` in a query string, decoded; `.None` when it is absent.
+priv fn query_value(query: str, key: str) -> Option<str> {
+    for pair in query.split("&") {
+        let eq = pair.find("=") ?? pair.len()
+        if pair[0..eq] != key { continue }
+        let raw = if eq < pair.len() { pair[eq + 1..pair.len()].clone() } else { "".clone() }
+        let value = ""
+        std.enc.push_percent_decode_form(mut value, raw) catch { std.Malformed { .. } => return .None }
+        return .Some(value)
+    }
+    .None
+}
+
+priv fn true_false(b: bool) -> str { if b { "true" } else { "false" } }
+
+priv fn quoted(s: str) -> str { "\"${bloodpie.rpc.esc(s)}\"" }
+
+priv fn json_strings(items: Vec<str>) -> str {
+    let out = ""
+    for item in items {
+        if !out.is_empty() { out = "$out," }
+        out = "$out${quoted(item.clone())}"
+    }
+    "[$out]"
+}
+
+/// The strings of an array member. Absent or null: none. Anything else that
+/// is not an array of strings fails with `Invalid <key>` (Pi optionalStrings).
+priv fn string_list(v: std.json.Cursor, key: str) -> Vec<str> fails { McpError } {
+    let out: Vec<str> = []
+    let found: Option<Option<std.json.Cursor>> = try v.get_field(key.clone())
+    let .Some(arr) = (found ?? .None) else { return out }
+    let kind: Option<std.json.Kind> = try arr.kind()
+    if kind is .Some(k) && k == .Null { return out }
+    let is_array = kind is .Some(k2) && k2 == .Array
+    if !is_array { fail McpError { message: "Invalid $key" } }
+    loop (i: u64 = 0) {
+        match try arr.index(i) {
+            .Ok(item) => {
+                let text: Option<str> = try item.as_str()
+                let .Some(s) = text else { fail McpError { message: "Invalid $key" } }
+                out.push(move s.clone())
+                continue(i + 1)
+            },
+            .Err(_) => break,
+        }
+    }
+    out
+}
+
+priv fn words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in text.replace("\t", " ").replace("\n", " ").split(" ") {
+        if !w.is_empty() { out.push(move w.clone()) }
+    }
+    out
+}
+
+/// Scopes joined without repeats, in the order first seen (Pi mergeScopes).
+pub fn merge_scopes(first: str, second: str) -> str {
+    let seen: Vec<str> = []
+    for w in words("$first $second") {
+        if !seen.contains(w) { seen.push(move w.clone()) }
+    }
+    std.text.join(seen, " ")
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } {
+    (std.sys.Clock.wall().ns / 1000000).to_u64()
+}
+
+// --- Requests of a sign-in ---------------------------------------------------
+
+priv struct OAuthReply { status: u64 = 0, body: str = "" }
+
+/// One request of a sign-in, with 15 seconds to finish. Nothing follows a
+/// redirect: the answer comes back as it is, 3xx included, so a credential
+/// never travels on to an address the server chose afterwards.
+priv fn oauth_fetch(verb: str, url: str, content_type: str = "", body: str = "", authorization: str = "") -> OAuthReply needs { http.Client } fails { McpError } {
+    let req = try {
+        let r = if verb == "GET" { http.ClientRequest.get(url.clone()) } else { http.ClientRequest.post(url.clone()).with_text_body(body.clone()) }
+        r = r.with_header("Accept", "application/json")?
+        if verb == "GET" { r = r.with_header("MCP-Protocol-Version", latest_protocol())? }
+        if !content_type.is_empty() { r = r.with_header("Content-Type", content_type.clone())? }
+        if !authorization.is_empty() { r = r.with_header("Authorization", authorization.clone())? }
+        r.with_timeout(http.ClientTimeout { headers_ms: OAUTH_TIMEOUT_MS, total_ms: OAUTH_TIMEOUT_MS, idle_ms: OAUTH_TIMEOUT_MS })
+    } catch {
+        _ => fail McpError { message: "Invalid OAuth request to $url" },
+    }
+    let resp = http.Client.execute(req) catch {
+        e => fail McpError { message: "OAuth request to $url failed: ${http.ClientError.describe(e)}", lost: true },
+    }
+    let text = resp.text() catch { _ => "" }
+    OAuthReply { status: resp.status.to_u64(), body: text }
+}
+
+priv fn is_redirect(status: u64) -> bool { status >= 300 && status < 400 }
+
+priv fn redirected(url: str, status: u64) -> McpError {
+    refusal("OAuth request to $url was redirected (HTTP $status). Redirects are not followed, so that no credential reaches an address chosen afterwards.")
+}
+
+/// A status that means "not here, look elsewhere" during discovery (Pi isDiscoveryMiss).
+priv fn discovery_miss(status: u64) -> bool {
+    (status >= 400 && status < 500) || status == 502
+}
+
+// --- Finding the authorization server ----------------------------------------
+
+/// What a 401 or 403 answer asks for in `WWW-Authenticate`.
+pub struct Challenge { resource_metadata: str = "", scope: str = "", error: str = "", description: str = "" }
+
+priv fn challenge_field(header: str, name: str) -> str {
+    let low = header.lower()
+    let needle = "$name="
+    let from: u64 = 0
+    while from < low.len() {
+        let rel = low[from..low.len()].find(needle.clone()) ?? std.u64.MAX
+        if rel == std.u64.MAX { return "" }
+        let at = from + rel
+        let before: u8 = if at == 0 { ',' } else { low.byte(at - 1) }
+        if before == ',' || before == ' ' || before == '\t' {
+            let rest = header[at + needle.len()..header.len()].clone()
+            if rest.starts_with("\"") {
+                let inner = rest[1..rest.len()].clone()
+                let close = inner.find("\"") ?? std.u64.MAX
+                if close != std.u64.MAX { return inner[0..close].clone() }
+            } else {
+                let stop: u64 = rest.len()
+                for i in 0..rest.len() {
+                    let c = rest.byte(i)
+                    if c == ',' || c == ' ' || c == '\t' {
+                        stop = i
+                        break
+                    }
+                }
+                return rest[0..stop].clone()
+            }
+        }
+        from = at + needle.len()
+    }
+    ""
+}
+
+/// Reads a `WWW-Authenticate` header (Pi parseWwwAuthenticate): only Bearer
+/// and DPoP challenges count.
+pub fn parse_challenge(header: str) -> Challenge {
+    let scheme = (words(header.clone()).get_cloned(0) ?? "").lower()
+    if scheme != "bearer" && scheme != "dpop" { return Challenge {} }
+    let named = challenge_field(header.clone(), "resource_metadata")
+    Challenge {
+        resource_metadata: if split_url(named.clone()) is .Some(_) { named.clone() } else { "".clone() },
+        scope: challenge_field(header.clone(), "scope"),
+        error: challenge_field(header.clone(), "error"),
+        description: challenge_field(header.clone(), "error_description"),
+    }
+}
+
+/// An authorization server as its metadata describes it, with what the
+/// protected resource said about itself.
+pub struct AuthServer {
+    issuer: str = "",
+    authorization_endpoint: str = "",
+    token_endpoint: str = "",
+    registration_endpoint: str = "",
+    response_types: Vec<str> = [],
+    auth_methods: Vec<str> = [],
+    challenge_methods: Vec<str> = [],
+    /// The metadata listed the PKCE methods it supports.
+    lists_challenge_methods: bool = false,
+    /// The server promises to say who it is when the browser comes back.
+    iss_promised: bool = false,
+    /// False when no metadata was found and the usual paths are assumed.
+    described: bool = true,
+    resource: str = "",
+    scopes: Vec<str> = [],
+}
+
+priv struct ResourceMeta { resource: str = "", servers: Vec<str> = [], scopes: Vec<str> = [] }
+
+priv fn http_url_of(v: std.json.Cursor, key: str, what: str, required: bool) -> str fails { McpError } {
+    let text = text_of(v, key)
+    if text.is_empty() && !required { return "" }
+    if split_url(text.clone()) is .None { fail McpError { message: "Invalid $what" } }
+    text
+}
+
+priv fn is_object(v: std.json.Cursor) -> bool {
+    let kind: Option<std.json.Kind> = try v.kind()
+    kind is .Some(k) && k == .Object
+}
+
+priv fn parse_resource_meta(body: str) -> ResourceMeta fails { McpError } {
+    let v = std.json.Cursor.new(std.bytes.of_str(body.clone()).view_of())
+    if !is_object(v) { fail McpError { message: "Invalid OAuth protected resource metadata" } }
+    let servers = string_list(v, "authorization_servers")?
+    for s in servers {
+        if split_url(s.clone()) is .None { fail McpError { message: "Invalid authorization server URL" } }
+    }
+    ResourceMeta { resource: http_url_of(v, "resource", "OAuth protected resource metadata resource", true)?, servers, scopes: string_list(v, "scopes_supported")? }
+}
+
+priv fn flag_of(v: std.json.Cursor, key: str) -> bool {
+    let got: Option<Option<bool>> = try v.opt_bool(key)
+    (got ?? .None) ?? false
+}
+
+priv fn has_member(v: std.json.Cursor, key: str) -> bool {
+    let found: Option<Option<std.json.Cursor>> = try v.get_field(key)
+    (found ?? .None) is .Some(_)
+}
+
+pub fn parse_server_meta(body: str) -> AuthServer fails { McpError } {
+    let v = std.json.Cursor.new(std.bytes.of_str(body.clone()).view_of())
+    if !is_object(v) { fail McpError { message: "Invalid authorization server metadata" } }
+    if !has_member(v, "response_types_supported") { fail McpError { message: "Invalid response_types_supported" } }
+    AuthServer {
+        response_types: string_list(v, "response_types_supported")?,
+        issuer: http_url_of(v, "issuer", "authorization server issuer", true)?,
+        authorization_endpoint: http_url_of(v, "authorization_endpoint", "authorization endpoint", true)?,
+        token_endpoint: http_url_of(v, "token_endpoint", "token endpoint", true)?,
+        registration_endpoint: http_url_of(v, "registration_endpoint", "registration endpoint", false)?,
+        auth_methods: string_list(v, "token_endpoint_auth_methods_supported")?,
+        challenge_methods: string_list(v, "code_challenge_methods_supported")?,
+        lists_challenge_methods: has_member(v, "code_challenge_methods_supported"),
+        iss_promised: flag_of(v, "authorization_response_iss_parameter_supported"),
+    }
+}
+
+/// The protected resource's own description (RFC 9728), or `.None` when the
+/// server has none that can be read. Only a request that got no answer at
+/// all fails. `named` is the address the 401 challenge gave.
+priv fn resource_metadata(trust: Trust, named: str) -> Option<ResourceMeta> needs { http.Client } fails { McpError } {
+    let origin = origin_of(trust.server.clone())
+    let path = trim_slash(trust.server.path.clone())
+    let first = if named.is_empty() { "$origin/.well-known/oauth-protected-resource$path" } else { named.clone() }
+    let reply = oauth_fetch("GET", first)?
+    if named.is_empty() && !path.is_empty() && discovery_miss(reply.status) {
+        reply = oauth_fetch("GET", "$origin/.well-known/oauth-protected-resource")?
+    }
+    if reply.status < 200 || reply.status >= 300 { return .None }
+    match try parse_resource_meta(reply.body.clone()) {
+        .Ok(meta) => .Some(meta),
+        .Err(_) => .None,
+    }
+}
+
+/// The addresses an authorization server's metadata may be at (Pi
+/// buildAuthorizationServerDiscoveryUrls).
+pub fn metadata_urls(issuer: UrlParts) -> Vec<str> {
+    let origin = origin_of(issuer.clone())
+    let path = trim_slash(issuer.path.clone())
+    let out: Vec<str> = []
+    out.push(move "$origin/.well-known/oauth-authorization-server$path")
+    out.push(move "$origin/.well-known/openid-configuration$path")
+    if !path.is_empty() { out.push(move "$origin$path/.well-known/openid-configuration") }
+    out
+}
+
+/// The resource to name in token requests (Pi selectResource): the one the
+/// server describes, which must be the MCP server itself or a path above it.
+priv fn select_resource(trust: Trust, resource: str) -> str fails { McpError } {
+    let mismatch = McpError { message: "Protected resource $resource does not match MCP server ${trust.server_url}" }
+    let .Some(r) = split_url(resource.clone()) else { fail mismatch.clone() }
+    if origin_of(r.clone()) != origin_of(trust.server.clone()) { fail mismatch.clone() }
+    let asked = if trust.server.path.ends_with("/") { trust.server.path.clone() } else { "${trust.server.path}/" }
+    let named = if r.path.ends_with("/") { r.path.clone() } else { "${r.path}/" }
+    if !asked.starts_with(named) { fail mismatch.clone() }
+    resource.clone()
+}
+
+/// Finds the authorization server of an MCP server (Pi discoverOAuthServerInfo)
+/// and checks every address it names (see `check_endpoint`):
+///  - the challenge's `resource_metadata` address is only used when it is on
+///    the MCP server's own origin; otherwise the well-known address there is;
+///  - the authorization server's metadata is fetched over https only, and the
+///    issuer it names must be the server that was asked;
+///  - the token and registration endpoints must be on the issuer's origin.
+pub fn discover_auth_server(cfg: ServerConfig, challenge: Challenge) -> AuthServer needs { http.Client } fails { McpError } {
+    let trust = trust_for(cfg.clone())?
+    let named = match split_url(challenge.resource_metadata.clone()) {
+        .Some(u) => if origin_of(u) == origin_of(trust.server.clone()) { challenge.resource_metadata.clone() } else { "".clone() },
+        .None => "".clone(),
+    }
+    let resource = resource_metadata(trust.clone(), named)?
+    let found = AuthServer {}
+    if trust.pinned {
+        // The user's own choice: asked as configured, and its issuer is taken as given.
+        let url = cfg.oauth_metadata_url.clone()
+        let _checked = check_endpoint("oauth.authServerMetadataUrl", url.clone(), trust.clone())?
+        let reply = oauth_fetch("GET", url.clone())?
+        if reply.status < 200 || reply.status >= 300 { fail McpError { message: "HTTP ${reply.status} loading authorization server metadata from $url" } }
+        found = parse_server_meta(reply.body.clone())?
+    } else {
+        let origin = origin_of(trust.server.clone())
+        let asked = match resource.clone() {
+            .Some(meta) => meta.servers.get_cloned(0) ?? "$origin/",
+            .None => "$origin/",
+        }
+        let issuer = check_endpoint("authorization server URL", asked.clone(), trust.clone())?
+        let described = false
+        for url in metadata_urls(issuer.clone()) {
+            let reply = oauth_fetch("GET", url.clone())?
+            if reply.status < 200 || reply.status >= 300 {
+                if discovery_miss(reply.status) { continue }
+                fail McpError { message: "HTTP ${reply.status} loading authorization server metadata from $url" }
+            }
+            found = parse_server_meta(reply.body.clone())?
+            if trim_slash(found.issuer.clone()) != trim_slash(asked.clone()) {
+                fail refusal("OAuth issuer mismatch: expected ${quoted(asked.clone())}, received ${quoted(found.issuer.clone())}")
+            }
+            described = true
+            break
+        }
+        if !described {
+            // No metadata anywhere: the usual paths on the server that was asked.
+            let base = origin_of(issuer.clone())
+            found = AuthServer { issuer: asked.clone(), authorization_endpoint: "$base/authorize", token_endpoint: "$base/token", registration_endpoint: "$base/register", described: false }
+        }
+    }
+    let _a = check_endpoint("authorization endpoint", found.authorization_endpoint.clone(), trust.clone())?
+    let _t = check_endpoint("token endpoint", found.token_endpoint.clone(), trust.clone(), found.issuer.clone())?
+    if !found.registration_endpoint.is_empty() {
+        let _r = check_endpoint("registration endpoint", found.registration_endpoint.clone(), trust.clone(), found.issuer.clone())?
+    }
+    if resource is .Some(meta) {
+        found.resource = select_resource(trust.clone(), meta.resource.clone())?
+        found.scopes = meta.scopes.clone()
+    }
+    found
+}
+
+// --- Clients and tokens ------------------------------------------------------
+
+/// The OAuth client Bloodpie is to an authorization server: one the user
+/// configured, or one the server registered.
+pub struct OAuthClient { id: str = "", secret: str = "", method: str = "", redirects: Vec<str> = [] }
+
+pub struct Tokens { access: str = "", token_type: str = "", refresh: str = "", scope: str = "", expires_in: u64 = 0, has_expiry: bool = false }
+
+/// How the client proves who it is at the token endpoint (Pi selectClientAuthMethod).
+pub fn select_auth_method(client: OAuthClient, supported: Vec<str>) -> str {
+    let hinted = client.method.clone()
+    if (hinted == "client_secret_basic" || hinted == "client_secret_post" || hinted == "none") && (supported.is_empty() || supported.contains(hinted)) { return hinted }
+    let secret = !client.secret.is_empty()
+    if supported.is_empty() { return if secret { "client_secret_basic" } else { "none" } }
+    if secret && supported.contains("client_secret_basic") { return "client_secret_basic" }
+    if secret && supported.contains("client_secret_post") { return "client_secret_post" }
+    if supported.contains("none") { return "none" }
+    if secret { "client_secret_post" } else { "none" }
+}
+
+priv fn number_of(v: std.json.Cursor, key: str) -> Option<u64> {
+    let whole: Option<Option<u64>> = try v.opt_u64(key.clone())
+    if (whole ?? .None) is .Some(n) { return .Some(n) }
+    let real: Option<Option<f64>> = try v.opt_f64(key.clone())
+    if (real ?? .None) is .Some(f) { return if f > 0.0 { .Some(f.to_u64()) } else { .Some(0) } }
+    let text = text_of(v, key)
+    if text.is_empty() { return .None }
+    let parsed: Option<u64> = try std.text.parse_u64(text.trim().clone())
+    parsed
+}
+
+/// Reads a token answer (Pi parseOAuthTokens): an access token and its type
+/// are required.
+pub fn parse_tokens(body: str) -> Tokens fails { McpError } {
+    let v = std.json.Cursor.new(std.bytes.of_str(body.clone()).view_of())
+    if !is_object(v) { fail McpError { message: "Invalid OAuth token response" } }
+    let access = text_of(v, "access_token")
+    if access.is_empty() { fail McpError { message: "Invalid access_token" } }
+    let token_type = text_of(v, "token_type")
+    if token_type.is_empty() { fail McpError { message: "Invalid token_type" } }
+    let expires = number_of(v, "expires_in")
+    Tokens { access, token_type, refresh: text_of(v, "refresh_token"), scope: text_of(v, "scope"), expires_in: expires ?? 0, has_expiry: expires is .Some(_) }
+}
+
+/// One request to the token endpoint (Pi tokenRequest). An OAuth error in
+/// the answer fails with its description and its code in `McpError.oauth`.
+priv fn token_request(server: AuthServer, client: OAuthClient, trust: Trust, grant: Vec<(str, str)>) -> Tokens needs { http.Client } fails { McpError } {
+    let url = server.token_endpoint.clone()
+    let _checked = check_endpoint("token endpoint", url.clone(), trust, server.issuer.clone())?
+    let params = grant.clone()
+    if !server.resource.is_empty() { params.push(move ("resource", server.resource.clone())) }
+    let method = select_auth_method(client.clone(), server.auth_methods.clone())
+    let authorization = ""
+    if method == "client_secret_basic" {
+        if client.secret.is_empty() { fail McpError { message: "client_secret_basic requires a client secret" } }
+        authorization = "Basic ${std.enc.base64_str(std.bytes.of_str("${client.id}:${client.secret}").view_of(), .Standard)}"
+    } else {
+        params.push(move ("client_id", client.id.clone()))
+        if method == "client_secret_post" && !client.secret.is_empty() { params.push(move ("client_secret", client.secret.clone())) }
+    }
+    let reply = oauth_fetch("POST", url.clone(), "application/x-www-form-urlencoded", form_of(params), authorization)?
+    if is_redirect(reply.status) { fail redirected(url, reply.status) }
+    let v = std.json.Cursor.new(std.bytes.of_str(reply.body.clone()).view_of())
+    if is_object(v) {
+        let code = text_of(v, "error")
+        if !code.is_empty() {
+            let said = text_of(v, "error_description")
+            fail McpError { message: if said.is_empty() { code.clone() } else { said.clone() }, oauth: code.clone() }
+        }
+    }
+    if reply.status < 200 || reply.status >= 300 {
+        fail McpError { message: "HTTP ${reply.status}: ${head_of(reply.body.clone(), 2000)}", oauth: "server_error" }
+    }
+    parse_tokens(reply.body.clone())?
+}
+
+// --- What auth.json keeps ----------------------------------------------------
+
+/// What auth.json keeps for one MCP server, under `mcp:<name>`: its tokens,
+/// the client the authorization server registered, and where that server is
+/// (so that renewing a token needs no new search). Pi keeps the same in
+/// mcp-auth.json; Bloodpie keeps one credentials file.
+pub struct StoredAuth {
+    /// The MCP server these belong to: credentials for another address are not used.
+    url: str = "",
+    access: str = "",
+    refresh: str = "",
+    token_type: str = "",
+    scope: str = "",
+    /// When the access token ends, in milliseconds since 1970; 0: not known.
+    expires_ms: u64 = 0,
+    client: OAuthClient = OAuthClient {},
+    server: AuthServer = AuthServer {},
+}
+
+priv fn stored_key(name: str) -> str { "mcp:$name" }
+
+priv fn list_or_none(v: std.json.Cursor, key: str) -> Vec<str> {
+    string_list(v, key) catch { McpError { .. } => [] }
+}
+
+/// Reads what is stored for server `name`. Nothing is returned for
+/// credentials that were stored for another address.
+pub fn load_stored_auth(root: str, name: str, url: str) -> StoredAuth needs { std.sys.Fs } {
+    let empty = StoredAuth { url: url.clone() }
+    if root.is_empty() { return empty }
+    let text = std.sys.Fs.read_text("$root/auth.json") catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+    if text.trim().is_empty() { return empty }
+    let all = std.json.Cursor.new(std.bytes.of_str(text).view_of())
+    let found: Option<Option<std.json.Cursor>> = try all.get_field(stored_key(name))
+    let .Some(e) = (found ?? .None) else { return empty }
+    let kept_for = text_of(e, "url")
+    if !kept_for.is_empty() && kept_for != url { return empty }
+    let s = StoredAuth { url: url.clone(), access: text_of(e, "access"), refresh: text_of(e, "refresh"), token_type: text_of(e, "tokenType"), scope: text_of(e, "scope") }
+    let expires: Option<Option<u64>> = try e.opt_u64("expires")
+    s.expires_ms = (expires ?? .None) ?? 0
+    let client: Option<Option<std.json.Cursor>> = try e.get_field("client")
+    if (client ?? .None) is .Some(c) {
+        s.client = OAuthClient { id: text_of(c, "id"), secret: text_of(c, "secret"), method: text_of(c, "method"), redirects: list_or_none(c, "redirectUris") }
+    }
+    let server: Option<Option<std.json.Cursor>> = try e.get_field("server")
+    if (server ?? .None) is .Some(a) {
+        s.server = AuthServer {
+            issuer: text_of(a, "issuer"),
+            authorization_endpoint: text_of(a, "authorizationEndpoint"),
+            token_endpoint: text_of(a, "tokenEndpoint"),
+            registration_endpoint: text_of(a, "registrationEndpoint"),
+            response_types: list_or_none(a, "responseTypes"),
+            auth_methods: list_or_none(a, "authMethods"),
+            challenge_methods: list_or_none(a, "challengeMethods"),
+            lists_challenge_methods: flag_of(a, "listsChallengeMethods"),
+            iss_promised: flag_of(a, "issPromised"),
+            described: flag_of(a, "described"),
+            resource: text_of(a, "resource"),
+            scopes: list_or_none(a, "scopes"),
+        }
+    }
+    s
+}
+
+priv fn stored_json(name: str, s: StoredAuth) -> str {
+    let parts: Vec<str> = []
+    parts.push(move "\"type\":\"oauth\"")
+    parts.push(move "\"url\":${quoted(s.url.clone())}")
+    if !s.access.is_empty() {
+        parts.push(move "\"access\":${quoted(s.access.clone())}")
+        parts.push(move "\"refresh\":${quoted(s.refresh.clone())}")
+        parts.push(move "\"tokenType\":${quoted(s.token_type.clone())}")
+        parts.push(move "\"scope\":${quoted(s.scope.clone())}")
+        if s.expires_ms > 0 { parts.push(move "\"expires\":${s.expires_ms}") }
+    }
+    if !s.client.id.is_empty() {
+        let c = s.client.clone()
+        parts.push(move "\"client\":{\"id\":${quoted(c.id.clone())},\"secret\":${quoted(c.secret.clone())},\"method\":${quoted(c.method.clone())},\"redirectUris\":${json_strings(c.redirects.clone())}}")
+    }
+    if !s.server.token_endpoint.is_empty() {
+        let a = s.server.clone()
+        parts.push(move "\"server\":{\"issuer\":${quoted(a.issuer.clone())},\"authorizationEndpoint\":${quoted(a.authorization_endpoint.clone())},\"tokenEndpoint\":${quoted(a.token_endpoint.clone())},\"registrationEndpoint\":${quoted(a.registration_endpoint.clone())},\"responseTypes\":${json_strings(a.response_types.clone())},\"authMethods\":${json_strings(a.auth_methods.clone())},\"challengeMethods\":${json_strings(a.challenge_methods.clone())},\"listsChallengeMethods\":${true_false(a.lists_challenge_methods)},\"issPromised\":${true_false(a.iss_promised)},\"described\":${true_false(a.described)},\"resource\":${quoted(a.resource.clone())},\"scopes\":${json_strings(a.scopes.clone())}}")
+    }
+    "${quoted(stored_key(name))}:{${std.text.join(parts, ",")}}"
+}
+
+/// Writes `s` to auth.json. Without an agent directory nothing is kept.
+pub fn save_stored_auth(root: str, name: str, s: StoredAuth) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if root.is_empty() { return }
+    bloodpie.config.upsert_auth_entry_in(root.clone(), stored_key(name.clone()), stored_json(name, s))?
+}
+
+priv fn keep(root: str, name: str, s: StoredAuth) needs { std.sys.Fs } fails { McpError } {
+    save_stored_auth(root, name.clone(), s) catch { std.sys.IoError { .. } => fail McpError { message: "MCP server \"$name\": could not save the sign-in to auth.json" } }
+}
+
+priv fn take_tokens(mut s: StoredAuth, tokens: Tokens, fallback_scope: str) needs { std.sys.Clock } {
+    s.access = tokens.access.clone()
+    s.token_type = tokens.token_type.clone()
+    // A server that sends no new refresh token leaves the old one in force.
+    if !tokens.refresh.is_empty() { s.refresh = tokens.refresh.clone() }
+    s.scope = if tokens.scope.is_empty() { fallback_scope.clone() } else { tokens.scope.clone() }
+    s.expires_ms = if tokens.has_expiry { now_ms() + tokens.expires_in * 1000 } else { 0 }
+}
+
+priv fn drop_tokens(mut s: StoredAuth) {
+    s.access = ""
+    s.refresh = ""
+    s.token_type = ""
+    s.scope = ""
+    s.expires_ms = 0
+}
+
+/// The client to use: the configured one, else the one stored.
+priv fn client_of(cfg: ServerConfig, s: StoredAuth) -> OAuthClient {
+    if !cfg.oauth_client_id.is_empty() { return OAuthClient { id: cfg.oauth_client_id.clone(), secret: cfg.oauth_client_secret.clone() } }
+    s.client.clone()
+}
+
+/// Whether Bloodpie signs in to this server itself (Pi usesOAuth): an HTTP
+/// server whose configuration brings no `Authorization` header of its own
+/// and names no provider to borrow a credential from.
+pub fn uses_oauth(cfg: ServerConfig) -> bool {
+    if cfg.url.is_empty() || !cfg.auth_provider.is_empty() { return false }
+    for kv in cfg.headers {
+        if kv.0.lower() == "authorization" { return false }
+    }
+    true
+}
+
+/// What to tell a user whose server wants a sign-in (Pi).
+pub fn sign_in_message(cfg: ServerConfig) -> str {
+    if !cfg.auth_provider.is_empty() { return "MCP server \"${cfg.name}\" requires sign-in. Run /login ${cfg.auth_provider} to sign in." }
+    "MCP server \"${cfg.name}\" requires sign-in. Run /mcp to sign in."
+}
+
+/// Renews the access token with the stored refresh token (Pi authorizeMcp
+/// with `refreshOnly`). True: `s` and auth.json hold new tokens. False: only
+/// a sign-in can help; tokens the server declared dead are forgotten. Fails
+/// when the authorization server cannot be trusted or answers with an error
+/// that a sign-in would not cure.
+pub fn refresh_stored(cfg: ServerConfig, root: str, mut s: StoredAuth, challenge: Challenge) -> bool needs { http.Client, std.sys.Fs, std.sys.Clock } fails { McpError } {
+    if s.refresh.is_empty() { return false }
+    let trust = trust_for(cfg.clone())?
+    if s.server.token_endpoint.is_empty() || trust.pinned { s.server = discover_auth_server(cfg.clone(), challenge)? }
+    let client = client_of(cfg.clone(), s.clone())
+    if client.id.is_empty() { return false }
+    let renewed: Result<Tokens, McpError> = try token_request(s.server.clone(), client, trust, [("grant_type", "refresh_token"), ("refresh_token", s.refresh.clone())])
+    match renewed {
+        .Ok(tokens) => {
+            let before = s.scope.clone()
+            take_tokens(mut s, tokens, before)
+            keep(root, cfg.name.clone(), s.clone())?
+            true
+        },
+        .Err(e) => {
+            if e.oauth == ENDPOINT_REFUSED { fail e.clone() }
+            if e.oauth == "invalid_client" || e.oauth == "unauthorized_client" {
+                // The client is gone: with it go its tokens and what was found out about the server.
+                if cfg.oauth_client_id.is_empty() { s.client = OAuthClient {} }
+                drop_tokens(mut s)
+                s.server = AuthServer {}
+                keep(root, cfg.name.clone(), s.clone())?
+                return false
+            }
+            if e.oauth == "invalid_grant" {
+                drop_tokens(mut s)
+                keep(root, cfg.name.clone(), s.clone())?
+                return false
+            }
+            if !e.oauth.is_empty() && e.oauth != "server_error" { fail e.clone() }
+            false
+        },
+    }
+}
+
+/// The token to open a connection with: the stored one, renewed first when
+/// it is within 30 seconds of its end. Empty when there is none.
+pub fn bearer_for(cfg: ServerConfig, root: str) -> str needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let s = load_stored_auth(root.clone(), cfg.name.clone(), cfg.url.clone())
+    if s.access.is_empty() { return "" }
+    if s.expires_ms > 0 && now_ms() + REFRESH_SKEW_MS >= s.expires_ms && !s.refresh.is_empty() {
+        // A renewal that fails leaves the old token to be tried: the server decides.
+        let _renewed: Result<bool, McpError> = try refresh_stored(cfg, root, mut s, Challenge {})
+    }
+    s.access.clone()
+}
+
+/// After a 401: a token to try again with, or empty when only a sign-in can
+/// help (Pi adaptOAuthProvider.onUnauthorized). `sent` is the token the
+/// refused request carried. A 403 that asks for more scope is never cured by
+/// renewing.
+pub fn renewed_bearer(cfg: ServerConfig, root: str, sent: str, challenge_header: str) -> str needs { http.Client, std.sys.Fs, std.sys.Clock } fails { McpError } {
+    let challenge = parse_challenge(challenge_header)
+    if challenge.error == "insufficient_scope" { return "" }
+    let s = load_stored_auth(root.clone(), cfg.name.clone(), cfg.url.clone())
+    // Another Bloodpie may have renewed it since this one read it.
+    if !s.access.is_empty() && s.access != sent { return s.access.clone() }
+    if refresh_stored(cfg, root, mut s, challenge)? { s.access.clone() } else { "".clone() }
+}
+
+// --- Signing in through the browser ------------------------------------------
+
+/// Where the browser is sent back to (Pi loopbackSettings): the address to
+/// listen on, the host and path of the redirect URI, the port (0: any free
+/// one), and the redirect URI to send exactly as written when one is fixed.
+pub struct Loopback { host: str = "127.0.0.1", redirect_host: str = "127.0.0.1", port: u64 = 0, path: str = "/callback", fixed: str = "" }
+
+pub fn loopback_settings(callback_url: str, callback_port: u64) -> Loopback fails { McpError } {
+    let configured = if callback_url.trim().is_empty() { "http://127.0.0.1/callback".clone() } else { callback_url.trim().clone() }
+    let bad = McpError { message: "oauth.callbackUrl must be an http URI on localhost, 127.0.0.1, or [::1] without query or fragment" }
+    let .Some(u) = split_url(configured.clone()) else { fail bad.clone() }
+    if u.scheme != "http" || !loopback_host(u.host.clone()) || configured.contains("?") || configured.contains("#") { fail bad.clone() }
+    // Whether the address itself names a port (80 written out counts).
+    let after_scheme = configured[7..configured.len()].clone()
+    let authority = after_scheme.split("/").get_cloned(0) ?? ""
+    let names_port = if authority.starts_with("[") { authority.contains("]:") } else { authority.contains(":") }
+    if names_port && callback_port > 0 && callback_port != u.port { fail McpError { message: "oauth.callbackUrl and oauth.callbackPort name different ports" } }
+    let port: u64 = if names_port { u.port } else { callback_port }
+    let fixed = if names_port { configured.clone() } else if port > 0 { "http://${u.host}:$port${u.path}" } else { "".clone() }
+    Loopback { host: if u.host == "[::1]" { "::1".clone() } else { "127.0.0.1".clone() }, redirect_host: u.host.clone(), port, path: u.path.clone(), fixed }
+}
+
+/// What the authorization server sent the browser back with.
+pub struct AuthResponse { code: str = "", state: str = "", iss: str = "" }
+
+/// A sign-in that waits for the browser: the address to open, and what the
+/// second half needs.
+pub struct SignInStart {
+    url: str = "",
+    state: str = "",
+    verifier: str = "",
+    redirect: str = "",
+    scope: str = "",
+    server: AuthServer = AuthServer {},
+    client: OAuthClient = OAuthClient {},
+}
+
+/// Registers Bloodpie as a client of the authorization server (Pi
+/// registerClient, RFC 7591).
+priv fn register_client(cfg: ServerConfig, server: AuthServer, trust: Trust, redirect: str, scope: str) -> OAuthClient needs { http.Client } fails { McpError } {
+    if cfg.oauth_registration == "cimd" { fail McpError { message: "oauth.clientRegistration \"cimd\" is not supported: there are no Client ID Metadata Documents" } }
+    let url = server.registration_endpoint.clone()
+    if url.is_empty() { fail McpError { message: "Authorization server does not support dynamic client registration" } }
+    let _checked = check_endpoint("registration endpoint", url.clone(), trust, server.issuer.clone())?
+    let name = if cfg.oauth_client_name.trim().is_empty() { "bloodpie".clone() } else { cfg.oauth_client_name.clone() }
+    let kind = match split_url(redirect.clone()) {
+        .Some(r) => if loopback_host(r.host) { "native" } else { "web" },
+        .None => "native",
+    }
+    let scope_part = if scope.is_empty() { "".clone() } else { ",\"scope\":${quoted(scope.clone())}" }
+    let body = "{\"client_name\":${quoted(name)},\"redirect_uris\":[${quoted(redirect.clone())}],\"grant_types\":[\"authorization_code\",\"refresh_token\"],\"response_types\":[\"code\"],\"token_endpoint_auth_method\":\"none\",\"application_type\":\"$kind\"$scope_part}"
+    let reply = oauth_fetch("POST", url.clone(), "application/json", body)?
+    if is_redirect(reply.status) { fail redirected(url, reply.status) }
+    if reply.status < 200 || reply.status >= 300 { fail McpError { message: "OAuth dynamic client registration failed with status ${reply.status}: ${head_of(reply.body.clone(), 2000)}" } }
+    let v = std.json.Cursor.new(std.bytes.of_str(reply.body.clone()).view_of())
+    if !is_object(v) { fail McpError { message: "Invalid OAuth client registration response" } }
+    let id = text_of(v, "client_id")
+    if id.is_empty() { fail McpError { message: "Invalid client_id" } }
+    OAuthClient { id, secret: text_of(v, "client_secret"), method: text_of(v, "token_endpoint_auth_method"), redirects: string_list(v, "redirect_uris")? }
+}
+
+/// The address the browser opens (Pi startAuthorization): the parameters in
+/// Pi's order, after any the endpoint already carries.
+pub fn authorization_url(server: AuthServer, client_id: str, challenge: str, redirect: str, state: str, scope: str) -> str fails { McpError } {
+    if server.described && !server.response_types.contains("code") { fail McpError { message: "Authorization server does not support authorization codes" } }
+    if server.lists_challenge_methods && !server.challenge_methods.contains("S256") { fail McpError { message: "Authorization server does not support PKCE S256" } }
+    let endpoint = server.authorization_endpoint.clone()
+    if split_url(endpoint.clone()) is .None { fail McpError { message: "Invalid authorization endpoint $endpoint" } }
+    let params: Vec<(str, str)> = [("response_type", "code"), ("client_id", client_id.clone()), ("code_challenge", challenge.clone()), ("code_challenge_method", "S256"), ("redirect_uri", redirect.clone())]
+    if !state.is_empty() { params.push(move ("state", state.clone())) }
+    if !scope.is_empty() { params.push(move ("scope", scope.clone())) }
+    if words(scope.clone()).contains("offline_access") { params.push(move ("prompt", "consent")) }
+    if !server.resource.is_empty() { params.push(move ("resource", server.resource.clone())) }
+    let base = endpoint.split("#").get_cloned(0) ?? ""
+    let joiner = if base.contains("?") { "&" } else { "?" }
+    "$base$joiner${form_of(params)}"
+}
+
+priv fn random_text(bytes: u64, hex: bool) -> str needs { std.sys.Random } fails { McpError } {
+    let raw = std.sys.Random.bytes(bytes) catch { _ => fail McpError { message: "No randomness for the sign-in" } }
+    if hex { std.enc.hex_str(raw.view_of()) } else { std.enc.base64_str(raw.view_of(), .UrlNoPad) }
+}
+
+/// First half of a sign-in (Pi startMcpSignIn's browser step): finds the
+/// authorization server, registers a client when none is configured or kept,
+/// and builds the address the browser must open. `redirect` is where the
+/// browser is to come back to.
+pub fn start_sign_in(cfg: ServerConfig, root: str, challenge: Challenge, redirect: str) -> SignInStart needs { http.Client, std.sys.Fs, std.sys.Random } fails { McpError } {
+    let trust = trust_for(cfg.clone())?
+    let s = load_stored_auth(root.clone(), cfg.name.clone(), cfg.url.clone())
+    let granted = s.scope.clone()
+    // A kept client that cannot come back to this redirect URI is of no use, nor are its tokens.
+    if cfg.oauth_client_id.is_empty() && !s.client.id.is_empty() && !s.client.redirects.contains(redirect) {
+        s.client = OAuthClient {}
+        drop_tokens(mut s)
+    }
+    let step_up = challenge.error == "insufficient_scope"
+    let wanted = merge_scopes(cfg.oauth_scope.clone(), if step_up && !challenge.scope.is_empty() { merge_scopes(granted, challenge.scope.clone()) } else { challenge.scope.clone() })
+    let server = discover_auth_server(cfg.clone(), challenge)?
+    s.server = server.clone()
+    let scope = if wanted.is_empty() { std.text.join(server.scopes.clone(), " ") } else { wanted.clone() }
+    let client = client_of(cfg.clone(), s.clone())
+    if client.id.is_empty() {
+        client = register_client(cfg.clone(), server.clone(), trust, redirect.clone(), scope.clone())?
+        s.client = client.clone()
+    }
+    keep(root, cfg.name.clone(), s.clone())?
+    let verifier = random_text(32, false)?
+    let state = random_text(32, true)?
+    let url = authorization_url(server.clone(), client.id.clone(), bloodpie.oauth.pkce_challenge(verifier.clone()), redirect.clone(), state.clone(), scope.clone())?
+    SignInStart { url, state, verifier, redirect: redirect.clone(), scope, server, client }
+}
+
+/// Second half of a sign-in (Pi completeMcpSignIn): checks that the answer
+/// belongs to this sign-in and comes from the server that was asked, trades
+/// the code for tokens and stores them.
+pub fn finish_sign_in(cfg: ServerConfig, root: str, start: SignInStart, response: AuthResponse) needs { http.Client, std.sys.Fs, std.sys.Clock } fails { McpError } {
+    if response.state != start.state { fail McpError { message: "The authorization response belongs to a different sign-in" } }
+    if !response.iss.is_empty() || start.server.iss_promised {
+        if response.iss != start.server.issuer {
+            let received = if response.iss.is_empty() { "none".clone() } else { quoted(response.iss.clone()) }
+            fail refusal("OAuth issuer mismatch: expected ${quoted(start.server.issuer.clone())}, received $received")
+        }
+    }
+    let trust = trust_for(cfg.clone())?
+    let tokens = token_request(start.server.clone(), start.client.clone(), trust, [("grant_type", "authorization_code"), ("code", response.code.clone()), ("code_verifier", start.verifier.clone()), ("redirect_uri", start.redirect.clone())])?
+    let s = load_stored_auth(root.clone(), cfg.name.clone(), cfg.url.clone())
+    s.server = start.server.clone()
+    if cfg.oauth_client_id.is_empty() { s.client = start.client.clone() }
+    s.refresh = ""
+    take_tokens(mut s, tokens, start.scope.clone())
+    keep(root, cfg.name.clone(), s)?
+}
+
+/// The authorization response in a redirect address the user pasted from the
+/// browser's address bar (Pi responseFromRedirectUrl), for when the browser
+/// cannot reach this machine.
+pub fn response_from_redirect_url(input: str, state: str, redirect: str) -> AuthResponse fails { McpError } {
+    let .Some(got) = split_url(input.clone()) else { fail McpError { message: "Expected the full redirect URL from the browser address bar" } }
+    let same = match split_url(redirect.clone()) {
+        .Some(want) => origin_of(want.clone()) == origin_of(got.clone()) && want.path == got.path,
+        .None => false,
+    }
+    if !same { fail McpError { message: "The redirect URL does not match this sign-in's redirect URI" } }
+    callback_answer(got.query.clone(), state, "The redirect URL belongs to a different sign-in", "The redirect URL does not contain an authorization code")?
+}
+
+priv fn callback_answer(query: str, state: str, other_sign_in: str, no_code: str) -> AuthResponse fails { McpError } {
+    let problem = query_value(query.clone(), "error") ?? ""
+    if !problem.is_empty() { fail McpError { message: query_value(query.clone(), "error_description") ?? problem.clone() } }
+    if (query_value(query.clone(), "state") ?? "") != state { fail McpError { message: other_sign_in.clone() } }
+    let code = query_value(query.clone(), "code") ?? ""
+    if code.is_empty() { fail McpError { message: no_code.clone() } }
+    AuthResponse { code, state: state.clone(), iss: query_value(query.clone(), "iss") ?? "" }
+}
+
+/// What the callback listener answers a request with: status, page text,
+/// and the outcome when the request settles the sign-in (Pi OAuthCallbackServer.handle).
+pub struct CallbackTurn { status: u64 = 200, page: str = "", done: bool = false, response: AuthResponse = AuthResponse {}, problem: str = "" }
+
+pub fn callback_turn(target: str, path: str, state: str) -> CallbackTurn {
+    let mark = target.find("?") ?? target.len()
+    let asked = target[0..mark].clone()
+    let query = if mark < target.len() { target[mark + 1..target.len()].clone() } else { "".clone() }
+    if asked != path { return CallbackTurn { status: 404, page: "Not found" } }
+    let named = query_value(query.clone(), "state") ?? ""
+    if named.is_empty() || named != state { return CallbackTurn { status: 400, page: "Invalid or expired OAuth state" } }
+    let problem = query_value(query.clone(), "error") ?? ""
+    if !problem.is_empty() {
+        let details = query_value(query.clone(), "error_description") ?? problem.clone()
+        return CallbackTurn { status: 200, page: "Authorization failed. You may close this window.\n\n$details", done: true, problem: details.clone() }
+    }
+    let code = query_value(query.clone(), "code") ?? ""
+    if code.is_empty() { return CallbackTurn { status: 400, page: "Missing authorization code", done: true, problem: "OAuth callback did not include an authorization code" } }
+    CallbackTurn { status: 200, page: "Authorization complete. You may close this window.", done: true, response: AuthResponse { code, state: state.clone(), iss: query_value(query.clone(), "iss") ?? "" } }
+}
+
+/// Listens on this machine for the browser to come back.
+pub fn open_callback_listener(host: str, port: u64) -> std.os.Fd needs { std.sys.Net } fails { McpError } {
+    let addr = if host == "::1" {
+        std.sys.SocketAddr.V6 { ip: std.sys.Ipv6Addr { hi: 0, lo: 1 }, port: port.to_u16() }
+    } else {
+        std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001 }, port: port.to_u16() }
+    }
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {}) catch {
+        std.sys.IoError { .. } => fail McpError { message: "Cannot listen for the OAuth callback on $host:$port" },
+    }
+    std.sys.Net.set_nonblocking(listener, true) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Net.close_quiet(move listener)
+            fail McpError { message: "Cannot listen for the OAuth callback on $host:$port" }
+        },
+    }
+    listener
+}
+
+priv fn read_request_target(fd: std.os.Fd) -> str needs { std.sys.Net, std.sys.Clock } {
+    let buf = std.bytes.Bytes.new()
+    let req = ""
+    for _ in 0..80 {
+        let n = std.sys.Net.recv_upto(fd, mut buf, 8192) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => { std.sys.Clock.sleep(std.time.millis(25)); continue },
+            _ => break,
+        }
+        req = std.bytes.to_str(buf.view_of()) catch { std.Malformed { .. } => "" }
+        if n == 0 || req.contains("\r\n") || buf.len() >= 8192 { break }
+    }
+    if req.starts_with("GET ") { req.split(" ").get_cloned(1) ?? "" } else { "".clone() }
+}
+
+priv fn reason_of(status: u64) -> str {
+    if status == 200 { "OK" } else if status == 404 { "Not Found" } else { "Bad Request" }
+}
+
+/// Waits for the browser to come back to `path` with `state` (Pi
+/// OAuthCallbackServer.waitForCallback): at most `timeout_s` seconds.
+pub fn await_callback(listener: std.os.Fd, path: str, state: str, timeout_s: u64) -> AuthResponse needs { std.sys.Net, std.sys.Clock } fails { McpError } {
+    let ticks = (if timeout_s > 0 { timeout_s } else { CALLBACK_TIMEOUT_S }) * 10
+    loop (waited: u64 = 0) {
+        if std.tasks.scope_cancelled() { fail McpError { message: "Sign-in cancelled" } }
+        if waited >= ticks { fail McpError { message: "OAuth callback timed out" } }
+        match try std.sys.Net.accept_nonblocking(listener) {
+            .Ok(fd) => {
+                let turn = callback_turn(read_request_target(fd), path.clone(), state.clone())
+                let page = "HTTP/1.1 ${turn.status} ${reason_of(turn.status)}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ${turn.page.len()}\r\nConnection: close\r\n\r\n${turn.page}"
+                let _sent = try std.sys.Net.send(fd, std.bytes.of_str(page).view_of())
+                std.sys.Net.close_quiet(move fd)
+                if turn.done {
+                    if !turn.problem.is_empty() { fail McpError { message: turn.problem.clone() } }
+                    break turn.response.clone()
+                }
+            },
+            .Err(std.sys.IoError { kind, .. }) => {
+                if !(kind is .WouldBlock) { fail McpError { message: "OAuth callback server closed" } }
+                std.sys.Clock.sleep(std.time.millis(100))
+            },
+        }
+        continue(waited + 1)
+    }
+}
+
+/// Tells the user where to sign in. It goes to standard error: standard output
+/// carries the answer in print mode and the protocol stream in JSON and RPC mode.
+priv fn announce_sign_in(server: str, auth_url: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Authorize MCP server $server:\n$auth_url")
+}
+
+/// A whole sign-in from a terminal (Pi listenForLoopbackSignIn and
+/// waitForLoopbackSignIn): listens on this machine, prints the address to
+/// open on standard error, waits for the browser and stores the tokens.
+pub fn sign_in(cfg: ServerConfig, root: str, challenge_header: str) needs { http.Client, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Fs } fails { McpError } {
+    let back = loopback_settings(cfg.oauth_callback_url.clone(), cfg.oauth_callback_port)?
+    // A configured port is required; the port of the kept client's redirect URI is only preferred.
+    let kept = load_stored_auth(root.clone(), cfg.name.clone(), cfg.url.clone()).client.redirects.get_cloned(0) ?? ""
+    let preferred: u64 = match split_url(kept) {
+        .Some(k) => k.port,
+        .None => 0,
+    }
+    let first: Result<std.os.Fd, McpError> = try open_callback_listener(back.host.clone(), if back.port > 0 { back.port } else { preferred })
+    let listener = match first {
+        .Ok(fd) => fd,
+        .Err(e) => {
+            if back.port > 0 || preferred == 0 { fail e.clone() }
+            open_callback_listener(back.host.clone(), 0)?
+        },
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener) catch { std.sys.IoError { .. } => fail McpError { message: "OAuth callback server did not bind to TCP" } }
+    let redirect = if !back.fixed.is_empty() { back.fixed.clone() } else { "http://${back.redirect_host}:$port${back.path}" }
+    let start = start_sign_in(cfg.clone(), root.clone(), parse_challenge(challenge_header), redirect)?
+    announce_sign_in(cfg.name.clone(), start.url.clone())
+    let response = await_callback(listener, back.path.clone(), start.state.clone(), cfg.login_timeout_s)?
+    finish_sign_in(cfg, root, start, response)?
+}
+
+// --- Tests -------------------------------------------------------------------
+
+test "addresses are taken apart, and private ones are told from public ones" {
+    let full = split_url("https://Auth.Example.com:8443/a/b?x=1#frag")
+    assert full is .Some(u) && u.scheme == "https" && u.host == "auth.example.com" && u.port == 8443 && u.path == "/a/b" && u.query == "x=1" && origin_of(u) == "https://auth.example.com:8443"
+    let v6 = split_url("http://[::1]:9/cb")
+    assert v6 is .Some(six) && six.host == "[::1]" && six.port == 9 && six.path == "/cb"
+    let bare = split_url("https://example.com")
+    assert bare is .Some(b) && b.path == "/" && b.port == 443 && origin_of(b) == "https://example.com"
+    assert split_url("ftp://example.com/x") is .None
+    assert split_url("https://user@example.com/") is .None
+    assert split_url("https://example.com:99999/") is .None
+    assert split_url("https:///path") is .None
+    assert split_url("https://exa mple.com/") is .None
+    assert split_url("https://example.com\\@evil.example/") is .None
+    for host in ["localhost", "127.0.0.1", "[::1]", "10.1.2.3", "172.16.0.1", "172.31.255.255", "192.168.1.1", "169.254.169.254", "100.64.0.1", "0.0.0.0", "[fd00::1]", "[fe80::1]", "[::ffff:10.0.0.1]", "2130706433", "0x7f.1", "127.1", "intranet", "printer.local", "db.internal", "localhost."] {
+        assert private_host(host)
+    }
+    for host in ["example.com", "auth.example.com", "8.8.8.8", "172.32.0.1", "100.128.0.1", "[2606:4700::1111]"] {
+        assert !private_host(host)
+    }
+}
+
+priv fn refusal_of(what: str, url: str, trust: Trust, issuer: str = "") -> str {
+    let checked: Result<UrlParts, McpError> = try check_endpoint(what, url, trust, issuer)
+    match checked {
+        .Ok(_) => "",
+        .Err(e) => e.message.clone(),
+    }
+}
+
+test "an address a server names is refused unless it is safe to ask" {
+    let remote = trust_for(ServerConfig { name: "docs", url: "https://mcp.example.com/mcp" })?
+    assert refusal_of("token endpoint", "https://auth.example.com/token", remote.clone(), "https://auth.example.com") == ""
+    assert refusal_of("token endpoint", "http://auth.example.com/token", remote.clone(), "http://auth.example.com") == "Refusing to send OAuth credentials to non-HTTPS endpoint http://auth.example.com/token"
+    // Not even on this machine: the server is not here, so nothing here is its to name.
+    assert refusal_of("token endpoint", "http://127.0.0.1:8080/token", remote.clone()) == "Refusing to send OAuth credentials to non-HTTPS endpoint http://127.0.0.1:8080/token"
+    assert refusal_of("token endpoint", "https://localhost/token", remote.clone()) == "Refusing to use token endpoint https://localhost/token: it is on this machine and MCP server https://mcp.example.com/mcp is not"
+    assert refusal_of("registration endpoint", "https://10.0.0.8/register", remote.clone()) == "Refusing to use registration endpoint https://10.0.0.8/register: it is on a private network and MCP server https://mcp.example.com/mcp is not"
+    assert refusal_of("token endpoint", "https://169.254.169.254/latest/token", remote.clone()) == "Refusing to use token endpoint https://169.254.169.254/latest/token: it is on a private network and MCP server https://mcp.example.com/mcp is not"
+    assert refusal_of("token endpoint", "https://evil.example.net/token", remote.clone(), "https://auth.example.com") == "OAuth token endpoint https://evil.example.net/token is not on the authorization server https://auth.example.com. To trust it, set oauth.authServerMetadataUrl for this server."
+    assert refusal_of("token endpoint", "https://auth.example.com:8443/token", remote.clone(), "https://auth.example.com") != ""
+    assert refusal_of("token endpoint", "javascript:alert(1)", remote.clone()) == "Invalid token endpoint javascript:alert(1)"
+    // The user named the metadata address: its endpoints may be anywhere public.
+    let pinned = trust_for(ServerConfig { name: "docs", url: "https://mcp.example.com/mcp", oauth_metadata_url: "https://login.example.org/.well-known/openid-configuration" })?
+    assert refusal_of("token endpoint", "https://tokens.example.org/token", pinned.clone(), "https://login.example.org") == ""
+    assert refusal_of("token endpoint", "http://tokens.example.org/token", pinned.clone(), "https://login.example.org") != ""
+    assert refusal_of("token endpoint", "https://192.168.1.4/token", pinned, "https://login.example.org") != ""
+    // A plain-http server on this machine may name plain-http addresses on this machine, on its own origin.
+    let here = trust_for(ServerConfig { name: "dev", url: "http://127.0.0.1:9000/mcp" })?
+    assert refusal_of("token endpoint", "http://127.0.0.1:9000/token", here.clone(), "http://127.0.0.1:9000/as") == ""
+    assert refusal_of("token endpoint", "http://localhost:9000/token", here.clone(), "http://127.0.0.1:9000/as").contains("is not on the authorization server")
+    assert refusal_of("token endpoint", "http://example.com/token", here) == "Refusing to send OAuth credentials to non-HTTPS endpoint http://example.com/token"
+    let here_tls = trust_for(ServerConfig { name: "dev", url: "https://localhost:9443/mcp" })?
+    assert refusal_of("token endpoint", "http://localhost:9000/token", here_tls) == "Refusing to send OAuth credentials to non-HTTPS endpoint http://localhost:9000/token"
+    // A server on a private network may name private addresses, but not this machine.
+    let lan = trust_for(ServerConfig { name: "lan", url: "https://10.0.0.5/mcp" })?
+    assert refusal_of("token endpoint", "https://10.0.0.6/token", lan.clone()) == ""
+    assert refusal_of("token endpoint", "https://localhost/token", lan).contains("it is on this machine")
+}
+
+test "a 401 challenge is read by the rules" {
+    let c = parse_challenge("Bearer realm=\"docs\", resource_metadata=\"https://mcp.example.com/.well-known/oauth-protected-resource\", scope=\"files:read files:write\", error=\"insufficient_scope\", error_description=\"More scope needed\"")
+    assert c.resource_metadata == "https://mcp.example.com/.well-known/oauth-protected-resource" && c.scope == "files:read files:write" && c.error == "insufficient_scope" && c.description == "More scope needed"
+    let plain = parse_challenge("  DPoP scope=mcp:read,error=invalid_token")
+    assert plain.scope == "mcp:read" && plain.error == "invalid_token" && plain.resource_metadata == ""
+    assert parse_challenge("Basic realm=\"x\", scope=\"a\"").scope == ""
+    assert parse_challenge("Bearer resource_metadata=\"not a url\"").resource_metadata == ""
+    assert parse_challenge("").error == ""
+}
+
+test "the client proves itself the way the server supports" {
+    let public = OAuthClient { id: "c" }
+    let secret = OAuthClient { id: "c", secret: "s" }
+    assert select_auth_method(public.clone(), []) == "none"
+    assert select_auth_method(secret.clone(), []) == "client_secret_basic"
+    assert select_auth_method(secret.clone(), ["client_secret_post", "none"]) == "client_secret_post"
+    assert select_auth_method(secret.clone(), ["client_secret_post", "client_secret_basic"]) == "client_secret_basic"
+    assert select_auth_method(secret.clone(), ["private_key_jwt"]) == "client_secret_post"
+    assert select_auth_method(public.clone(), ["client_secret_basic", "none"]) == "none"
+    assert select_auth_method(OAuthClient { id: "c", secret: "s", method: "client_secret_post" }, ["client_secret_basic", "client_secret_post"]) == "client_secret_post"
+    assert select_auth_method(OAuthClient { id: "c", secret: "s", method: "client_secret_post" }, ["client_secret_basic"]) == "client_secret_basic"
+    let t = parse_tokens("{\"access_token\":\"a\",\"token_type\":\"Bearer\",\"expires_in\":\"3600\",\"scope\":\"x\"}")?
+    assert t.access == "a" && t.has_expiry && t.expires_in == 3600 && t.scope == "x" && t.refresh == ""
+    let forever = parse_tokens("{\"access_token\":\"a\",\"token_type\":\"Bearer\"}")?
+    assert !forever.has_expiry
+    let missing: Result<Tokens, McpError> = try parse_tokens("{\"access_token\":\"a\"}")
+    assert missing is .Err(e) && e.message == "Invalid token_type"
+}
+
+test "the browser is sent to the authorization server with Pi's parameters in Pi's order" {
+    let server = AuthServer { issuer: "https://auth.example.com", authorization_endpoint: "https://auth.example.com/authorize?tenant=1", token_endpoint: "https://auth.example.com/token", response_types: ["code"], challenge_methods: ["S256"], lists_challenge_methods: true, resource: "https://mcp.example.com/mcp" }
+    let url = authorization_url(server.clone(), "client 1", "CHALLENGE", "http://127.0.0.1:4111/callback", "st4te", "mcp:read offline_access")?
+    assert url == "https://auth.example.com/authorize?tenant=1&response_type=code&client_id=client+1&code_challenge=CHALLENGE&code_challenge_method=S256&redirect_uri=http%3A%2F%2F127.0.0.1%3A4111%2Fcallback&state=st4te&scope=mcp%3Aread+offline_access&prompt=consent&resource=https%3A%2F%2Fmcp.example.com%2Fmcp"
+    let bare = authorization_url(AuthServer { authorization_endpoint: "https://auth.example.com/authorize", described: false }, "c", "CH", "http://127.0.0.1:1/callback", "", "")?
+    assert bare == "https://auth.example.com/authorize?response_type=code&client_id=c&code_challenge=CH&code_challenge_method=S256&redirect_uri=http%3A%2F%2F127.0.0.1%3A1%2Fcallback"
+    let implicit = server.clone()
+    implicit.response_types = ["token"]
+    let no_code: Result<str, McpError> = try authorization_url(implicit, "c", "CH", "http://127.0.0.1:1/callback", "s", "")
+    assert no_code is .Err(e1) && e1.message == "Authorization server does not support authorization codes"
+    let plain = server.clone()
+    plain.challenge_methods = ["plain"]
+    let no_pkce: Result<str, McpError> = try authorization_url(plain, "c", "CH", "http://127.0.0.1:1/callback", "s", "")
+    assert no_pkce is .Err(e2) && e2.message == "Authorization server does not support PKCE S256"
+    assert merge_scopes("a b", "b  c") == "a b c" && merge_scopes("", "") == ""
+}
+
+test "the way back from the browser follows the configured callback, and its pages are Pi's" {
+    let free = loopback_settings("", 0)?
+    assert free.host == "127.0.0.1" && free.port == 0 && free.path == "/callback" && free.fixed == ""
+    let ported = loopback_settings("", 4111)?
+    assert ported.port == 4111 && ported.fixed == "http://127.0.0.1:4111/callback"
+    let named = loopback_settings("http://localhost:9321/oauth/back", 0)?
+    assert named.host == "127.0.0.1" && named.redirect_host == "localhost" && named.port == 9321 && named.path == "/oauth/back" && named.fixed == "http://localhost:9321/oauth/back"
+    let no_port = loopback_settings("http://localhost/back", 7000)?
+    assert no_port.fixed == "http://localhost:7000/back"
+    let v6 = loopback_settings("http://[::1]:7001/callback", 0)?
+    assert v6.host == "::1" && v6.redirect_host == "[::1]" && v6.port == 7001
+    let clash: Result<Loopback, McpError> = try loopback_settings("http://localhost:9321/back", 9000)
+    assert clash is .Err(c) && c.message == "oauth.callbackUrl and oauth.callbackPort name different ports"
+    let far: Result<Loopback, McpError> = try loopback_settings("https://example.com/callback", 0)
+    assert far is .Err(f) && f.message == "oauth.callbackUrl must be an http URI on localhost, 127.0.0.1, or [::1] without query or fragment"
+    // The pages the browser is shown.
+    let ok = callback_turn("/callback?code=abc&state=s1&iss=https%3A%2F%2Fauth.example.com", "/callback", "s1")
+    assert ok.done && ok.status == 200 && ok.page == "Authorization complete. You may close this window." && ok.response.code == "abc" && ok.response.iss == "https://auth.example.com"
+    let stray = callback_turn("/favicon.ico", "/callback", "s1")
+    assert !stray.done && stray.status == 404 && stray.page == "Not found"
+    let other = callback_turn("/callback?code=abc&state=other", "/callback", "s1")
+    assert !other.done && other.status == 400 && other.page == "Invalid or expired OAuth state"
+    let denied = callback_turn("/callback?error=access_denied&error_description=The+user+said+no&state=s1", "/callback", "s1")
+    assert denied.done && denied.status == 200 && denied.problem == "The user said no" && denied.page == "Authorization failed. You may close this window.\n\nThe user said no"
+    let empty = callback_turn("/callback?state=s1", "/callback", "s1")
+    assert empty.done && empty.status == 400 && empty.page == "Missing authorization code" && empty.problem == "OAuth callback did not include an authorization code"
+    // The same answer, pasted from the browser's address bar.
+    let pasted = response_from_redirect_url(" http://127.0.0.1:4111/callback?code=abc&state=s1 ", "s1", "http://127.0.0.1:4111/callback")?
+    assert pasted.code == "abc" && pasted.state == "s1"
+    let elsewhere: Result<AuthResponse, McpError> = try response_from_redirect_url("http://127.0.0.1:4112/callback?code=abc&state=s1", "s1", "http://127.0.0.1:4111/callback")
+    assert elsewhere is .Err(w) && w.message == "The redirect URL does not match this sign-in's redirect URI"
+    let stale: Result<AuthResponse, McpError> = try response_from_redirect_url("http://127.0.0.1:4111/callback?code=abc&state=old", "s1", "http://127.0.0.1:4111/callback")
+    assert stale is .Err(o) && o.message == "The redirect URL belongs to a different sign-in"
+    let no_code: Result<AuthResponse, McpError> = try response_from_redirect_url("http://127.0.0.1:4111/callback?state=s1", "s1", "http://127.0.0.1:4111/callback")
+    assert no_code is .Err(n) && n.message == "The redirect URL does not contain an authorization code"
+    let junk: Result<AuthResponse, McpError> = try response_from_redirect_url("abc", "s1", "http://127.0.0.1:4111/callback")
+    assert junk is .Err(j) && j.message == "Expected the full redirect URL from the browser address bar"
+}
+
+test "a sign-in is kept in auth.json and only used for the address it was made for" {
+    provide { std.sys.MemFs } {
+        let s = StoredAuth { url: "https://mcp.example.com/mcp", access: "tok-1", refresh: "ref-1", token_type: "Bearer", scope: "mcp:read", expires_ms: 1234567 }
+        s.client = OAuthClient { id: "dyn-1", method: "none", redirects: ["http://127.0.0.1:4111/callback"] }
+        s.server = AuthServer { issuer: "https://auth.example.com", authorization_endpoint: "https://auth.example.com/authorize", token_endpoint: "https://auth.example.com/token", response_types: ["code"], auth_methods: ["none"], resource: "https://mcp.example.com/mcp", scopes: ["mcp:read"] }
+        save_stored_auth("/agent", "docs", s)?
+        let back = load_stored_auth("/agent", "docs", "https://mcp.example.com/mcp")
+        assert back.access == "tok-1" && back.refresh == "ref-1" && back.scope == "mcp:read" && back.expires_ms == 1234567
+        assert back.client.id == "dyn-1" && back.client.redirects.len() == 1 && back.server.token_endpoint == "https://auth.example.com/token" && back.server.described && back.server.auth_methods.len() == 1
+        // What `bloodpie mcp logout` and the rest of Bloodpie read stays where it was.
+        assert bloodpie.config.auth_key_in("/agent", "mcp:docs") == "tok-1"
+        // The server moved: the old address's credentials are not sent to the new one.
+        let moved = load_stored_auth("/agent", "docs", "https://other.example.com/mcp")
+        assert moved.access == "" && moved.refresh == "" && moved.client.id == ""
+        // An entry an older Bloodpie wrote has no address and is still used.
+        bloodpie.config.save_oauth_entry_in("/agent", "mcp:old", "tok-old", "ref-old")?
+        let old = load_stored_auth("/agent", "old", "https://old.example.com/mcp")
+        assert old.access == "tok-old" && old.refresh == "ref-old" && old.expires_ms == 0
+        assert load_stored_auth("", "docs", "https://mcp.example.com/mcp").access == ""
+        assert uses_oauth(ServerConfig { name: "a", url: "https://mcp.example.com/mcp" })
+        assert !uses_oauth(ServerConfig { name: "a", url: "https://mcp.example.com/mcp", headers: [("authorization", "Bearer x")] })
+        assert !uses_oauth(ServerConfig { name: "a", url: "https://mcp.example.com/mcp", auth_provider: "anthropic" })
+        assert !uses_oauth(ServerConfig { name: "a", command: "server" })
+        assert sign_in_message(ServerConfig { name: "docs", url: "https://x" }) == "MCP server \"docs\" requires sign-in. Run /mcp to sign in."
+        assert sign_in_message(ServerConfig { name: "docs", url: "https://x", auth_provider: "anthropic" }) == "MCP server \"docs\" requires sign-in. Run /login anthropic to sign in."
+    }
+}
+
+priv fn stub_get(url: str, status: u16, body: str) needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Url { url: url.clone() }, status, body)
+}
+
+priv fn discovery_problem(cfg: ServerConfig, challenge: Challenge) -> str needs { http.Client } {
+    let found: Result<AuthServer, McpError> = try discover_auth_server(cfg, challenge)
+    match found {
+        .Ok(_) => "",
+        .Err(e) => e.message.clone(),
+    }
+}
+
+priv fn asked_of(part: str) -> u64 needs { http.ClientStubCtrl } {
+    let n: u64 = 0
+    for r in http.ClientStubCtrl.requests() {
+        if r.url.contains(part) { n += 1 }
+    }
+    n
+}
+
+test "metadata that points at a private address or another origin is refused before anything is sent there" {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed } {
+        let cfg = ServerConfig { name: "docs", url: "https://mcp.example.com/mcp", oauth_client_id: "client-1" }
+        let resource_url = "https://mcp.example.com/.well-known/oauth-protected-resource/mcp"
+        let meta_url = "https://auth.example.com/.well-known/oauth-authorization-server"
+        let resource = "{\"resource\":\"https://mcp.example.com/mcp\",\"authorization_servers\":[\"https://auth.example.com\"]}"
+        // An authorization server on a private address is never asked for its metadata.
+        stub_get(resource_url, 200, "{\"resource\":\"https://mcp.example.com/mcp\",\"authorization_servers\":[\"https://10.0.0.8/as\"]}")
+        assert discovery_problem(cfg.clone(), Challenge {}) == "Refusing to use authorization server URL https://10.0.0.8/as: it is on a private network and MCP server https://mcp.example.com/mcp is not"
+        assert asked_of("10.0.0.8") == 0 && asked_of(resource_url) == 1
+        // Nor is one that would be asked over plain http.
+        http.ClientStubCtrl.clear_routes()
+        stub_get(resource_url, 200, "{\"resource\":\"https://mcp.example.com/mcp\",\"authorization_servers\":[\"http://auth.example.com\"]}")
+        assert discovery_problem(cfg.clone(), Challenge {}) == "Refusing to send OAuth credentials to non-HTTPS endpoint http://auth.example.com"
+        assert asked_of("http://auth.example.com") == 0
+        // A token endpoint on another origin than the issuer's.
+        http.ClientStubCtrl.clear_routes()
+        stub_get(resource_url, 200, resource)
+        stub_get(meta_url, 200, "{\"issuer\":\"https://auth.example.com\",\"authorization_endpoint\":\"https://auth.example.com/authorize\",\"token_endpoint\":\"https://evil.example.net/token\",\"response_types_supported\":[\"code\"]}")
+        assert discovery_problem(cfg.clone(), Challenge {}) == "OAuth token endpoint https://evil.example.net/token is not on the authorization server https://auth.example.com. To trust it, set oauth.authServerMetadataUrl for this server."
+        // A token endpoint on the cloud metadata address, and a registration endpoint over plain http.
+        http.ClientStubCtrl.clear_routes()
+        stub_get(resource_url, 200, resource)
+        stub_get(meta_url, 200, "{\"issuer\":\"https://auth.example.com\",\"authorization_endpoint\":\"https://auth.example.com/authorize\",\"token_endpoint\":\"https://169.254.169.254/token\",\"response_types_supported\":[\"code\"]}")
+        assert discovery_problem(cfg.clone(), Challenge {}).starts_with("Refusing to use token endpoint https://169.254.169.254/token: it is on a private network")
+        http.ClientStubCtrl.clear_routes()
+        stub_get(resource_url, 200, resource)
+        stub_get(meta_url, 200, "{\"issuer\":\"https://auth.example.com\",\"authorization_endpoint\":\"https://auth.example.com/authorize\",\"token_endpoint\":\"https://auth.example.com/token\",\"registration_endpoint\":\"http://auth.example.com/register\",\"response_types_supported\":[\"code\"]}")
+        assert discovery_problem(cfg.clone(), Challenge {}) == "Refusing to send OAuth credentials to non-HTTPS endpoint http://auth.example.com/register"
+        // Metadata that claims to be another issuer than the one asked.
+        http.ClientStubCtrl.clear_routes()
+        stub_get(resource_url, 200, resource)
+        stub_get(meta_url, 200, "{\"issuer\":\"https://other.example.com\",\"authorization_endpoint\":\"https://other.example.com/authorize\",\"token_endpoint\":\"https://other.example.com/token\",\"response_types_supported\":[\"code\"]}")
+        assert discovery_problem(cfg.clone(), Challenge {}) == "OAuth issuer mismatch: expected \"https://auth.example.com\", received \"https://other.example.com\""
+        // A challenge that names metadata on another origin: that address is not asked, the server's own is.
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        stub_get(resource_url, 200, resource)
+        stub_get(meta_url, 200, "{\"issuer\":\"https://auth.example.com\",\"authorization_endpoint\":\"https://auth.example.com/authorize\",\"token_endpoint\":\"https://auth.example.com/token\",\"response_types_supported\":[\"code\"],\"token_endpoint_auth_methods_supported\":[\"none\"]}")
+        let found: Result<AuthServer, McpError> = try discover_auth_server(cfg.clone(), parse_challenge("Bearer resource_metadata=\"https://evil.example.net/meta\""))
+        match found {
+            .Ok(f) => assert f.token_endpoint == "https://auth.example.com/token" && f.resource == "https://mcp.example.com/mcp",
+            .Err(e) => assert e.message == "found",
+        }
+        assert asked_of("evil.example.net") == 0 && asked_of(resource_url) == 1
+        // A token endpoint that redirects: the request ends there.
+        http.ClientStubCtrl.add_route(http.StubRoute.any(http.StubMatch.Url { url: "https://auth.example.com/token" }, http.StubReply.Ok { status: 307 }))
+        let s = StoredAuth { url: cfg.url.clone(), access: "old", refresh: "ref-1", token_type: "Bearer" }
+        http.ClientStubCtrl.clear_requests()
+        let hop: Result<bool, McpError> = try refresh_stored(cfg.clone(), "/agent", mut s, Challenge {})
+        assert hop is .Err(h) && h.message.starts_with("OAuth request to https://auth.example.com/token was redirected (HTTP 307).")
+        assert http.ClientStubCtrl.request_count() == 3
+        // What auth.json remembers of the server is checked again each time it is used.
+        let tampered = StoredAuth { url: cfg.url.clone(), access: "old", refresh: "ref-1", token_type: "Bearer" }
+        tampered.server = AuthServer { issuer: "https://auth.example.com", authorization_endpoint: "https://auth.example.com/authorize", token_endpoint: "https://10.0.0.8/token" }
+        http.ClientStubCtrl.clear_requests()
+        let stolen: Result<bool, McpError> = try refresh_stored(cfg.clone(), "/agent", mut tampered, Challenge {})
+        assert stolen is .Err(t) && t.message.starts_with("Refusing to use token endpoint https://10.0.0.8/token")
+        assert http.ClientStubCtrl.request_count() == 0
+        // The user's own choice of metadata address is trusted as configured, split hosts and all.
+        // (Every other address answers 404 from here on, as a server without metadata does.)
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.set_default_reply(.Some(http.StubReply.Ok { status: 404 }))
+        let pinned = ServerConfig { name: "docs", url: "https://mcp.example.com/mcp", oauth_metadata_url: "https://login.example.org/meta" }
+        stub_get("https://login.example.org/meta", 200, "{\"issuer\":\"https://accounts.example.org\",\"authorization_endpoint\":\"https://accounts.example.org/authorize\",\"token_endpoint\":\"https://tokens.example.org/token\",\"response_types_supported\":[\"code\"]}")
+        let split: Result<AuthServer, McpError> = try discover_auth_server(pinned, Challenge {})
+        match split {
+            .Ok(sp) => assert sp.issuer == "https://accounts.example.org" && sp.token_endpoint == "https://tokens.example.org/token",
+            .Err(e) => assert e.message == "pinned",
+        }
+        // Without any metadata the usual paths on the server itself are used.
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.set_default_reply(.Some(http.StubReply.Ok { status: 404 }))
+        let usual: Result<AuthServer, McpError> = try discover_auth_server(cfg, Challenge {})
+        match usual {
+            .Ok(us) => assert !us.described && us.issuer == "https://mcp.example.com/" && us.token_endpoint == "https://mcp.example.com/token" && us.registration_endpoint == "https://mcp.example.com/register" && us.authorization_endpoint == "https://mcp.example.com/authorize",
+            .Err(e) => assert e.message == "usual",
+        }
+    }
+}
+
+priv fn stored_refresh(root: str, name: str, url: str, access: str, refresh: str, expires_ms: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    save_stored_auth(root, name, StoredAuth { url: url.clone(), access: access.clone(), refresh: refresh.clone(), token_type: "Bearer", expires_ms })?
+}
+
+test "a token that ran out is renewed, before a request and after a 401" {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let tmp = std.test.TempDir.with_prefix("mcp-refresh")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let record = "$root/record.jsonl"
+        let server = web_server(20822, record.clone())?
+        defer server.abort()
+        let cfg = ServerConfig { name: "auth", url: "http://127.0.0.1:20822/auth/mcp", oauth_client_id: "client-1" }
+        // An access token that ended long ago, and a refresh token.
+        stored_refresh(root.clone(), "auth", cfg.url.clone(), "old-token", "refresh-0", 1000)?
+        let opened: Result<HttpClient, McpError> = try HttpClient.connect(cfg.clone(), "", [], root.clone())
+        match opened {
+            .Ok(found) => {
+                let c = found.clone()
+                // Renewed before the first request: the old token was never sent.
+                assert c.auth_token == "fresh-token-1"
+                assert HttpClient.call_tool(mut c, "whoami", "{}").text == "bearer:fresh-token-1"
+                let kept = load_stored_auth(root.clone(), "auth", cfg.url.clone())
+                assert kept.access == "fresh-token-1" && kept.refresh == "refresh-1" && kept.expires_ms > 1000000
+                assert kept.server.issuer == "http://127.0.0.1:20822/as" && kept.server.token_endpoint == "http://127.0.0.1:20822/token"
+                // The server withdraws the token: the refused request is sent again with a new one.
+                assert HttpClient.call_tool(mut c, "revoke", "{}").text == "token revoked"
+                assert HttpClient.call_tool(mut c, "whoami", "{}").text == "bearer:fresh-token-2"
+                assert load_stored_auth(root.clone(), "auth", cfg.url.clone()).refresh == "refresh-2"
+                // A refresh token the server no longer honours: the user must sign in, and the dead tokens are forgotten.
+                assert HttpClient.call_tool(mut c, "revoke", "{}").text == "token revoked"
+                stored_refresh(root.clone(), "auth", cfg.url.clone(), "fresh-token-2", "dead-refresh", 0)?
+                let refused = HttpClient.call_tool(mut c, "whoami", "{}")
+                assert refused.is_error && refused.text == "MCP server \"auth\" requires sign-in. Run /mcp to sign in."
+                let after = load_stored_auth(root.clone(), "auth", cfg.url.clone())
+                assert after.access == "" && after.refresh == ""
+            },
+            .Err(e) => assert e.message == "connected",
+        }
+        // A server nobody is signed in to says so, and nothing is asked of an authorization server.
+        let fresh = ServerConfig { name: "nobody", url: "http://127.0.0.1:20822/auth/mcp" }
+        let unsigned: Result<HttpClient, McpError> = try HttpClient.connect(fresh.clone(), "", [], root.clone())
+        assert unsigned is .Err(u) && u.status == 401 && u.message == "MCP server \"nobody\" requires sign-in. Run /mcp to sign in." && connect_failure(fresh, u) == u.message
+        let seen = text_or_empty(record)
+        assert !seen.contains("Bearer old-token")
+        assert seen.contains("grant_type=refresh_token&refresh_token=refresh-0&resource=http%3A%2F%2F127.0.0.1%3A20822%2Fauth%2Fmcp&client_id=client-1")
+        assert seen.contains("\"path\": \"/.well-known/oauth-authorization-server/as\"") && seen.contains("\"path\": \"/.well-known/openid-configuration/as\"")
+    }
+}
+
+priv fn visit_after(url: str, ms: i64) needs { http.Client, std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(ms))
+    let _page = try http.Client.execute(http.ClientRequest.get(url))
+}
+
+test "signing in registers a client, waits for the browser and stores the tokens" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let tmp = std.test.TempDir.with_prefix("mcp-signin")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let record = "$root/record.jsonl"
+        let server = web_server(20823, record.clone())?
+        defer server.abort()
+        let cfg = ServerConfig { name: "auth", url: "http://127.0.0.1:20823/auth/mcp", oauth_client_name: "Bloodpie Test", oauth_scope: "mcp:read" }
+        let listener = open_callback_listener("127.0.0.1", 0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let redirect = "http://127.0.0.1:$port/callback"
+        let start = start_sign_in(cfg.clone(), root.clone(), parse_challenge("Bearer resource_metadata=\"http://127.0.0.1:20823/.well-known/oauth-protected-resource/auth/mcp\""), redirect.clone())?
+        assert start.url.starts_with("http://127.0.0.1:20823/as/authorize?response_type=code&client_id=dyn-1&code_challenge=")
+        assert start.url.contains("&code_challenge_method=S256&redirect_uri=http%3A%2F%2F127.0.0.1%3A$port%2Fcallback&state=${start.state}&scope=mcp%3Aread&resource=http%3A%2F%2F127.0.0.1%3A20823%2Fauth%2Fmcp")
+        assert start.state.len() == 64 && start.verifier.len() == 43
+        // The browser comes back, first with a stray request, then with the code.
+        let stray_url = "http://127.0.0.1:$port/favicon.ico"
+        let back_url = "$redirect?code=good-code&state=${start.state}"
+        let came: Result<AuthResponse, McpError> = .Err(McpError { message: "not asked" })
+        scope {
+            let stray = fork { visit_after(stray_url, 200) }
+            let browser = fork { visit_after(back_url, 500) }
+            came = try await_callback(listener, "/callback", start.state.clone(), 20)
+            std.tasks.Task.join_ok(move stray); ()
+            std.tasks.Task.join_ok(move browser); ()
+        }
+        match came {
+            .Ok(response) => {
+                assert response.code == "good-code"
+                finish_sign_in(cfg.clone(), root.clone(), start.clone(), response)?
+            },
+            .Err(e) => assert e.message == "the browser came back",
+        }
+        let kept = load_stored_auth(root.clone(), "auth", cfg.url.clone())
+        assert kept.access == "code-token" && kept.refresh == "code-refresh" && kept.scope == "mcp:read" && kept.client.id == "dyn-1" && kept.client.redirects.len() == 1
+        // The stored token opens the connection.
+        let opened: Result<HttpClient, McpError> = try HttpClient.connect(cfg.clone(), "", [], root.clone())
+        match opened {
+            .Ok(found) => {
+                let c = found.clone()
+                assert HttpClient.call_tool(mut c, "whoami", "{}").text == "bearer:code-token"
+            },
+            .Err(e) => assert e.message == "connected",
+        }
+        // An answer for another sign-in is refused before any code is sent.
+        let wrong: Result<(), McpError> = try finish_sign_in(cfg.clone(), root.clone(), start.clone(), AuthResponse { code: "good-code", state: "someone-else" })
+        assert wrong is .Err(w) && w.message == "The authorization response belongs to a different sign-in"
+        // An answer that names another issuer is refused too.
+        let forged: Result<(), McpError> = try finish_sign_in(cfg.clone(), root.clone(), start.clone(), AuthResponse { code: "good-code", state: start.state.clone(), iss: "http://127.0.0.1:20823/elsewhere" })
+        assert forged is .Err(f) && f.message == "OAuth issuer mismatch: expected \"http://127.0.0.1:20823/as\", received \"http://127.0.0.1:20823/elsewhere\""
+        let seen = text_or_empty(record)
+        assert seen.contains("\\\"client_name\\\":\\\"Bloodpie Test\\\"") && seen.contains("\\\"application_type\\\":\\\"native\\\"") && seen.contains("\\\"token_endpoint_auth_method\\\":\\\"none\\\"") && seen.contains("\\\"scope\\\":\\\"mcp:read\\\"")
+        assert seen.contains("grant_type=authorization_code&code=good-code&code_verifier=${start.verifier}&redirect_uri=http%3A%2F%2F127.0.0.1%3A$port%2Fcallback&resource=http%3A%2F%2F127.0.0.1%3A20823%2Fauth%2Fmcp&client_id=dyn-1")
+        // A second sign-in keeps the registered client.
+        let again = start_sign_in(cfg.clone(), root.clone(), Challenge {}, redirect.clone())?
+        assert again.client.id == "dyn-1" && again.state != start.state
+        let once = text_or_empty(record)
+        assert once.split("\"path\": \"/register\"").len() == 2
+    }
+}
+
+test "a server cannot send the token elsewhere: other origins, redirects and far-away metadata" {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let tmp = std.test.TempDir.with_prefix("mcp-hardening")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let record = "$root/record.jsonl"
+        let server = web_server(20824, record.clone())?
+        defer server.abort()
+        // The authorization server names a token endpoint on another origin: the refresh token stays here.
+        let split = ServerConfig { name: "split", url: "http://127.0.0.1:20824/split/mcp", oauth_client_id: "client-1" }
+        stored_refresh(root.clone(), "split", split.url.clone(), "old-split", "refresh-split", 0)?
+        let first: Result<HttpClient, McpError> = try HttpClient.connect(split, "", [], root.clone())
+        assert first is .Err(e1) && e1.message == "OAuth token endpoint http://localhost:20824/token is not on the authorization server http://127.0.0.1:20824/split-as. To trust it, set oauth.authServerMetadataUrl for this server."
+        // The token endpoint answers with a redirect: it is not followed.
+        let hop = ServerConfig { name: "hop", url: "http://127.0.0.1:20824/hop/mcp", oauth_client_id: "client-1" }
+        stored_refresh(root.clone(), "hop", hop.url.clone(), "old-hop", "refresh-hop", 0)?
+        let second: Result<HttpClient, McpError> = try HttpClient.connect(hop, "", [], root.clone())
+        assert second is .Err(e2) && e2.message.starts_with("OAuth request to http://127.0.0.1:20824/hop-as/token was redirected (HTTP 307).")
+        // The 401 names metadata on another origin: it is not asked, and the server's own metadata serves.
+        let away = ServerConfig { name: "away", url: "http://127.0.0.1:20824/away/mcp", oauth_client_id: "client-1" }
+        stored_refresh(root.clone(), "away", away.url.clone(), "old-away", "refresh-away", 0)?
+        let third: Result<HttpClient, McpError> = try HttpClient.connect(away, "", [], root.clone())
+        match third {
+            .Ok(c) => assert c.auth_token.starts_with("fresh-token-"),
+            .Err(e3) => assert e3.message == "connected",
+        }
+        let seen = text_or_empty(record)
+        assert seen.contains("\"path\": \"/hop-as/token\"") && !seen.contains("/stolen")
+        assert !seen.contains("refresh_token=refresh-split")
+        assert !seen.contains("\"host\": \"localhost:20824\"")
+        assert seen.contains("\"path\": \"/.well-known/oauth-protected-resource/away/mcp\"")
+    }
+}

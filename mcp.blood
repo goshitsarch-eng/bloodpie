@@ -4,7 +4,7 @@
 /// side Pi needs: spawn servers from mcp.json, initialize, tools/list, tools/call.
 namespace bloodpie.mcp
 
-pub struct ServerConfig { name: str, command: str = "", args: Vec<str> = [], url: str = "", disabled: bool = false, env: Vec<(str, str)> = [], headers: Vec<(str, str)> = [], oauth: bool = false, oauth_client_id: str = "", oauth_client_secret: str = "", oauth_scope: str = "", cwd: str = "", exposure: str = "codemode", tool_exposure: Vec<(str, str)> = [], description: str = "", bearer_token_env_var: str = "", oauth_callback_port: u64 = 0, oauth_client_name: str = "", oauth_registration: str = "", login_timeout_s: u64 = 0, timeout_s: u64 = 0, protocol: str = "", oauth_callback_url: str = "", oauth_metadata_url: str = "" }
+pub struct ServerConfig { name: str, command: str = "", args: Vec<str> = [], url: str = "", disabled: bool = false, env: Vec<(str, str)> = [], headers: Vec<(str, str)> = [], oauth: bool = false, oauth_client_id: str = "", oauth_client_secret: str = "", oauth_scope: str = "", cwd: str = "", exposure: str = "codemode", tool_exposure: Vec<(str, str)> = [], description: str = "", bearer_token_env_var: str = "", oauth_callback_port: u64 = 0, oauth_client_name: str = "", oauth_registration: str = "", login_timeout_s: u64 = 0, timeout_s: u64 = 0, protocol: str = "", oauth_callback_url: str = "", oauth_metadata_url: str = "", auth_provider: str = "" }
 
 fn str_map(v: std.json.Cursor, key: str) -> Vec<(str, str)> fails { std.json.Bad } {
     let out: Vec<(str, str)> = []
@@ -92,6 +92,7 @@ pub fn parse_config(json: str) -> Vec<ServerConfig> {
                     cfg.bearer_token_env_var = f.value.opt_str("bearerTokenEnvVar")? ?? ""
                     cfg.timeout_s = seconds_of(f.value, "timeout")
                     cfg.protocol = text_of(f.value, "protocol")
+                    if f.value.get_field("auth")? is .Some(borrowed) { cfg.auth_provider = text_of(borrowed, "provider") }
                     match f.value.get_field("oauth")? {
                         .Some(o) => {
                             cfg.oauth = true
@@ -220,7 +221,7 @@ pub fn load_configs_in(root: str, cwd: str, trusted: bool) -> Vec<ServerConfig> 
 /// `transient` marks a failure worth one more try, `lost` a connection that
 /// closed under the request.
 @derive(std.Show)
-pub struct McpError { message: str, code: i64 = 0, answered: bool = false, status: u64 = 0, challenge: str = "", transient: bool = false, lost: bool = false }
+pub struct McpError { message: str, code: i64 = 0, answered: bool = false, status: u64 = 0, challenge: str = "", transient: bool = false, lost: bool = false, oauth: str = "" }
 
 /// What a server said of itself when the connection opened.
 pub struct ServerInfo { protocol: str = "", instructions: str = "", has_tools: bool = false, has_resources: bool = false, list_changed: bool = false }
@@ -1098,96 +1099,6 @@ pub fn Client.close(move c: Client) needs { std.sys.Process } {
     c.child.abort()
 }
 
-fn http_get_json(url: str) -> str needs { http.Client } fails { McpError } {
-    let resp = http.Client.execute(http.ClientRequest.get(url.clone())) catch {
-        e => fail McpError { message: "mcp oauth: GET $url: ${http.ClientError.describe(e)}" },
-    }
-    if resp.status >= 400 { fail McpError { message: "mcp oauth: GET $url -> ${resp.status}" } }
-    resp.text() catch { _ => fail McpError { message: "mcp oauth: bad body from $url" } }
-}
-
-fn json_first_str(json: str, field: str) -> str {
-    try {
-        let arr = std.json.Cursor.new(std.bytes.of_str(json.clone()).view_of()).field(field.clone())?
-        match try arr.index(0) {
-            .Ok(item) => item.as_str() catch { std.json.Bad { .. } => "" },
-            .Err(_) => "",
-        }
-    } catch {
-        _ => "",
-    }
-}
-
-/// RFC 9728 + RFC 8414 discovery against a 401 challenge: returns
-/// (authorization_endpoint, token_endpoint, registration_endpoint).
-pub fn oauth_discover(www_authenticate: str, server_url: str) -> (str, str, str) needs { http.Client } fails { McpError } {
-    let meta_url = {
-        let at = www_authenticate.find("resource_metadata=") ?? std.u64.MAX
-        if at == std.u64.MAX {
-            let parts = server_url.split("/")
-            let origin = "${parts.get_cloned(0) ?? ""}//${parts.get_cloned(2) ?? ""}"
-            "$origin/.well-known/oauth-protected-resource"
-        } else {
-            let rest = www_authenticate[at + 18..www_authenticate.len()]
-            let trimmed = if rest.starts_with("\"") { rest[1..rest.len()].clone() } else { rest.clone() }
-            let end = trimmed.find("\"") ?? trimmed.len()
-            trimmed[0..end].clone()
-        }
-    }
-    let resource = http_get_json(meta_url)?
-    let as_url = json_first_str(resource.clone(), "authorization_servers")
-    if as_url.is_empty() { fail McpError { message: "mcp oauth: no authorization_servers in resource metadata" } }
-    let as_base = if as_url.ends_with("/") { as_url[0..as_url.len() - 1].clone() } else { as_url.clone() }
-    let meta = http_get_json("$as_base/.well-known/oauth-authorization-server")?
-    (bloodpie.tools.json_str(meta.clone(), "authorization_endpoint"), bloodpie.tools.json_str(meta.clone(), "token_endpoint"), bloodpie.tools.json_str(meta.clone(), "registration_endpoint"))
-}
-
-fn qenc(s: str) -> str {
-    s.replace("%", "%25").replace(" ", "%20").replace("&", "%26").replace("=", "%3D").replace("?", "%3F").replace("#", "%23").replace("+", "%2B").replace("/", "%2F").replace(":", "%3A")
-}
-
-/// Tells the user where to sign in. It goes to standard error: standard output
-/// carries the answer in print mode and the protocol stream in JSON and RPC mode.
-priv fn announce_sign_in(server: str, auth_url: str) needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("Authorize MCP server $server:\n$auth_url")
-}
-
-/// Full MCP OAuth: discovery, dynamic client registration (RFC 7591) when no
-/// client_id is configured, PKCE browser flow on 127.0.0.1:53693, token
-/// exchange. Returns (access, refresh); caller persists + sends Bearer.
-pub fn oauth_login(cfg: ServerConfig, www_authenticate: str) -> (str, str) needs { std.tasks.Tasks, http.Client, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Random } fails { McpError } {
-    let eps = oauth_discover(www_authenticate, cfg.url.clone())?
-    let redirect = "http://localhost:53693/callback"
-    let client_id = if !cfg.oauth_client_id.is_empty() {
-        cfg.oauth_client_id.clone()
-    } else if !eps.2.is_empty() {
-        let reg_body = "{\"client_name\":\"bloodpie\",\"redirect_uris\":[\"$redirect\"],\"grant_types\":[\"authorization_code\",\"refresh_token\"],\"response_types\":[\"code\"],\"token_endpoint_auth_method\":\"none\"}"
-        let resp = http.Client.execute(http.ClientRequest.post(eps.2.clone()).with_json_body(reg_body)) catch {
-            e => fail McpError { message: "mcp oauth: registration: ${http.ClientError.describe(e)}" },
-        }
-        let text = resp.text() catch { _ => "" }
-        let cid = bloodpie.tools.json_str(text, "client_id")
-        if cid.is_empty() { fail McpError { message: "mcp oauth: dynamic registration returned no client_id" } }
-        cid
-    } else {
-        fail McpError { message: "mcp oauth: no clientId configured and no registration_endpoint" }
-    }
-    let verifier = bloodpie.oauth.new_verifier() catch { _ => fail McpError { message: "mcp oauth: no randomness" } }
-    let state = bloodpie.oauth.new_verifier() catch { _ => fail McpError { message: "mcp oauth: no randomness" } }
-    let challenge = bloodpie.oauth.pkce_challenge(verifier.clone())
-    let scope_part = if cfg.oauth_scope.is_empty() { "" } else { "&scope=${qenc(cfg.oauth_scope.clone())}" }
-    let auth_url = "${eps.0}?response_type=code&client_id=${qenc(client_id.clone())}&redirect_uri=${qenc(redirect)}&code_challenge=$challenge&code_challenge_method=S256&state=$state$scope_part"
-    announce_sign_in(cfg.name.clone(), auth_url.clone())
-    let code = bloodpie.oauth.wait_for_code(53693, if cfg.login_timeout_s > 0 { cfg.login_timeout_s } else { 300 }, state, "/callback") catch { bloodpie.oauth.OAuthError { message } => fail McpError { message } }
-    if code.is_empty() { fail McpError { message: "mcp oauth: no authorization code received (timeout)" } }
-    let secret_part = if cfg.oauth_client_secret.is_empty() { "" } else { "&client_secret=${qenc(cfg.oauth_client_secret.clone())}" }
-    let form = "grant_type=authorization_code&code=${qenc(code)}&redirect_uri=${qenc(redirect)}&client_id=${qenc(client_id.clone())}&code_verifier=${qenc(verifier.clone())}$secret_part"
-    let reply = bloodpie.oauth.post_form(eps.1.clone(), form) catch { bloodpie.oauth.OAuthError { message } => fail McpError { message: "mcp oauth: $message" } }
-    let set = bloodpie.oauth.parse_token_set(reply) catch { std.json.Bad { .. } => fail McpError { message: "mcp oauth: unparsable token response" } }
-    if set.access.is_empty() { fail McpError { message: "mcp oauth: token exchange returned no access_token" } }
-    (set.access.clone(), set.refresh.clone())
-}
-
 /// All connected servers across transports. `log_root` is the agent
 /// directory mcp.log is kept in, `out_dir` where results too long for the
 /// model are saved, and `changed` the servers whose tool list changed since
@@ -1205,12 +1116,17 @@ priv fn expand_home(value: str, home: str) -> str {
 }
 
 /// Connect all configured servers; failures are reported and skipped (Pi behavior).
-pub fn connect_all(configs: Vec<ServerConfig>, home: str = "") -> Pool needs { std.tasks.Tasks, std.sys.Process, std.sys.Stdio, http.Client, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Env } {
+/// Credentials are read from and kept in the agent directory under `home`,
+/// or under `$HOME` when none is given.
+pub fn connect_all(configs: Vec<ServerConfig>, home: str = "") -> Pool needs { std.sys.Process, std.sys.Stdio, http.Client, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Env } {
     // Values that need the environment resolve here (Env is unavailable to
     // the shareable connect_all_in path): bearerTokenEnvVar, `~` in the
-    // command, its arguments and directory, and `$VAR`, `${VAR}` and
-    // `!command` in env and header values (Pi resolve-config-value).
+    // command, its arguments and directory, `$VAR`, `${VAR}` and `!command`
+    // in env and header values and in the OAuth client secret (Pi
+    // resolve-config-value), and the credential of `auth.provider`.
     let user_home = std.sys.Env.var("HOME") ?? ""
+    let agent_home = if home.is_empty() { user_home.clone() } else { home.clone() }
+    let root = if agent_home.is_empty() { "".clone() } else { bloodpie.config.agent_root(agent_home.clone()) }
     let prepared: Vec<ServerConfig> = []
     for cfg in configs {
         let c2 = cfg.clone()
@@ -1222,13 +1138,39 @@ pub fn connect_all(configs: Vec<ServerConfig>, home: str = "") -> Pool needs { s
         for kv in cfg.env { c2.env.push(move (kv.0.clone(), bloodpie.catalog.interpolate_secret(kv.1.clone()))) }
         c2.headers.clear()
         for kv in cfg.headers { c2.headers.push(move (kv.0.clone(), bloodpie.catalog.interpolate_secret(kv.1.clone()))) }
+        if !cfg.oauth_client_secret.is_empty() { c2.oauth_client_secret = bloodpie.catalog.interpolate_secret(cfg.oauth_client_secret.clone()) }
         if !c2.bearer_token_env_var.is_empty() {
             let tok = std.sys.Env.var(c2.bearer_token_env_var.clone()) ?? ""
             if !tok.is_empty() { c2.headers.push(move ("Authorization", "Bearer $tok")) }
         }
+        if !c2.auth_provider.is_empty() && !c2.url.is_empty() {
+            // The provider's own credential: the stored one before the environment's, as for models.
+            let stored = if root.is_empty() { "".clone() } else { bloodpie.config.auth_key_in(root.clone(), c2.auth_provider.clone()) }
+            let tok = if stored.is_empty() { std.sys.Env.var(bloodpie.config.provider_env_key(c2.auth_provider.clone())) ?? "" } else { stored.clone() }
+            if !tok.is_empty() && provider_auth_problem(c2.url.clone()).is_empty() { c2.headers.push(move ("Authorization", "Bearer $tok")) }
+        }
         prepared.push(move c2)
     }
-    connect_all_in(prepared, if home.is_empty() { "".clone() } else { bloodpie.config.agent_root(home.clone()) }, std.sys.Env.var("PWD") ?? "")
+    connect_all_in(prepared, root, std.sys.Env.var("PWD") ?? "")
+}
+
+/// Why a provider's credential may not be sent to `url` (Pi checkAuth);
+/// empty when it may.
+pub fn provider_auth_problem(url: str) -> str {
+    match split_url(url) {
+        .Some(u) => if u.scheme == "https" || loopback_host(u.host.clone()) { "".clone() } else { "auth requires an https URL, or http on localhost, 127.0.0.1, or [::1]".clone() },
+        .None => "url must be an http or https URL".clone(),
+    }
+}
+
+/// How a server that could not be connected is reported (Pi): the sign-in
+/// hint when that is what it wants, else why it failed.
+pub fn connect_failure(cfg: ServerConfig, e: McpError) -> str {
+    let wants_sign_in = e.status == 401 || (e.status == 403 && e.challenge.contains("insufficient_scope"))
+    if wants_sign_in && (uses_oauth(cfg.clone()) || !cfg.auth_provider.is_empty()) { return sign_in_message(cfg) }
+    let prefix = "mcp ${cfg.name}: "
+    let why = if e.message.starts_with(prefix) { e.message[prefix.len()..e.message.len()].clone() } else { e.message.clone() }
+    "MCP server \"${cfg.name}\" failed to connect: $why"
 }
 
 /// Names of every tool the pool's servers declare.
@@ -1243,45 +1185,42 @@ priv fn pool_tool_names(pool: Pool) -> Vec<str> {
     out
 }
 
-pub fn connect_all_in(configs: Vec<ServerConfig>, root: str = "", cwd: str = "") -> Pool needs { std.tasks.Tasks, std.sys.Process, std.sys.Stdio, http.Client, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } {
+/// Connects the servers as configured. `root` is the agent directory, where
+/// sign-ins are kept: an HTTP server Bloodpie signs in to gets its stored
+/// token, renewed when needed. A connection never starts a sign-in by itself
+/// (Pi): a server that wants one is reported with the hint to sign in, unless
+/// `login_timeout_s` says this is `bloodpie mcp login`, which runs it now.
+pub fn connect_all_in(configs: Vec<ServerConfig>, root: str = "", cwd: str = "") -> Pool needs { std.sys.Process, std.sys.Stdio, http.Client, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } {
     let pool = Pool { log_root: root.clone() }
     for cfg in configs {
         let taken = pool_tool_names(pool)
         if !cfg.url.is_empty() {
-            // Stored MCP OAuth token (auth.json "mcp:<server>") goes out as Bearer.
-            let cfg2 = cfg.clone()
-            if cfg2.oauth {
-                let stored = if root.is_empty() { "".clone() } else { bloodpie.config.auth_key_in(root.clone(), "mcp:${cfg2.name}") }
-                if !stored.is_empty() { cfg2.headers.push(move ("Authorization", "Bearer $stored")) }
-            }
-            match try HttpClient.connect(cfg2.clone(), cwd.clone(), taken.clone()) {
+            let first: Result<HttpClient, McpError> = try HttpClient.connect(cfg.clone(), cwd.clone(), taken.clone(), root.clone())
+            match first {
                 .Ok(client) => pool.web.push(move client),
                 .Err(e) => {
-                    if cfg2.oauth && e.status == 401 {
-                        let challenge = e.challenge.clone()
-                        match try oauth_login(cfg2.clone(), challenge) {
-                            .Ok(pair) => {
-                                bloodpie.config.save_oauth_entry_in(root.clone(), "mcp:${cfg2.name}", pair.0.clone(), pair.1.clone()) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("bloodpie: mcp ${cfg2.name}: could not save OAuth credentials") }
-                                let cfg3 = cfg2.clone()
-                                cfg3.headers.clear()
-                                for kv in cfg.headers { cfg3.headers.push(move kv.clone()) }
-                                cfg3.headers.push(move ("Authorization", "Bearer ${pair.0}"))
-                                match try HttpClient.connect(cfg3, cwd.clone(), taken.clone()) {
+                    let wants_sign_in = e.status == 401 || (e.status == 403 && e.challenge.contains("insufficient_scope"))
+                    if wants_sign_in && uses_oauth(cfg.clone()) && cfg.login_timeout_s > 0 {
+                        let signed: Result<(), McpError> = try sign_in(cfg.clone(), root.clone(), e.challenge.clone())
+                        match signed {
+                            .Ok(_) => {
+                                let second: Result<HttpClient, McpError> = try HttpClient.connect(cfg.clone(), cwd.clone(), taken.clone(), root.clone())
+                                match second {
                                     .Ok(client) => pool.web.push(move client),
-                                    .Err(e2) => std.sys.Stdio.eprintln("bloodpie: mcp ${cfg.name}: ${e2.message}"),
+                                    .Err(e2) => std.sys.Stdio.eprintln(connect_failure(cfg.clone(), e2)),
                                 }
                             },
-                            .Err(e3) => std.sys.Stdio.eprintln("bloodpie: mcp ${cfg.name}: ${e3.message}"),
+                            .Err(e3) => std.sys.Stdio.eprintln("MCP server \"${cfg.name}\" sign-in failed: ${e3.message}"),
                         }
                     } else {
-                        std.sys.Stdio.eprintln("bloodpie: mcp ${cfg.name}: ${e.message}")
+                        std.sys.Stdio.eprintln(connect_failure(cfg.clone(), e))
                     }
-                }
+                },
             }
         } else {
             match try Client.connect(cfg.clone(), cwd.clone(), taken) {
                 .Ok(client) => pool.stdio.push(move client),
-                .Err(e) => std.sys.Stdio.eprintln("bloodpie: ${e.message}"),
+                .Err(e) => std.sys.Stdio.eprintln(connect_failure(cfg.clone(), e)),
             }
         }
     }
@@ -1447,7 +1386,7 @@ pub fn server_instructions(pool: Pool, server: str) -> str {
 }
 
 /// Whether a connected server still answers (Pi client ping).
-pub fn pool_ping(mut pool: Pool, server: str) -> bool needs { std.sys.Process, http.Client, std.sys.Clock } {
+pub fn pool_ping(mut pool: Pool, server: str) -> bool needs { std.sys.Process, http.Client, std.sys.Clock, std.sys.Fs } {
     for c in mut pool.stdio {
         if sanitize(c.server.clone()) == sanitize(server.clone()) { return Client.ping(mut c) }
     }
