@@ -1,0 +1,404 @@
+/// Saving settings without damage. A save names the keys it changes; the
+/// file is read again under a lock, those keys are replaced in its text, and
+/// everything else (keys this program does not know, their order, Pi's own
+/// names) is written back as it was. A file that is not a JSON object is
+/// never written to.
+namespace bloodpie.config
+
+/// One change to a settings file: the value at `path` becomes `raw` (JSON
+/// text), or the key is taken out when `raw` is empty.
+pub struct SettingChange { path: Vec<str> = [], raw: str = "" }
+
+/// `text` with `changes` applied in order.
+priv fn apply_setting_changes(text: str, changes: Vec<SettingChange>) -> str {
+    let out = text.clone()
+    for change in changes {
+        out = if change.raw.is_empty() { json_remove(out, change.path) } else { json_set(out, change.path, change.raw) }
+    }
+    out
+}
+
+priv fn change_json_file(lock: str, path: str, changes: Vec<SettingChange>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Lock a stable sibling, as auth.json does. Both settings files share the
+    // one beside the global file, so no lock file is left in a project.
+    let guard = std.sys.Fs.open(lock, .ReadWriteCreateNoFollow)?
+    defer { let _ = try std.sys.Fs.close(move guard) }
+    std.sys.Fs.lock(guard, .Exclusive)?
+    rewrite_json_file(path, changes)?
+}
+
+/// Read the JSON object in `path`, apply `changes` to its text and write it
+/// back when it changed. A missing file starts empty; a byte-order mark is
+/// kept; a file that is not a JSON object fails with kind `.Invalid`.
+priv fn rewrite_json_file(path: str, changes: Vec<SettingChange>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let invalid = std.sys.IoError { kind: .Invalid, path: path.clone() }
+    let existing = if std.sys.Fs.exists(path)? {
+        std.sys.Fs.read_text(path) catch {
+            std.Malformed { .. } => fail invalid,
+            e => fail e,
+        }
+    } else {
+        ""
+    }
+    let marked = has_bom(existing)
+    let body = if marked { existing[3..existing.len()].clone() } else { existing.clone() }
+    let fresh = body.trim().is_empty()
+    // A file that is not a JSON object is the user's to repair: writing to
+    // it would destroy whatever they have in it.
+    if !fresh && !json_object_problem(body).is_empty() { fail invalid }
+    let next = apply_setting_changes(body, changes)
+    if next != body {
+        let out = if marked { "${existing[0..3]}$next" } else { next }
+        if fresh { out.push("\n") }
+        std.sys.write_text(path, out)?
+    }
+}
+
+/// Change keys of the global settings file, `<agent dir>/settings.json`.
+/// Only the named keys change. When the file is not a JSON object nothing is
+/// written and the call fails with kind `.Invalid`.
+pub fn change_global_settings(root: str, changes: Vec<SettingChange>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(root)?
+    change_json_file("$root/settings.json.lock", "$root/settings.json", changes)?
+}
+
+/// Change keys of the project's settings file,
+/// `<project>/.bloodpie/settings.json`, under the same rules.
+pub fn change_project_settings(root: str, project_dir: str, changes: Vec<SettingChange>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(root)?
+    std.sys.Fs.make_dir_all("$project_dir/.bloodpie")?
+    change_json_file("$root/settings.json.lock", "$project_dir/.bloodpie/settings.json", changes)?
+}
+
+priv fn same_list(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// A switch-or-word value as JSON: true and false bare, a word in quotes.
+priv fn word_raw(word: str) -> str {
+    if word == "true" || word == "false" { word.clone() } else { json_quote(word) }
+}
+
+priv fn note_text(mut out: Vec<SettingChange>, path: Vec<str>, was: str, now: str) {
+    if was != now { out.push(move SettingChange { path: path.clone(), raw: json_quote(now) }) }
+}
+
+priv fn note_word(mut out: Vec<SettingChange>, path: Vec<str>, was: str, now: str) {
+    if was != now { out.push(move SettingChange { path: path.clone(), raw: word_raw(now) }) }
+}
+
+priv fn note_switch(mut out: Vec<SettingChange>, path: Vec<str>, was: bool, now: bool) {
+    if was != now { out.push(move SettingChange { path: path.clone(), raw: if now { "true" } else { "false" } }) }
+}
+
+priv fn note_count(mut out: Vec<SettingChange>, path: Vec<str>, was: u64, now: u64) {
+    if was != now { out.push(move SettingChange { path: path.clone(), raw: "$now" }) }
+}
+
+priv fn note_list(mut out: Vec<SettingChange>, path: Vec<str>, was: Vec<str>, now: Vec<str>) {
+    if !same_list(was, now) { out.push(move SettingChange { path: path.clone(), raw: json_list(now) }) }
+}
+
+/// Add a package source to the project's settings file, or take it out
+/// (`bloodpie install -l`, `bloodpie remove -l`). Only the `packages` list
+/// changes, entries written as objects keep their filters, and a file that
+/// is not a JSON object is left alone. False when nothing could be written.
+pub fn set_project_package(project_dir: str, source: str, add: bool) -> bool needs { std.sys.Fs } {
+    let path = "$project_dir/.bloodpie/settings.json"
+    let layer = read_settings_layer(path)
+    if !layer.problem.is_empty() { return false }
+    let entries: Vec<str> = []
+    let found = false
+    for raw in packages_raw_of(layer.text) {
+        if package_source_of(raw) == source { found = true }
+        if package_source_of(raw) != source || add { entries.push(move raw.clone()) }
+    }
+    if add && !found { entries.push(move json_quote(source)) }
+    if add == found { return true }
+    let change = SettingChange { path: ["packages"], raw: "[${std.text.join(entries, ", ")}]" }
+    match try { std.sys.Fs.make_dir_all("$project_dir/.bloodpie")?; rewrite_json_file(path, [change])? } {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+/// The thinking level settings give one model ("provider/id"); "" when the
+/// model has no level of its own and `defaultThinkingLevel` applies.
+pub fn model_thinking_level(settings: Settings, model_key: str) -> str {
+    let found = ""
+    for entry in settings.model_thinking_levels {
+        if entry.model == model_key { found = entry.level.clone() }
+    }
+    found
+}
+
+priv fn compaction_override_of(settings: Settings, model_key: str) -> CompactionOverride {
+    let found = CompactionOverride {}
+    for entry in settings.compaction_overrides {
+        if entry.model == model_key { found = entry.clone() }
+    }
+    found
+}
+
+priv fn seen_version_of(settings: Settings, name: str) -> str {
+    let found = ""
+    for entry in settings.extension_changelog_versions {
+        if entry.name == name { found = entry.version.clone() }
+    }
+    found
+}
+
+/// The keys to change in a settings file so that settings read as `was`
+/// read as `now`: one entry per setting that differs, under Pi's key names.
+priv fn settings_changes(was: Settings, now: Settings) -> Vec<SettingChange> {
+    let out: Vec<SettingChange> = []
+    note_text(mut out, ["defaultProvider"], was.default_provider, now.default_provider)
+    note_text(mut out, ["defaultModel"], was.default_model, now.default_model)
+    note_text(mut out, ["defaultThinkingLevel"], was.default_thinking, now.default_thinking)
+    note_text(mut out, ["theme"], was.theme, now.theme)
+    if was.quiet_startup_mode != now.quiet_startup_mode {
+        out.push(move SettingChange { path: ["quietStartup"], raw: word_raw(now.quiet_startup_mode) })
+    } else {
+        note_switch(mut out, ["quietStartup"], was.quiet_startup, now.quiet_startup)
+    }
+    note_text(mut out, ["defaultProjectTrust"], was.default_project_trust, now.default_project_trust)
+    note_switch(mut out, ["collapseChangelog"], was.collapse_changelog, now.collapse_changelog)
+    note_switch(mut out, ["enableAnalytics"], was.enable_analytics, now.enable_analytics)
+    note_text(mut out, ["trackingId"], was.tracking_id, now.tracking_id)
+    note_text(mut out, ["deviceId"], was.device_id, now.device_id)
+    note_text(mut out, ["lastChangelogVersion"], was.last_changelog_version, now.last_changelog_version)
+    note_switch(mut out, ["radiusIntroShown"], was.radius_intro_shown, now.radius_intro_shown)
+    note_text(mut out, ["doubleEscapeAction"], was.double_escape_action, now.double_escape_action)
+    note_text(mut out, ["treeFilterMode"], was.tree_filter_mode, now.tree_filter_mode)
+    note_count(mut out, ["editorPaddingX"], was.editor_padding_x, now.editor_padding_x)
+    note_count(mut out, ["outputPad"], was.output_pad, now.output_pad)
+    note_count(mut out, ["autocompleteMaxVisible"], was.autocomplete_max_visible, now.autocomplete_max_visible)
+    note_switch(mut out, ["showHardwareCursor"], was.show_hardware_cursor, now.show_hardware_cursor)
+    note_text(mut out, ["tuiMode"], was.tui_mode, now.tui_mode)
+    note_text(mut out, ["fullscreenExitOutput"], was.fullscreen_exit_output, now.fullscreen_exit_output)
+    note_text(mut out, ["fullscreenScrollbar"], was.fullscreen_scrollbar, now.fullscreen_scrollbar)
+    note_switch(mut out, ["fullscreenCopyOnSelect"], was.fullscreen_copy_on_select, now.fullscreen_copy_on_select)
+    if was.fullscreen_wheel_scroll_lines != now.fullscreen_wheel_scroll_lines {
+        out.push(move SettingChange { path: ["fullscreenWheelScrollLines"], raw: if now.fullscreen_wheel_scroll_lines == 0 { "\"auto\"" } else { "${now.fullscreen_wheel_scroll_lines}" } })
+    }
+    note_switch(mut out, ["hideThinkingBlock"], was.hide_thinking_block, now.hide_thinking_block)
+    note_text(mut out, ["externalEditor"], was.external_editor, now.external_editor)
+    note_text(mut out, ["sessionShareDestination"], was.session_share_destination, now.session_share_destination)
+    note_text(mut out, ["sessionDir"], was.session_dir, now.session_dir)
+    note_text(mut out, ["steeringMode"], was.steering_mode, now.steering_mode)
+    note_text(mut out, ["followUpMode"], was.follow_up_mode, now.follow_up_mode)
+    note_text(mut out, ["transport"], was.transport, now.transport)
+    note_text(mut out, ["httpProxy"], was.http_proxy, now.http_proxy)
+    note_count(mut out, ["httpIdleTimeoutMs"], was.http_idle_timeout_ms, now.http_idle_timeout_ms)
+    note_count(mut out, ["websocketConnectTimeoutMs"], was.websocket_connect_timeout_ms, now.websocket_connect_timeout_ms)
+    note_count(mut out, ["httpTimeoutMs"], was.http_timeout_ms, now.http_timeout_ms)
+    note_text(mut out, ["cacheWarming"], was.cache_warming, now.cache_warming)
+    note_text(mut out, ["shellPath"], was.shell_path, now.shell_path)
+    note_text(mut out, ["shellCommandPrefix"], was.shell_command_prefix, now.shell_command_prefix)
+    note_switch(mut out, ["enableSkillCommands"], was.enable_skill_commands, now.enable_skill_commands)
+    note_list(mut out, ["enabledModels"], was.enabled_models, now.enabled_models)
+    if was.default_tools_set != now.default_tools_set || !same_list(was.default_tools, now.default_tools) {
+        // A filled list counts as set, whether or not the caller raised the flag.
+        let listed = now.default_tools_set || !now.default_tools.is_empty()
+        out.push(move SettingChange { path: ["defaultTools"], raw: if listed { json_list(now.default_tools) } else { "" } })
+    }
+    note_list(mut out, ["npmCommand"], was.npm_command_argv, now.npm_command_argv)
+    note_list(mut out, ["selfUpdateCommand"], was.self_update_argv, now.self_update_argv)
+    note_list(mut out, ["extensions"], was.extensions, now.extensions)
+    note_list(mut out, ["skills"], was.skills, now.skills)
+    note_list(mut out, ["prompts"], was.prompts, now.prompts)
+    note_list(mut out, ["themes"], was.themes, now.themes)
+    if !same_list(was.packages, now.packages) {
+        // Entries written as objects (a source with filters) are kept as they
+        // are; a source that is new is added as plain text.
+        let entries: Vec<str> = []
+        for raw in now.packages_raw {
+            if now.packages.contains(package_source_of(raw)) { entries.push(move raw.clone()) }
+        }
+        for source in now.packages {
+            let listed = false
+            for raw in entries {
+                if package_source_of(raw) == source { listed = true }
+            }
+            if !listed { entries.push(move json_quote(source)) }
+        }
+        out.push(move SettingChange { path: ["packages"], raw: "[${std.text.join(entries, ",")}]" })
+    }
+    for entry in now.model_thinking_levels {
+        if model_thinking_level(was, entry.model) != entry.level { out.push(move SettingChange { path: ["modelThinkingLevels", entry.model.clone()], raw: json_quote(entry.level) }) }
+    }
+    for entry in was.model_thinking_levels {
+        if model_thinking_level(now, entry.model).is_empty() { out.push(move SettingChange { path: ["modelThinkingLevels", entry.model.clone()] }) }
+    }
+    for entry in now.extension_changelog_versions {
+        if seen_version_of(was, entry.name) != entry.version { out.push(move SettingChange { path: ["extensionChangelogVersions", entry.name.clone()], raw: json_quote(entry.version) }) }
+    }
+    note_count(mut out, ["thinkingBudgets", "minimal"], was.thinking_budget_minimal, now.thinking_budget_minimal)
+    note_count(mut out, ["thinkingBudgets", "low"], was.thinking_budget_low, now.thinking_budget_low)
+    note_count(mut out, ["thinkingBudgets", "medium"], was.thinking_budget_medium, now.thinking_budget_medium)
+    note_count(mut out, ["thinkingBudgets", "high"], was.thinking_budget_high, now.thinking_budget_high)
+    note_switch(mut out, ["compaction", "enabled"], was.compaction_enabled, now.compaction_enabled)
+    note_count(mut out, ["compaction", "reserveTokens"], was.reserve_tokens, now.reserve_tokens)
+    note_count(mut out, ["compaction", "keepRecentTokens"], was.keep_recent_tokens, now.keep_recent_tokens)
+    for entry in now.compaction_overrides {
+        let before = compaction_override_of(was, entry.model)
+        if (entry.has_reserve || entry.reserve > 0) && (before.reserve != entry.reserve || before.model.is_empty()) {
+            out.push(move SettingChange { path: ["compaction", "modelOverrides", entry.model.clone(), "reserveTokens"], raw: "${entry.reserve}" })
+        }
+        if (entry.has_keep || entry.keep > 0) && (before.keep != entry.keep || before.model.is_empty()) {
+            out.push(move SettingChange { path: ["compaction", "modelOverrides", entry.model.clone(), "keepRecentTokens"], raw: "${entry.keep}" })
+        }
+    }
+    for entry in was.compaction_overrides {
+        if compaction_override_of(now, entry.model).model.is_empty() { out.push(move SettingChange { path: ["compaction", "modelOverrides", entry.model.clone()] }) }
+    }
+    note_count(mut out, ["branchSummary", "reserveTokens"], was.branch_reserve_tokens, now.branch_reserve_tokens)
+    note_switch(mut out, ["branchSummary", "skipPrompt"], was.branch_skip_prompt, now.branch_skip_prompt)
+    note_switch(mut out, ["retry", "enabled"], was.agent_retry_enabled, now.agent_retry_enabled)
+    note_count(mut out, ["retry", "maxRetries"], was.agent_retry_max, now.agent_retry_max)
+    note_count(mut out, ["retry", "baseDelayMs"], was.agent_retry_delay_ms, now.agent_retry_delay_ms)
+    note_count(mut out, ["retry", "maxAgentDelayMs"], was.agent_retry_max_delay_ms, now.agent_retry_max_delay_ms)
+    note_count(mut out, ["retry", "provider", "timeoutMs"], was.provider_timeout_ms, now.provider_timeout_ms)
+    note_count(mut out, ["retry", "provider", "maxRetries"], was.retry_max, now.retry_max)
+    note_count(mut out, ["retry", "provider", "maxRetryDelayMs"], was.provider_max_retry_delay_ms, now.provider_max_retry_delay_ms)
+    note_switch(mut out, ["terminal", "showImages"], was.terminal_show_images, now.terminal_show_images)
+    note_count(mut out, ["terminal", "imageWidthCells"], was.terminal_image_width_cells, now.terminal_image_width_cells)
+    note_switch(mut out, ["terminal", "clearOnShrink"], was.terminal_clear_on_shrink, now.terminal_clear_on_shrink)
+    note_switch(mut out, ["terminal", "showTerminalProgress"], was.terminal_show_progress, now.terminal_show_progress)
+    note_word(mut out, ["terminal", "hyperlinks"], was.terminal_hyperlinks, now.terminal_hyperlinks)
+    note_word(mut out, ["terminal", "images"], was.terminal_images, now.terminal_images)
+    note_word(mut out, ["terminal", "trueColor"], was.terminal_true_color, now.terminal_true_color)
+    note_switch(mut out, ["images", "autoResize"], was.image_auto_resize, now.image_auto_resize)
+    note_switch(mut out, ["images", "blockImages"], was.block_images, now.block_images)
+    note_text(mut out, ["markdown", "codeBlockIndent"], was.markdown_code_block_indent, now.markdown_code_block_indent)
+    note_text(mut out, ["markdown", "mermaid"], was.markdown_mermaid, now.markdown_mermaid)
+    note_switch(mut out, ["markdown", "showLinkUrls"], was.markdown_show_link_urls, now.markdown_show_link_urls)
+    note_switch(mut out, ["warnings", "anthropicExtraUsage"], was.warn_anthropic_extra_usage, now.warn_anthropic_extra_usage)
+    note_switch(mut out, ["notices", "cacheMisses"], was.show_cache_miss_notices, now.show_cache_miss_notices)
+    note_switch(mut out, ["notices", "cacheWarming"], was.notice_cache_warming, now.notice_cache_warming)
+    note_switch(mut out, ["notices", "compactionCosts"], was.notice_compaction_costs, now.notice_compaction_costs)
+    note_switch(mut out, ["notices", "reasoningDrops"], was.notice_reasoning_drops, now.notice_reasoning_drops)
+    note_text(mut out, ["codemode", "mode"], was.codemode_mode, now.codemode_mode)
+    note_count(mut out, ["codemode", "inlineBudget"], was.codemode_inline_budget, now.codemode_inline_budget)
+    out
+}
+
+/// Settings as a settings.json would hold them: Pi's key names, and only the
+/// values that differ from the defaults.
+pub fn encode_settings(settings: Settings) -> str {
+    apply_setting_changes("{}", settings_changes(defaults(), settings))
+}
+
+/// Save `settings` for the user. The values are compared with what the files
+/// hold now, and only the settings that differ are written to the global
+/// file; every other key in it stays as it was. Fails with kind `.Invalid`,
+/// writing nothing, when the file is not a JSON object.
+pub fn save_settings(home: str, settings: Settings) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    change_global_settings(agent_root(home.clone()), settings_changes(load_settings(home), settings))?
+}
+
+test "saving one setting changes that key and keeps the rest of the file" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("/h/.bloodpie/agent")?
+        let file = "{\n  \"$$schema\": \"https://example.test/settings.schema.json\",\n  \"futureKey\": {\"nested\": [1, 2, 3], \"note\": \"keep me\"},\n  \"defaultProvider\": \"anthropic\",\n  \"theme\": \"dark\",\n  \"terminal\": {\n    \"showImages\": false\n  },\n  \"packages\": [\"npm:one\", {\"source\": \"npm:two\", \"skills\": []}],\n  \"lastChangelogVersion\": \"9.9.9\"\n}\n"
+        std.sys.write_text("/h/.bloodpie/agent/settings.json", file)?
+        let cfg = load_settings("/h")
+        cfg.theme = "light"
+        save_settings("/h", cfg)?
+        let saved = std.sys.Fs.read_text("/h/.bloodpie/agent/settings.json")?
+        assert saved == file.replace("\"theme\": \"dark\"", "\"theme\": \"light\"")
+        // Nothing to change means nothing written.
+        save_settings("/h", load_settings("/h"))?
+        assert std.sys.Fs.read_text("/h/.bloodpie/agent/settings.json")? == saved
+        // A key in a group is added to the group; a new group goes at the end.
+        let next = load_settings("/h")
+        next.terminal_clear_on_shrink = true
+        next.compaction_enabled = false
+        save_settings("/h", next)?
+        let grown = std.sys.Fs.read_text("/h/.bloodpie/agent/settings.json")?
+        assert grown == saved.replace("\"showImages\": false\n", "\"showImages\": false,\n    \"clearOnShrink\": true\n").replace("\"9.9.9\"\n}", "\"9.9.9\",\n  \"compaction\": {\n    \"enabled\": false\n  }\n}")
+        let back = load_settings("/h")
+        assert back.theme == "light" && back.terminal_clear_on_shrink && !back.compaction_enabled && !back.terminal_show_images && back.last_changelog_version == "9.9.9"
+    }
+}
+
+test "a settings file that is not valid JSON is never overwritten" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("/h/.bloodpie/agent")?
+        let broken = "{\n  \"theme\": \"dark\",\n  \"defaultModel\": \"my-model\",,\n}\n"
+        std.sys.write_text("/h/.bloodpie/agent/settings.json", broken)?
+        let cfg = load_settings("/h")
+        cfg.theme = "light"
+        let refused = match try save_settings("/h", cfg) { .Ok(_) => false, .Err(e) => e.kind is .Invalid }
+        assert refused
+        assert std.sys.Fs.read_text("/h/.bloodpie/agent/settings.json")? == broken
+        // A JSON value that is not an object is refused the same way.
+        std.sys.write_text("/h/.bloodpie/agent/settings.json", "[1, 2]")?
+        let again = match try change_global_settings("/h/.bloodpie/agent", [SettingChange { path: ["theme"], raw: "\"light\"" }]) { .Ok(_) => false, .Err(_) => true }
+        assert again && std.sys.Fs.read_text("/h/.bloodpie/agent/settings.json")? == "[1, 2]"
+    }
+}
+
+test "a first save writes Pi's key names" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        let cfg = load_settings("/h")
+        cfg.default_provider = "anthropic"
+        cfg.default_model = "claude-x"
+        cfg.agent_retry_enabled = false
+        save_settings("/h", cfg)?
+        assert std.sys.Fs.read_text("/h/.bloodpie/agent/settings.json")? == "{\n  \"defaultProvider\": \"anthropic\",\n  \"defaultModel\": \"claude-x\",\n  \"retry\": {\n    \"enabled\": false\n  }\n}\n"
+        assert encode_settings(load_settings("/h")) == "{\n  \"defaultProvider\": \"anthropic\",\n  \"defaultModel\": \"claude-x\",\n  \"retry\": {\n    \"enabled\": false\n  }\n}"
+        assert encode_settings(Settings {}) == "{}"
+    }
+}
+
+test "a file from an earlier Bloodpie version keeps its content when one setting is saved" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("/h/.bloodpie/agent")?
+        let old = "{\"default_provider\":\"anthropic\",\"default_model\":\"m9\",\"theme\":\"dark\",\"compaction_enabled\":true,\"keep_recent_tokens\":5000,\"packages\":[]}"
+        std.sys.write_text("/h/.bloodpie/agent/settings.json", old)?
+        let cfg = load_settings("/h")
+        assert cfg.default_model == "m9" && cfg.keep_recent_tokens == 5000
+        cfg.compaction_enabled = false
+        save_settings("/h", cfg)?
+        assert std.sys.Fs.read_text("/h/.bloodpie/agent/settings.json")? == "${old[0..old.len() - 1]},\"compaction\":{\"enabled\":false}}"
+        let back = load_settings("/h")
+        assert !back.compaction_enabled && back.default_model == "m9" && back.keep_recent_tokens == 5000
+    }
+}
+
+test "packages keep their object entries when a source is added or removed" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("/h/.bloodpie/agent")?
+        std.sys.write_text("/h/.bloodpie/agent/settings.json", "{\"packages\":[\"npm:one\",{\"source\":\"npm:two\",\"skills\":[\"a\"]}],\"other\":1}")?
+        let cfg = load_settings("/h")
+        assert cfg.packages.len() == 2
+        cfg.packages.push(move "git:three")
+        save_settings("/h", cfg)?
+        assert std.sys.Fs.read_text("/h/.bloodpie/agent/settings.json")? == "{\"packages\":[\"npm:one\",{\"source\":\"npm:two\",\"skills\":[\"a\"]},\"git:three\"],\"other\":1}"
+        let less = load_settings("/h")
+        less.packages = ["npm:two", "git:three"]
+        save_settings("/h", less)?
+        assert std.sys.Fs.read_text("/h/.bloodpie/agent/settings.json")? == "{\"packages\":[{\"source\":\"npm:two\",\"skills\":[\"a\"]},\"git:three\"],\"other\":1}"
+    }
+}
+
+test "a byte-order mark and the project file survive a save" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("/r")?
+        std.sys.write_text("/r/settings.json", "\u{FEFF}{\"theme\":\"dark\"}")?
+        change_global_settings("/r", [SettingChange { path: ["theme"], raw: "\"light\"" }])?
+        assert std.sys.Fs.read_text("/r/settings.json")? == "\u{FEFF}{\"theme\":\"light\"}"
+        change_project_settings("/r", "/p", [SettingChange { path: ["steeringMode"], raw: "\"all\"" }])?
+        assert std.sys.Fs.read_text("/p/.bloodpie/settings.json")? == "{\n  \"steeringMode\": \"all\"\n}\n"
+        assert std.sys.Fs.read_text("/r/settings.json")? == "\u{FEFF}{\"theme\":\"light\"}"
+        // The lock file stays beside the global file, out of the project.
+        assert !(std.sys.Fs.exists("/p/.bloodpie/settings.json.lock")?)
+        change_project_settings("/r", "/p", [SettingChange { path: ["steeringMode"] }])?
+        assert std.sys.Fs.read_text("/p/.bloodpie/settings.json")? == "{}\n"
+    }
+}
