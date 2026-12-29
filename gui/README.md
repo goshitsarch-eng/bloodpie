@@ -6,11 +6,13 @@ reads and writes `~/.bloodpie/agent`.
 
 ![A reply with headings, lists, code and a table](screenshots/reply.jpg)
 
+![Tool calls, with an edit's diff and the output of a test run](screenshots/tools.jpg)
+
 ![Slash commands](screenshots/commands.jpg)
 
 ![Model picker](screenshots/models.jpg)
 
-The screenshots use the offline provider, which echoes the prompt.
+The screenshots were taken against a local stand-in for a model provider.
 
 ## Run
 
