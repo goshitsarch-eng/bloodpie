@@ -392,10 +392,10 @@ pub fn run(options: Args, stop: Option<std.tasks.CancelToken> = .None) -> u8 nee
         if !a.thinking_set { a.thinking = bloodpie.ai.parse_thinking(settings.default_thinking.clone()) ?? .Off }
         if !a.export.is_empty() { return export_session(a.clone(), home.clone())? }
         clock.mark("settings", now_ms())
-        let offline = bloodpie.packages.is_offline()
+        let offline = a.offline || bloodpie.packages.is_offline()
         if !a.no_extensions { bloodpie.packages.reconcile_at_startup(home.clone(), ".", false, offline) }
         let agent_dir = bloodpie.config.agent_dir("", home.clone())
-        let models = bloodpie.catalog.resolve_model_headers(bloodpie.catalog.load_models_json(bloodpie.catalog.remote_overlay(move bloodpie.catalog.merge(bloodpie.ai.builtin_models(), bloodpie.catalog.load_catalog(home.clone())), home.clone()), bloodpie.modelsfile.path_in(agent_dir.clone())))
+        let models = bloodpie.catalog.resolve_model_headers(bloodpie.catalog.load_models_json(bloodpie.catalog.remote_overlay(move bloodpie.catalog.merge(bloodpie.ai.builtin_models(), bloodpie.catalog.load_catalog(home.clone())), home.clone(), offline), bloodpie.modelsfile.path_in(agent_dir.clone())))
         // Extension-registered providers (user scope pre-trust) compose
         // over the catalog before listing/selection (Pi registerProvider).
         let named = extension_files(a.clone(), home.clone(), ".")
@@ -443,10 +443,51 @@ pub fn run(options: Args, stop: Option<std.tasks.CancelToken> = .None) -> u8 nee
         }
         let scoped = if a.provider.is_empty() { models.clone() } else {
             let f: Vec<bloodpie.ai.Model> = []
-            for m in models.clone() { if m.provider == a.provider { f.push(move m.clone()) } }
+            for m in models.clone() { if m.provider.eq_ignore_ascii_case(a.provider) { f.push(move m.clone()) } }
             f
         }
-        let resolved = if a.model == "faux-1" && !a.provider.is_empty() { scoped.get_cloned(0) } else { bloodpie.ai.resolve_model(scoped, a.model) }
+        if !a.provider.is_empty() && scoped.is_empty() {
+            std.sys.Stdio.eprintln("Unknown provider \"${a.provider}\". Use --list-models to see available providers/models.")
+            return 1
+        }
+        let resolved: Option<bloodpie.ai.Model> = .None
+        let ref_warning = ""
+        let ref_error = ""
+        if a.model == "faux-1" && !a.provider.is_empty() {
+            let prov_name = scoped[0].provider.clone()
+            let gw_def = if prov_name == "radius" { bloodpie.radius.default_model(agent_dir.clone(), bloodpie.radius.configured_gateway()) } else { "" }
+            let want_def = if !gw_def.is_empty() { gw_def } else { bloodpie.ai.default_model_id(prov_name) }
+            if !want_def.is_empty() {
+                for m in scoped { if m.id == want_def { resolved = .Some(m.clone()); break } }
+            }
+            if resolved is .None { resolved = scoped.get_cloned(0) }
+        } else {
+            let usable_for_ref: Vec<str> = if a.api_key.is_empty() { available_names.clone() } else { [] }
+            let rref = bloodpie.ai.resolve_model_ref(models.clone(), a.model.clone(), a.provider.clone(), usable_for_ref, true, "strict")
+            if rref.status == "resolved" {
+                resolved = rref.model.clone()
+                if !a.thinking_set && rref.thinking is .Some(t_lvl) { a.thinking = t_lvl; a.thinking_set = true }
+                if !rref.warning.is_empty() { ref_warning = rref.warning.clone() }
+            } else if rref.status == "ambiguous" {
+                let names: Vec<str> = []
+                for c in rref.candidates { names.push(move "${c.provider}/${c.id}") }
+                let hint = if !a.api_key.is_empty() { "--api-key does not choose a provider." } else if rref.usable_count == 0 { "No matching provider is authenticated." } else { "More than one matching provider is authenticated." }
+                ref_error = "Model \"${a.model}\" is ambiguous across providers: ${std.text.join(names, ", ")}. $hint Use --provider or provider/model."
+            } else if !rref.target_provider.is_empty() && (a.model != "faux-1" || !a.provider.is_empty()) {
+                let custom_id = if a.thinking_set { rref.target_model_text.clone() } else { rref.target_model_id.clone() }
+                let fb_lvl: Option<bloodpie.ai.ThinkingLevel> = if a.thinking_set { .Some(a.thinking) } else { rref.thinking }
+                if bloodpie.ai.fallback_model(models.clone(), rref.target_provider.clone(), custom_id.clone(), fb_lvl) is .Some(fb) {
+                    resolved = .Some(fb)
+                    if !a.thinking_set && rref.thinking is .Some(t_lvl) { a.thinking = t_lvl; a.thinking_set = true }
+                    ref_warning = "Model \"$custom_id\" not found for provider \"${rref.target_provider}\". Using custom model id."
+                }
+            }
+            if resolved is .None && ref_error.is_empty() {
+                resolved = bloodpie.ai.resolve_model(scoped.clone(), a.model.clone())
+            }
+        }
+        if !ref_warning.is_empty() { std.sys.Stdio.eprintln("Warning: $ref_warning") }
+        if !ref_error.is_empty() { std.sys.Stdio.eprintln("Error: $ref_error"); return 1 }
         let missing = resolved is .None && (a.model != "faux-1" || !a.provider.is_empty())
         let requested_name = if a.provider.is_empty() { a.model.clone() } else if a.model == "faux-1" { "for provider ${a.provider}: no such provider, or it has no models" } else { "${a.provider}/${a.model}" }
         if missing && (a.mode == .Rpc || a.repl) {
@@ -454,11 +495,20 @@ pub fn run(options: Args, stop: Option<std.tasks.CancelToken> = .None) -> u8 nee
             return 1
         }
         let model = match resolved { .Some(m) => m.clone(), .None => models[0].clone() }
-        if http_mode && a.model == "faux-1" && !bloodpie.ai.model_is_available(model.clone(), available_names.clone()) {
-            // No explicit/default model: start on the first credentialed one
-            // instead of failing the first request with a missing key.
+        if http_mode && a.model == "faux-1" && a.provider.is_empty() && !bloodpie.ai.model_is_available(model.clone(), available_names.clone()) {
+            // No explicit/default model: prefer Radius gateway recommendation,
+            // then built-in per-provider default, then first credentialed model (Pi R28/R30/R31).
             let pool = bloodpie.ai.available_models(scoped.clone(), available_names.clone())
-            if pool.get_cloned(0) is .Some(first) { model = first }
+            let picked_def: Option<bloodpie.ai.Model> = .None
+            for prov in available_names {
+                let gw_rec = if prov == "radius" { bloodpie.radius.default_model(agent_dir, bloodpie.radius.configured_gateway()) } else { "" }
+                let want_id = if !gw_rec.is_empty() { gw_rec } else { bloodpie.ai.default_model_id(prov) }
+                if !want_id.is_empty() {
+                    for pm in pool { if pm.provider == prov && pm.id == want_id { picked_def = .Some(pm.clone()); break } }
+                }
+                if picked_def is .Some(_) { break }
+            }
+            if picked_def is .Some(dm) { model = dm } else if pool.get_cloned(0) is .Some(first) { model = first }
         }
         // Nothing chosen and no key: use a model declared with its own key in
         // models.json, else say so rather than echo the prompt back as a reply.
@@ -1147,7 +1197,7 @@ pub fn repl(models: Vec<bloodpie.ai.Model>, model: bloodpie.ai.Model, thinking: 
     let exts = exts_for(options, home, ".", trusted)
     if extensions_failed(exts) { return 1 }
     let discovered = bloodpie.ext.resources_discover(exts.clone(), ".", "startup")
-    let _or_refreshed = bloodpie.catalog.openrouter_refresh(home.clone())
+    let _or_refreshed = if options.offline || truthy(std.sys.Env.var("PI_OFFLINE") ?? "") { false } else { bloodpie.catalog.openrouter_refresh(home.clone()) }
     let repl_models = models.clone()
     for vm in bloodpie.ext.virtual_models(exts.clone()) { repl_models.push(move vm.clone()) }
     let repl_regs = bloodpie.ext.all_provider_regs(exts.clone())
@@ -1244,7 +1294,20 @@ pub fn repl(models: Vec<bloodpie.ai.Model>, model: bloodpie.ai.Model, thinking: 
         if !more { continue }
         let line = raw.trim().clone()
         if line.is_empty() { continue }
+        let loop_cfg = bloodpie.config.load_settings(home)
+        if loop_cfg.cache_warming != warm_mode {
+            warm_mode = loop_cfg.cache_warming.clone()
+            if bloodpie.warming.on_mode_changed(warm_state, warm_mode) { let _ = notifications.send(false) }
+        }
+        let warm_before = entries.len()
         entry_seq = append_warm_usages(warm_state, mut entries, last_entry_id(entries.clone()), entry_seq, repl_models.clone())
+        if loop_cfg.notice_cache_warming && entries.len() > warm_before {
+            let warm_micro: u64 = 0
+            for wi in warm_before..entries.len() {
+                match entries[wi] { .Usage { cost_in_micro, cost_out_micro, cost_cr_micro, cost_cw_micro, .. } => warm_micro += cost_in_micro + cost_out_micro + cost_cr_micro + cost_cw_micro, _ => {} }
+            }
+            if warm_micro > 0 { std.sys.Stdio.write_out("${bloodpie.warming.format_warmed(warm_micro.to_f64() / 1000000.0)}\n")? }
+        }
         if line == "/label" || line.starts_with("/label ") {
             // `/label <text>` labels the current entry, `/label <id> <text>` any
             // entry, and without text the label is cleared (Pi labels).
@@ -1289,7 +1352,8 @@ pub fn repl(models: Vec<bloodpie.ai.Model>, model: bloodpie.ai.Model, thinking: 
             bloodpie.warming.cancel(warm_state); let _ = notifications.send(false)
             let warm_ctx = history.clone()
             warm_ctx.push(move bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text(composed.clone())] })
-            if bloodpie.warming.plan_midrun(warm_state, warm_mode.clone(), current.clone(), sys_live.clone(), warm_ctx.clone(), bloodpie.warming.snapshot_tools(exts.clone(), mcp_clients, only_tools_eff.clone()), think_live, options.api_key.clone(), budgets, exts.clone(), ".", warm_retention.clone()) {
+            let wmid3 = bloodpie.config.load_settings(home)
+            if bloodpie.warming.plan_midrun(warm_state, warm_mode, current, sys_live, warm_ctx, bloodpie.warming.snapshot_tools(exts, mcp_clients, only_tools_eff), think_live, options.api_key, budgets, exts, ".", warm_retention, wmid3.client_user_agent, wmid3.client_attribution) {
                 let _ = notifications.send(true)
             }
             record_selection(mut entries, repl_leaf, current, think_live, repl_virtual, now_ms())
@@ -1323,7 +1387,10 @@ pub fn repl(models: Vec<bloodpie.ai.Model>, model: bloodpie.ai.Model, thinking: 
             for de in turn_reply3.appended_entries { match de { .CustomMessage { text, blocks, .. } => history.push(move bloodpie.session.entry_message("user", text.clone(), blocks.clone(), "", "", false)), _ => {} } }
             save_repl_entries(repl_session_file, mut entries, mut repl_revision, mut saved_count, mut repl_leaf)
             let warm_tokens = reply3.usage.input + reply3.usage.cache_read + reply3.usage.cache_write
-            if bloodpie.warming.plan(warm_state, warm_mode.clone(), current.clone(), sys_live.clone(), warm_ctx, bloodpie.warming.snapshot_tools(exts.clone(), mcp_clients, only_tools_eff.clone()), think_live, options.api_key.clone(), budgets, warm_tokens, exts.clone(), ".", warm_retention.clone()) {
+            let wcfg3 = bloodpie.config.load_settings(home)
+            if warm_mode == "streaming" {
+                bloodpie.warming.on_settled(warm_state, warm_mode, now_ms()); let _ = notifications.send(false)
+            } else if bloodpie.warming.plan(warm_state, warm_mode, current, sys_live, warm_ctx, bloodpie.warming.snapshot_tools(exts, mcp_clients, only_tools_eff), think_live, options.api_key, budgets, warm_tokens, exts, ".", warm_retention, wcfg3.client_user_agent, wcfg3.client_attribution) {
                 let _ = notifications.send(true)
             }
             continue
@@ -1481,24 +1548,28 @@ pub fn repl(models: Vec<bloodpie.ai.Model>, model: bloodpie.ai.Model, thinking: 
         }
         if line.starts_with("/thinking") {
             let arg = if line.len() > 10 { line[10..line.len()].trim().clone() } else { "".clone() }
+            let lvls = bloodpie.rpc.thinking_levels(current.clone())
             if arg.is_empty() {
-                let lvls = bloodpie.rpc.thinking_levels(current.clone())
                 std.sys.Stdio.write_out("thinking: ${bloodpie.rpc.thinking_name(think_live)} (levels: ${std.text.join(lvls, ", ")})\n")?
             } else {
                 match bloodpie.ai.parse_thinking(arg.clone()) {
                     .Some(lvl) => {
+                        if !lvls.contains(arg.clone()) {
+                            std.sys.Stdio.write_out("Thinking level \"$arg\" is not available for ${current.provider}/${current.id}. Available levels: ${std.text.join(lvls, ", ")}.\n")?
+                            continue
+                        }
                         let prev_t = bloodpie.rpc.thinking_name(think_live)
                         // Pi records the level the model runs at, and only when it changes.
                         let runs_at = bloodpie.ai.clamp_thinking(current, lvl)
                         let changed = runs_at != bloodpie.ai.clamp_thinking(current, think_live)
-                        think_live = lvl
+                        think_live = runs_at
                         if changed {
                             push_thinking_change(mut entries, runs_at, now_ms())
                             save_repl_entries(repl_session_file, mut entries, mut repl_revision, mut saved_count, mut repl_leaf)
                         }
-                        bloodpie.ext.emit(exts.clone(), "thinking_level_select", "{\"level\":\"${bloodpie.rpc.thinking_name(lvl)}\",\"previousLevel\":\"$prev_t\"}", repl_cwd.clone(), .Some(ui.share()))
-                        bloodpie.ai.Deltas.event("thinking_level_changed", "{\"level\":\"${bloodpie.rpc.thinking_name(lvl)}\"}")
-                        std.sys.Stdio.write_out("thinking: $arg\n")?
+                        bloodpie.ext.emit(exts.clone(), "thinking_level_select", "{\"level\":\"${bloodpie.rpc.thinking_name(runs_at)}\",\"previousLevel\":\"$prev_t\"}", repl_cwd.clone(), .Some(ui.share()))
+                        bloodpie.ai.Deltas.event("thinking_level_changed", "{\"level\":\"${bloodpie.rpc.thinking_name(runs_at)}\"}")
+                        std.sys.Stdio.write_out("thinking: ${bloodpie.rpc.thinking_name(runs_at)}\n")?
                     },
                     .None => std.sys.Stdio.write_out("unknown thinking level: $arg\n")?,
                 }
@@ -1572,18 +1643,36 @@ pub fn repl(models: Vec<bloodpie.ai.Model>, model: bloodpie.ai.Model, thinking: 
         }
         if line.starts_with("/model") {
             let pat = line[6..line.len()].trim().clone()
-            let next = bloodpie.ai.resolve_model(repl_models.clone(), pat)
+            let repl_http = bloodpie.providers.http_transport_enabled(home.clone())
+            let repl_avail: Vec<str> = if repl_http { bloodpie.providers.credentialed_provider_names(home.clone()) } else { [] }
+            let rref = bloodpie.ai.resolve_model_ref(repl_models.clone(), pat.clone(), "", repl_avail.clone(), true, "lenient")
+            if !rref.warning.is_empty() { std.sys.Stdio.write_out("Warning: ${rref.warning}\n")? }
+            let next: Option<bloodpie.ai.Model> = if rref.status == "resolved" { rref.model.clone() } else if rref.status == "ambiguous" { .None } else { bloodpie.ai.resolve_model(repl_models.clone(), pat.clone()) }
+            if rref.status == "ambiguous" {
+                let cands: Vec<str> = []
+                for c in rref.candidates { cands.push(move "${c.provider}/${c.id}".clone()) }
+                std.sys.Stdio.write_out("Model \"$pat\" is ambiguous across providers: ${std.text.join(cands, ", ")}. Use provider/id.\n")?
+                continue
+            }
             match next {
                 .Some(m) => {
+                    if repl_http && !bloodpie.ai.model_is_available(m.clone(), repl_avail) {
+                        std.sys.Stdio.write_out("No API key for ${m.provider}/${m.id}\n")?
+                        continue
+                    }
                     let prev_model = "${current.provider}/${current.id}"
                     let ran_at = bloodpie.ai.clamp_thinking(current, think_live)
                     current = m.clone()
                     sys_live = bloodpie.resources.with_model(sys_live, current.id, current.name, current.provider)
                     bloodpie.ext.emit(exts.clone(), "model_select", "{\"model\":\"${m.provider}/${m.id}\",\"previousModel\":\"$prev_model\",\"source\":\"set\"}", repl_cwd.clone(), .Some(ui.share()))
-                    entry_seq += 1
-                    entries.push(move bloodpie.session.Entry.ModelChange { id: "$entry_seq", parent: last_entry_id(entries.clone()), model: "${m.provider}/${m.id}" })
-                    // The level may run differently on the new model; Pi records that too.
-                    if bloodpie.ai.clamp_thinking(m, think_live) != ran_at { push_thinking_change(mut entries, bloodpie.ai.clamp_thinking(m, think_live), now_ms()) }
+                    push_model_change(mut entries, m.clone(), now_ms())
+                    entry_seq = entries.len()
+                    let wanted = rref.thinking ?? switched_thinking(bloodpie.config.load_settings(home.clone()), m.clone(), think_live)
+                    think_live = bloodpie.ai.clamp_thinking(m.clone(), wanted)
+                    if think_live != ran_at {
+                        push_thinking_change(mut entries, think_live, now_ms() + 1)
+                        bloodpie.ai.Deltas.event("thinking_level_changed", "{\"level\":\"${bloodpie.rpc.thinking_name(think_live)}\"}")
+                    }
                     save_repl_entries(repl_session_file, mut entries, mut repl_revision, mut saved_count, mut repl_leaf)
                     std.sys.Stdio.write_out("model: ${m.provider}/${m.id}\n")?
                 },
@@ -1610,6 +1699,7 @@ pub fn repl(models: Vec<bloodpie.ai.Model>, model: bloodpie.ai.Model, thinking: 
         }
         if line == "/session" {
             std.sys.Stdio.write_out("messages: ${history.len()}  model: ${current.provider}/${current.id}  name: ${bloodpie.session.session_name(entries)}  file: ${if repl_session_file.is_empty() { "(not saved)" } else { repl_session_file.clone() }}\n")?
+            std.sys.Stdio.write_out("cache warming: ${bloodpie.warming.status_text(warm_state, warm_mode, now_ms())}\n")?
             continue
         }
         if line == "/tree" || line.starts_with("/tree ") || line.starts_with("/switch ") {
@@ -1634,7 +1724,7 @@ pub fn repl(models: Vec<bloodpie.ai.Model>, model: bloodpie.ai.Model, thinking: 
             let nav_cfg = bloodpie.config.load_settings(home)
             // Leaving a branch asks the extensions first and is summarised as Pi
             // summarises one. Refused, stopped or failed, nothing changes.
-            let left = bloodpie.agent.leave_branch(current, plan.abandoned, first, plan.old_leaf, plan.shared, wants_at != std.u64.MAX, focus, false, "", if nav_cfg.branch_reserve_tokens > 0 { nav_cfg.branch_reserve_tokens } else { 16384 }, bloodpie.ai.Options { thinking: think_live, api_key: options.api_key.clone(), thinking_budgets: bloodpie.config.thinking_budgets(nav_cfg), session_id: repl_session_id.clone() }, exts, repl_cwd, ui)
+            let left = bloodpie.agent.leave_branch(current, plan.abandoned, first, plan.old_leaf, plan.shared, wants_at != std.u64.MAX, focus, false, "", if nav_cfg.branch_reserve_tokens > 0 { nav_cfg.branch_reserve_tokens } else { 16384 }, bloodpie.ai.Options { thinking: think_live, api_key: options.api_key.clone(), thinking_budgets: bloodpie.config.thinking_budgets(nav_cfg), session_id: repl_session_id.clone(), user_agent: nav_cfg.client_user_agent.clone(), attribution: nav_cfg.client_attribution }, exts, repl_cwd, ui)
             if left.cancelled || !left.error.is_empty() {
                 std.sys.Stdio.write_out(if left.error.is_empty() { "navigation cancelled\n" } else { "${left.error}\n" })?
                 continue
@@ -1703,7 +1793,8 @@ pub fn repl(models: Vec<bloodpie.ai.Model>, model: bloodpie.ai.Model, thinking: 
                 bloodpie.warming.cancel(warm_state); let _ = notifications.send(false)
                 let warm_ctx = history.clone()
                 warm_ctx.push(move bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text(expanded.clone())] })
-                if bloodpie.warming.plan_midrun(warm_state, warm_mode.clone(), current.clone(), sys_live.clone(), warm_ctx.clone(), bloodpie.warming.snapshot_tools(exts.clone(), mcp_clients, only_tools_eff.clone()), think_live, options.api_key.clone(), budgets, exts.clone(), ".", warm_retention.clone()) {
+                let wmid2 = bloodpie.config.load_settings(home)
+                if bloodpie.warming.plan_midrun(warm_state, warm_mode, current, sys_live, warm_ctx, bloodpie.warming.snapshot_tools(exts, mcp_clients, only_tools_eff), think_live, options.api_key, budgets, exts, ".", warm_retention, wmid2.client_user_agent, wmid2.client_attribution) {
                     let _ = notifications.send(true)
                 }
                 record_selection(mut entries, repl_leaf, current, think_live, repl_virtual, now_ms())
@@ -1737,7 +1828,10 @@ pub fn repl(models: Vec<bloodpie.ai.Model>, model: bloodpie.ai.Model, thinking: 
                 for de in turn_reply2.appended_entries { match de { .CustomMessage { text, blocks, .. } => history.push(move bloodpie.session.entry_message("user", text.clone(), blocks.clone(), "", "", false)), _ => {} } }
                 save_repl_entries(repl_session_file, mut entries, mut repl_revision, mut saved_count, mut repl_leaf)
                 let warm_tokens = reply2.usage.input + reply2.usage.cache_read + reply2.usage.cache_write
-                if bloodpie.warming.plan(warm_state, warm_mode.clone(), current.clone(), sys_live.clone(), warm_ctx, bloodpie.warming.snapshot_tools(exts.clone(), mcp_clients, only_tools_eff.clone()), think_live, options.api_key.clone(), budgets, warm_tokens, exts.clone(), ".", warm_retention.clone()) {
+                let wcfg2 = bloodpie.config.load_settings(home)
+                if warm_mode == "streaming" {
+                    bloodpie.warming.on_settled(warm_state, warm_mode, now_ms()); let _ = notifications.send(false)
+                } else if bloodpie.warming.plan(warm_state, warm_mode, current, sys_live, warm_ctx, bloodpie.warming.snapshot_tools(exts, mcp_clients, only_tools_eff), think_live, options.api_key, budgets, warm_tokens, exts, ".", warm_retention, wcfg2.client_user_agent, wcfg2.client_attribution) {
                     let _ = notifications.send(true)
                 }
                 std.sys.Stdio.write_out("\n")?
@@ -1749,7 +1843,8 @@ pub fn repl(models: Vec<bloodpie.ai.Model>, model: bloodpie.ai.Model, thinking: 
         bloodpie.warming.cancel(warm_state); let _ = notifications.send(false)
         let warm_ctx = history.clone()
         warm_ctx.push(move bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text(line.clone())] })
-        if bloodpie.warming.plan_midrun(warm_state, warm_mode.clone(), current.clone(), sys_live.clone(), warm_ctx.clone(), bloodpie.warming.snapshot_tools(exts.clone(), mcp_clients, only_tools_eff.clone()), think_live, options.api_key.clone(), budgets, exts.clone(), ".", warm_retention.clone()) {
+        let wmid1 = bloodpie.config.load_settings(home)
+        if bloodpie.warming.plan_midrun(warm_state, warm_mode, current, sys_live, warm_ctx, bloodpie.warming.snapshot_tools(exts, mcp_clients, only_tools_eff), think_live, options.api_key, budgets, exts, ".", warm_retention, wmid1.client_user_agent, wmid1.client_attribution) {
             let _ = notifications.send(true)
         }
         record_selection(mut entries, repl_leaf, current, think_live, repl_virtual, now_ms())
@@ -1783,7 +1878,10 @@ pub fn repl(models: Vec<bloodpie.ai.Model>, model: bloodpie.ai.Model, thinking: 
         for de in turn_main.appended_entries { match de { .CustomMessage { text, blocks, .. } => history.push(move bloodpie.session.entry_message("user", text.clone(), blocks.clone(), "", "", false)), _ => {} } }
         save_repl_entries(repl_session_file, mut entries, mut repl_revision, mut saved_count, mut repl_leaf)
         let warm_tokens = reply.usage.input + reply.usage.cache_read + reply.usage.cache_write
-        if bloodpie.warming.plan(warm_state, warm_mode.clone(), current.clone(), sys_live.clone(), warm_ctx, bloodpie.warming.snapshot_tools(exts.clone(), mcp_clients, only_tools_eff.clone()), think_live, options.api_key.clone(), budgets, warm_tokens, exts.clone(), ".", warm_retention.clone()) {
+        let wcfg1 = bloodpie.config.load_settings(home)
+        if warm_mode == "streaming" {
+            bloodpie.warming.on_settled(warm_state, warm_mode, now_ms()); let _ = notifications.send(false)
+        } else if bloodpie.warming.plan(warm_state, warm_mode, current, sys_live, warm_ctx, bloodpie.warming.snapshot_tools(exts, mcp_clients, only_tools_eff), think_live, options.api_key, budgets, warm_tokens, exts, ".", warm_retention, wcfg1.client_user_agent, wcfg1.client_attribution) {
             let _ = notifications.send(true)
         }
         std.sys.Stdio.write_out(if bloodpie.ai.message_text(reply.clone()).is_empty() { "" } else { "\n" })?
