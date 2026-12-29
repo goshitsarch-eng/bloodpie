@@ -22,6 +22,12 @@ The screenshots use the offline provider, which echoes the prompt.
 - `--screenshot` renders one frame to a PNG without opening a window, then exits.
 - `BLOODPIE_HTTP=0` runs offline, as for the terminal program.
 
+## Projects
+
+The sidebar lists this project's sessions and, under them, up to five other
+projects with saved sessions. Click one, or type `/open DIR`, to open it in a
+new window. Each window has its own project, trust decision and running reply.
+
 ## Project trust
 
 A project's MCP servers, extensions, skills and prompt files are used only once
