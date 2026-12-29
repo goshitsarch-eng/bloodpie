@@ -2306,6 +2306,49 @@ fn extend_session(file: str, mut records: Vec<bloodpie.session.Entry>, had: u64,
     match try bloodpie.session.commit_tail(file, records, had, bloodpie.cli.now_ms(), mut revision) { .Ok(_) => true, .Err(_) => false }
 }
 
+/// Gives the session in `path` a name. The open one is extended from what it
+/// was last saved as, so the next reply still finds the file it expects. False
+/// when the file could not be written.
+pub fn rename_session(mut s: State, path: str, name: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if path == s.session_file {
+        s.session_name = name.clone()
+        // Not written yet: the first save carries the name.
+        let .Some(records) = records_on_disk(s.session_file, s.revision, s.unsaved) else { return true }
+        let had = records.len()
+        return extend_session(path.clone(), mut records, had, name, mut s.revision)
+    }
+    let read: Option<str> = try bloodpie.session.snapshot(path.clone(), false)
+    let .Some(revision) = move read else { return false }
+    let parsed: Option<Vec<bloodpie.session.Entry>> = try bloodpie.session.decode_for_update(revision.clone(), path.clone())
+    let .Some(entries) = move parsed else { return false }
+    let had = entries.len()
+    extend_session(path.clone(), mut entries, had, name, mut revision)
+}
+
+/// Whether nothing is left at `path`. An unreadable folder counts as still there.
+fn gone(path: str) -> bool needs { std.sys.Fs } {
+    let there: Option<bool> = try std.sys.Fs.exists("${path}")
+    !(there ?? true)
+}
+
+/// Moves a session file to the desktop's trash, or removes it where there is
+/// none. True only when the file was there and no longer is: a trash tool that
+/// reports success without moving the file does not count.
+pub fn delete_session(path: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if gone(path) { return false }
+    for tool in ["gio", "trash"] {
+        if gone(path) { break }
+        let command = std.sys.command(tool)
+        command.args = if tool == "gio" { ["trash", "${path}"] } else { ["${path}"] }
+        let _ran: Option<std.sys.Output> = try std.sys.Process.run(command)
+    }
+    if !gone(path) { let _removed: Option<()> = try std.sys.Fs.remove("${path}") }
+    if !gone(path) { return false }
+    // The lock beside it guarded writes to a file that no longer exists.
+    let _unlocked: Option<()> = try std.sys.Fs.remove("$path.lock")
+    true
+}
+
 /// What a session file's header should say: what it says already, otherwise
 /// this folder and the file's own id, which is how `-c` finds it again.
 fn header_for(file: str, written: str, here: str) -> (str, str, u64, str) {
@@ -2691,14 +2734,14 @@ fn apply_keybindings(mut s: State, home: str) needs { std.sys.Fs, std.sys.Env } 
 }
 
 /// Builds the starting state shared by the terminal and desktop front ends.
-fn boot_state(settings: bloodpie.config.Settings, theme_setting: str, theme_colors: Vec<(str, u32)>, theme_problem: str, root_for_theme: str) -> State needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Env, bloodpie.ai.Deltas, std.sys.Stdio, std.os.Libc } {
+fn boot_state(settings: bloodpie.config.Settings, theme_setting: str, theme_colors: Vec<(str, u32)>, theme_problem: str, root_for_theme: str, ask_trust: bool = true) -> State needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Env, bloodpie.ai.Deltas, std.sys.Stdio, std.os.Libc } {
     let state = State.new()
     let home = std.sys.Env.var("HOME") ?? ""
     state.models = bloodpie.catalog.resolve_model_headers(bloodpie.catalog.load_models_json(bloodpie.catalog.merge(bloodpie.ai.builtin_models(), bloodpie.catalog.load_catalog(home.clone())), "${bloodpie.config.agent_dir("", home.clone())}/models.json"))
     let mention_files: Vec<str> = []
     project_files(".", "", 6, mut mention_files)
     state.mention_files = mention_files
-    let trusted = bloodpie.cli.resolve_trust(home.clone(), true) catch { std.sys.IoError { .. } => false }
+    let trusted = bloodpie.cli.resolve_trust(home.clone(), ask_trust) catch { std.sys.IoError { .. } => false }
     state.trusted = trusted
     bloodpie.packages.reconcile_at_startup(home.clone(), ".", trusted, (std.sys.Env.var("PI_OFFLINE") ?? "") == "1")
     let upd_lines = bloodpie.packages.extension_update_lines(home.clone(), ".", trusted)
@@ -2870,15 +2913,7 @@ fn handle_event(mut s: State, ev: terminal.Event, rx: [u8], work_sink: std.sync.
         // Ctrl+D deletes the selected session (Pi /resume; trash CLI when available).
         let victim = s.picker_paths.get_cloned(s.picker_idx) ?? ""
         if !victim.is_empty() {
-            let trashed = try {
-                let cmd = std.sys.command("trash")
-                cmd.args = [victim.clone()]
-                let _r = std.sys.Process.run(cmd)?
-                true
-            } catch {
-                _ => false
-            }
-            if trashed || (try std.sys.Fs.remove(victim.clone())) is .Ok(_) {
+            if delete_session(victim.clone()) {
                 // The row is "title  ·  age"; the title says which chat went.
                 let row = s.picker.get_cloned(s.picker_idx) ?? ""
                 let title = row[0..(row.find("  ·  ") ?? row.len())]
@@ -3785,4 +3820,45 @@ test "resume keeps messages referenced by a later checkpoint" {
     assert s.history.len() == 2 && s.history[0].is_compaction
     assert bloodpie.ai.message_text(s.history[1]) == "keep me"
     assert s.archive.len() == 1
+}
+
+test "renaming keeps the history, for the open chat and a closed one" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/s")?
+        let entries: Vec<bloodpie.session.Entry> = [
+            bloodpie.session.Entry.Header { id: "h", cwd: "/p", timestamp: 1000 },
+            bloodpie.session.Entry.Message { id: "1", parent: "h", role: "user", text: "first question" },
+        ]
+        std.sys.write_text("/s/closed.jsonl", bloodpie.session.to_jsonl(entries))?
+        let s = State.new()
+        assert rename_session(mut s, "/s/closed.jsonl", "the parser")
+        let after = bloodpie.session.load_for_update("/s/closed.jsonl", false)?
+        assert bloodpie.session.session_name(after) == "the parser" && after.len() == 3
+
+        // The open chat: the next save must still find the file it last wrote.
+        std.sys.write_text("/s/open.jsonl", bloodpie.session.to_jsonl(entries))?
+        s.session_file = "/s/open.jsonl"
+        s.revision = bloodpie.session.snapshot("/s/open.jsonl", false)?
+        assert rename_session(mut s, "/s/open.jsonl", "the lexer")
+        assert s.session_name == "the lexer"
+        assert s.revision == bloodpie.session.snapshot("/s/open.jsonl", false)?
+        let named = bloodpie.session.load_for_update("/s/open.jsonl", false)?
+        assert bloodpie.session.session_name(named) == "the lexer" && named.len() == 3
+
+        assert !rename_session(mut s, "/s/absent.jsonl", "nothing")
+    }
+}
+
+test "deleting a chat removes its file where there is no trash" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/s")?
+        std.sys.write_text("/s/a.jsonl", "{}")?
+        std.sys.write_text("/s/a.jsonl.lock", "")?
+        std.sys.write_text("/s/b.jsonl", "{}")?
+        assert delete_session("/s/a.jsonl")
+        assert !std.sys.Fs.exists("/s/a.jsonl")? && !std.sys.Fs.exists("/s/a.jsonl.lock")?
+        // Nothing there to delete is not a deletion, and the neighbour is untouched.
+        assert !delete_session("/s/a.jsonl")
+        assert std.sys.Fs.exists("/s/b.jsonl")?
+    }
 }
