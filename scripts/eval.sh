@@ -31,7 +31,7 @@ handlers = { present = function(args) ui_set_status("mode", "on"); ui_set_title(
 LUA
 cat > .bloodpie/extensions/demo.lua <<'LUA'
 decls_json = '[{"name":"rev","description":"reverse","params":"{}"}]'
-handlers = { rev = function(args) return string.reverse(args) end }
+handlers = { rev = function(args) return string.reverse(args:match('"text"%s*:%s*"(.-)"') or "") end }
 LUA
 cat > .bloodpie/extensions/router.lua <<'LUA'
 decls_json = '[]'
@@ -68,7 +68,9 @@ mkdir -p "$WORK/appsess"
 "$BIN" --tools +note --session-dir "$WORK/appsess" -p 'tool:call note {}' >/dev/null 2>&1
 check append      '"customType":"checkpoint"'   "$(cat "$WORK"/appsess/*/*.jsonl 2>/dev/null)"
 check append-cm   '"type":"custom_message"'     "$(cat "$WORK"/appsess/*/*.jsonl 2>/dev/null)"
-check extension  "tool-result: cba"            "$("$BIN" --no-session -p 'tool:call rev abc')"
+check extension  "tool-result: cba"            "$("$BIN" --no-session -p 'tool:call rev {"text":"abc"}')"
+# Arguments that are not a JSON object never reach the tool (Pi validateToolArguments).
+check extension-bad-arguments 'Invalid arguments for tool "rev"' "$("$BIN" --no-session -p 'tool:call rev abc')"
 check template   "Do the-thing now"            "$("$BIN" --no-session -p '/act the-thing')"
 check codemode   "Script completed"            "$("$BIN" --no-session --tools +codemode -p 'tool:call codemode {"code":"text(1+1)"}')"
 check rpc        '"type":"agent_settled"'      "$(printf '{"id":"1","type":"prompt","message":"rpc"}\n' | "$BIN" --mode rpc --no-session)"
