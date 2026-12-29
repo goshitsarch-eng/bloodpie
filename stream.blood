@@ -1,0 +1,425 @@
+/// Assistant stream events (Pi `AssistantMessageEvent`, docs/json.md): what the
+/// JSON and RPC streams say about a reply while it arrives.
+///
+/// A provider reports what it has received so far (thinking, text, the tool
+/// call being sent and the calls that are complete). `observe` turns each
+/// change into Pi's block events, so every provider family gets the same
+/// events from one place: `thinking_start/delta/end`, `text_start/delta/end`
+/// and `toolcall_start/delta/end`, each with the `contentIndex` of its block.
+///
+/// A block's index is given when the block opens. Replies arrive as thinking,
+/// then text, then tool calls, which is also the order of the finished
+/// message, so the indexes match `message_end`. A provider that returns to
+/// thinking or text after another block had opened gets a new block here while
+/// the finished message keeps one; `message_end` is the authority then.
+namespace bloodpie.stream
+
+const CLOSED: u64 = std.u64.MAX
+
+/// Where one reply's stream has got to.
+pub struct Track {
+    next_index: u64 = 0,
+    /// Bytes of thinking already reported, where the open block starts, and
+    /// that block's index (CLOSED when none is open).
+    thinking_seen: u64 = 0,
+    thinking_from: u64 = 0,
+    thinking_index: u64 = std.u64.MAX,
+    text_seen: u64 = 0,
+    text_from: u64 = 0,
+    text_index: u64 = std.u64.MAX,
+    /// The tool call being received: its index and the argument bytes reported.
+    call_index: u64 = std.u64.MAX,
+    call_args: u64 = 0,
+    /// How many complete calls have been reported.
+    calls_done: u64 = 0,
+}
+
+fn esc(text: str) -> str { bloodpie.rpc.esc(text) }
+
+/// `text` from byte `from`, or all of it when `from` is past the end or inside
+/// a character (an authoritative text that differs from what was streamed).
+fn tail(text: str, from: u64) -> str {
+    if from >= text.len() { return "" }
+    if !text.is_char_boundary(from) { return text.clone() }
+    text[from..text.len()].clone()
+}
+
+fn close_thinking(mut track: Track, thinking: str, mut out: Vec<str>) {
+    if track.thinking_index == CLOSED { return }
+    out.push(move "{\"type\":\"thinking_end\",\"contentIndex\":${track.thinking_index},\"content\":\"${esc(tail(thinking, track.thinking_from))}\"}".clone())
+    track.thinking_index = CLOSED
+}
+
+fn close_text(mut track: Track, text: str, mut out: Vec<str>) {
+    if track.text_index == CLOSED { return }
+    out.push(move "{\"type\":\"text_end\",\"contentIndex\":${track.text_index},\"content\":\"${esc(tail(text, track.text_from))}\"}".clone())
+    track.text_index = CLOSED
+}
+
+/// Pi `ToolCall` content block for `toolcall_end`.
+fn call_json(id: str, name: str, arguments: str, thought_sig: str) -> str {
+    let args = arguments.trim().clone()
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(args.clone())
+    let args_json = if (args.starts_with("{") || args.starts_with("[")) && parsed is .Some(_) { args } else { "{}" }
+    let sig = if thought_sig.is_empty() { "" } else { ",\"thoughtSignature\":\"${esc(thought_sig)}\"".clone() }
+    "{\"type\":\"toolCall\",\"id\":\"${esc(id)}\",\"name\":\"${esc(name)}\",\"arguments\":$args_json$sig}"
+}
+
+/// The events that take a client from what `track` last saw to the state
+/// given: all thinking and text so far, the tool call being received (`call_id`
+/// and `call_name` are empty when there is none) with its arguments so far,
+/// and the calls that are complete. Each event is one `assistantMessageEvent`
+/// object.
+pub fn observe(mut track: Track, thinking: str, text: str, call_id: str, call_name: str, call_args: str, calls: Vec<bloodpie.ai.Content>) -> Vec<str> {
+    let out: Vec<str> = []
+    if thinking.len() > track.thinking_seen {
+        close_text(mut track, text, mut out)
+        if track.thinking_index == CLOSED {
+            track.thinking_index = track.next_index
+            track.next_index += 1
+            track.thinking_from = track.thinking_seen
+            out.push(move "{\"type\":\"thinking_start\",\"contentIndex\":${track.thinking_index}}".clone())
+        }
+        out.push(move "{\"type\":\"thinking_delta\",\"contentIndex\":${track.thinking_index},\"delta\":\"${esc(tail(thinking, track.thinking_seen))}\"}".clone())
+        track.thinking_seen = thinking.len()
+    }
+    if text.len() > track.text_seen {
+        close_thinking(mut track, thinking, mut out)
+        if track.text_index == CLOSED {
+            track.text_index = track.next_index
+            track.next_index += 1
+            track.text_from = track.text_seen
+            out.push(move "{\"type\":\"text_start\",\"contentIndex\":${track.text_index}}".clone())
+        }
+        out.push(move "{\"type\":\"text_delta\",\"contentIndex\":${track.text_index},\"delta\":\"${esc(tail(text, track.text_seen))}\"}".clone())
+        track.text_seen = text.len()
+    }
+    // Calls that became complete since the last look: the one being received,
+    // or one that arrived whole.
+    while track.calls_done < calls.len() {
+        if calls[track.calls_done] is .ToolCall { id, name, arguments, thought_sig } {
+            if track.call_index == CLOSED {
+                close_thinking(mut track, thinking, mut out)
+                close_text(mut track, text, mut out)
+                track.call_index = track.next_index
+                track.next_index += 1
+                out.push(move "{\"type\":\"toolcall_start\",\"contentIndex\":${track.call_index},\"id\":\"${esc(id.clone())}\",\"toolName\":\"${esc(name.clone())}\"}".clone())
+                if !arguments.is_empty() { out.push(move "{\"type\":\"toolcall_delta\",\"contentIndex\":${track.call_index},\"delta\":\"${esc(arguments.clone())}\"}".clone()) }
+            }
+            out.push(move "{\"type\":\"toolcall_end\",\"contentIndex\":${track.call_index},\"toolCall\":${call_json(id.clone(), name.clone(), arguments.clone(), thought_sig.clone())}}".clone())
+            track.call_index = CLOSED
+            track.call_args = 0
+        }
+        track.calls_done += 1
+    }
+    if !call_id.is_empty() || !call_name.is_empty() {
+        if track.call_index == CLOSED {
+            close_thinking(mut track, thinking, mut out)
+            close_text(mut track, text, mut out)
+            track.call_index = track.next_index
+            track.next_index += 1
+            track.call_args = 0
+            out.push(move "{\"type\":\"toolcall_start\",\"contentIndex\":${track.call_index},\"id\":\"${esc(call_id.clone())}\",\"toolName\":\"${esc(call_name.clone())}\"}".clone())
+        }
+        if call_args.len() < track.call_args { track.call_args = 0 }
+        if call_args.len() > track.call_args {
+            out.push(move "{\"type\":\"toolcall_delta\",\"contentIndex\":${track.call_index},\"delta\":\"${esc(tail(call_args, track.call_args))}\"}".clone())
+            track.call_args = call_args.len()
+        }
+    }
+    out
+}
+
+/// The events that close a reply: the tool calls of the finished `reply` that
+/// were not reported yet, then the end of every block still open. `thinking` and `text` are the
+/// authoritative contents.
+pub fn finish(mut track: Track, thinking: str, text: str, reply: bloodpie.ai.Message) -> Vec<str> {
+    let calls: Vec<bloodpie.ai.Content> = []
+    for block in reply.content { if block is .ToolCall { .. } { calls.push(move block.clone()) } }
+    let out = observe(mut track, thinking, text, "", "", "", calls)
+    close_thinking(mut track, thinking, mut out)
+    close_text(mut track, text, mut out)
+    out
+}
+
+/// One `message_update` payload: the usage so far, then the event.
+fn update(usage: bloodpie.ai.Usage, event: str) -> str {
+    "{\"usage\":${bloodpie.rpc.usage_json(usage)},\"assistantMessageEvent\":$event}"
+}
+
+/// Reports a step of a reply that is arriving: new text goes to the display
+/// (`Deltas.delta`), and every change goes out as a Pi `message_update` with
+/// the usage the provider has reported so far.
+pub fn publish(mut track: Track, thinking: str, text: str, call_id: str, call_name: str, call_args: str, calls: Vec<bloodpie.ai.Content>, usage: bloodpie.ai.Usage) needs { bloodpie.ai.Deltas } {
+    let shown = track.text_seen
+    let events = observe(mut track, thinking, text, call_id, call_name, call_args, calls)
+    if text.len() > shown { bloodpie.ai.Deltas.delta(tail(text, shown)) }
+    for event in events { bloodpie.ai.Deltas.event("message_update", update(usage, event.clone())) }
+}
+
+/// Reports the end of a reply's stream: see `finish`.
+pub fn publish_end(mut track: Track, thinking: str, text: str, reply: bloodpie.ai.Message) needs { bloodpie.ai.Deltas } {
+    let shown = track.text_seen
+    let events = finish(mut track, thinking, text, reply)
+    if text.len() > shown { bloodpie.ai.Deltas.delta(tail(text, shown)) }
+    for event in events { bloodpie.ai.Deltas.event("message_update", update(reply.usage, event.clone())) }
+}
+
+/// Reports a reply that arrived whole (a provider that does not stream, or a
+/// server that ignored the request to): each block opens, fills and closes.
+/// `show` also sends the text to the display.
+pub fn publish_whole(reply: bloodpie.ai.Message, show: bool = true) needs { bloodpie.ai.Deltas } {
+    let track = Track {}
+    let thinking = ""
+    let text = ""
+    for block in reply.content {
+        match block {
+            .Thinking { text: thought, .. } => thinking.push(thought.clone()),
+            .Text { text: said } => text.push(said.clone()),
+            _ => {}
+        }
+    }
+    if show && !text.is_empty() { bloodpie.ai.Deltas.delta(text.clone()) }
+    let events = observe(mut track, thinking.clone(), "", "", "", "", [])
+    for event in finish(mut track, thinking, text, reply) { events.push(move event.clone()) }
+    for event in events { bloodpie.ai.Deltas.event("message_update", update(reply.usage, event.clone())) }
+}
+
+/// Whether every line is one whole JSON object.
+priv fn all_json(lines: Vec<str>) -> bool {
+    for line in lines {
+        let parsed: Option<std.json.Value> = try std.json.Value.parse(line.clone())
+        if !(parsed is .Some(.Object { .. })) { return false }
+    }
+    true
+}
+
+/// "type@index" of each event, joined by spaces.
+priv fn shape(events: Vec<str>) -> str fails { std.json.Bad } {
+    let parts: Vec<str> = []
+    for event in events {
+        let cur = std.json.Cursor.new(std.bytes.of_str(event.clone()).view_of())
+        parts.push(move "${cur.opt_str("type")? ?? ""}@${cur.opt_u64("contentIndex")? ?? 99}".clone())
+    }
+    std.text.join(parts, " ")
+}
+
+priv fn member(event: str, key: str) -> str fails { std.json.Bad } {
+    std.json.Cursor.new(std.bytes.of_str(event.clone()).view_of()).opt_str(key)? ?? ""
+}
+
+test "thinking, text and a tool call stream as blocks in order" {
+    let track = Track {}
+    let all: Vec<str> = []
+    for e in observe(mut track, "Let me", "", "", "", "", []) { all.push(move e.clone()) }
+    for e in observe(mut track, "Let me \"think\"", "", "", "", "", []) { all.push(move e.clone()) }
+    for e in observe(mut track, "Let me \"think\"", "The file", "", "", "", []) { all.push(move e.clone()) }
+    for e in observe(mut track, "Let me \"think\"", "The file\nis here", "", "", "", []) { all.push(move e.clone()) }
+    for e in observe(mut track, "Let me \"think\"", "The file\nis here", "call_1", "read", "", []) { all.push(move e.clone()) }
+    for e in observe(mut track, "Let me \"think\"", "The file\nis here", "call_1", "read", "{\"path\":", []) { all.push(move e.clone()) }
+    for e in observe(mut track, "Let me \"think\"", "The file\nis here", "call_1", "read", "{\"path\":\"a.txt\"}", []) { all.push(move e.clone()) }
+    let done: Vec<bloodpie.ai.Content> = [bloodpie.ai.Content.ToolCall { id: "call_1", name: "read", arguments: "{\"path\":\"a.txt\"}" }]
+    for e in observe(mut track, "Let me \"think\"", "The file\nis here", "", "", "", done) { all.push(move e.clone()) }
+    assert all_json(all.clone())
+    assert shape(all.clone())? == "thinking_start@0 thinking_delta@0 thinking_delta@0 thinking_end@0 text_start@1 text_delta@1 text_delta@1 text_end@1 toolcall_start@2 toolcall_delta@2 toolcall_delta@2 toolcall_end@2"
+    assert member(all[1].clone(), "delta")? == "Let me" && member(all[2].clone(), "delta")? == " \"think\""
+    assert member(all[3].clone(), "content")? == "Let me \"think\""
+    assert member(all[6].clone(), "delta")? == "\nis here" && member(all[7].clone(), "content")? == "The file\nis here"
+    assert member(all[8].clone(), "id")? == "call_1" && member(all[8].clone(), "toolName")? == "read"
+    assert member(all[9].clone(), "delta")? == "{\"path\":" && member(all[10].clone(), "delta")? == "\"a.txt\"}"
+    let call = std.json.Cursor.new(std.bytes.of_str(all[11].clone()).view_of()).field("toolCall")?
+    assert (call.opt_str("type")? ?? "") == "toolCall" && (call.opt_str("id")? ?? "") == "call_1" && (call.field("arguments")?.opt_str("path")? ?? "") == "a.txt"
+    // Nothing new, nothing said.
+    assert observe(mut track, "Let me \"think\"", "The file\nis here", "", "", "", done).is_empty()
+}
+
+test "several tool calls each get their own block" {
+    let track = Track {}
+    let all: Vec<str> = []
+    for e in observe(mut track, "", "", "a", "read", "{}", []) { all.push(move e.clone()) }
+    let one: Vec<bloodpie.ai.Content> = [bloodpie.ai.Content.ToolCall { id: "a", name: "read", arguments: "{}" }]
+    // The first call completes as the second starts, in one step.
+    for e in observe(mut track, "", "", "b", "bash", "{\"command\":\"ls\"}", one.clone()) { all.push(move e.clone()) }
+    let two = one.clone()
+    two.push(move bloodpie.ai.Content.ToolCall { id: "b", name: "bash", arguments: "{\"command\":\"ls\"}" })
+    // A call that arrives whole (no deltas before it) still opens and closes.
+    two.push(move bloodpie.ai.Content.ToolCall { id: "c", name: "grep", arguments: "{\"pattern\":\"x\"}", thought_sig: "ts" })
+    for e in observe(mut track, "", "", "", "", "", two) { all.push(move e.clone()) }
+    assert all_json(all.clone())
+    assert shape(all.clone())? == "toolcall_start@0 toolcall_delta@0 toolcall_end@0 toolcall_start@1 toolcall_delta@1 toolcall_end@1 toolcall_start@2 toolcall_delta@2 toolcall_end@2"
+    assert member(all[6].clone(), "toolName")? == "grep" && all[8].contains("\"thoughtSignature\":\"ts\"")
+}
+
+test "the end of a reply closes what is open and reports what was missed" {
+    let track = Track {}
+    let seen = observe(mut track, "", "half an ans", "", "", "", [])
+    assert shape(seen)? == "text_start@0 text_delta@0"
+    let reply = bloodpie.ai.Message { role: .Assistant, content: [bloodpie.ai.Content.Text("half an answer"), bloodpie.ai.Content.ToolCall { id: "t", name: "bash", arguments: "not json" }] }
+    let closing = finish(mut track, "", "half an answer", reply)
+    assert all_json(closing.clone())
+    assert shape(closing.clone())? == "text_delta@0 text_end@0 toolcall_start@1 toolcall_delta@1 toolcall_end@1"
+    assert member(closing[1].clone(), "content")? == "half an answer"
+    // Arguments that are not JSON never reach the stream as raw JSON.
+    assert closing[4].contains("\"arguments\":{}")
+    // An authoritative text shorter than what was streamed still closes cleanly.
+    let short = Track {}
+    let _first = observe(mut short, "", "word word ", "", "", "", [])
+    let ended = finish(mut short, "", "word word", bloodpie.ai.Message { role: .Assistant, content: [bloodpie.ai.Content.Text("word word")] })
+    assert shape(ended.clone())? == "text_end@0" && member(ended[0].clone(), "content")? == "word word"
+}
+
+test "text that resumes after another block opens a new block" {
+    let track = Track {}
+    let all: Vec<str> = []
+    for e in observe(mut track, "", "one", "", "", "", []) { all.push(move e.clone()) }
+    for e in observe(mut track, "hm", "one", "", "", "", []) { all.push(move e.clone()) }
+    for e in observe(mut track, "hm", "one two", "", "", "", []) { all.push(move e.clone()) }
+    for e in finish(mut track, "hm", "one two", bloodpie.ai.Message { role: .Assistant, content: [] }) { all.push(move e.clone()) }
+    assert all_json(all.clone())
+    assert shape(all.clone())? == "text_start@0 text_delta@0 text_end@0 thinking_start@1 thinking_delta@1 thinking_end@1 text_start@2 text_delta@2 text_end@2"
+    assert member(all[2].clone(), "content")? == "one" && member(all[8].clone(), "content")? == " two"
+}
+
+test "every update is whole JSON and carries the usage so far" {
+    provide { std.sys.Stdio.Capture, bloodpie.cli.HostDeltas(true, false) } {
+        let track = Track {}
+        let usage = bloodpie.ai.Usage { input: 100, output: 1, cost_in_micro: 1500 }
+        publish(mut track, "plan\tA", "", "", "", "", [], usage)
+        publish(mut track, "plan\tA", "Hello \"you\"\n", "", "", "", [], usage)
+        let reply = bloodpie.ai.Message { role: .Assistant, content: [bloodpie.ai.Content.Text("Hello \"you\"\n"), bloodpie.ai.Content.ToolCall { id: "c\"1", name: "bash", arguments: "{\"command\":\"echo \\\"hi\\\"\"}" }], usage: bloodpie.ai.Usage { input: 100, output: 9 } }
+        publish_end(mut track, "plan\tA", "Hello \"you\"\n", reply)
+        let lines: Vec<str> = []
+        for line in std.sys.Stdio.Capture.stdout_text()?.lines() { if !line.is_empty() { lines.push(move line.clone()) } }
+        assert lines.len() == 9 && all_json(lines.clone())
+        let first = std.json.Cursor.new(std.bytes.of_str(lines[0].clone()).view_of())
+        assert (first.opt_str("type")? ?? "") == "message_update"
+        assert (first.field("usage")?.opt_u64("input")? ?? 0) == 100 && (first.field("usage")?.opt_u64("totalTokens")? ?? 0) == 101
+        assert lines[0].contains("\"cost\":{\"input\":0.0015,")
+        assert (first.field("assistantMessageEvent")?.opt_str("type")? ?? "") == "thinking_start"
+        let text = std.json.Cursor.new(std.bytes.of_str(lines[4].clone()).view_of()).field("assistantMessageEvent")?
+        assert (text.opt_str("type")? ?? "") == "text_delta" && (text.opt_u64("contentIndex")? ?? 9) == 1 && (text.opt_str("delta")? ?? "") == "Hello \"you\"\n"
+        let last = std.json.Cursor.new(std.bytes.of_str(lines[8].clone()).view_of())
+        assert (last.field("usage")?.opt_u64("output")? ?? 0) == 9
+        assert (last.field("assistantMessageEvent")?.field("toolCall")?.field("arguments")?.opt_str("command")? ?? "") == "echo \"hi\""
+    }
+}
+
+test "a reply that arrives whole is still reported block by block" {
+    provide { std.sys.Stdio.Capture, bloodpie.cli.HostDeltas(true, false) } {
+        publish_whole(bloodpie.ai.Message { role: .Assistant, content: [bloodpie.ai.Content.Thinking { text: "why", signature: "" }, bloodpie.ai.Content.Text("because")] })
+        let kinds: Vec<str> = []
+        for line in std.sys.Stdio.Capture.stdout_text()?.lines() {
+            if line.is_empty() { continue }
+            kinds.push(move (std.json.Cursor.new(std.bytes.of_str(line.clone()).view_of()).field("assistantMessageEvent")?.opt_str("type")? ?? ""))
+        }
+        assert std.text.join(kinds, " ") == "thinking_start thinking_delta thinking_end text_start text_delta text_end"
+    }
+}
+
+/// Replays a provider's stream events the way the streaming loop does:
+/// every stream event that results, and the finished message. A Bedrock event
+/// is written as `type|payload`.
+priv fn replay(family: str, events: Vec<str>) -> (Vec<str>, bloodpie.ai.Message) {
+    let acc = bloodpie.providers.SseAcc {}
+    let track = Track {}
+    let all: Vec<str> = []
+    for data in events {
+        let bar = data.find("|") ?? 0
+        let _shown = if family == "anthropic" { bloodpie.providers.sse_anthropic_event(mut acc, data.clone()) }
+            else if family == "openai" { bloodpie.providers.sse_openai_event(mut acc, data.clone()) }
+            else if family == "responses" { bloodpie.providers.sse_responses_event(mut acc, data.clone()) }
+            else if family == "google" { bloodpie.providers.sse_google_event(mut acc, data.clone()) }
+            else { bloodpie.providers.sse_bedrock_event(mut acc, data[0..bar].clone(), data[bar + 1..data.len()].clone()) }
+        for e in observe(mut track, acc.thinking_text, acc.text, acc.tool_id, acc.tool_name, acc.tool_args, acc.calls) { all.push(move e.clone()) }
+    }
+    let reply = bloodpie.providers.sse_finish(acc)
+    for e in finish(mut track, acc.thinking_text, acc.text, reply.clone()) { all.push(move e.clone()) }
+    (all, reply)
+}
+
+const THREE_BLOCKS: str = "thinking_start@0 thinking_delta@0 thinking_end@0 text_start@1 text_delta@1 text_end@1 toolcall_start@2 toolcall_delta@2 toolcall_end@2"
+
+/// The arguments of the tool call an event of `toolcall_end` carries, by key.
+priv fn call_argument(event: str, key: str) -> str fails { std.json.Bad } {
+    std.json.Cursor.new(std.bytes.of_str(event.clone()).view_of()).field("toolCall")?.field("arguments")?.opt_str(key)? ?? ""
+}
+
+test "an Anthropic stream gives thinking, text and tool-call blocks" {
+    let events: Vec<str> = [
+        "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}",
+        "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Hm\"}}",
+        "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig\"}}",
+        "{\"type\":\"content_block_stop\",\"index\":0}",
+        "{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}",
+        "{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi\"}}",
+        "{\"type\":\"content_block_stop\",\"index\":1}",
+        "{\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"read\",\"input\":{}}}",
+        "{\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"a\\\"}\"}}",
+        "{\"type\":\"content_block_stop\",\"index\":2}",
+        "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":7}}",
+    ]
+    let got = replay("anthropic", events)
+    assert all_json(got.0.clone()) && shape(got.0.clone())? == THREE_BLOCKS
+    assert member(got.0[6].clone(), "id")? == "tu_1" && call_argument(got.0[8].clone(), "path")? == "a"
+    // The indexes are those of the finished message.
+    assert got.1.content.len() == 3 && (got.1.content[0] is .Thinking { .. }) && (got.1.content[1] is .Text { .. }) && (got.1.content[2] is .ToolCall { .. })
+}
+
+test "an OpenAI chat stream gives reasoning, text and each tool call" {
+    let events: Vec<str> = [
+        "{\"choices\":[{\"delta\":{\"reasoning_content\":\"Hm\"}}]}",
+        "{\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}",
+        "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"a\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\"}}]}}]}",
+        "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"ls\\\"}\"}}]}}]}",
+        "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"b\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]}}]}",
+        "{\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}",
+    ]
+    let got = replay("openai", events)
+    assert all_json(got.0.clone())
+    assert shape(got.0.clone())? == "thinking_start@0 thinking_delta@0 thinking_end@0 text_start@1 text_delta@1 text_end@1 toolcall_start@2 toolcall_delta@2 toolcall_delta@2 toolcall_end@2 toolcall_start@3 toolcall_delta@3 toolcall_end@3"
+    assert call_argument(got.0[9].clone(), "command")? == "ls" && member(got.0[10].clone(), "toolName")? == "read"
+}
+
+test "an OpenAI Responses stream gives reasoning, text and tool-call blocks" {
+    let events: Vec<str> = [
+        "{\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"Hm\"}",
+        "{\"type\":\"response.output_text.delta\",\"delta\":\"Hi\"}",
+        "{\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"read\"}}",
+        "{\"type\":\"response.function_call_arguments.delta\",\"delta\":\"{\\\"path\\\":\\\"a\\\"}\"}",
+        "{\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a\\\"}\"}}",
+        "{\"type\":\"response.completed\",\"response\":{}}",
+    ]
+    let got = replay("responses", events)
+    assert all_json(got.0.clone()) && shape(got.0.clone())? == THREE_BLOCKS
+    assert member(got.0[6].clone(), "id")? == "c1" && call_argument(got.0[8].clone(), "path")? == "a"
+}
+
+test "a Google stream gives thought, text and whole tool calls" {
+    let events: Vec<str> = [
+        "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hm\",\"thought\":true}]}}]}",
+        "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hi\"}]}}]}",
+        "{\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"read\",\"args\":{\"path\":\"x\"}}}]},\"finishReason\":\"STOP\"}]}",
+    ]
+    let got = replay("google", events)
+    assert all_json(got.0.clone()) && shape(got.0.clone())? == THREE_BLOCKS
+    assert member(got.0[6].clone(), "toolName")? == "read" && call_argument(got.0[8].clone(), "path")? == "x"
+}
+
+test "a Bedrock stream gives reasoning, text and tool-call blocks" {
+    let events: Vec<str> = [
+        "contentBlockDelta|{\"contentBlockIndex\":0,\"delta\":{\"reasoningContent\":{\"text\":\"Hm\"}}}",
+        "contentBlockDelta|{\"contentBlockIndex\":0,\"delta\":{\"reasoningContent\":{\"signature\":\"sig\"}}}",
+        "contentBlockStop|{\"contentBlockIndex\":0}",
+        "contentBlockDelta|{\"contentBlockIndex\":1,\"delta\":{\"text\":\"Hi\"}}",
+        "contentBlockStop|{\"contentBlockIndex\":1}",
+        "contentBlockStart|{\"contentBlockIndex\":2,\"start\":{\"toolUse\":{\"toolUseId\":\"t1\",\"name\":\"read\"}}}",
+        "contentBlockDelta|{\"contentBlockIndex\":2,\"delta\":{\"toolUse\":{\"input\":\"{\\\"path\\\":\\\"a\\\"}\"}}}",
+        "contentBlockStop|{\"contentBlockIndex\":2}",
+        "messageStop|{\"stopReason\":\"tool_use\"}",
+    ]
+    let got = replay("bedrock", events)
+    assert all_json(got.0.clone()) && shape(got.0.clone())? == THREE_BLOCKS
+    assert member(got.0[1].clone(), "delta")? == "Hm" && call_argument(got.0[8].clone(), "path")? == "a"
+    // The reasoning is kept in the reply, with the signature that lets it be sent back.
+    assert got.1.content[0] is .Thinking { text: "Hm", signature: "sig" }
+}

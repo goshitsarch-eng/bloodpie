@@ -3237,6 +3237,10 @@ pub fn sse_bedrock_event(mut acc: SseAcc, ev_type: str, payload: str) -> str {
             if delta.get_field("toolUse")? is .Some(tu) {
                 acc.tool_args.push(tu.opt_str("input")? ?? "")
             }
+            if delta.get_field("reasoningContent")? is .Some(thought) {
+                acc.thinking_text.push(thought.opt_str("text")? ?? "")
+                acc.thinking_sig.push(thought.opt_str("signature")? ?? "")
+            }
             ""
         } else if ev_type == "contentBlockStart" {
             let start = root.field("start")?
@@ -3633,7 +3637,12 @@ fn http_stream(keys: Vec<(str, str)>, model: bloodpie.ai.Model, system: str, mes
         .BedrockConverseStream => {},
         .MistralConversations => {},
         .PiMessages => {},
-        _ => return http_complete(keys, model, system, messages, tools, opts, retry_max, retry_delay_ms, timeout_ms, idle_ms, retention, root)?,
+        _ => {
+            // Not a streaming API: the reply is still reported block by block.
+            let whole = http_complete(keys, model, system, messages, tools, opts, retry_max, retry_delay_ms, timeout_ms, idle_ms, retention, root)?
+            bloodpie.stream.publish_whole(whole.clone(), false)
+            return whole
+        },
     }
     // Retry the open on 429/5xx before any bytes stream (Pi retry semantics).
     let new_key = opts.api_key.clone()
@@ -3680,6 +3689,7 @@ fn http_stream(keys: Vec<(str, str)>, model: bloodpie.ai.Model, system: str, mes
         fail bloodpie.ai.ProviderError { message: "provider $status: ${if model.api == .PiMessages { pi_error_text(err_text) } else { err_text }}" }
     }
     let acc = SseAcc {}
+    let track = bloodpie.stream.Track {}
     let parser = http.SseParser.new()
     let buf = std.bytes.Bytes.new()
     let fed: u64 = 0
@@ -3702,11 +3712,11 @@ fn http_stream(keys: Vec<(str, str)>, model: bloodpie.ai.Model, system: str, mes
             if is_bedrock {
                 for b in chunk.data { raw.push(move b) }
                 let parsed = parse_eventstream(raw.slice(fed, raw.len()), mut acc)
-                for d in parsed.0 { bloodpie.ai.Deltas.delta(d.clone()) }
+                stream_step(mut track, acc, model)
                 fed += parsed.1
             } else {
                 let ok = parser.feed(buf, fed, buf.len(), { ev =>
-                    let d = match model.api {
+                    let _shown = match model.api {
                         .AnthropicMessages => sse_anthropic_event(mut acc, ev.data.clone()),
                         .OpenaiCompletions => sse_openai_event(mut acc, ev.data.clone()),
                         .GoogleGenerativeAi => sse_google_event(mut acc, ev.data.clone()),
@@ -3716,7 +3726,7 @@ fn http_stream(keys: Vec<(str, str)>, model: bloodpie.ai.Model, system: str, mes
                         .PiMessages => sse_pi_event(mut acc, ev.data.clone()),
                         _ => sse_responses_event(mut acc, ev.data.clone()),
                     }
-                    if !d.is_empty() { bloodpie.ai.Deltas.delta(d) }
+                    stream_step(mut track, acc, model)
                     true
                 }) catch { http.BadReply { .. } => false }
                 fed = buf.len()
@@ -3738,8 +3748,7 @@ fn http_stream(keys: Vec<(str, str)>, model: bloodpie.ai.Model, system: str, mes
         let body = buf.into_vec()
         match try parse_buffered(model.clone(), body) {
             .Ok(m) => {
-                let text = bloodpie.ai.message_text(m.clone())
-                if !text.is_empty() { bloodpie.ai.Deltas.delta(text) }
+                bloodpie.stream.publish_whole(m.clone())
                 return m
             },
             .Err(_) => {
@@ -3752,7 +3761,15 @@ fn http_stream(keys: Vec<(str, str)>, model: bloodpie.ai.Model, system: str, mes
     if !aborted && !acc.done && bloodpie.modelsfile.expects_finish_reason(model) { fail bloodpie.ai.ProviderError { message: "stream ended without a complete reply" } }
     let fin = bloodpie.ai.stamp_provenance(sse_finish(acc), model.clone())
     if aborted { fin.stop = .Aborted }
+    if !aborted { bloodpie.stream.publish_end(mut track, acc.thinking_text, acc.text, fin.clone()) }
     fin
+}
+
+/// Reports what one provider event added to the reply (Pi stream events), for
+/// every provider family alike.
+fn stream_step(mut track: bloodpie.stream.Track, acc: SseAcc, model: bloodpie.ai.Model) needs { bloodpie.ai.Deltas } {
+    let usage = bloodpie.ai.usage_with_cost(model.clone(), bloodpie.ai.Usage { input: acc.in_tokens, output: acc.out_tokens, cache_read: acc.cache_read, cache_write: acc.cache_write, cache_write_1h: acc.cache_write_1h, reasoning: acc.reasoning })
+    bloodpie.stream.publish(mut track, acc.thinking_text, acc.text, acc.tool_id, acc.tool_name, acc.tool_args, acc.calls, usage)
 }
 
 /// Real HTTP transport (Blood `pkg/http`); keys pre-loaded via `load_keys()`

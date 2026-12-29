@@ -1,0 +1,820 @@
+/// The editing rules of the terminal app's input, as Pi's editor has them
+/// (`packages/tui/src/components/editor.ts`, `kill-ring.ts`, `undo-stack.ts`,
+/// `word-navigation.ts`): moves by character, word and row, deletions that can
+/// be put back, undo, jumps to a character, and large pastes held as a marker.
+/// Everything here works on the text and the caret's byte offset; the app
+/// keeps them in the library's input and writes the result back with `place`.
+namespace bloodpie.tuiedit
+
+/// One state of the text that undo can go back to, with the pastes it held.
+pub struct Step { text: str, caret: u64, pastes: Vec<(u64, str)> = [], counter: u64 = 0 }
+
+/// What the editor remembers between keys.
+pub struct Memory {
+    /// Deleted text that can be put back, the newest last (Pi's kill ring).
+    ring: Vec<str> = [],
+    /// What the last key did, where the next depends on it: "kill", "yank",
+    /// "type-word", or "" for anything else.
+    last: str = "",
+    /// How many bytes the last put-back text has, for swapping it for an older one.
+    yanked: u64 = 0,
+    /// Earlier states of the text to go back to, the newest last.
+    undo: Vec<Step> = [],
+    /// Large pastes shown as a marker: the marker's number and the text.
+    pastes: Vec<(u64, str)> = [],
+    /// The number of the newest paste marker.
+    paste_counter: u64 = 0,
+    /// The column Up and Down try to come back to, in cells; -1 when none.
+    sticky: i64 = -1,
+    /// A jump waits for its character: 1 forward, 2 backward, 0 none.
+    jump: u8 = 0,
+}
+
+/// Puts `text` in `input` with the caret at byte `caret`.
+pub fn place(mut input: tui.TextInputState, text: str, caret: u64) {
+    let at = if caret > text.len() { text.len() } else { caret }
+    while at > 0 && !text.is_char_boundary(at) { at -= 1 }
+    if at == text.len() {
+        input.set_text(move text.clone())
+        return
+    }
+    // The library puts the caret after what it inserts, and has no call to move it.
+    input.set_text(move "_${text[at..text.len()]}".clone())
+    let _ = input.replace_range(0, 1, text[0..at])
+}
+
+priv fn is_space(b: u8) -> bool { b == ' ' || b == '\t' }
+
+/// Pi's `PUNCTUATION_REGEX`: where a word ends inside what a terminal would call one word.
+priv fn is_punct(b: u8) -> bool {
+    // ! " # $ % & ' ( ) * + , - . /   : ; < = > ? @   [ \ ] ^   `   { | } ~
+    (b >= 33 && b <= 47) || (b >= 58 && b <= 64) || (b >= 91 && b <= 94) || b == 96 || (b >= 123 && b <= 126)
+}
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn has_paste(mem: Memory, id: u64) -> bool {
+    for p in mem.pastes { if p.0 == id { return true } }
+    false
+}
+
+/// The paste marker that starts at byte `at`: where it ends, and its number.
+/// `.None` unless the text there is the marker of a paste still held.
+pub fn marker_at(mem: Memory, text: str, at: u64) -> Option<(u64, u64)> {
+    if mem.pastes.is_empty() || !text.matches_at(at, "[paste #") { return .None }
+    let n = text.len()
+    let i = at + 8
+    let id: u64 = 0
+    let digits: u64 = 0
+    while i < n && is_digit(text.byte(i)) && digits < 9 {
+        id = id * 10 + (text.byte(i) - 48).to_u64()
+        i += 1
+        digits += 1
+    }
+    if digits == 0 || i >= n { return .None }
+    if text.byte(i) == ' ' {
+        let j = i + 1
+        let lines = j < n && text.byte(j) == '+'
+        if lines { j += 1 }
+        let first = j
+        while j < n && is_digit(text.byte(j)) { j += 1 }
+        if j == first { return .None }
+        let tail = if lines { " lines]" } else { " chars]" }
+        if !text.matches_at(j, tail) { return .None }
+        i = j + tail.len()
+    } else if text.byte(i) == ']' {
+        i += 1
+    } else { return .None }
+    if !has_paste(mem, id) { return .None }
+    .Some((i, id))
+}
+
+/// The paste marker that ends at byte `at`: where it starts, and its number.
+pub fn marker_before(mem: Memory, text: str, at: u64) -> Option<(u64, u64)> {
+    if mem.pastes.is_empty() || at == 0 || at > text.len() || text.byte(at - 1) != ']' { return .None }
+    let from = at - 1
+    let looked: u64 = 0
+    while from > 0 && looked < 48 {
+        from -= 1
+        looked += 1
+        if text.byte(from) == '[' {
+            if marker_at(mem, text, from) is .Some(m) && m.0 == at { return .Some((from, m.1)) }
+            return .None
+        }
+    }
+    .None
+}
+
+/// The paste marker byte `at` is inside of, as (start, end); a marker's own
+/// start and end are outside it.
+priv fn marker_around(mem: Memory, text: str, at: u64) -> Option<(u64, u64)> {
+    if mem.pastes.is_empty() || at == 0 || at >= text.len() { return .None }
+    let from = at
+    let looked: u64 = 0
+    while from > 0 && looked < 48 {
+        from -= 1
+        looked += 1
+        if text.byte(from) == ']' { return .None }
+        if text.byte(from) == '[' {
+            if marker_at(mem, text, from) is .Some(m) && m.0 > at { return .Some((from, m.0)) }
+            return .None
+        }
+    }
+    .None
+}
+
+/// One step left: a character, or a whole paste marker.
+pub fn left(mem: Memory, text: str, caret: u64) -> u64 {
+    if caret == 0 { return 0 }
+    if marker_before(mem, text, caret) is .Some(m) { return m.0 }
+    std.text.prev_grapheme(text, caret)
+}
+
+/// One step right: a character, or a whole paste marker.
+pub fn right(mem: Memory, text: str, caret: u64) -> u64 {
+    if caret >= text.len() { return text.len() }
+    if marker_at(mem, text, caret) is .Some(m) { return m.0 }
+    std.text.next_grapheme(text, caret)
+}
+
+/// The start of the line `caret` is on.
+pub fn line_start(text: str, caret: u64) -> u64 {
+    let at = if caret > text.len() { text.len() } else { caret }
+    while at > 0 && text.byte(at - 1) != 10 { at -= 1 }
+    at
+}
+
+/// The end of the line `caret` is on, before its newline.
+pub fn line_end(text: str, caret: u64) -> u64 {
+    let at = if caret > text.len() { text.len() } else { caret }
+    while at < text.len() && text.byte(at) != 10 { at += 1 }
+    at
+}
+
+/// One word left (Pi `findWordBackward`): over spaces, then one paste marker,
+/// one word, or one run of punctuation. At a line's start, the end of the line above.
+pub fn word_left(mem: Memory, text: str, caret: u64) -> u64 {
+    let start = line_start(text, caret)
+    if caret == start { return if caret > 0 { caret - 1 } else { 0 } }
+    let at = caret
+    while at > start && is_space(text.byte(at - 1)) { at -= 1 }
+    if at == start { return at }
+    if marker_before(mem, text, at) is .Some(m) { return m.0 }
+    if is_punct(text.byte(at - 1)) {
+        while at > start && is_punct(text.byte(at - 1)) && marker_before(mem, text, at) is .None { at -= 1 }
+        return at
+    }
+    while at > start && !is_space(text.byte(at - 1)) && !is_punct(text.byte(at - 1)) { at -= 1 }
+    at
+}
+
+/// One word right (Pi `findWordForward`). At a line's end, the start of the line below.
+pub fn word_right(mem: Memory, text: str, caret: u64) -> u64 {
+    let end = line_end(text, caret)
+    if caret >= end { return if caret < text.len() { caret + 1 } else { text.len() } }
+    let at = caret
+    while at < end && is_space(text.byte(at)) { at += 1 }
+    if at == end { return at }
+    if marker_at(mem, text, at) is .Some(m) { return m.0 }
+    if is_punct(text.byte(at)) {
+        while at < end && is_punct(text.byte(at)) && marker_at(mem, text, at) is .None { at += 1 }
+        return at
+    }
+    while at < end && !is_space(text.byte(at)) && !is_punct(text.byte(at)) { at += 1 }
+    at
+}
+
+/// Keeps the text as it is now, to come back to with `undo`. The oldest of
+/// more than 1000 is dropped.
+pub fn Memory.keep(mut mem: Memory, text: str, caret: u64) {
+    mem.undo.push(move Step { text: text.clone(), caret, pastes: mem.pastes.clone(), counter: mem.paste_counter })
+    if mem.undo.len() > 1000 { mem.undo = mem.undo.slice(1, mem.undo.len()) }
+}
+
+/// The text and caret from before the last change, or `.None` with nothing
+/// to undo. The pastes held then come back with it.
+pub fn Memory.back(mut mem: Memory) -> Option<(str, u64)> {
+    if mem.undo.is_empty() { return .None }
+    let was = mem.undo[mem.undo.len() - 1].clone()
+    mem.undo.truncate(mem.undo.len() - 1)
+    mem.pastes = was.pastes.clone()
+    mem.paste_counter = was.counter
+    mem.last = ""
+    mem.sticky = -1
+    .Some((was.text.clone(), was.caret))
+}
+
+/// Forgets what a sent or replaced text had: its undo steps and its pastes.
+pub fn Memory.sent(mut mem: Memory) {
+    mem.undo.clear()
+    mem.pastes.clear()
+    mem.paste_counter = 0
+    mem.last = ""
+    mem.sticky = -1
+    mem.jump = 0
+}
+
+/// Adds deleted text to the ring. Deletions one after another make one entry:
+/// what was deleted backwards goes in front, forwards behind.
+priv fn ring_push(mut mem: Memory, cut: str, prepend: bool) {
+    if cut.is_empty() { return }
+    if mem.last == "kill" && !mem.ring.is_empty() {
+        let at = mem.ring.len() - 1
+        let before = mem.ring[at].clone()
+        mem.ring[at] = if prepend { "$cut$before" } else { "$before$cut" }
+    } else {
+        mem.ring.push(move cut.clone())
+    }
+}
+
+/// Removes bytes `from..to` into the ring, as one undo step. The caret ends at `from`.
+priv fn kill(mut mem: Memory, text: str, caret: u64, from: u64, to: u64, prepend: bool) -> (str, u64) {
+    if from >= to { return (text.clone(), caret) }
+    mem.keep(text, caret)
+    ring_push(mut mem, text[from..to].clone(), prepend)
+    mem.last = "kill"
+    mem.sticky = -1
+    ("${text[0..from]}${text[to..text.len()]}", from)
+}
+
+/// Ctrl+K: deletes to the end of the line; at the end, joins the line below.
+pub fn kill_to_line_end(mut mem: Memory, text: str, caret: u64) -> (str, u64) {
+    let end = line_end(text, caret)
+    if caret < end { return kill(mut mem, text, caret, caret, end, false) }
+    if end < text.len() { return kill(mut mem, text, caret, caret, caret + 1, false) }
+    (text.clone(), caret)
+}
+
+/// Ctrl+U: deletes to the start of the line; at the start, joins the line above.
+pub fn kill_to_line_start(mut mem: Memory, text: str, caret: u64) -> (str, u64) {
+    let start = line_start(text, caret)
+    if caret > start { return kill(mut mem, text, caret, start, caret, true) }
+    if caret > 0 { return kill(mut mem, text, caret, caret - 1, caret, true) }
+    (text.clone(), caret)
+}
+
+/// Ctrl+W: deletes the word before the caret.
+pub fn kill_word_left(mut mem: Memory, text: str, caret: u64) -> (str, u64) {
+    let to = word_left(mem, text, caret)
+    kill(mut mem, text, caret, to, caret, true)
+}
+
+/// Alt+D: deletes the word after the caret.
+pub fn kill_word_right(mut mem: Memory, text: str, caret: u64) -> (str, u64) {
+    let to = word_right(mem, text, caret)
+    kill(mut mem, text, caret, caret, to, false)
+}
+
+/// The marker text for paste `id` with its size note unchanged, one number down.
+priv fn renumbered(mem: Memory, text: str, gone: u64) -> str {
+    if mem.pastes.is_empty() { return text.clone() }
+    let out = ""
+    let at: u64 = 0
+    let from: u64 = 0
+    while at < text.len() {
+        if text.byte(at) == '[' && marker_at(mem, text, at) is .Some(m) {
+            if m.1 > gone {
+                out.push(text[from..at])
+                let digits = "${m.1}".len()
+                out.push("[paste #${m.1 - 1}")
+                out.push(text[at + 8 + digits..m.0])
+                from = m.0
+            }
+            at = m.0
+        } else { at += 1 }
+    }
+    out.push(text[from..text.len()])
+    out
+}
+
+/// Drops paste `gone` and counts the later ones one down, as Pi does when a
+/// marker is deleted.
+priv fn forget_paste(mut mem: Memory, gone: u64) {
+    let kept: Vec<(u64, str)> = []
+    for p in mem.pastes {
+        if p.0 < gone { kept.push(move (p.0, p.1.clone())) }
+        else if p.0 > gone { kept.push(move (p.0 - 1, p.1.clone())) }
+    }
+    mem.pastes = kept
+    if mem.paste_counter > 0 { mem.paste_counter -= 1 }
+}
+
+/// Removes bytes `from..to`, a character or one paste marker, as one undo step.
+priv fn cut_out(mut mem: Memory, text: str, caret: u64, from: u64, to: u64, gone: Option<u64>) -> (str, u64) {
+    mem.keep(text, caret)
+    mem.last = ""
+    mem.sticky = -1
+    if gone is .Some(id) {
+        let before = renumbered(mem, text[0..from].clone(), id)
+        let after = renumbered(mem, text[to..text.len()].clone(), id)
+        forget_paste(mut mem, id)
+        return ("$before$after", before.len())
+    }
+    ("${text[0..from]}${text[to..text.len()]}", from)
+}
+
+/// Backspace: the character before the caret, a whole paste marker, or the
+/// line break at a line's start.
+pub fn delete_left(mut mem: Memory, text: str, caret: u64) -> (str, u64) {
+    if caret == 0 { mem.last = ""; return (text.clone(), caret) }
+    if marker_before(mem, text, caret) is .Some(m) { return cut_out(mut mem, text, caret, m.0, caret, .Some(m.1)) }
+    cut_out(mut mem, text, caret, std.text.prev_grapheme(text, caret), caret, .None)
+}
+
+/// Delete: the character after the caret, a whole paste marker, or the line
+/// break at a line's end.
+pub fn delete_right(mut mem: Memory, text: str, caret: u64) -> (str, u64) {
+    if caret >= text.len() { mem.last = ""; return (text.clone(), caret) }
+    if marker_at(mem, text, caret) is .Some(m) { return cut_out(mut mem, text, caret, caret, m.0, .Some(m.1)) }
+    cut_out(mut mem, text, caret, caret, std.text.next_grapheme(text, caret), .None)
+}
+
+/// Puts `piece` in at the caret as one undo step.
+pub fn insert(mut mem: Memory, text: str, caret: u64, piece: str) -> (str, u64) {
+    if piece.is_empty() { return (text.clone(), caret) }
+    mem.keep(text, caret)
+    mem.last = ""
+    mem.sticky = -1
+    ("${text[0..caret]}$piece${text[caret..text.len()]}", caret + piece.len())
+}
+
+/// Ctrl+Y: puts back the text deleted last.
+pub fn yank(mut mem: Memory, text: str, caret: u64) -> (str, u64) {
+    if mem.ring.is_empty() { return (text.clone(), caret) }
+    let piece = mem.ring[mem.ring.len() - 1].clone()
+    let out = insert(mut mem, text, caret, piece)
+    mem.last = "yank"
+    mem.yanked = piece.len()
+    out
+}
+
+/// Alt+Y, straight after Ctrl+Y: swaps what was put back for the deletion before it.
+pub fn yank_pop(mut mem: Memory, text: str, caret: u64) -> (str, u64) {
+    if mem.last != "yank" || mem.ring.len() <= 1 || mem.yanked > caret { return (text.clone(), caret) }
+    mem.keep(text, caret)
+    let from = caret - mem.yanked
+    // The newest entry goes to the back of the queue; the one before it is now newest.
+    let newest = mem.ring[mem.ring.len() - 1].clone()
+    let turned: Vec<str> = [newest]
+    for i in 0..mem.ring.len() - 1 { turned.push(move mem.ring[i].clone()) }
+    mem.ring = turned
+    let piece = mem.ring[mem.ring.len() - 1].clone()
+    mem.last = "yank"
+    mem.yanked = piece.len()
+    ("${text[0..from]}$piece${text[caret..text.len()]}", from + piece.len())
+}
+
+/// Where the caret lands on jumping to `ch`: forward past the character under
+/// the caret, or backward before the caret, across lines. `.None` when `ch`
+/// is not there.
+pub fn jump_to(text: str, caret: u64, ch: str, forward: bool) -> Option<u64> {
+    if ch.is_empty() { return .None }
+    if forward {
+        if caret >= text.len() { return .None }
+        let from = std.text.next_grapheme(text, caret)
+        let ahead: Option<u64> = try std.text.find_from(text, ch, from)
+        return ahead
+    }
+    let behind: Option<u64> = try std.text.rfind(text[0..caret], ch)
+    behind
+}
+
+/// The byte where composer row `row` ends for the caret: before its line
+/// break, or before the last character of a row that wraps.
+priv fn row_last(text: str, breaks: Vec<u64>, row: u64) -> u64 {
+    if row + 1 >= breaks.len() { return text.len() }
+    let end = breaks[row + 1] - 1
+    while end > breaks[row] && !text.is_char_boundary(end) { end -= 1 }
+    end
+}
+
+priv fn cells(text: str, from: u64, to: u64) -> u64 {
+    if to <= from { return 0 }
+    bloodpie.tui.str_width(text[from..to])
+}
+
+/// The composer row byte `caret` is on.
+pub fn row_of(breaks: Vec<u64>, caret: u64) -> u64 {
+    let row: u64 = 0
+    for i in 0..breaks.len() { if breaks[i] <= caret { row = i } }
+    row
+}
+
+/// Moves the caret to composer row `target`, keeping its column the way Pi
+/// does: a short row on the way takes the caret to its end, and the column it
+/// came from is taken up again on the next row long enough.
+pub fn to_row(mut mem: Memory, text: str, breaks: Vec<u64>, caret: u64, target: u64) -> u64 {
+    let row = row_of(breaks, caret)
+    if target >= breaks.len() || target == row { return caret }
+    mem.last = ""
+    let column = cells(text, breaks[row], caret)
+    let source_max = cells(text, breaks[row], row_last(text, breaks, row))
+    let target_last = row_last(text, breaks, target)
+    let target_max = cells(text, breaks[target], target_last)
+    let want = column
+    if mem.sticky < 0 || column < source_max {
+        if target_max < column {
+            mem.sticky = column.to_i64()
+            want = target_max
+        } else {
+            mem.sticky = -1
+        }
+    } else {
+        let kept = mem.sticky.to_u64()
+        if target_max < column || target_max < kept {
+            want = target_max
+        } else {
+            want = kept
+            mem.sticky = -1
+        }
+    }
+    let at = breaks[target]
+    let across: u64 = 0
+    while at < target_last {
+        let next = std.text.next_grapheme(text, at)
+        let wide = cells(text, at, next)
+        if across + wide > want { break }
+        across += wide
+        at = next
+    }
+    // Never inside a paste marker: it is one thing to the caret.
+    if marker_around(mem, text, at) is .Some(m) { return m.0 }
+    at
+}
+
+/// The most rows of a draft the editor shows on a screen of `screen_rows`
+/// (Pi: thirty per cent of the screen, and five at least).
+pub fn max_rows(screen_rows: u64) -> u64 {
+    let part = screen_rows * 3 / 10
+    if part > 5 { part } else { 5 }
+}
+
+/// Which row of the draft is the first one shown (Pi `scrollOffset`): it moves
+/// only as far as it must for the caret's row to stay in view.
+pub fn scroll_to(scroll: u64, caret_row: u64, rows: u64, visible: u64) -> u64 {
+    if visible == 0 || rows <= visible { return 0 }
+    let next = if caret_row < scroll { caret_row } else if caret_row >= scroll + visible { caret_row + 1 - visible } else { scroll }
+    if next > rows - visible { rows - visible } else { next }
+}
+
+/// The rows of the draft that are in view, `visible` of them from row
+/// `scroll`: their text, where each starts in it, and the caret within it.
+pub fn window(text: str, breaks: Vec<u64>, caret: u64, scroll: u64, visible: u64) -> (str, Vec<u64>, u64) {
+    if (scroll == 0 && visible >= breaks.len()) || scroll >= breaks.len() { return (text.clone(), breaks.clone(), caret) }
+    let from = breaks[scroll]
+    let last = if scroll + visible < breaks.len() { scroll + visible } else { breaks.len() }
+    let to = if last < breaks.len() { breaks[last] } else { text.len() }
+    // A row that ends in a line break is shown without the break.
+    let end = if last < breaks.len() && to > from && text.byte(to - 1) == 10 { to - 1 } else { to }
+    let starts: Vec<u64> = []
+    for i in scroll..last { starts.push(move breaks[i] - from) }
+    let at = if caret < from { 0 } else if caret > end { end - from } else { caret - from }
+    (text[from..end].clone(), starts, at)
+}
+
+/// How many rows a page key moves in the draft: Pi's max(5, 30 % of the screen).
+pub fn page_rows(screen_rows: u64) -> u64 {
+    let part = screen_rows * 3 / 10
+    if part > 5 { part } else { 5 }
+}
+
+/// Pasted text as the editor takes it (Pi `handlePaste`): line ends made
+/// plain, tabs four spaces, control characters dropped, and a path given a
+/// space when it would run into a word. More than 10 lines or 1000 characters
+/// go in as a marker, "[paste #1 +42 lines]" or "[paste #1 1234 chars]", with
+/// the text held until it is sent.
+pub fn paste(mut mem: Memory, text: str, caret: u64, raw: str) -> (str, u64) {
+    let clean = pasted_text(raw)
+    if clean.is_empty() { return (text.clone(), caret) }
+    let first = clean.byte(0)
+    if (first == '/' || first == '~' || first == '.') && caret > 0 {
+        let b = text.byte(caret - 1)
+        if std.text.is_ascii_alnum(b) || b == '_' { clean = " $clean" }
+    }
+    let lines = clean.split("\n").len()
+    let chars = std.text.char_count(clean)
+    if lines > 10 || chars > 1000 {
+        mem.paste_counter += 1
+        let id = mem.paste_counter
+        mem.pastes.push(move (id, clean.clone()))
+        let marker = if lines > 10 { "[paste #$id +$lines lines]" } else { "[paste #$id $chars chars]" }
+        return insert(mut mem, text, caret, marker)
+    }
+    insert(mut mem, text, caret, clean)
+}
+
+/// What a paste leaves of the bytes a terminal sent.
+pub fn pasted_text(raw: str) -> str {
+    let decoded = decode_ctrl(raw)
+    let plain = bloodpie.tui.pasted_lines(decoded).replace("\t", "    ")
+    let out = ""
+    let from: u64 = 0
+    for at in 0..plain.len() {
+        let b = plain.byte(at)
+        if b < 32 && b != 10 {
+            out.push(plain[from..at])
+            from = at + 1
+        }
+    }
+    out.push(plain[from..plain.len()])
+    out
+}
+
+/// Some terminals re-encode the control bytes of a paste as Ctrl+letter key
+/// reports (`ESC [ code ; 5 u`); this turns them back into the bytes.
+priv fn decode_ctrl(raw: str) -> str {
+    if !raw.contains("\x1b[") { return raw.clone() }
+    let out = ""
+    let at: u64 = 0
+    let from: u64 = 0
+    let n = raw.len()
+    while at < n {
+        if raw.byte(at) == 27 && at + 1 < n && raw.byte(at + 1) == '[' {
+            let j = at + 2
+            let code: u64 = 0
+            while j < n && is_digit(raw.byte(j)) && code < 100000 {
+                code = code * 10 + (raw.byte(j) - 48).to_u64()
+                j += 1
+            }
+            let letter = (code >= 97 && code <= 122) || (code >= 65 && code <= 90)
+            if j > at + 2 && letter && raw.matches_at(j, ";5u") {
+                out.push(raw[from..at])
+                let byte: u32 = if code >= 97 { (code - 96).to_u32() } else { (code - 64).to_u32() }
+                out.push(std.text.from_scalar(byte))
+                at = j + 3
+                from = at
+                continue
+            }
+        }
+        at += 1
+    }
+    out.push(raw[from..n])
+    out
+}
+
+/// `text` with every paste marker replaced by the text it stands for: what is
+/// sent, and what an outside editor is given.
+pub fn expand(mem: Memory, text: str) -> str {
+    if mem.pastes.is_empty() { return text.clone() }
+    let out = ""
+    let at: u64 = 0
+    let from: u64 = 0
+    while at < text.len() {
+        if text.byte(at) == '[' && marker_at(mem, text, at) is .Some(m) {
+            out.push(text[from..at])
+            for p in mem.pastes { if p.0 == m.1 { out.push(p.1) } }
+            at = m.0
+            from = at
+        } else { at += 1 }
+    }
+    out.push(text[from..text.len()])
+    out
+}
+
+/// Queued messages and the draft as one text for the editor (Pi
+/// `restoreQueuedMessagesToEditor`): steering first, then follow-ups, then
+/// what was being typed, a blank line between each.
+pub fn restored(steering: Vec<str>, followups: Vec<str>, draft: str) -> str {
+    let parts: Vec<str> = []
+    for m in steering { parts.push(move m.clone()) }
+    for m in followups { parts.push(move m.clone()) }
+    let queued = std.text.join(parts, "\n\n")
+    let both: Vec<str> = []
+    if !queued.trim().is_empty() { both.push(move queued) }
+    if !draft.trim().is_empty() { both.push(move draft.clone()) }
+    std.text.join(both, "\n\n")
+}
+
+/// The prompt history with `text` as its newest entry (Pi `addToHistory`): an
+/// entry sent before moves to the newest place, and only 100 are kept.
+pub fn remembered(prompts: Vec<str>, text: str) -> Vec<str> {
+    let entry = text.trim().clone()
+    if entry.is_empty() { return prompts.clone() }
+    let out: Vec<str> = []
+    for p in prompts { if p != entry { out.push(move p.clone()) } }
+    out.push(move entry)
+    if out.len() > 100 { out = out.slice(out.len() - 100, out.len()) }
+    out
+}
+
+test "moves go by character, word and line as Pi's do" {
+    let mem = Memory {}
+    let text = "foo.bar  baz-qux\nnext"
+    assert left(mem, text, 3) == 2 && right(mem, text, 3) == 4
+    assert left(mem, text, 0) == 0 && right(mem, text, text.len()) == text.len()
+    // A word stops at punctuation; spaces are passed over first.
+    assert word_left(mem, text, 16) == 13
+    assert word_left(mem, text, 13) == 12
+    assert word_left(mem, text, 12) == 9
+    assert word_left(mem, text, 9) == 4
+    assert word_left(mem, text, 4) == 3
+    assert word_left(mem, text, 3) == 0
+    assert word_right(mem, text, 0) == 3
+    assert word_right(mem, text, 3) == 4
+    assert word_right(mem, text, 4) == 7
+    assert word_right(mem, text, 7) == 12
+    assert word_right(mem, text, 12) == 13
+    // At a line's edge a word move crosses to the next line.
+    assert word_right(mem, text, 16) == 17
+    assert word_left(mem, text, 17) == 16
+    assert line_start(text, 19) == 17 && line_end(text, 3) == 16 && line_end(text, 19) == text.len()
+    // A character of several bytes is one step.
+    let wide = "a\u{65E5}b"
+    assert right(mem, wide, 1) == 4 && left(mem, wide, 4) == 1
+}
+
+test "deleted text collects in the ring and comes back with yank and yank-pop" {
+    let mem = Memory {}
+    let a = kill_to_line_end(mut mem, "one two three", 8)
+    assert a.0 == "one two " && a.1 == 8 && mem.ring.len() == 1 && mem.ring[0] == "three"
+    // Deletions in a row make one entry: backwards in front, forwards behind.
+    let b = kill_word_left(mut mem, a.0, a.1)
+    assert b.0 == "one " && b.1 == 4 && mem.ring.len() == 1 && mem.ring[0] == "two three"
+    // Any other key ends the run.
+    mem.last = ""
+    let c = kill_to_line_start(mut mem, b.0, b.1)
+    assert c.0 == "" && mem.ring.len() == 2 && mem.ring[1] == "one "
+    let d = yank(mut mem, c.0, c.1)
+    assert d.0 == "one " && d.1 == 4 && mem.last == "yank"
+    let e = yank_pop(mut mem, d.0, d.1)
+    assert e.0 == "two three" && e.1 == 9
+    let f = yank_pop(mut mem, e.0, e.1)
+    assert f.0 == "one "
+    // Without a yank just before, yank-pop does nothing.
+    mem.last = ""
+    assert yank_pop(mut mem, f.0, f.1).0 == "one "
+    // At a line's end Ctrl+K takes the line break; at its start Ctrl+U does.
+    let fresh = Memory {}
+    let g = kill_to_line_end(mut fresh, "ab\ncd", 2)
+    assert g.0 == "abcd" && fresh.ring[0] == "\n"
+    fresh.last = ""
+    let h = kill_to_line_start(mut fresh, "ab\ncd", 3)
+    assert h.0 == "abcd" && h.1 == 2
+    fresh.last = ""
+    let i = kill_word_right(mut fresh, "ab cd.ef", 2)
+    assert i.0 == "ab.ef" && fresh.ring[fresh.ring.len() - 1] == " cd"
+}
+
+test "undo goes back one change at a time and stops at the start" {
+    let mem = Memory {}
+    let a = insert(mut mem, "", 0, "hello")
+    let b = kill_word_left(mut mem, a.0, a.1)
+    assert b.0 == ""
+    let c = delete_left(mut mem, "xy", 2)
+    assert c.0 == "x" && c.1 == 1
+    let u1 = mem.back() ?? ("?", 99)
+    assert u1.0 == "xy" && u1.1 == 2
+    let u2 = mem.back() ?? ("?", 99)
+    assert u2.0 == "hello" && u2.1 == 5
+    let u3 = mem.back() ?? ("?", 99)
+    assert u3.0 == "" && u3.1 == 0
+    assert mem.back() is .None
+    // No more than 1000 steps are kept.
+    for n in 0..1005 { mem.keep("t$n", 0) }
+    assert mem.undo.len() == 1000 && mem.undo[0].text == "t5"
+}
+
+test "delete keys take a character, a line break or nothing at the edge" {
+    let mem = Memory {}
+    assert delete_left(mut mem, "a\nb", 2).0 == "ab"
+    assert delete_right(mut mem, "a\nb", 1).0 == "ab"
+    assert delete_right(mut mem, "ab", 2).0 == "ab"
+    assert delete_left(mut mem, "ab", 0).0 == "ab"
+    let wide = delete_left(mut mem, "a\u{65E5}", 4)
+    assert wide.0 == "a" && wide.1 == 1
+}
+
+test "a jump finds the next or the previous such character, case kept" {
+    let text = "alpha Beta\ngamma beta"
+    assert (jump_to(text, 0, "a", true) ?? 999) == 4
+    assert (jump_to(text, 4, "a", true) ?? 999) == 9
+    assert (jump_to(text, 0, "b", true) ?? 999) == 17
+    assert (jump_to(text, 0, "B", true) ?? 999) == 6
+    assert (jump_to(text, 17, "a", false) ?? 999) == 15
+    assert jump_to(text, 6, "B", false) is .None
+    assert jump_to(text, 0, "z", true) is .None
+    assert jump_to(text, text.len(), "a", true) is .None
+}
+
+test "up and down keep the column across a short row" {
+    let text = "a long first row\nxy\nthe third row here"
+    let breaks = bloodpie.tui.composer_rows(text, 40)
+    let mem = Memory {}
+    // From column 12 the short row takes the caret to its end, and the column comes back below.
+    let mid = to_row(mut mem, text, breaks, 12, 1)
+    assert mid == 19 && mem.sticky == 12
+    let low = to_row(mut mem, text, breaks, mid, 2)
+    assert low == 20 + 12 && mem.sticky == -1
+    // Moving sideways in between drops the remembered column.
+    let again = to_row(mut mem, text, breaks, 12, 1)
+    mem.sticky = -1
+    assert to_row(mut mem, text, breaks, again, 2) == 22
+    assert row_of(breaks, 0) == 0 && row_of(breaks, 18) == 1 && row_of(breaks, 25) == 2
+    assert page_rows(24) == 7 && page_rows(10) == 5 && page_rows(60) == 18
+    // Rows made by wrapping count as rows: the same column on the one above or below.
+    let wrapped = "alpha beta gamma"
+    let rows = bloodpie.tui.composer_rows(wrapped, 10)
+    let fresh = Memory {}
+    assert to_row(mut fresh, wrapped, rows, 14, 0) == 3
+    assert to_row(mut fresh, wrapped, rows, 3, 1) == 14
+    // Past the first or the last row the caret stays.
+    assert to_row(mut fresh, wrapped, rows, 14, 2) == 14
+    // A shorter row takes the caret to its end, not on to the next one.
+    let short = "a\nlonger line"
+    assert to_row(mut fresh, short, bloodpie.tui.composer_rows(short, 20), 9, 0) == 1
+}
+
+test "a small paste goes in clean, a large one as a marker that expands when sent" {
+    let mem = Memory {}
+    let small = paste(mut mem, "see", 3, "one\r\ntwo\rthree\tx\x07")
+    assert small.0 == "seeone\ntwo\nthree    x" && mem.pastes.is_empty()
+    // A path gets a space when it would join a word.
+    assert paste(mut mem, "read", 4, "/tmp/a.txt").0 == "read /tmp/a.txt"
+    assert paste(mut mem, "read ", 5, "/tmp/a.txt").0 == "read /tmp/a.txt"
+    assert paste(mut mem, "read", 4, "plain").0 == "readplain"
+    // Ctrl+J re-encoded by a terminal is a line break again.
+    assert pasted_text("a\x1b[106;5ub") == "a\nb"
+    let many = ""
+    for n in 0..12 { many.push("line $n\n") }
+    let big = paste(mut mem, "x ", 2, many)
+    assert big.0 == "x [paste #1 +13 lines]" && big.1 == big.0.len()
+    assert mem.pastes.len() == 1 && mem.paste_counter == 1
+    let long = std.text.repeat("ab", 600)
+    let second = paste(mut mem, big.0, big.1, long)
+    assert second.0 == "x [paste #1 +13 lines][paste #2 1200 chars]"
+    assert expand(mem, second.0) == "x ${pasted_text(many)}$long"
+    // The same words typed by hand are not a marker.
+    assert expand(mem, "[paste #7 +3 lines]") == "[paste #7 +3 lines]"
+}
+
+test "a paste marker is one thing to the caret and to the delete keys" {
+    let mem = Memory {}
+    let many = ""
+    for n in 0..12 { many.push("l$n\n") }
+    let a = paste(mut mem, "", 0, many)
+    let b = paste(mut mem, a.0, a.1, many)
+    let c = insert(mut mem, b.0, b.1, " end")
+    let first = "[paste #1 +13 lines]"
+    assert c.0 == "$first[paste #2 +13 lines] end"
+    assert left(mem, c.0, first.len()) == 0
+    assert right(mem, c.0, 0) == first.len()
+    assert word_left(mem, c.0, first.len() * 2) == first.len()
+    assert word_right(mem, c.0, 0) == first.len()
+    // Deleting the first marker drops its text and counts the second one down.
+    let d = delete_left(mut mem, c.0, first.len())
+    assert d.0 == "[paste #1 +13 lines] end" && d.1 == 0
+    assert mem.pastes.len() == 1 && mem.pastes[0].0 == 1 && mem.paste_counter == 1
+    let e = delete_right(mut mem, d.0, 0)
+    assert e.0 == " end" && mem.pastes.is_empty() && mem.paste_counter == 0
+    // Undo brings the marker back with the paste it stands for.
+    let undone = mem.back() ?? ("?", 99)
+    assert undone.0 == "[paste #1 +13 lines] end" && undone.1 == 0
+    assert mem.pastes.len() == 1 && mem.paste_counter == 1
+    assert expand(mem, "[paste #1 +13 lines] end") == "${pasted_text(many)} end"
+}
+
+test "queued messages come back to the editor in order, and history keeps one of each" {
+    assert restored(["s1", "s2"], ["f1"], "draft") == "s1\n\ns2\n\nf1\n\ndraft"
+    assert restored([], ["f1"], "  ") == "f1"
+    assert restored([], [], "draft") == "draft"
+    assert restored([], [], "") == ""
+    let h = remembered(remembered(remembered([], "one"), "two"), " one ")
+    assert h.len() == 2 && h[0] == "two" && h[1] == "one"
+    assert remembered(h, "   ").len() == 2
+    let many: Vec<str> = []
+    for n in 0..120 { many = remembered(many, "p$n") }
+    assert many.len() == 100 && many[0] == "p20" && many[99] == "p119"
+}
+
+test "place puts the caret anywhere in the text" {
+    let input = tui.TextInputState.multiline()
+    place(mut input, "hello world", 5)
+    assert input.text() == "hello world" && input.caret() == 5
+    place(mut input, "hello world", 0)
+    assert input.text() == "hello world" && input.caret() == 0
+    place(mut input, "two\nlines", 9)
+    assert input.caret() == 9
+    place(mut input, "", 3)
+    assert input.text() == "" && input.caret() == 0
+}
+
+test "a long draft shows a window of rows that follows the caret" {
+    assert max_rows(30) == 9 && max_rows(12) == 5 && max_rows(100) == 30
+    // Nothing scrolls while all rows fit.
+    assert scroll_to(3, 0, 4, 5) == 0
+    // The window moves only when the caret leaves it, and never past the end.
+    assert scroll_to(0, 2, 10, 4) == 0 && scroll_to(0, 4, 10, 4) == 1 && scroll_to(1, 9, 10, 4) == 6
+    assert scroll_to(6, 7, 10, 4) == 6 && scroll_to(6, 3, 10, 4) == 3 && scroll_to(6, 9, 8, 4) == 4
+    let text = "r0\nr1\nr2\nr3\nr4\nr5"
+    let breaks: Vec<u64> = [0, 3, 6, 9, 12, 15]
+    let all = window(text, breaks, 7, 0, 6)
+    assert all.0 == text && all.2 == 7
+    // Rows 2 to 4, the caret after the `r` of row 3.
+    let mid = window(text, breaks, 10, 2, 3)
+    assert mid.0 == "r2\nr3\nr4" && mid.1 == [0, 3, 6] && mid.2 == 4
+    let tail = window(text, breaks, 17, 4, 3)
+    assert tail.0 == "r4\nr5" && tail.1 == [0, 3] && tail.2 == 5
+    // A long line wrapped without a break is cut at the row's start.
+    let soft = window("aaaa bbbb cccc", [0, 5, 10], 6, 1, 1)
+    assert soft.0 == "bbbb " && soft.1 == [0] && soft.2 == 1
+}

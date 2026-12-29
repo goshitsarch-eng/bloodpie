@@ -74,7 +74,24 @@ check extension-bad-arguments 'Invalid arguments for tool "rev"' "$("$BIN" --no-
 check template   "Do the-thing now"            "$("$BIN" --no-session -p '/act the-thing')"
 check codemode   "Script completed"            "$("$BIN" --no-session --tools +codemode -p 'tool:call codemode {"code":"text(1+1)"}')"
 check rpc        '"type":"agent_settled"'      "$(printf '{"id":"1","type":"prompt","message":"rpc"}\n' | "$BIN" --mode rpc --no-session)"
-check rpc-tree   '"leafId":"e3"'             "$(printf '%s\n%s\n' '{"id":"1","type":"prompt","message":"hi"}' '{"id":"2","type":"get_tree"}' | "$BIN" --mode rpc --no-session)"
+check rpc-tree   '"leafId":"e3"'             "$(python3 - "$BIN" <<'PY'
+import subprocess, sys
+p = subprocess.Popen([sys.argv[1], "--mode", "rpc", "--no-session"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+p.stdin.write('{"id":"1","type":"prompt","message":"hi"}\n')
+p.stdin.flush()
+sent = False
+for line in p.stdout:
+    sys.stdout.write(line)
+    if not sent and '"agent_settled"' in line:
+        p.stdin.write('{"id":"2","type":"get_tree"}\n')
+        p.stdin.flush()
+        p.stdin.close()
+        sent = True
+if not sent:
+    p.stdin.close()
+p.wait(timeout=15)
+PY
+)"
 check rpc-fork   '"command":"fork"'          "$(printf '%s\n%s\n' '{"id":"1","type":"prompt","message":"hi"}' '{"id":"2","type":"fork","entryId":"e1"}' | "$BIN" --mode rpc --no-session)"
 check rpc-present '"method":"setStatus"'       "$(printf '%s\n%s\n' '{"id":"1","type":"prompt","message":"tool:call present {}"}' '{"type":"extension_ui_response","id":"ui-5","value":"hello-edited"}' | "$BIN" --mode rpc --no-session)"
 check rpc-editor "edited text: hello-edited"  "$(printf '%s\n%s\n' '{"id":"1","type":"prompt","message":"tool:call present {}"}' '{"type":"extension_ui_response","id":"ui-5","value":"hello-edited"}' | "$BIN" --mode rpc --no-session)"

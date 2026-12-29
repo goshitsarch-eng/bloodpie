@@ -961,7 +961,7 @@ priv fn learn(ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>, ev
 /// is reported as `extension_error` and the rest still run. Returns the
 /// session entry drafts handlers made (also those left by commands and gates
 /// since the last event).
-pub fn emit(exts: Vec<Extension>, event: str, payload_json: str, cwd: str, move ui: Option<std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>> = .None) -> Vec<str> needs { std.sys.Fs, std.sys.Process, bloodpie.ai.Deltas, std.sys.Stdio , std.sys.Clock} {
+pub fn emit(exts: Vec<Extension>, event: str, payload_json: str, cwd: str, move ui: Option<std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>> = .None, handler: str = "on_event") -> Vec<str> needs { std.sys.Fs, std.sys.Process, bloodpie.ai.Deltas, std.sys.Stdio , std.sys.Clock} {
     let lasting = false
     let ui_state = session_ui(move ui, mut lasting)
     defer std.sync.Shared.release_mutex(move ui_state)
@@ -969,12 +969,42 @@ pub fn emit(exts: Vec<Extension>, event: str, payload_json: str, cwd: str, move 
     // `session_start` when its VM is first built in the session.
     if event == "session_start" && !lasting { return [] }
     let all_drafts = bloodpie.extrt.take_drafts(ui_state)
-    learn(ui_state, event, payload_json)
+    let dispatch_kind = if handler == "on_bus" { "bus" } else { "event" }
+    if handler == "on_event" { learn(ui_state, event, payload_json) }
     for ext in exts {
-        let reply = ask(ext, "event", event, payload_json, "", cwd, ui_state, exts, lasting)
+        let reply = ask(ext, dispatch_kind, event, payload_json, "", cwd, ui_state, exts, lasting)
         for d in reply.drafts { all_drafts.push(move d.clone()) }
     }
+    // A bus message is passed on by `bus_deliver`, which called this.
+    if handler == "on_event" { for d in bus_deliver(exts, cwd, ui_state) { all_drafts.push(move d.clone()) } }
     all_drafts
+}
+
+/// The most messages one delivery passes on. Handlers that answer each other
+/// without end stop here instead of holding the agent up for ever.
+const BUS_LIMIT: u64 = 256
+
+/// Delivers what is waiting on the shared event bus (Pi `pi.events`): every
+/// extension's `on_bus(channel, data_json)` hears each message, and the
+/// program that runs bloodpie gets it as an `extension_event` event. A
+/// handler may send again; that is delivered too, up to `BUS_LIMIT` messages.
+/// Returns the session entries the handlers drafted.
+pub fn bus_deliver(exts: Vec<Extension>, cwd: str, ui_state: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) -> Vec<str> needs { std.sys.Fs, std.sys.Process, bloodpie.ai.Deltas, std.sys.Stdio , std.sys.Clock} {
+    let drafts: Vec<str> = []
+    loop (delivered: u64 = 0) {
+        let waiting = bloodpie.codemode.take_bus(ui_state)
+        if waiting.is_empty() { break }
+        if delivered >= BUS_LIMIT {
+            bloodpie.ai.Deltas.event("extension_error", "{\"extensionPath\":\"events_emit\",\"event\":\"${bloodpie.rpc.esc(waiting[0].0.clone())}\",\"error\":\"more than $BUS_LIMIT messages on the event bus in one delivery; the rest were dropped\"}")
+            break
+        }
+        for sent in waiting {
+            bloodpie.ai.Deltas.event("extension_event", "{\"channel\":\"${bloodpie.rpc.esc(sent.0.clone())}\",\"data\":${bloodpie.rpc.value_json(sent.1.clone())}}")
+            for d in emit(exts, sent.0.clone(), sent.1.clone(), cwd, .Some(ui_state.share()), "on_bus") { drafts.push(move d.clone()) }
+        }
+        continue(delivered + waiting.len())
+    }
+    drafts
 }
 
 /// Runs what extensions scheduled with `pi.setTimeout` / `pi.setInterval`
@@ -1496,6 +1526,43 @@ test "lua extension load and run" {
         assert !passed.blocked && passed.args == "{}"
 
 }
+}
+
+test "a message on the event bus reaches every extension and the host, and an endless exchange is stopped" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.SystemEnv, std.sys.Stdio.Capture, bloodpie.cli.HostDeltas(true, false), std.sys.Clock.Fixed, bloodpie.ai.FauxClassifier } {
+        std.sys.Fs.make_dir_all("/w/.bloodpie/extensions")?
+        std.sys.write_text("/w/.bloodpie/extensions/sender.lua", "function on_event(name, payload) if name == 'turn_end' then events_emit('build:done', '{\"ok\":true}') events_emit('note', 'plain \"text\"') end end")?
+        std.sys.write_text("/w/.bloodpie/extensions/hearer.lua", "function on_bus(channel, data) if channel == 'build:done' then append_entry('heard', data) end end")?
+        let exts = load_extensions("/h", "/w", true)
+        assert exts.len() == 2
+        // The sender's own event handler does not hear the bus; the hearer does.
+        let drafts = emit(exts.clone(), "turn_end", "{}", "/w")
+        assert drafts.len() == 1 && drafts[0].contains("\"customType\":\"heard\"")
+        let told: Vec<str> = []
+        for line in std.sys.Stdio.Capture.stdout_text()?.lines() { if !line.trim().is_empty() { told.push(move line.clone()) } }
+        assert told.len() == 2
+        for line in told {
+            let parsed: Option<std.json.Value> = try std.json.Value.parse(line.clone())
+            assert parsed is .Some(.Object { .. })
+        }
+        let first = std.json.Cursor.new(std.bytes.of_str(told[0].clone()).view_of())
+        assert (first.opt_str("type")? ?? "") == "extension_event" && (first.opt_str("channel")? ?? "") == "build:done" && (first.field("data")?.opt_bool("ok")? ?? false)
+        // Data that is not JSON travels as a string.
+        let second = std.json.Cursor.new(std.bytes.of_str(told[1].clone()).view_of())
+        assert (second.opt_str("channel")? ?? "") == "note" && (second.opt_str("data")? ?? "") == "plain \"text\""
+        // Two handlers that answer each other are cut off and the host is told.
+        std.sys.write_text("/w/.bloodpie/extensions/hearer.lua", "function on_bus(channel, data) events_emit(channel, data) end")?
+        assert emit(exts, "turn_end", "{}", "/w").is_empty()
+        let stopped = false
+        for line in std.sys.Stdio.Capture.stdout_text()?.lines() {
+            if line.trim().is_empty() { continue }
+            let parsed: Option<std.json.Value> = try std.json.Value.parse(line.clone())
+            assert parsed is .Some(.Object { .. })
+            let event = std.json.Cursor.new(std.bytes.of_str(line.clone()).view_of())
+            if (event.opt_str("type")? ?? "") == "extension_error" && (event.opt_str("error")? ?? "").contains("event bus") { stopped = true }
+        }
+        assert stopped
+    }
 }
 
 test "a failing gate blocks the call" {

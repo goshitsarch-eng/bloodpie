@@ -1,0 +1,812 @@
+/// Completion of file paths in the editor, as Pi does it: `@` searches the
+/// files of the project, and Tab completes the path under the caret.
+/// Everything here works on plain text and a caret, so the terminal app and
+/// the desktop app share it.
+namespace bloodpie.tuimention
+
+/// One row of a completion list.
+pub struct Item {
+    /// What goes into the text in place of the piece being completed.
+    value: str,
+    /// The name shown: the last part of the path, a folder ending in `/`.
+    label: str,
+    /// The whole path, shown beside the name. Empty in a folder listing.
+    path: str = "",
+    dir: bool = false,
+    /// True for an `@` search: the `@` in `value` is left out of the text.
+    at: bool = false,
+}
+
+/// Where the `@` of an accepted file search was taken out of the text, so
+/// that completion can go on inside the folder that was put in.
+pub struct Gone { live: bool = false, col: u64 = 0, before: str = "", inserted: str = "" }
+
+/// The text before the caret on its line, as completion reads it: with the
+/// `@` that `Gone` remembers back in place while the caret stays in that word.
+pub struct View { before: str, line_from: u64, shown: bool = false, shown_col: u64 = 0 }
+
+/// An `@` search being typed: the piece before the caret that a row replaces,
+/// the path typed so far, and whether it was opened with `@"`.
+pub struct AtQuery { prefix: str, raw: str, quoted: bool = false }
+
+/// What accepting a row gives: the new text, the caret, and the `@` taken out.
+pub struct Applied { text: str, caret: u64, gone: Gone }
+
+/// The character at byte `at`: its code point and its length in bytes.
+priv fn char_at(s: str, at: u64) -> (u32, u64) {
+    let b = s.byte(at).to_u32()
+    if b >= 240 && at + 3 < s.len() {
+        return ((b % 8) * 262144 + (s.byte(at + 1).to_u32() % 64) * 4096 + (s.byte(at + 2).to_u32() % 64) * 64 + s.byte(at + 3).to_u32() % 64, 4)
+    }
+    if b >= 224 && at + 2 < s.len() { return ((b % 16) * 4096 + (s.byte(at + 1).to_u32() % 64) * 64 + s.byte(at + 2).to_u32() % 64, 3) }
+    if b >= 192 && at + 1 < s.len() { return ((b % 32) * 64 + s.byte(at + 1).to_u32() % 64, 2) }
+    (b, 1)
+}
+
+/// White space, or the punctuation of Chinese, Japanese and Korean text: what
+/// ends a path that is not in quotes (Pi `autocompleteSeparatorRegex`).
+priv fn is_separator(c: u32) -> bool {
+    if c == 32 || (c >= 9 && c <= 13) || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) { return true }
+    if c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000 || c == 0xfeff { return true }
+    if (c >= 0x3001 && c <= 0x3003) || (c >= 0x3008 && c <= 0x3011) || (c >= 0x3014 && c <= 0x301f) { return true }
+    if c == 0x3030 || c == 0x303d || c == 0x30a0 || c == 0x30fb || c == 0xfe45 || c == 0xfe46 || (c >= 0xff61 && c <= 0xff65) { return true }
+    if c == 0xff0c || c == 0xff0e || c == 0xff1a || c == 0xff1b || c == 0xff01 || c == 0xff1f || c == 0xff08 || c == 0xff09 { return true }
+    c == 0xff3b || c == 0xff3d || c == 0xff5b || c == 0xff5d || c == 0x201c || c == 0x201d || c == 0x2018 || c == 0x2019 || c == 0x2026 || c == 0x2014
+}
+
+/// What a path being typed cannot run across (Pi `PATH_DELIMITERS`).
+priv fn is_delimiter(c: u32) -> bool { c == 34 || c == 39 || c == 61 || is_separator(c) }
+
+priv fn has_separator(s: str) -> bool {
+    let at: u64 = 0
+    while at < s.len() {
+        let ch = char_at(s, at)
+        if is_separator(ch.0) { return true }
+        at += ch.1
+    }
+    false
+}
+
+/// Where the word being typed starts: after the last delimiter.
+priv fn word_start(text: str) -> u64 {
+    let start: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let ch = char_at(text, at)
+        at += ch.1
+        if is_delimiter(ch.0) { start = at }
+    }
+    start
+}
+
+/// The bracket that closes `b` when `b` opens one in prose, else 0.
+priv fn closer(b: u8) -> u8 {
+    // ( ) [ ] { } < > and the backquote, by their codes.
+    if b == 40 { 41 } else if b == 91 { 93 } else if b == 123 { 125 } else if b == 60 { 62 } else if b == 96 { 96 } else { 0 }
+}
+
+/// How many opening brackets lead `token` in prose, as in `(@src/a`. One is
+/// kept when the token closes it again, as in `app/[slug]/pa`.
+priv fn wrappers(token: str) -> u64 {
+    let at: u64 = 0
+    while at < token.len() {
+        let close = closer(token.byte(at))
+        if close == 0 { break }
+        let closed = false
+        for i in at + 1..token.len() { if token.byte(i) == close { closed = true } }
+        if closed { break }
+        at += 1
+    }
+    at
+}
+
+/// Where a `"` was opened and not closed.
+priv fn open_quote(text: str) -> Option<u64> {
+    let open = false
+    let start: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) == 34 {
+            open = !open
+            if open { start = i }
+        }
+    }
+    if open { .Some(start) } else { .None }
+}
+
+priv fn char_before(text: str, at: u64) -> u32 {
+    let from = at - 1
+    while from > 0 && text.byte(from) >= 128 && text.byte(from) < 192 { from -= 1 }
+    char_at(text, from).0
+}
+
+/// True when a word may start at `index`: at the start, or after a delimiter,
+/// with only opening brackets between.
+priv fn at_word_start(text: str, index: u64) -> bool {
+    let start = index
+    while start > 0 && closer(text.byte(start - 1)) != 0 { start -= 1 }
+    start == 0 || is_delimiter(char_before(text, start))
+}
+
+/// Where a path in quotes that is still open starts, its `@` included.
+priv fn quoted_start(text: str) -> Option<u64> {
+    let quote = match open_quote(text) {
+        .Some(at) => at,
+        .None => return .None,
+    }
+    if quote > 0 && text.byte(quote - 1) == '@' {
+        if !at_word_start(text, quote - 1) { return .None }
+        return .Some(quote - 1)
+    }
+    if !at_word_start(text, quote) { return .None }
+    .Some(quote)
+}
+
+/// The start of the line the caret is on.
+priv fn line_from(text: str, caret: u64) -> u64 {
+    let at = caret
+    while at > 0 && text.byte(at - 1) != 10 { at -= 1 }
+    at
+}
+
+/// True while `token` is still one path: an open quoted one, or one without
+/// white space.
+priv fn one_path(token: str) -> bool {
+    if token.starts_with("\"") { return !token[1..token.len()].contains("\"") && !token.contains("\n") }
+    !has_separator(token)
+}
+
+/// The text before the caret as completion reads it (Pi `completionView`).
+pub fn view(gone: Gone, text: str, caret: u64) -> View {
+    let from = line_from(text, caret)
+    let plain = View { before: text[from..caret].clone(), line_from: from }
+    if !gone.live || caret < gone.col || gone.col < from || text.len() < gone.col { return plain }
+    if text[0..gone.col] != gone.before { return plain }
+    let token = text[gone.col..caret].clone()
+    if !token.starts_with(gone.inserted) || !one_path(token) { return plain }
+    View { before: "${text[from..gone.col]}@$token", line_from: from, shown: true, shown_col: gone.col - from }
+}
+
+/// The `@` search being typed at the end of `before` (Pi `extractAtPrefix`).
+pub fn at_query(before: str) -> Option<AtQuery> {
+    if quoted_start(before) is .Some(q) && before[q..before.len()].starts_with("@\"") {
+        return .Some(AtQuery { prefix: before[q..before.len()].clone(), raw: before[q + 2..before.len()].clone(), quoted: true })
+    }
+    let word = word_start(before)
+    let from = word + wrappers(before[word..before.len()].clone())
+    if from < before.len() && before.byte(from) == '@' {
+        return .Some(AtQuery { prefix: before[from..before.len()].clone(), raw: before[from + 1..before.len()].clone() })
+    }
+    .None
+}
+
+/// The piece before the caret that Tab completes as a path (Pi
+/// `extractPathPrefix` when forced): an open quoted path, else the last word.
+pub fn path_prefix(before: str) -> str {
+    if quoted_start(before) is .Some(q) { return before[q..before.len()].clone() }
+    let word = word_start(before)
+    let from = word + wrappers(before[word..before.len()].clone())
+    before[from..before.len()].clone()
+}
+
+/// `raw` split after its last `/`: the folder typed and the name begun in it.
+pub fn in_folder(raw: str) -> (str, str) {
+    let slash = raw.rfind("/") ?? raw.len()
+    if slash >= raw.len() { return ("", raw.clone()) }
+    (raw[0..slash + 1].clone(), raw[slash + 1..raw.len()].clone())
+}
+
+/// A path as it goes into the text (Pi `buildCompletionValue`): in quotes
+/// when it has white space, and never readable as a command.
+priv fn completion_value(path: str, at: bool, quoted: bool) -> str {
+    let lead = if at { "@" } else { "" }
+    let text = if at && path.starts_with("!") { "./$path" } else { path.clone() }
+    let lone_root = at && text.starts_with("/") && text.len() > 1 && !text[1..text.len()].contains("/")
+    if quoted || has_separator(text) || lone_root { "$lead\"$text\"" } else { "$lead$text" }
+}
+
+priv fn fold(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+/// True when `hay` holds `needle`; `any_case` reads ASCII letters alike.
+priv fn holds(hay: str, needle: str, any_case: bool) -> bool {
+    if needle.is_empty() { return true }
+    if needle.len() > hay.len() { return false }
+    let last = hay.len() - needle.len()
+    let i: u64 = 0
+    while i <= last {
+        let k: u64 = 0
+        while k < needle.len() {
+            let a = hay.byte(i + k)
+            let b = needle.byte(k)
+            if a != b && !(any_case && fold(a) == fold(b)) { break }
+            k += 1
+        }
+        if k == needle.len() { return true }
+        i += 1
+    }
+    false
+}
+
+/// The last part of a path, a folder's closing `/` left off.
+priv fn base_name(path: str) -> str {
+    let end = if path.ends_with("/") && path.len() > 1 { path.len() - 1 } else { path.len() }
+    let cut = path[0..end].clone()
+    let slash = cut.rfind("/") ?? cut.len()
+    if slash >= cut.len() { cut } else { cut[slash + 1..cut.len()].clone() }
+}
+
+/// How well a path answers a search (Pi `scoreEntry`).
+priv fn score(path: str, query: str, dir: bool) -> u64 {
+    let name = base_name(path).lower()
+    let want = query.lower()
+    let points: u64 = if name == want { 100 } else if name.starts_with(want) { 80 } else if name.contains(want) { 50 } else if path.lower().contains(want) { 30 } else { 0 }
+    if dir && points > 0 { points + 10 } else { points }
+}
+
+priv struct Hit { points: u64, depth: u64, path: str, dir: bool }
+
+/// True when `a` is listed before `b`: by points, then nearer, shorter, and
+/// by name.
+priv fn hit_first(a: Hit, b: Hit) -> bool {
+    if a.points != b.points { return a.points > b.points }
+    if a.depth != b.depth { return a.depth < b.depth }
+    if a.path.len() != b.path.len() { return a.path.len() < b.path.len() }
+    order(a.path, b.path) is .Less
+}
+
+/// Names in the order a person lists them: letters alike whatever their case.
+priv fn order(a: str, b: str) -> std.Ordering {
+    let folded = std.text.cmp(a.lower(), b.lower())
+    if folded is .Equal { std.text.cmp(a, b) } else { folded }
+}
+
+/// The files an `@` search offers for `query`, best first (Pi
+/// `getFuzzyFileSuggestions`). `entries` are the paths under the folder
+/// searched, folders ending in `/`, nearest first; `shown_base` is the folder
+/// as typed (`src/`), put before each path.
+pub fn search(entries: Vec<str>, shown_base: str, query: str, quoted: bool) -> Vec<Item> {
+    // As the `fd` program reads a query: letters match whatever their case
+    // until the query has a capital, and a query with `/` is looked for in
+    // the whole path, not the name.
+    let any_case = query.lower() == query
+    let whole = query.contains("/")
+    let needle = if whole {
+        let from: u64 = 0
+        while from < query.len() && query.byte(from) == '/' { from += 1 }
+        query[from..query.len()].clone()
+    } else { query.clone() }
+    let hits: Vec<Hit> = []
+    for entry in entries {
+        if hits.len() >= 100 { break }
+        let dir = entry.ends_with("/")
+        let matched = if query.is_empty() { true } else if whole { holds(entry, needle, any_case) } else { holds(base_name(entry), needle, any_case) }
+        if !matched { continue }
+        let points = if query.is_empty() { 1 } else { score(entry, query, dir) }
+        if points == 0 { continue }
+        let depth: u64 = 0
+        for part in entry.split("/") { if !part.is_empty() { depth += 1 } }
+        // Kept in order as they come: the list is short.
+        let hit = Hit { points, depth, path: entry.clone(), dir }
+        let at = hits.len()
+        while at > 0 && hit_first(hit, hits[at - 1]) { at -= 1 }
+        let _put: Option<()> = try hits.insert(at, move hit)
+    }
+    let out: Vec<Item> = []
+    for hit in hits {
+        if out.len() >= 20 { break }
+        let bare = if hit.dir { hit.path[0..hit.path.len() - 1].clone() } else { hit.path.clone() }
+        let shown = "$shown_base$bare"
+        let full = if hit.dir { "$shown/" } else { shown.clone() }
+        out.push(move Item {
+            value: completion_value(full, true, quoted),
+            label: "${base_name(bare)}${if hit.dir { "/" } else { "" }}",
+            path: shown,
+            dir: hit.dir,
+            at: true,
+        })
+    }
+    out
+}
+
+/// Puts the chosen row into the text (Pi `applyCompletion` and the editor's
+/// `insertCompletion`): `prefix` before the caret is replaced, a file found
+/// with `@` gets a space after it, a folder none so that typing goes on
+/// inside it, and the `@` itself is taken out and remembered.
+pub fn apply(gone: Gone, text: str, caret: u64, item: Item, prefix: str) -> Applied {
+    let seen = view(gone, text, caret)
+    let before = seen.before.clone()
+    let start = if prefix.len() <= before.len() { before.len() - prefix.len() } else { 0 }
+    let rest = text[caret..text.len()].clone()
+    let in_quotes = prefix.starts_with("\"") || prefix.starts_with("@\"")
+    // A closing quote already there is not doubled.
+    let after = if in_quotes && item.value.ends_with("\"") && rest.starts_with("\"") { rest[1..rest.len()].clone() } else { rest }
+    let space = if prefix.starts_with("@") && !item.dir { " " } else { "" }
+    // In a quoted folder the caret stays inside the quotes.
+    let reach = if item.dir && item.value.ends_with("\"") { item.value.len() - 1 } else { item.value.len() }
+    let head = "${before[0..start]}${item.value}$space"
+    let cursor = start + reach + space.len()
+    if seen.shown && seen.shown_col < start {
+        head = "${head[0..seen.shown_col]}${head[seen.shown_col + 1..head.len()]}"
+        start -= 1
+        cursor -= 1
+    }
+    let lead = text[0..seen.line_from].clone()
+    let left = Gone {}
+    if item.at && item.value.starts_with("@") && head[start..head.len()].starts_with("@") && cursor >= start + 1 {
+        head = "${head[0..start]}${head[start + 1..head.len()]}"
+        cursor -= 1
+        let whole = start + item.value.len() - 1
+        let end = if cursor < whole { cursor } else { whole }
+        left = Gone { live: true, col: seen.line_from + start, before: "$lead${head[0..start]}", inserted: head[start..end].clone() }
+    }
+    Applied { text: "$lead$head$after", caret: seen.line_from + cursor, gone: left }
+}
+
+// ---- reading the disk ----
+
+/// One line of an ignore file: the folder it speaks for (ending in `/`) and
+/// its pattern.
+priv struct Rule { base: str, pattern: str, negated: bool = false, dir_only: bool = false, anchored: bool = false }
+
+/// A `.gitignore` pattern against a path: `*` and `?` stay inside one name,
+/// `**` crosses folders, `[a-z]` is one character of a set.
+priv fn glob(p: str, pi: u64, s: str, si: u64) -> bool {
+    if pi >= p.len() { return si >= s.len() }
+    let c = p.byte(pi)
+    if c == '*' {
+        if pi + 1 < p.len() && p.byte(pi + 1) == '*' {
+            let slashed = pi + 2 < p.len() && p.byte(pi + 2) == '/'
+            let next = if slashed { pi + 3 } else { pi + 2 }
+            let k = si
+            loop {
+                // `**/` stands for whole folders, so what follows starts a name.
+                let at_name = k == si || s.byte(k - 1) == '/'
+                if (!slashed || at_name) && glob(p, next, s, k) { return true }
+                if k >= s.len() { return false }
+                k += 1
+            }
+        }
+        let k = si
+        loop {
+            if glob(p, pi + 1, s, k) { return true }
+            if k >= s.len() || s.byte(k) == '/' { return false }
+            k += 1
+        }
+    }
+    if si >= s.len() { return false }
+    let ch = s.byte(si)
+    if c == '?' { return ch != '/' && glob(p, pi + 1, s, si + 1) }
+    if c == '[' {
+        let j = pi + 1
+        let negated = j < p.len() && (p.byte(j) == '!' || p.byte(j) == '^')
+        if negated { j += 1 }
+        let hit = false
+        let first = true
+        while j < p.len() && (first || p.byte(j) != ']') {
+            first = false
+            if j + 2 < p.len() && p.byte(j + 1) == '-' && p.byte(j + 2) != ']' {
+                if ch >= p.byte(j) && ch <= p.byte(j + 2) { hit = true }
+                j += 3
+            } else {
+                if ch == p.byte(j) { hit = true }
+                j += 1
+            }
+        }
+        // Without its `]` a `[` is an ordinary character.
+        if j >= p.len() { return ch == '[' && glob(p, pi + 1, s, si + 1) }
+        return hit != negated && ch != '/' && glob(p, j + 1, s, si + 1)
+    }
+    if c == 92 && pi + 1 < p.len() { return p.byte(pi + 1) == ch && glob(p, pi + 2, s, si + 1) }
+    c == ch && glob(p, pi + 1, s, si + 1)
+}
+
+/// Reads the lines of an ignore file kept in the folder `base`.
+priv fn add_rules(mut rules: Vec<Rule>, base: str, text: str) {
+    for raw in text.replace("\r", "").split("\n") {
+        let line = raw.trim_end()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let negated = line.starts_with("!")
+        let body = if negated || line.starts_with("\\#") || line.starts_with("\\!") { line[1..line.len()].clone() } else { line.clone() }
+        let dir_only = body.ends_with("/")
+        if dir_only { body = body[0..body.len() - 1].clone() }
+        let anchored = body.contains("/")
+        if body.starts_with("/") { body = body[1..body.len()].clone() }
+        if body.is_empty() { continue }
+        rules.push(move Rule { base: base.clone(), pattern: body, negated, dir_only, anchored })
+    }
+}
+
+/// True when the ignore files leave `path` out. The last line that speaks of
+/// it decides, and a file deeper in the tree speaks after one above it.
+priv fn ignored(rules: Vec<Rule>, path: str, name: str, dir: bool) -> bool {
+    let out = false
+    for rule in rules {
+        if rule.dir_only && !dir { continue }
+        if !path.starts_with(rule.base) { continue }
+        let hit = if rule.anchored { glob(rule.pattern, 0, path[rule.base.len()..path.len()].clone(), 0) } else { glob(rule.pattern, 0, name, 0) }
+        if hit { out = !rule.negated }
+    }
+    out
+}
+
+priv fn with_slash(dir: str) -> str { if dir.ends_with("/") { dir.clone() } else { "$dir/" } }
+
+priv fn read_rules(mut rules: Vec<Rule>, dir: str, file: str) needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text("${with_slash(dir)}$file")
+    if text is .Some(body) { add_rules(mut rules, with_slash(dir), body) }
+}
+
+/// The folder above `dir`, or "" at the top.
+priv fn parent(dir: str) -> str {
+    if dir == "/" || dir.is_empty() { return "" }
+    let slash = dir.rfind("/") ?? dir.len()
+    if slash >= dir.len() { "" } else if slash == 0 { "/" } else { dir[0..slash].clone() }
+}
+
+/// A path without `.` and `..` parts and doubled slashes.
+pub fn tidy(path: str) -> str {
+    let parts: Vec<str> = []
+    let rooted = path.starts_with("/")
+    for part in path.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." {
+            if !parts.is_empty() && parts[parts.len() - 1] != ".." { let _gone: Option<str> = try parts.pop() } else if !rooted { parts.push(move "..") }
+            continue
+        }
+        parts.push(move part.clone())
+    }
+    let joined = std.text.join(parts, "/")
+    if rooted { "/$joined" } else { joined }
+}
+
+/// The folder on disk that `shown` names (`src/`, `~/notes/`, `/etc/`, or ""
+/// for the project itself).
+pub fn folder(cwd: str, home: str, shown: str) -> str {
+    let full = if shown.starts_with("~/") { "${with_slash(home)}${shown[2..shown.len()]}" } else if shown.starts_with("/") { shown.clone() } else { "${with_slash(cwd)}$shown" }
+    let clean = tidy(full)
+    if clean.is_empty() { "." } else { clean }
+}
+
+pub fn is_folder(path: str) -> bool needs { std.sys.Fs } {
+    let found: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    found is .Some(st) && st.kind is .Dir
+}
+
+/// Reads the `core.excludesfile` setting from a Git config file, returning
+/// `.Some(path)` when the key is present (empty string disables the default).
+priv fn config_excludesfile(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(body) = text else { return .None }
+    let in_core = false
+    let found: Option<str> = .None
+    for raw in body.replace("\r", "").split("\n") {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") || line.starts_with(";") { continue }
+        if line.starts_with("[") {
+            let end = line.find("]") ?? line.len()
+            let header = line[1..end].trim().lower()
+            in_core = header == "core"
+            continue
+        }
+        if !in_core { continue }
+        let eq = line.find("=") ?? line.len()
+        if eq >= line.len() { continue }
+        let key = line[0..eq].trim().lower()
+        if key != "excludesfile" { continue }
+        let val = line[eq + 1..line.len()].trim()
+        if val.starts_with("\"") {
+            let close = val[1..val.len()].find("\"") ?? val.len()
+            val = if close < val.len() { val[1..close + 1].clone() } else { val[1..val.len()].clone() }
+        } else {
+            let cut = val.len()
+            for i in 0..val.len() {
+                let b = val.byte(i)
+                if b == '#' || b == ';' { cut = i; break }
+            }
+            val = val[0..cut].trim().clone()
+        }
+        found = .Some(val)
+    }
+    found
+}
+
+/// Reads Git's global excludes file (`core.excludesfile`, else
+/// `$XDG_CONFIG_HOME/git/ignore` or `~/.config/git/ignore`) into `rules`
+/// before repository-local ignore files.
+priv fn read_global_excludes(mut rules: Vec<Rule>, top: str, home: str, xdg_config: str) needs { std.sys.Fs } {
+    let xdg = if !xdg_config.is_empty() { xdg_config.clone() } else if !home.is_empty() { "${with_slash(home)}.config" } else { "" }
+    let setting: Option<str> = .None
+    if !xdg.is_empty() {
+        if config_excludesfile("${with_slash(xdg)}git/config") is .Some(v) { setting = .Some(v) }
+    }
+    if !home.is_empty() {
+        if config_excludesfile("${with_slash(home)}.gitconfig") is .Some(v) { setting = .Some(v) }
+    }
+    let path = match setting {
+        .Some(v) => {
+            if v.is_empty() { "" }
+            else if v.starts_with("~/") && !home.is_empty() { "${with_slash(home)}${v[2..v.len()]}" }
+            else if v.starts_with("/") { v }
+            else { "${with_slash(top)}$v" }
+        },
+        .None => if !xdg.is_empty() { "${with_slash(xdg)}git/ignore" } else { "" },
+    }
+    if path.is_empty() { return }
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    if text is .Some(body) { add_rules(mut rules, with_slash(top), body) }
+}
+
+/// Everything under `root` that an `@` search may offer, nearest first,
+/// folders ending in `/`: what the `fd` program lists for Pi. Hidden files are
+/// in, `.git` is out, and so is what Git's global excludes, `.gitignore`
+/// (inside a Git repository), `.ignore` and `.fdignore` leave out. Stops after
+/// `limit` paths.
+pub fn scan(root: str, limit: u64, home: str = "", xdg_config: str = "") -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let rules: Vec<Rule> = []
+    // Ignore files above the folder speak for it too, up to the repository.
+    let above: Vec<str> = []
+    let top = ""
+    let at = root.clone()
+    for _ in 0..64 {
+        if at.is_empty() { break }
+        let marked: Option<std.sys.Stat> = try std.sys.Fs.lstat("${with_slash(at)}.git")
+        if marked is .Some(_) { top = at.clone(); break }
+        at = parent(at)
+        if !at.is_empty() { above.push(move at.clone()) }
+    }
+    let in_git = !top.is_empty()
+    if in_git {
+        read_global_excludes(mut rules, top, home, xdg_config)
+        read_rules(mut rules, top, ".git/info/exclude")
+        let i = above.len()
+        while i > 0 {
+            i -= 1
+            read_rules(mut rules, above[i], ".gitignore")
+            read_rules(mut rules, above[i], ".ignore")
+            read_rules(mut rules, above[i], ".fdignore")
+        }
+    }
+    let dirs: Vec<(str, str)> = [(root.clone(), "")]
+    // A folder reached through a link is entered once, so a link to a folder
+    // above itself cannot go round for ever.
+    let linked: Vec<(u64, u64)> = []
+    let next: u64 = 0
+    while next < dirs.len() && out.len() < limit && next < 4000 {
+        let dir = dirs[next].clone()
+        next += 1
+        let entries = std.sys.Fs.list(dir.0.clone()) catch { std.sys.IoError { .. } => continue }
+        for e in entries {
+            if e.name == ".gitignore" && in_git { read_rules(mut rules, dir.0, ".gitignore") }
+            if e.name == ".ignore" || e.name == ".fdignore" { read_rules(mut rules, dir.0, e.name) }
+        }
+        entries.sort_by_key({ e => e.name.clone() })
+        for e in entries {
+            if out.len() >= limit { break }
+            if e.name == ".git" { continue }
+            let name = e.name.clone()
+            let path = "${with_slash(dir.0)}$name"
+            let is_dir = e.kind is .Dir
+            let is_file = e.kind is .File
+            let through_link = e.kind is .Symlink
+            let dev: u64 = 0
+            let inode: u64 = 0
+            if through_link {
+                let found: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+                match found {
+                    .Some(st) => { is_dir = st.kind is .Dir; is_file = st.kind is .File; dev = st.dev; inode = st.inode },
+                    .None => continue,
+                }
+            }
+            if !is_dir && !is_file { continue }
+            if ignored(rules, path, name, is_dir) { continue }
+            out.push(move "${dir.1}$name${if is_dir { "/" } else { "" }}")
+            if is_dir {
+                if through_link {
+                    let been = false
+                    for seen in linked { if seen.0 == dev && seen.1 == inode { been = true } }
+                    if been { continue }
+                    linked.push(move (dev, inode))
+                }
+                dirs.push(move (path, "${dir.1}$name/"))
+            }
+        }
+    }
+    out
+}
+
+/// What Tab offers for the path `prefix` (Pi `getFileSuggestions`): the
+/// entries of one folder whose names start as typed, folders first.
+pub fn listing(cwd: str, home: str, prefix: str) -> Vec<Item> needs { std.sys.Fs } {
+    let at = prefix.starts_with("@")
+    let lead: u64 = if at { 1 } else { 0 }
+    let quoted = prefix[lead..prefix.len()].starts_with("\"")
+    let raw = prefix[lead + (if quoted { 1 } else { 0 })..prefix.len()].clone()
+    let full = if raw == "~" { home.clone() } else if raw.starts_with("~/") { "${with_slash(home)}${raw[2..raw.len()]}" } else { raw.clone() }
+    let outside = raw.starts_with("~") || full.starts_with("/")
+    let whole_folder = raw.is_empty() || raw == "~" || raw.ends_with("/")
+    let split = in_folder(full)
+    let named = if whole_folder { full.clone() } else { split.0.clone() }
+    let begun = if whole_folder { "" } else { split.1.clone() }
+    let dir = if outside { tidy(if named.is_empty() { "/" } else { named }) } else { tidy("${with_slash(cwd)}$named") }
+    let entries = std.sys.Fs.list(if dir.is_empty() { "/" } else { dir.clone() }) catch { std.sys.IoError { .. } => return [] }
+    // What is written before each name: the folder as it was typed.
+    let typed = in_folder(raw).0
+    let shown_dir = if raw == "~" { "~/" } else if raw.ends_with("/") { raw.clone() } else if typed.starts_with("./") || typed.starts_with("~/") || typed.starts_with("/") || typed.is_empty() { typed } else {
+        let clean = tidy(typed)
+        if clean.is_empty() { "" } else { "$clean/" }
+    }
+    let out: Vec<Item> = []
+    let want = begun.lower()
+    for e in entries {
+        if !e.name.lower().starts_with(want) { continue }
+        let is_dir = e.kind is .Dir
+        if e.kind is .Symlink { is_dir = is_folder("${with_slash(dir)}${e.name}") }
+        let path = "$shown_dir${e.name}${if is_dir { "/" } else { "" }}"
+        let item = Item { value: completion_value(path, at, quoted), label: "${e.name}${if is_dir { "/" } else { "" }}", dir: is_dir, at }
+        // Folders first, then by name.
+        let place = out.len()
+        while place > 0 && ((item.dir && !out[place - 1].dir) || (item.dir == out[place - 1].dir && order(item.label, out[place - 1].label) is .Less)) { place -= 1 }
+        let _put: Option<()> = try out.insert(place, move item)
+    }
+    out
+}
+
+test "an @ search is read at the caret, in prose and in quotes" {
+    let plain = at_query("look at @src/ma") ?? AtQuery { prefix: "?", raw: "?" }
+    assert plain.prefix == "@src/ma" && plain.raw == "src/ma" && !plain.quoted
+    let bare = at_query("@") ?? AtQuery { prefix: "?", raw: "?" }
+    assert bare.prefix == "@" && bare.raw.is_empty()
+    // An address is not a file, a bracket before the `@` is prose.
+    assert at_query("mail me@example.com") is .None
+    let wrapped = at_query("see (@doc") ?? AtQuery { prefix: "?", raw: "?" }
+    assert wrapped.prefix == "@doc"
+    let quoted = at_query("open @\"my fi") ?? AtQuery { prefix: "?", raw: "?" }
+    assert quoted.prefix == "@\"my fi" && quoted.raw == "my fi" && quoted.quoted
+    assert at_query("a @b c") is .None
+    // Chinese punctuation ends a word as a space does.
+    let cjk = at_query("看，@src") ?? AtQuery { prefix: "?", raw: "?" }
+    assert cjk.prefix == "@src"
+    assert path_prefix("cat ./sr") == "./sr"
+    assert path_prefix("x=\"my do") == "\"my do"
+    assert path_prefix("") == ""
+    assert in_folder("src/ui/ma") == ("src/ui/", "ma") && in_folder("ma") == ("", "ma")
+}
+
+test "an @ search ranks names before paths and folders before files" {
+    let entries: Vec<str> = ["calc/", "calc.py", "notes.md", "src/", "src/calc.py", "src/recalc.md", "docs/calc/", "docs/my notes.md", "!run", "src/Other.txt"]
+    let found = search(entries, "", "calc", false)
+    let shown: Vec<str> = []
+    for item in found { shown.push(move "${item.label}=${item.value}") }
+    assert shown == ["calc/=@calc/", "calc/=@docs/calc/", "calc.py=@calc.py", "calc.py=@src/calc.py", "recalc.md=@src/recalc.md"]
+    assert found[0].dir && found[0].at && found[1].path == "docs/calc"
+    // No query lists what is nearest; a capital makes the search exact.
+    let all = search(entries, "", "", false)
+    assert all.len() == 10 && all[0].label == "!run" && all[0].value == "@./!run"
+    assert search(entries, "", "other", false).len() == 1 && search(entries, "", "OTHER", false).is_empty()
+    // A path with a space goes in quoted, and one searched inside a folder keeps the folder.
+    let spaced = search(entries, "", "my", false)
+    assert spaced.len() == 1 && spaced[0].value == "@\"docs/my notes.md\""
+    let inside = search(["calc.py", "recalc.md"], "src/", "re", false)
+    assert inside.len() == 1 && inside[0].value == "@src/recalc.md" && inside[0].path == "src/recalc.md"
+    // A folder that is not one is looked for in the whole path.
+    assert search(entries, "", "rc/re", false)[0].value == "@src/recalc.md"
+    // A file straight under the root is quoted so that it cannot read as a command.
+    assert search(["export"], "/", "exp", false)[0].value == "@\"/export\""
+}
+
+test "accepting a file takes the @ out, and a folder keeps completing" {
+    // A file: the plain path and a space.
+    let file = search(["src/", "src/main.blood"], "", "main", false)[0]
+    let done = apply(Gone {}, "read @main now", 10, file, "@main")
+    assert done.text == "read src/main.blood  now" && done.caret == 20
+    assert done.gone.live && done.gone.col == 5 && done.gone.inserted == "src/main.blood"
+    // A folder: no space, and the next letters search inside it.
+    let dir = search(["src/", "src/main.blood"], "", "sr", false)[0]
+    let into = apply(Gone {}, "read @sr", 8, dir, "@sr")
+    assert into.text == "read src/" && into.caret == 9 && into.gone.inserted == "src/"
+    let seen = view(into.gone, "read src/ma", 11)
+    assert seen.shown && seen.before == "read @src/ma"
+    let again = at_query(seen.before) ?? AtQuery { prefix: "?", raw: "?" }
+    assert again.raw == "src/ma"
+    let inner = search(["main.blood"], "src/", "ma", false)[0]
+    let last = apply(into.gone, "read src/ma", 11, inner, again.prefix)
+    assert last.text == "read src/main.blood " && last.caret == 20
+    // The memory of the `@` ends once the word is no longer the one put in.
+    assert !view(into.gone, "read sr", 7).shown && !view(into.gone, "reed src/", 9).shown && !view(into.gone, "read src/ x", 11).shown
+    // In quotes the caret stays inside a folder's closing quote, and that quote is not doubled.
+    let spaced = search(["my docs/"], "", "my", false)[0]
+    let q = apply(Gone {}, "@my", 3, spaced, "@my")
+    assert q.text == "\"my docs/\"" && q.caret == 9 && q.gone.inserted == "\"my docs/"
+    let qseen = view(q.gone, "\"my docs/\"", 9)
+    assert qseen.before == "@\"my docs/"
+    let qfile = search(["a.txt"], "my docs/", "", true)[0]
+    let qdone = apply(q.gone, "\"my docs/\"", 9, qfile, "@\"my docs/")
+    assert qdone.text == "\"my docs/a.txt\" " && qdone.caret == 16
+    // Tab on a plain path replaces the word and adds nothing.
+    let tab = apply(Gone {}, "cat ./sr x", 8, Item { value: "./src/", label: "src/", dir: true }, "./sr")
+    assert tab.text == "cat ./src/ x" && tab.caret == 10 && !tab.gone.live
+}
+
+test "ignore patterns are read as Git reads them" {
+    assert glob("*.log", 0, "a.log", 0) && !glob("*.log", 0, "a/b.log", 0)
+    assert glob("**/gen", 0, "gen", 0) && glob("**/gen", 0, "a/b/gen", 0) && !glob("**/gen", 0, "a/regen", 0)
+    assert glob("doc/**/*.md", 0, "doc/a.md", 0) && glob("doc/**/*.md", 0, "doc/x/y/a.md", 0) && !glob("doc/**/*.md", 0, "src/a.md", 0)
+    assert glob("out/**", 0, "out/a/b", 0) && !glob("out/**", 0, "out", 0)
+    assert glob("file[0-9].t?t", 0, "file7.txt", 0) && !glob("file[!0-9].txt", 0, "file7.txt", 0)
+    let rules: Vec<Rule> = []
+    add_rules(mut rules, "/p/", "# build output\nnode_modules/\n*.log\n!keep.log\n/dist\nsrc/gen/\n\\#odd\n")
+    assert rules.len() == 6
+    assert ignored(rules, "/p/node_modules", "node_modules", true) && !ignored(rules, "/p/node_modules", "node_modules", false)
+    assert ignored(rules, "/p/a/b/x.log", "x.log", false) && !ignored(rules, "/p/a/keep.log", "keep.log", false)
+    assert ignored(rules, "/p/dist", "dist", true) && !ignored(rules, "/p/a/dist", "dist", true)
+    assert ignored(rules, "/p/src/gen", "gen", true) && !ignored(rules, "/p/gen", "gen", true)
+    assert ignored(rules, "/p/#odd", "#odd", false) && !ignored(rules, "/q/x.log", "x.log", false)
+    assert tidy("/a/./b/../c//d/") == "/a/c/d" && tidy("../x/./y") == "../x/y" && tidy("a/..") == ""
+    assert folder("/w/p", "/home/u", "") == "/w/p" && folder("/w/p", "/home/u", "src/") == "/w/p/src"
+    assert folder("/w/p", "/home/u", "~/n/") == "/home/u/n" && folder("/w/p", "/home/u", "/etc/") == "/etc" && folder("/w/p", "/home/u", "../") == "/w"
+}
+
+test "the project's files are listed without what Git ignores" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p/.git/info")?
+        std.sys.Fs.make_dir_all("/p/src/gen")?
+        std.sys.Fs.make_dir_all("/p/node_modules/dep")?
+        std.sys.Fs.make_dir_all("/p/docs")?
+        std.sys.write_text("/p/.gitignore", "node_modules/\n*.log\n!keep.log\n")?
+        std.sys.write_text("/p/.git/info/exclude", "secret.txt\n")?
+        std.sys.write_text("/p/src/.gitignore", "gen/\n")?
+        std.sys.write_text("/p/.env", "x")?
+        std.sys.write_text("/p/secret.txt", "x")?
+        std.sys.write_text("/p/run.log", "x")?
+        std.sys.write_text("/p/keep.log", "x")?
+        std.sys.write_text("/p/src/main.blood", "x")?
+        std.sys.write_text("/p/src/gen/out.blood", "x")?
+        std.sys.write_text("/p/node_modules/dep/index.js", "x")?
+        std.sys.write_text("/p/docs/guide.md", "x")?
+        let all = scan("/p", 1000)
+        assert all == [".env", ".gitignore", "docs/", "keep.log", "src/", "docs/guide.md", "src/.gitignore", "src/main.blood"]
+        // Inside a folder the rules from above it still hold.
+        assert scan("/p/src", 1000) == [".gitignore", "main.blood"]
+        assert scan("/p", 3) == [".env", ".gitignore", "docs/"]
+        // Tab lists one folder as it is, folders first, names read whatever their case.
+        let top = listing("/p", "/home/u", "")
+        let labels: Vec<str> = []
+        for item in top { labels.push(move item.label.clone()) }
+        assert labels == [".git/", "docs/", "node_modules/", "src/", ".env", ".gitignore", "keep.log", "run.log", "secret.txt"]
+        let one = listing("/p", "/home/u", "./SR")
+        assert one.len() == 1 && one[0].value == "./src/" && one[0].dir
+        let deep = listing("/p", "/home/u", "src/ma")
+        assert deep.len() == 1 && deep[0].value == "src/main.blood" && !deep[0].dir
+        let rooted = listing("/elsewhere", "/home/u", "/p/do")
+        assert rooted.len() == 1 && rooted[0].value == "/p/docs/"
+        let inside = listing("/p", "/home/u", "docs/")
+        assert inside.len() == 1 && inside[0].value == "docs/guide.md"
+        assert listing("/p", "/home/u", "nothing/he").is_empty()
+    }
+}
+
+test "global Git excludes apply below repository rules" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo/.git")?
+        std.sys.Fs.make_dir_all("/home/u/.config/git")?
+        std.sys.Fs.make_dir_all("/xdg/git")?
+        std.sys.write_text("/repo/keep.tmp", "x")?
+        std.sys.write_text("/repo/drop.tmp", "x")?
+        std.sys.write_text("/repo/custom.bak", "x")?
+        std.sys.write_text("/repo/main.blood", "x")?
+        std.sys.write_text("/repo/.gitignore", "!keep.tmp\n")?
+        // Default fallback under ~/.config/git/ignore; .gitignore can re-include.
+        std.sys.write_text("/home/u/.config/git/ignore", "*.tmp\n")?
+        assert scan("/repo", 100, "/home/u", "") == [".gitignore", "custom.bak", "keep.tmp", "main.blood"]
+        // XDG_CONFIG_HOME overrides ~/.config when set.
+        std.sys.write_text("/xdg/git/ignore", "*.bak\n")?
+        assert scan("/repo", 100, "/home/u", "/xdg") == [".gitignore", "drop.tmp", "keep.tmp", "main.blood"]
+        // core.excludesfile in ~/.gitconfig overrides the default and expands ~/.
+        std.sys.write_text("/home/u/.gitconfig", "[core]\n\texcludesFile = \"~/my-ignore\"\n")?
+        std.sys.write_text("/home/u/my-ignore", "*.bak\n*.tmp\n")?
+        assert scan("/repo", 100, "/home/u", "/xdg") == [".gitignore", "keep.tmp", "main.blood"]
+        // An empty core.excludesfile disables the default fallback file.
+        std.sys.write_text("/home/u/.gitconfig", "[core]\n\texcludesfile = \"\"\n")?
+        assert scan("/repo", 100, "/home/u", "/xdg") == [".gitignore", "custom.bak", "drop.tmp", "keep.tmp", "main.blood"]
+    }
+}
