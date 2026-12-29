@@ -739,9 +739,48 @@ pub fn decide_warming(exts: Vec<Extension>, payload: str, cwd: str) -> str needs
     ""
 }
 
+/// What `before_tool` decides for one call (Pi `ToolCallEventResult`): the
+/// arguments to run it with, or a block, with the reason the model is given
+/// and whether the run should end once every call of the reply asks for that.
+pub struct ToolGate { args: str, blocked: bool = false, reason: str = "", terminate: bool = false }
+
+/// A `before_tool` result that blocks with a reason: a JSON object holding
+/// `"block": true` and nothing beside it but `reason` and `terminate`.
+/// Any other text a hook returns is the call's new arguments.
+fn block_verdict(text: str) -> Option<ToolGate> {
+    if !text.trim().starts_with("{") { return .None }
+    let verdict: Option<ToolGate> = try {
+        let cur = std.json.Cursor.new(std.bytes.of_str(text.clone()).view_of())
+        if cur.kind()? != .Object { return .None }
+        if !(cur.opt_bool("block")? ?? false) { return .None }
+        let walk = cur.clone()
+        loop (guard: u64 = 0) {
+            if guard > 8 { return .None }
+            match walk.next_field()? {
+                .Some(f) => {
+                    let k = (std.text.from_utf8_slice(f.key_raw) catch { std.Malformed { .. } => "" }).trim().clone()
+                    if k != "block" && k != "reason" && k != "terminate" { return .None }
+                    continue(guard + 1)
+                },
+                .None => break,
+            }
+        }
+        ToolGate { args: "", blocked: true, reason: cur.opt_str("reason")? ?? "", terminate: cur.opt_bool("terminate")? ?? false }
+    }
+    verdict
+}
+
 /// Extension `before_tool(name, args_json)` hook: return new args JSON to
 /// rewrite the call, or nil/false to block it (Pi tool_call event semantics).
 pub fn before_tool(exts: Vec<Extension>, name: str, args_json: str, cwd: str, move ui: Option<std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>> = .None) -> Option<str> needs { std.sys.Fs, std.sys.Process , std.sys.Stdio, bloodpie.ai.Deltas, std.sys.Clock} {
+    let gate = before_tool_gate(exts, name, args_json, cwd, move ui)
+    if gate.blocked { .None } else { .Some(gate.args.clone()) }
+}
+
+/// `before_tool` with everything a hook may say. Beside new arguments or
+/// nil/false, a hook may return `{"block":true,"reason":"...","terminate":true}`
+/// (`reason` and `terminate` optional) to block the call with a reason.
+pub fn before_tool_gate(exts: Vec<Extension>, name: str, args_json: str, cwd: str, move ui: Option<std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>> = .None) -> ToolGate needs { std.sys.Fs, std.sys.Process , std.sys.Stdio, bloodpie.ai.Deltas, std.sys.Clock} {
     let ui_state = bloodpie.codemode.ui_take(move ui)
     defer std.sync.Shared.release_mutex(move ui_state)
     let current = args_json.clone()
@@ -767,15 +806,16 @@ pub fn before_tool(exts: Vec<Extension>, name: str, args_json: str, cwd: str, mo
         std.sync.Shared.release_mutex(move store)
         match result {
             .Ok(v) => {
-                if v.is_nil() { return .None }
+                if v.is_nil() { return ToolGate { args: current, blocked: true } }
                 let next = v.to_str() ?? ""
-                if next.is_empty() || next == "false" { return .None }
+                if next.is_empty() || next == "false" { return ToolGate { args: current, blocked: true } }
+                if block_verdict(next.clone()) is .Some(verdict) { return verdict }
                 current = next
             },
             .Err(_) => continue,
         }
     }
-    .Some(current)
+    ToolGate { args: current }
 }
 
 /// Extension `after_tool(name, args_json, result_json)` hook (Pi tool_result):
@@ -783,10 +823,52 @@ pub fn before_tool(exts: Vec<Extension>, name: str, args_json: str, cwd: str, mo
 /// {"text": ..., "is_error": ...} (either field optional) or nil to keep.
 /// Returns the final (text, is_error).
 pub fn after_tool(exts: Vec<Extension>, name: str, args_json: str, text: str, is_error: bool, cwd: str, move ui: Option<std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>> = .None) -> (str, bool) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, bloodpie.ai.Deltas, std.sys.Clock } {
+    let after = after_tool_patch(exts, name, args_json, ToolPatch { text: text.clone(), is_error }, cwd, move ui)
+    (after.text.clone(), after.is_error)
+}
+
+/// A tool result as `after_tool` sees it and may change it (Pi
+/// `ToolResultEventResult`, and `terminate`). `details`, `usage` and
+/// `structured` hold raw JSON, "" when there is none.
+pub struct ToolPatch { text: str, is_error: bool = false, details: str = "", usage: str = "", structured: str = "", terminate: bool = false }
+
+fn raw_json(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    if c.kind()? == .Null { return "" }
+    let bytes = c.raw()?
+    std.bytes.to_str(bytes) catch { std.Malformed { .. } => "" }
+}
+
+/// The part of RESULT_JSON beside text and error flag.
+fn patch_fields(p: ToolPatch) -> str {
+    let out = ""
+    if !p.details.is_empty() { out.push(",\"details\":${p.details}") }
+    if !p.usage.is_empty() { out.push(",\"usage\":${p.usage}") }
+    if !p.structured.is_empty() { out.push(",\"structuredContent\":${p.structured}") }
+    if p.terminate { out.push(",\"terminate\":true") }
+    out
+}
+
+/// Reads what a patch says beside text and error flag. Replacing the text
+/// without giving structured content drops the old one: it may no longer match.
+fn patch_apply(patch: std.json.Cursor, mut kept: ToolPatch, text_replaced: bool) fails { std.json.Bad } {
+    if patch.get_field("details")? is .Some(d) { let raw = raw_json(d)?; if !raw.is_empty() { kept.details = raw } }
+    if patch.get_field("usage")? is .Some(u) { let raw = raw_json(u)?; if !raw.is_empty() { kept.usage = raw } }
+    match patch.get_field("structuredContent")? {
+        .Some(sc) => kept.structured = raw_json(sc)?,
+        .None => if text_replaced { kept.structured = "".clone() },
+    }
+    if patch.opt_bool("terminate")? is .Some(t) { kept.terminate = t }
+}
+
+/// `after_tool` with everything a hook may see and change. RESULT_JSON holds
+/// `text`, `is_error` and, when set, `details`, `usage`, `structuredContent`
+/// and `terminate`; a patch may hold any of them.
+pub fn after_tool_patch(exts: Vec<Extension>, name: str, args_json: str, start: ToolPatch, cwd: str, move ui: Option<std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>> = .None) -> ToolPatch needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, bloodpie.ai.Deltas, std.sys.Clock } {
     let ui_state = bloodpie.codemode.ui_take(move ui)
     defer std.sync.Shared.release_mutex(move ui_state)
-    let cur_text = text.clone()
-    let cur_err = is_error
+    let cur_text = start.text.clone()
+    let cur_err = start.is_error
+    let kept = start.clone()
     for ext in exts {
         let src = std.sys.Fs.read_text(ext.path.clone()) catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
         if !src.contains("after_tool") { continue }
@@ -801,7 +883,7 @@ pub fn after_tool(exts: Vec<Extension>, name: str, args_json: str, text: str, is
         defer std.sync.Shared.release_mutex(move bridge_x)
         let appended = bloodpie.codemode.appended_box()
         defer std.sync.Shared.release_mutex(move appended)
-        let result_json = "{\"text\":\"${bloodpie.rpc.esc(cur_text.clone())}\",\"is_error\":$cur_err}"
+        let result_json = "{\"text\":\"${bloodpie.rpc.esc(cur_text.clone())}\",\"is_error\":$cur_err${patch_fields(kept)}}"
         let result = provide { bloodpie.codemode.ToolsHost(out, cwd.clone(), store, notes, ui_sh, bridge_x, appended) } {
             try vm.eval_with_host("$src\nARGS_JSON = [====[$args_json]====]\nRESULT_JSON = [====[$result_json]====]\nTOOL_NAME = [====[$name]====]\nif after_tool then return after_tool(TOOL_NAME, ARGS_JSON, RESULT_JSON) end return nil")
         }
@@ -814,6 +896,8 @@ pub fn after_tool(exts: Vec<Extension>, name: str, args_json: str, text: str, is
                 if !patch.is_empty() {
                     try {
                         let cur = std.json.Cursor.new(std.bytes.of_str(patch.clone()).view_of())
+                        let text_given = cur.get_field("text")? is .Some(_)
+                        patch_apply(cur, mut kept, text_given)?
                         if cur.get_field("text")? is .Some(_) { cur_text = bloodpie.tools.json_str(patch.clone(), "text") }
                         match cur.opt_bool("is_error")? { .Some(b) => cur_err = b, .None => match cur.opt_bool("isError")? { .Some(b) => cur_err = b, .None => {} } }
                     } catch { _ => {} }
@@ -822,7 +906,7 @@ pub fn after_tool(exts: Vec<Extension>, name: str, args_json: str, text: str, is
             .Err(_) => continue,
         }
     }
-    (cur_text, cur_err)
+    ToolPatch { text: cur_text, is_error: cur_err, details: kept.details.clone(), usage: kept.usage.clone(), structured: kept.structured.clone(), terminate: kept.terminate }
 }
 
 /// Extension `on_input(text, source)` hook (Pi input event): fires after

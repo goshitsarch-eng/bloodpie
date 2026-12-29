@@ -36,6 +36,8 @@ pub fn State.new(system: str) -> State {
 
 enum Slot {
     Done(bloodpie.ai.Message),
+    /// Refused, and asks to end the run (Pi `terminate` from `beforeToolCall`).
+    Ended(bloodpie.ai.Message),
     Par(ToolWork),
     Seq(ToolWork),
 }
@@ -94,13 +96,7 @@ fn pending_json(model: bloodpie.ai.Model, ts: u64) -> str {
 
 fn result_message_hooked(w: ToolWork, r0: bloodpie.tools.Result, exts: Vec<bloodpie.ext.Extension>, cwd: str, move ui_state: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) -> bloodpie.ai.Message needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, bloodpie.ai.Deltas, std.sys.Clock } {
     defer std.sync.Shared.release_mutex(move ui_state)
-    let r = r0.clone()
-    if !exts.is_empty() {
-        let patched = bloodpie.ext.after_tool(exts, w.name.clone(), w.arguments.clone(), r.text.clone(), r.is_error, cwd.clone(), .Some(ui_state.share()))
-        r.text = patched.0
-        r.is_error = patched.1
-    }
-    result_message(w, r)
+    result_message(w, hooked_result(w, r0, exts, cwd, ui_state))
 }
 
 fn result_message(w: ToolWork, r: bloodpie.tools.Result) -> bloodpie.ai.Message {
@@ -353,16 +349,16 @@ fn prepare_call(id: str, name: str, arguments: str, cwd: str, mcp_clients: blood
             return Slot.Done(bloodpie.ai.Message { role: .ToolResult, content: [bloodpie.ai.Content.Text("tool $name is not declared; load it with tool_search first")], tool_call_id: id.clone(), tool_name: name.clone(), is_error: true })
         }
     }
-    let hooked: Option<str> = if name == "codemode" { .Some(arguments.clone()) } else { bloodpie.ext.before_tool(exts.clone(), name.clone(), arguments.clone(), cwd.clone(), .Some(ui_state.share())) }
-    match hooked {
-        .Some(a2) => {
-            let w = ToolWork { id: id.clone(), name: name.clone(), arguments: a2, schema_json, shell: shell.clone(), cmd_prefix: cmd_prefix.clone(), block_images, auto_resize, img_max_w, img_max_h, img_max_bytes, session_env: session_env.clone(), home: home.clone() }
-            // These need the MCP connections, which the calling stack owns.
-            let on_stack = bloodpie.mcp.is_mcp_tool(name.clone()) || name == "codemode" || name == "tool_search" || name.starts_with("list_mcp_") || name == "read_mcp_resource"
-            if on_stack { Slot.Seq(move w) } else { Slot.Par(move w) }
-        },
-        .None => Slot.Done(bloodpie.ai.Message { role: .ToolResult, content: [bloodpie.ai.Content.Text("blocked by extension")], tool_call_id: id.clone(), tool_name: name.clone(), is_error: true }),
+    let gate = if name == "codemode" { bloodpie.ext.ToolGate { args: arguments.clone() } } else { bloodpie.ext.before_tool_gate(exts.clone(), name.clone(), arguments.clone(), cwd.clone(), .Some(ui_state.share())) }
+    if gate.blocked {
+        // Pi `beforeToolCall`: the model is given the hook's reason, or this text.
+        let said = refused(id, name, if gate.reason.is_empty() { "Tool execution was blocked" } else { gate.reason.clone() })
+        return if gate.terminate { Slot.Ended(said) } else { Slot.Done(said) }
     }
+    let w = ToolWork { id: id.clone(), name: name.clone(), arguments: gate.args.clone(), schema_json, shell: shell.clone(), cmd_prefix: cmd_prefix.clone(), block_images, auto_resize, img_max_w, img_max_h, img_max_bytes, session_env: session_env.clone(), home: home.clone() }
+    // These need the MCP connections, which the calling stack owns.
+    let on_stack = bloodpie.mcp.is_mcp_tool(name.clone()) || name == "codemode" || name == "tool_search" || name.starts_with("list_mcp_") || name == "read_mcp_resource"
+    if on_stack { Slot.Seq(move w) } else { Slot.Par(move w) }
 }
 
 /// Runs one call on the calling stack, which owns the MCP connections: code
@@ -433,7 +429,8 @@ fn run_tool_calls(msg: bloodpie.ai.Message, cwd: str, mut mcp_clients: bloodpie.
                 for d in announce_tool_start(ToolWork { id: id.clone(), name: name.clone(), arguments: arguments.clone(), schema_json: "" }, exts, cwd, ui_state) { drafts_all.push(move d.clone()) }
                 // Once the run is stopped nothing more is prepared, but every call still gets a result.
                 let slot = if stop_asked(abort) { Slot.Done(refused(id.clone(), name.clone(), "Operation aborted")) } else { prepare_call(id.clone(), name.clone(), arguments.clone(), cwd, mcp_clients, exts, shell, only_tools, cmd_prefix, block_images, ui_state, searchable, declared, loaded_state, auto_resize, img_max_w, img_max_h, img_max_bytes, session_env, home) }
-                if slot is .Done(m) { keep_done(done_box, idx, close_refused(m.clone(), exts, cwd, ui_state, lua_lock)) }
+                if slot is .Done(m) { keep_done(done_box, idx, close_refused(m.clone(), false, exts, cwd, ui_state, lua_lock)) }
+                if slot is .Ended(m) { keep_done(done_box, idx, close_refused(m.clone(), true, exts, cwd, ui_state, lua_lock)) }
                 if in_order {
                     if slot is .Par(w) { keep_done(done_box, idx, finish_tool(w.clone(), exec_free(move w.clone(), cwd, exts, ui_state, lua_lock), exts, cwd, ui_state, lua_lock)) }
                     if slot is .Seq(w) { keep_done(done_box, idx, finish_tool(w.clone(), exec_on_stack(w, cwd, mut mcp_clients, exts, ui_state, searchable, loaded_state), exts, cwd, ui_state, lua_lock)) }
@@ -472,7 +469,7 @@ fn run_tool_calls(msg: bloodpie.ai.Message, cwd: str, mut mcp_clients: bloodpie.
                         if job.is_empty() { break }
                         let item = job[0].clone()
                         let ended = if stop_asked(abort) {
-                            close_refused(refused(item.1.id.clone(), item.1.name.clone(), "Operation aborted"), exts, cwd, ui_state, lua_lock)
+                            close_refused(refused(item.1.id.clone(), item.1.name.clone(), "Operation aborted"), false, exts, cwd, ui_state, lua_lock)
                         } else {
                             finish_tool(item.1.clone(), exec_free(move item.1.clone(), cwd, exts, ui_state, lua_lock), exts, cwd, ui_state, lua_lock)
                         }
@@ -486,7 +483,7 @@ fn run_tool_calls(msg: bloodpie.ai.Message, cwd: str, mut mcp_clients: bloodpie.
             for sl in slots {
                 if sl is .Seq(w) {
                     let ended = if stop_asked(abort) {
-                        close_refused(refused(w.id.clone(), w.name.clone(), "Operation aborted"), exts, cwd, ui_state, lua_lock)
+                        close_refused(refused(w.id.clone(), w.name.clone(), "Operation aborted"), false, exts, cwd, ui_state, lua_lock)
                     } else {
                         finish_tool(w.clone(), exec_on_stack(w, cwd, mut mcp_clients, exts, ui_state, searchable, loaded_state), exts, cwd, ui_state, lua_lock)
                     }
@@ -849,6 +846,8 @@ pub fn run_hosted_traced(model: bloodpie.ai.Model, system: str, history: Vec<blo
             let results_pair = if reply.stop == .Length { fail_truncated_calls(reply, exts, cwd, ui_state) } else { run_tools(reply, cwd, mut mcp_clients, exts, shell, only_tools, cmd_prefix, block_images, .Some(ui_state.share()), searchable.clone(), decl_names(tools.clone()), .Some(loaded_box.share()), auto_resize, model.image_max_w, model.image_max_h, model.image_max_bytes, session_env_lines(model.clone(), thinking, session_id.clone(), session_file.clone()), agent_root.clone(), abort, rules.tool_execution.clone())? }
             let results = results_pair.0.clone()
             for d in results_pair.1 { drafts_all.push(move d.clone()) }
+            // Pi `terminate`: every result asked to end the run, so the model is not asked again.
+            if results_pair.2 { wants_tools = false }
             for r in results { st.messages.push(move r.clone()) }
             for d in bloodpie.ext.emit(exts, "turn_end", "{\"turn\":$rounds}", cwd, .Some(ui_state.share())) { drafts_all.push(move d.clone()) }
             { let trs: Vec<str> = []; for r2 in results { trs.push(move bloodpie.rpc.message_json(r2.clone(), "", "", bloodpie.cli.now_ms())) }
@@ -1334,8 +1333,11 @@ pub fn run_buffered(model: bloodpie.ai.Model, system: str, history: Vec<bloodpie
         bloodpie.ai.Deltas.event("turn_end", "$rounds")
             break
         }
-        let results = if reply.stop == .Length { fail_truncated_calls(reply.clone(), exts.clone(), cwd.clone(), ui_state).0.clone() } else { run_tools(reply.clone(), cwd.clone(), mut mcp_clients, exts.clone(), shell.clone(), only_tools.clone(), cmd_prefix.clone(), block_images, .Some(ui_state.share()), searchable.clone(), decl_names(tools.clone()), .Some(loaded_box.share()), auto_resize, model.image_max_w, model.image_max_h, model.image_max_bytes, session_env_lines(model.clone(), thinking, session_id.clone(), session_file.clone()), agent_root.clone(), abort, rules.tool_execution.clone())?.0.clone() }
+        let batch = if reply.stop == .Length { fail_truncated_calls(reply.clone(), exts.clone(), cwd.clone(), ui_state) } else { run_tools(reply.clone(), cwd.clone(), mut mcp_clients, exts.clone(), shell.clone(), only_tools.clone(), cmd_prefix.clone(), block_images, .Some(ui_state.share()), searchable.clone(), decl_names(tools.clone()), .Some(loaded_box.share()), auto_resize, model.image_max_w, model.image_max_h, model.image_max_bytes, session_env_lines(model.clone(), thinking, session_id.clone(), session_file.clone()), agent_root.clone(), abort, rules.tool_execution.clone())? }
+        let results = batch.0.clone()
         for r in results { st.messages.push(move r.clone()) }
+        // Pi `terminate`: every result asked to end the run.
+        if batch.2 { break }
         rounds += 1
     }
     if rules.max_tool_rounds > 0 && rounds >= rules.max_tool_rounds {

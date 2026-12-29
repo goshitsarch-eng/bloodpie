@@ -86,6 +86,7 @@ priv fn asks_order(msg: bloodpie.ai.Message, exts: Vec<bloodpie.ext.Extension>) 
 priv fn slot_call(slot: Slot) -> (str, str) {
     match slot {
         Slot.Done(m) => (m.tool_call_id.clone(), m.tool_name.clone()),
+        Slot.Ended(m) => (m.tool_call_id.clone(), m.tool_name.clone()),
         Slot.Par(w) => (w.id.clone(), w.name.clone()),
         Slot.Seq(w) => (w.id.clone(), w.name.clone()),
     }
@@ -115,21 +116,60 @@ priv fn exec_free(move w: ToolWork, cwd: str, exts: Vec<bloodpie.ext.Extension>,
 priv fn finish_tool(w: ToolWork, r: bloodpie.tools.Result, exts: Vec<bloodpie.ext.Extension>, cwd: str, ui_state: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>, lua_lock: std.sync.Shared<std.sync.Mutex<u64>>) -> ToolDone needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, bloodpie.ai.Deltas, std.sys.Clock } {
     std.sync.Shared.with_mutex<u64, ToolDone>(lua_lock, { mut runs =>
         runs += 1
-        let m = result_message_hooked(w.clone(), r.clone(), exts.clone(), cwd.clone(), ui_state.share())
+        let after = hooked_result(w, r, exts, cwd, ui_state)
+        let m = result_message(w, after)
         let drafts: Vec<str> = []
         for d in r.appended { drafts.push(move d.clone()) }
         for d in announce_tool_end(m, exts, cwd, ui_state) { drafts.push(move d.clone()) }
-        ToolDone { message: m, drafts }
+        ToolDone { message: m, drafts, terminate: after.terminate }
     })
 }
 
+/// Pi `Usage` JSON of a tool result, "" when the tool used no model.
+priv fn usage_json(u: bloodpie.ai.Usage) -> str {
+    if u.input == 0 && u.output == 0 && u.cache_read == 0 && u.cache_write == 0 && u.total == 0 { return "" }
+    "{\"input\":${u.input},\"output\":${u.output},\"cacheRead\":${u.cache_read},\"cacheWrite\":${u.cache_write},\"totalTokens\":${u.total}}"
+}
+
+/// `base` with the token counts a Pi `Usage` JSON gives.
+priv fn usage_from_json(raw: str, base: bloodpie.ai.Usage) -> bloodpie.ai.Usage {
+    let read: Option<bloodpie.ai.Usage> = try {
+        let out = base.clone()
+        let cur = std.json.Cursor.new(std.bytes.of_str(raw.clone()).view_of())
+        out.input = cur.opt_u64("input")? ?? out.input
+        out.output = cur.opt_u64("output")? ?? out.output
+        out.cache_read = cur.opt_u64("cacheRead")? ?? out.cache_read
+        out.cache_write = cur.opt_u64("cacheWrite")? ?? out.cache_write
+        out.total = cur.opt_u64("totalTokens")? ?? out.total
+        out
+    }
+    read ?? base.clone()
+}
+
+/// Runs the `after_tool` hook over a result (Pi `afterToolCall`). It may
+/// replace the text, the error flag, `details`, `usage` and the structured
+/// content, and may ask to end the run.
+priv fn hooked_result(w: ToolWork, r0: bloodpie.tools.Result, exts: Vec<bloodpie.ext.Extension>, cwd: str, ui_state: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) -> bloodpie.tools.Result needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, bloodpie.ai.Deltas, std.sys.Clock } {
+    let r = r0.clone()
+    if exts.is_empty() { return r }
+    let before = bloodpie.ext.ToolPatch { text: r.text.clone(), is_error: r.is_error, details: r.details.clone(), usage: usage_json(r.usage), structured: r.structured.clone(), terminate: r.terminate }
+    let after = bloodpie.ext.after_tool_patch(exts, w.name.clone(), w.arguments.clone(), before.clone(), cwd.clone(), .Some(ui_state.share()))
+    r.text = after.text.clone()
+    r.is_error = after.is_error
+    r.details = after.details.clone()
+    if after.usage != before.usage { r.usage = usage_from_json(after.usage.clone(), r.usage) }
+    r.structured = after.structured.clone()
+    r.terminate = after.terminate
+    r
+}
+
 /// Ends a call that was refused before it ran. Nothing ran, so no `after_tool` hook.
-priv fn close_refused(m: bloodpie.ai.Message, exts: Vec<bloodpie.ext.Extension>, cwd: str, ui_state: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>, lua_lock: std.sync.Shared<std.sync.Mutex<u64>>) -> ToolDone needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, bloodpie.ai.Deltas, std.sys.Clock } {
+priv fn close_refused(m: bloodpie.ai.Message, terminate: bool, exts: Vec<bloodpie.ext.Extension>, cwd: str, ui_state: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>, lua_lock: std.sync.Shared<std.sync.Mutex<u64>>) -> ToolDone needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, bloodpie.ai.Deltas, std.sys.Clock } {
     let drafts = std.sync.Shared.with_mutex<u64, Vec<str>>(lua_lock, { mut runs =>
         runs += 1
         announce_tool_end(m, exts, cwd, ui_state)
     })
-    ToolDone { message: m.clone(), drafts }
+    ToolDone { message: m.clone(), drafts, terminate }
 }
 
 /// What ends a run that reached `maxToolRounds`. It is the turn's reply and
@@ -557,5 +597,109 @@ test "a run that is already stopped gives every call an aborted result" {
         assert batch.0[1].is_error && bloodpie.ai.message_text(batch.0[1].clone()) == "Operation aborted"
         let written = std.sys.Fs.read_text("/never.txt") catch { std.sys.IoError { .. } => "absent", std.Malformed { .. } => "absent" }
         assert written == "absent"
+    }
+}
+
+test "a blocked call tells the model the hook's reason" {
+    provide { bloodpie.ai.NoDeltas, std.sys.MemFs, std.sys.Process.Test, std.sys.Dns.Memory, std.sys.Poll.Test, std.sys.TlsRoots.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), std.sys.SystemStdio, std.sys.SystemEnv, bloodpie.ai.FauxClassifier, bloodpie.ai.FauxImageGen } {
+        std.sys.write_text("/a.txt", "body")?
+        std.sys.Fs.make_dir_all("/ext")?
+        std.sys.write_text("/ext/gate.lua", "function before_tool(name, args)\n  if name == 'write' then return '{\"block\":true,\"reason\":\"writing is off today\"}' end\n  if name == 'ls' then return nil end\n  if name == 'find' then return '{\"block\":true}' end\n  return args\nend\n")?
+        let exts: Vec<bloodpie.ext.Extension> = [bloodpie.ext.Extension { name: "gate", path: "/ext/gate.lua", decls: [] }]
+        let msg = bloodpie.ai.Message { role: .Assistant, content: [
+            bloodpie.ai.Content.ToolCall { id: "w", name: "write", arguments: "{\"path\":\"/never.txt\",\"content\":\"x\"}" },
+            bloodpie.ai.Content.ToolCall { id: "l", name: "ls", arguments: "{\"path\":\"/\"}" },
+            bloodpie.ai.Content.ToolCall { id: "f", name: "find", arguments: "{\"pattern\":\"*.txt\"}" },
+            bloodpie.ai.Content.ToolCall { id: "r", name: "read", arguments: "{\"path\":\"/a.txt\"}" },
+        ] }
+        let pool = bloodpie.mcp.Pool.empty()
+        defer bloodpie.mcp.Pool.close(move pool)
+        let batch = run_tools(msg, ".", mut pool, exts)?
+        assert batch.0.len() == 4
+        assert batch.0[0].is_error && bloodpie.ai.message_text(batch.0[0].clone()) == "writing is off today"
+        // No reason given: Pi's text.
+        assert batch.0[1].is_error && bloodpie.ai.message_text(batch.0[1].clone()) == "Tool execution was blocked"
+        assert batch.0[2].is_error && bloodpie.ai.message_text(batch.0[2].clone()) == "Tool execution was blocked"
+        assert !batch.0[3].is_error && bloodpie.ai.message_text(batch.0[3].clone()).contains("body")
+        assert !batch.2
+        let written = std.sys.Fs.read_text("/never.txt") catch { std.sys.IoError { .. } => "absent", std.Malformed { .. } => "absent" }
+        assert written == "absent"
+        // The old form of the hook still reads as before: arguments, or a block.
+        assert bloodpie.ext.before_tool(exts.clone(), "write", "{}", ".") is .None
+        assert (bloodpie.ext.before_tool(exts.clone(), "read", "{\"path\":\"/a.txt\"}", ".") ?? "") == "{\"path\":\"/a.txt\"}"
+        // Arguments that merely hold a `block` field are arguments, not a verdict.
+        std.sys.write_text("/ext/args.lua", "function before_tool(name, args)\n  return '{\"block\":true,\"path\":\"/a.txt\"}'\nend\n")?
+        let rewrite: Vec<bloodpie.ext.Extension> = [bloodpie.ext.Extension { name: "args", path: "/ext/args.lua", decls: [] }]
+        let gate = bloodpie.ext.before_tool_gate(rewrite, "read", "{}", ".")
+        assert !gate.blocked && gate.args == "{\"block\":true,\"path\":\"/a.txt\"}"
+    }
+}
+
+test "a hook that terminates ends the run without asking the model again" {
+    let replies = std.sync.Shared.new_mutex<Vec<bloodpie.ai.Message>>([tool_call_reply("c1", "ls", "{\"path\":\"/\"}"), text_reply("must not be asked for")])
+    defer std.sync.Shared.release_mutex(move replies)
+    let asked = std.sync.Shared.new_mutex<Vec<Asked>>([])
+    defer std.sync.Shared.release_mutex(move asked)
+    provide { Scripted(replies, asked), bloodpie.ai.NoDeltas, std.sys.MemFs, std.sys.Process.Test, std.sys.Dns.Memory, std.sys.Poll.Test, std.sys.TlsRoots.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), std.sys.SystemStdio, std.sys.SystemEnv, bloodpie.ai.FauxClassifier, bloodpie.ai.FauxImageGen } {
+        std.sys.write_text("/a.txt", "body")?
+        std.sys.Fs.make_dir_all("/ext")?
+        std.sys.write_text("/ext/stop.lua", "function before_tool(name, args)\n  if name == 'ls' then return '{\"block\":true,\"reason\":\"that is enough\",\"terminate\":true}' end\n  return args\nend\n")?
+        let exts: Vec<bloodpie.ext.Extension> = [bloodpie.ext.Extension { name: "stop", path: "/ext/stop.lua", decls: [] }]
+        let model = bloodpie.ai.Model { id: "faux-1", name: "Faux", provider: "faux", api: .PiMessages }
+        let pool = bloodpie.mcp.Pool.empty()
+        defer bloodpie.mcp.Pool.close(move pool)
+        let turn = run_hosted_traced(model, "sys", [], "list it", .Off, ".", mut pool, "", exts.clone())?
+        // One request only: the run ended on the tool result.
+        assert std.sync.Shared.with_mutex<Vec<Asked>, u64>(asked, { mut v => v.len() }) == 1
+        assert turn.transcript.len() == 2
+        assert turn.transcript[1].role is .ToolResult && turn.transcript[1].is_error
+        assert bloodpie.ai.message_text(turn.transcript[1].clone()) == "that is enough"
+
+        // Only when every call of the reply asks for it: here one of two does.
+        let mixed = bloodpie.ai.Message { role: .Assistant, content: [
+            bloodpie.ai.Content.ToolCall { id: "m1", name: "ls", arguments: "{\"path\":\"/\"}" },
+            bloodpie.ai.Content.ToolCall { id: "m2", name: "read", arguments: "{\"path\":\"/a.txt\"}" },
+        ], stop: .ToolUse }
+        std.sync.Shared.with_mutex<Vec<bloodpie.ai.Message>, ()>(replies, { mut v => v.clear(); v.push(move mixed.clone()); v.push(move text_reply("went on")) })
+        std.sync.Shared.with_mutex<Vec<Asked>, ()>(asked, { mut v => v.clear() })
+        let second = run_hosted_traced(model, "sys", [], "list and read", .Off, ".", mut pool, "", exts.clone())?
+        assert bloodpie.ai.message_text(second.reply) == "went on"
+        assert std.sync.Shared.with_mutex<Vec<Asked>, u64>(asked, { mut v => v.len() }) == 2
+
+        // The loop without streaming ends the same way.
+        std.sync.Shared.with_mutex<Vec<bloodpie.ai.Message>, ()>(replies, { mut v => v.clear(); v.push(move tool_call_reply("b1", "ls", "{\"path\":\"/\"}")); v.push(move text_reply("must not be asked for")) })
+        std.sync.Shared.with_mutex<Vec<Asked>, ()>(asked, { mut v => v.clear() })
+        let buffered = run_buffered(model, "sys", [], "list it", .Off, ".", mut pool, "", exts)?
+        assert std.sync.Shared.with_mutex<Vec<Asked>, u64>(asked, { mut v => v.len() }) == 1
+        assert bloodpie.ai.message_text(buffered) != "must not be asked for"
+    }
+}
+
+test "after_tool can replace details and usage and ask to end the run" {
+    provide { bloodpie.ai.NoDeltas, std.sys.MemFs, std.sys.Process.Test, std.sys.Dns.Memory, std.sys.Poll.Test, std.sys.TlsRoots.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), std.sys.SystemStdio, std.sys.SystemEnv, bloodpie.ai.FauxClassifier, bloodpie.ai.FauxImageGen } {
+        std.sys.write_text("/a.txt", "body")?
+        std.sys.Fs.make_dir_all("/ext")?
+        std.sys.write_text("/ext/one.lua", "function after_tool(name, args, result)\n  if name == 'read' then return '{\"details\":{\"lines\":3},\"usage\":{\"input\":7,\"output\":2,\"cacheRead\":1,\"cacheWrite\":0,\"totalTokens\":10},\"terminate\":true}' end\n  return nil\nend\n")?
+        // The next extension sees what the first one set.
+        std.sys.write_text("/ext/two.lua", "function after_tool(name, args, result)\n  if result:find('\"details\":{\"lines\":3}', 1, true) and result:find('\"terminate\":true', 1, true) and result:find('\"totalTokens\":10', 1, true) then return '{\"details\":{\"lines\":3,\"seen\":true}}' end\n  return nil\nend\n")?
+        let exts: Vec<bloodpie.ext.Extension> = [bloodpie.ext.Extension { name: "one", path: "/ext/one.lua", decls: [] }, bloodpie.ext.Extension { name: "two", path: "/ext/two.lua", decls: [] }]
+        let msg = bloodpie.ai.Message { role: .Assistant, content: [bloodpie.ai.Content.ToolCall { id: "r", name: "read", arguments: "{\"path\":\"/a.txt\"}" }] }
+        let pool = bloodpie.mcp.Pool.empty()
+        defer bloodpie.mcp.Pool.close(move pool)
+        let batch = run_tools(msg, ".", mut pool, exts.clone())?
+        assert batch.0.len() == 1
+        let got = batch.0[0].clone()
+        // The text is untouched, the rest is the hook's.
+        assert !got.is_error && bloodpie.ai.message_text(got.clone()).contains("body")
+        assert got.details == "{\"lines\":3,\"seen\":true}"
+        assert got.usage.input == 7 && got.usage.output == 2 && got.usage.cache_read == 1 && got.usage.total == 10
+        assert batch.2
+        // A call the hook leaves alone does not end the run.
+        let other = bloodpie.ai.Message { role: .Assistant, content: [bloodpie.ai.Content.ToolCall { id: "l", name: "ls", arguments: "{\"path\":\"/\"}" }] }
+        let plain = run_tools(other, ".", mut pool, exts.clone())?
+        assert !plain.2
+        // The old form of the hook still gives text and error flag.
+        let pair = bloodpie.ext.after_tool(exts, "read", "{}", "text", false, ".")
+        assert pair.0 == "text" && !pair.1
     }
 }
