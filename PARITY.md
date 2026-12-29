@@ -125,7 +125,8 @@ This is a historical implementation inventory. Check marks describe earlier deve
 - ✅ Update checker (`bloodpie update` compares Blood releases via GitHub API — live-verified)
 - ✅ Tree labels (REPL /label persists Label entries; TUI /tree rows show them — PTY-verified)
 - ✅ `bloodpie bug-report` (versions/OS/settings/sessions markdown, local file)
-- ✅ Settings accept Pi camelCase keys + nested compaction object (normalized on load)
+- ✅ `settings.json` is read key by key under Pi's names, with Pi's defaults, and files that earlier Bloodpie versions wrote in snake_case still load (settings_load.blood); a value of the wrong kind costs that one setting and is reported with the file and the key; a trusted project's `.pi/settings.json` and `.bloodpie/settings.json` are merged over the global file with Pi's deep merge, and the keys Pi keeps global are never taken from a project; a save changes only the keys that were set and keeps the rest of the file as written (unknown keys, order, layout), and a file that is not a JSON object is never written to (settings_save.blood); `settings_catalogue` and `set_setting` list and save every setting of Pi's `/settings` screen (settings_catalog.blood)
+- ⛔ A project's `sessionDir` is honoured only when the project is trusted. Pi reads it before trust is resolved and says so in its docs/security.md ("Project trust is not a complete startup boundary"); here a folder nobody has trusted cannot choose where the transcripts are written. To follow Pi instead, `session_root_for` in config.blood would read the project file whatever the trust
 - ✅ `/share` gist + HF dataset uploads (local HTML fallback)
 - ⛔ Google AI Ultra OAuth client is Pi-registered; forks must bring their own (per Pi README)
 
