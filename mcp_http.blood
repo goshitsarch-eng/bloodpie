@@ -1,0 +1,497 @@
+/// MCP over streamable HTTP (Pi `packages/mcp` transports/streamable-http.ts):
+/// one POST per message, answered with JSON or with a `text/event-stream`
+/// body that is read event by event, resumed with `Last-Event-ID` when it
+/// ends early, and a session that is given back with DELETE.
+namespace bloodpie.mcp
+
+/// One event of a `text/event-stream` body. `id` is the last event id seen
+/// up to and including this event, `retry_ms` the last reconnection time.
+pub struct SseEvent { event: str = "", data: str = "", id: str = "", retry_ms: u64 = 0 }
+
+priv fn all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return false }
+    }
+    true
+}
+
+/// The events of a server-sent-events body: lines end in CRLF, LF or CR, a
+/// line starting with `:` is a comment, `data` lines of one event are joined
+/// with newlines, and a blank line ends the event.
+pub fn parse_sse(body: str) -> Vec<SseEvent> {
+    let out: Vec<SseEvent> = []
+    let text = body.replace("\r\n", "\n").replace("\r", "\n")
+    let event = ""
+    let data = ""
+    let has_data = false
+    let last_id = ""
+    let retry: u64 = 0
+    for line in text.split("\n") {
+        if line.is_empty() {
+            if has_data { out.push(move SseEvent { event: event.clone(), data: data.clone(), id: last_id.clone(), retry_ms: retry }) }
+            event = ""
+            data = ""
+            has_data = false
+            continue
+        }
+        if line.starts_with(":") { continue }
+        let colon = line.find(":") ?? std.u64.MAX
+        let name = if colon == std.u64.MAX { line.clone() } else { line[0..colon].clone() }
+        let raw = if colon == std.u64.MAX { "" } else { line[colon + 1..line.len()].clone() }
+        let value = if raw.starts_with(" ") { raw[1..raw.len()].clone() } else { raw.clone() }
+        if name == "data" {
+            if has_data { data.push("\n") }
+            data.push(value)
+            has_data = true
+        } else if name == "event" {
+            event = value
+        } else if name == "id" {
+            last_id = value
+        } else if name == "retry" && all_digits(value.clone()) {
+            retry = std.text.parse_u64(value) ?? 0
+        }
+    }
+    // A server that closes right after its last event may leave out the blank line.
+    if has_data { out.push(move SseEvent { event, data, id: last_id, retry_ms: retry }) }
+    out
+}
+
+/// One connected MCP server over streamable HTTP.
+pub struct HttpClient {
+    server: str,
+    url: str,
+    /// The server's configuration, for what signing in needs of it.
+    cfg: ServerConfig,
+    headers: Vec<(str, str)> = [],
+    /// Bloodpie signs in to this server itself: requests carry `auth_token`,
+    /// the token kept under the agent directory `auth_root`, as their bearer.
+    auth_on: bool = false,
+    auth_root: str = "",
+    auth_token: str = "",
+    session: str = "",
+    next_id: u64 = 1,
+    tools: Vec<bloodpie.ai.ToolDecl> = [],
+    exposure: str = "codemode",
+    tool_exposure: Vec<(str, str)> = [],
+    description: str = "",
+    /// The server's own name of each tool in `tools`.
+    names: Vec<str> = [],
+    /// Seconds a request may take.
+    timeout_s: u64 = 60,
+    /// The protocol version agreed on (sent as `MCP-Protocol-Version` from
+    /// then on), and whether it is the stateless revision.
+    protocol: str = "",
+    stateless: bool = false,
+    instructions: str = "",
+    has_tools: bool = false,
+    has_resources: bool = false,
+    /// The server announced a changed tool list that has not been read yet.
+    tools_stale: bool = false,
+    /// The directory given to a server that asks for the client's roots.
+    roots_dir: str = "",
+    /// Log messages the server sent, waiting to be written to mcp.log.
+    logs: Vec<str> = [],
+}
+
+/// What came back for one HTTP request.
+priv struct HttpReply { status: u64 = 0, kind: str = "", body: str = "", challenge: str = "", session: str = "" }
+
+/// A header value as the stateless revision mirrors it (Pi encodeHeaderValue):
+/// as written when it is plain printable ASCII, else base64 in `=?base64?…?=`.
+priv fn header_value(value: str) -> str {
+    let plain = value == value.trim() && !(value.starts_with("=?base64?") && value.ends_with("?="))
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if c < 32 || c > 126 { plain = false }
+    }
+    if plain { value.clone() } else { "=?base64?${std.enc.base64_str(std.bytes.of_str(value.clone()).view_of(), .Standard)}?=" }
+}
+
+/// `Mcp-Method`, and `Mcp-Name` for the methods that name a tool, a prompt
+/// or a resource: what the stateless revision repeats from the body.
+priv fn standard_headers(method: str, params_json: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    out.push(move ("Mcp-Method", method.clone()))
+    let key = if method == "resources/read" { "uri" } else if method == "tools/call" || method == "prompts/get" { "name" } else { "" }
+    if !key.is_empty() {
+        let params = std.json.Cursor.new(std.bytes.of_str(params_json.clone()).view_of())
+        if opt_text(params, key) is .Some(name) { out.push(move ("Mcp-Name", header_value(name))) }
+    }
+    out
+}
+
+/// Sends one HTTP request of this connection: a POST carrying `body`, or a
+/// GET or DELETE without one.
+priv fn http_send(mut c: HttpClient, verb: str, body: str, extra: Vec<(str, str)>, timeout_ms: u64) -> HttpReply needs { http.Client } fails { McpError } {
+    let headers: Vec<(str, str)> = []
+    headers.push(move ("Accept", if verb == "GET" { "text/event-stream" } else { "application/json, text/event-stream" }))
+    if !c.session.is_empty() { headers.push(move ("Mcp-Session-Id", c.session.clone())) }
+    if !c.protocol.is_empty() { headers.push(move ("MCP-Protocol-Version", c.protocol.clone())) }
+    for kv in c.headers { headers.push(move kv.clone()) }
+    if c.auth_on && !c.auth_token.is_empty() { headers.push(move ("Authorization", "Bearer ${c.auth_token}")) }
+    for kv in extra { headers.push(move kv.clone()) }
+    let req = try {
+        let r = if verb == "GET" {
+            http.ClientRequest.get(c.url.clone())
+        } else if verb == "DELETE" {
+            http.ClientRequest.delete(c.url.clone())
+        } else {
+            http.ClientRequest.post(c.url.clone()).with_json_body(body.clone())
+        }
+        for kv in headers { r = r.with_header(kv.0.clone(), kv.1.clone())? }
+        r.with_timeout(http.ClientTimeout { headers_ms: timeout_ms, total_ms: timeout_ms, idle_ms: timeout_ms }).with_max_response_bytes(MAX_MESSAGE_BYTES)
+    } catch {
+        _ => fail McpError { message: "mcp ${c.server}: bad request header" },
+    }
+    let resp = http.Client.execute(req) catch {
+        e => {
+            if std.tasks.scope_cancelled() { fail McpError { message: "mcp ${c.server}: MCP request aborted" } }
+            let why = http.ClientError.describe(e)
+            let low = why.lower()
+            if low.contains("timed out") || low.contains("timeout") { fail McpError { message: "mcp ${c.server}: MCP request timed out after ${timeout_ms}ms" } }
+            // The HTTP client words a body over its limit as "body of N bytes over M".
+            if low.contains(" bytes over ") { fail McpError { message: "mcp ${c.server}: MCP JSON response exceeds $MAX_MESSAGE_BYTES bytes" } }
+            fail McpError { message: "mcp ${c.server}: http: $why", transient: true }
+        },
+    }
+    // A body that is not text counts as none: the status or the missing
+    // reply is then what the caller reports.
+    let body: Option<str> = try resp.text()
+    let text = body ?? ""
+    HttpReply { status: resp.status.to_u64(), kind: (resp.header("content-type") ?? "").lower(), body: text, challenge: resp.header("www-authenticate") ?? "", session: resp.header("mcp-session-id") ?? "" }
+}
+
+/// A refused request in words (Pi describeHttpFailure): the status, and the
+/// start of the body when there is one.
+priv fn http_failure(status: u64, body: str) -> str {
+    let text = body.trim()
+    let snippet = if text.len() > 500 { "${head_of(text, 497)}..." } else { text.clone() }
+    if snippet.is_empty() { "MCP HTTP request failed with status $status" } else { "MCP HTTP request failed with status $status: $snippet" }
+}
+
+/// The start of `text`, at most `max` bytes and never half a character.
+priv fn head_of(text: str, max: u64) -> str {
+    if text.len() <= max { return text.clone() }
+    let end: u64 = max
+    while end > 0 && !is_boundary(text, end) { end -= 1 }
+    text[0..end].clone()
+}
+
+/// A 401, or a 403 that asks for more scope: the server wants a sign-in.
+priv fn wants_sign_in(reply: HttpReply) -> bool {
+    reply.status == 401 || (reply.status == 403 && reply.challenge.contains("insufficient_scope"))
+}
+
+/// Why a reply's HTTP status means the request failed (Pi McpHttpError).
+priv fn status_error(server: str, has_session: bool, reply: HttpReply) -> Option<McpError> {
+    let status = reply.status
+    if status < 400 { return .None }
+    if status == 401 || (status == 403 && reply.challenge.contains("insufficient_scope")) {
+        return .Some(McpError { message: "mcp $server: MCP server requires authentication", status, challenge: reply.challenge.clone() })
+    }
+    if status == 404 && has_session { return .Some(McpError { message: "mcp $server: MCP session expired", status }) }
+    // A server that only speaks another protocol revision says so in a JSON-RPC error.
+    if status == 400 {
+        if rpc_error(reply.body.clone()) is .Some(err) { return .Some(McpError { message: err.1.clone(), code: err.0, answered: true, status }) }
+    }
+    let transient = status == 408 || status == 429 || (status >= 500 && status != 501)
+    .Some(McpError { message: "mcp $server: ${http_failure(status, reply.body.clone())}", status, transient })
+}
+
+/// Handles a message that is not the awaited reply: answers the server's own
+/// requests with a POST of their own and takes note of its notifications.
+priv fn http_handle_other(mut c: HttpClient, line: str, what: Incoming) needs { http.Client } {
+    match what {
+        .Request(id_raw, asked) => {
+            let _sent = try http_send(mut c, "POST", answer_request(c.roots_dir.clone(), id_raw, asked), [], 30000)
+        },
+        .Notice(name) => {
+            if name == "notifications/tools/list_changed" { c.tools_stale = true }
+            if name == "notifications/message" { c.logs.push(move log_entry(c.server.clone(), line)) }
+        },
+        _ => {},
+    }
+}
+
+/// Finds the reply to request `id` in a response stream. A stream that ends
+/// before the reply is resumed with a GET naming the last event id, after
+/// the wait the server asked for (Pi: 1 s unless told, at most 5 times).
+priv fn http_stream_reply(mut c: HttpClient, first_body: str, id: u64, timeout_ms: u64) -> str needs { http.Client, std.sys.Clock } fails { McpError } {
+    let body = first_body.clone()
+    let last_id = ""
+    let wait_ms: u64 = 1000
+    loop (attempt: u64 = 0) {
+        let found = ""
+        for ev in parse_sse(body.clone()) {
+            if !ev.id.is_empty() { last_id = ev.id.clone() }
+            if ev.retry_ms > 0 { wait_ms = if ev.retry_ms > 30000 { 30000 } else { ev.retry_ms } }
+            // Only message events carry JSON-RPC.
+            if !(ev.event.is_empty() || ev.event == "message") { continue }
+            let what = classify(ev.data.clone())
+            if what is .Reply(rid) && rid == id { found = ev.data.clone() } else { http_handle_other(mut c, ev.data.clone(), what) }
+        }
+        if !found.is_empty() { break found }
+        // Streams of the stateless revision cannot be resumed.
+        if last_id.is_empty() || c.stateless || attempt >= 5 { fail McpError { message: "mcp ${c.server}: MCP response stream failed: stream ended without a response" } }
+        std.sys.Clock.sleep(std.time.millis(wait_ms.to_i64()))
+        let again = http_send(mut c, "GET", "", [("Last-Event-ID", last_id.clone())], timeout_ms)?
+        if again.status >= 400 || !again.kind.starts_with("text/event-stream") { fail McpError { message: "mcp ${c.server}: MCP response stream failed: HTTP ${again.status}" } }
+        body = again.body.clone()
+        continue(attempt + 1)
+    }
+}
+
+/// One request and its reply over HTTP.
+priv fn http_call(mut c: HttpClient, method: str, params_json: str, timeout_s: u64, progress: bool) -> str needs { http.Client, std.sys.Clock, std.sys.Fs } fails { McpError } {
+    let id = c.next_id
+    c.next_id += 1
+    let params = with_meta(params_json, meta_entries(c.stateless, !c.roots_dir.is_empty(), if progress { id } else { 0 }))
+    let extra: Vec<(str, str)> = if c.stateless { standard_headers(method, params_json) } else { [] }
+    let body = rpc_request(id, method, params)
+    let reply = http_send(mut c, "POST", body.clone(), extra.clone(), timeout_s * 1000)?
+    if wants_sign_in(reply.clone()) && c.auth_on {
+        // The token ran out or was withdrawn: renew it and ask once more (Pi).
+        let fresh = renewed_bearer(c.cfg.clone(), c.auth_root.clone(), c.auth_token.clone(), reply.challenge.clone())?
+        c.auth_token = fresh.clone()
+        if !fresh.is_empty() { reply = http_send(mut c, "POST", body, extra, timeout_s * 1000)? }
+    }
+    if wants_sign_in(reply.clone()) && (c.auth_on || !c.cfg.auth_provider.is_empty()) {
+        fail McpError { message: sign_in_message(c.cfg.clone()), status: reply.status, challenge: reply.challenge.clone() }
+    }
+    if status_error(c.server.clone(), !c.session.is_empty(), reply.clone()) is .Some(e) { fail e.clone() }
+    if c.session.is_empty() && !reply.session.is_empty() && !c.stateless { c.session = reply.session.clone() }
+    if reply.status == 202 || reply.status == 204 { fail McpError { message: "mcp ${c.server}: MCP server accepted request $method without a response" } }
+    if reply.kind.starts_with("application/json") { return reply.body.clone() }
+    if reply.kind.starts_with("text/event-stream") { return http_stream_reply(mut c, reply.body.clone(), id, timeout_s * 1000)? }
+    fail McpError { message: "mcp ${c.server}: Unsupported MCP response content type: ${if reply.kind.is_empty() { "missing" } else { reply.kind.clone() }}" }
+}
+
+/// A notification: the server answers 202 and nothing else.
+priv fn http_notify(mut c: HttpClient, method: str, params_json: str) needs { http.Client } {
+    let _sent = try http_send(mut c, "POST", "{\"jsonrpc\":\"2.0\",\"method\":\"$method\",\"params\":$params_json}", [], 30000)
+}
+
+/// `initialize` over HTTP (see `ask_initialize`): a server of the stateless
+/// revision refuses it with a 400, which fails the request itself.
+priv fn http_initialize(mut c: HttpClient, has_roots: bool, timeout_s: u64) -> ServerInfo needs { http.Client, std.sys.Clock, std.sys.Fs } fails { McpError } {
+    let resp = http_call(mut c, "initialize", init_params(has_roots), timeout_s, false)?
+    read_initialize(resp)?
+}
+
+priv fn http_discover(mut c: HttpClient, timeout_s: u64) -> ServerInfo needs { http.Client, std.sys.Clock, std.sys.Fs } fails { McpError } {
+    let resp = http_call(mut c, "server/discover", "{}", timeout_s, false)?
+    read_discover(resp)?
+}
+
+/// Opens the conversation over HTTP: the same negotiation as over stdio.
+priv fn http_open(mut c: HttpClient, protocol: str) needs { http.Client, std.sys.Clock, std.sys.Fs } fails { McpError } {
+    let t = c.timeout_s
+    let has_roots = !c.roots_dir.is_empty()
+    c.session = ""
+    c.protocol = ""
+    c.stateless = false
+    let info = if protocol == stateless_protocol() {
+        c.stateless = true
+        c.protocol = stateless_protocol()
+        http_discover(mut c, t)?
+    } else {
+        let first: Result<ServerInfo, McpError> = try http_initialize(mut c, has_roots, t)
+        match first {
+            .Ok(got) => got,
+            .Err(e) => {
+                // No answer at all (a timeout, sign-in required) is not a rejection.
+                if !e.answered { fail e.clone() }
+                c.stateless = true
+                c.protocol = stateless_protocol()
+                let second: Result<ServerInfo, McpError> = try http_discover(mut c, if stateless_code(e.code) || t < 10 { t } else { 10 })
+                match second {
+                    .Ok(found) => found,
+                    .Err(d) => fail rejection(e, d),
+                }
+            },
+        }
+    }
+    c.protocol = info.protocol.clone()
+    c.instructions = info.instructions.clone()
+    c.has_tools = info.has_tools
+    c.has_resources = info.has_resources
+    if !c.stateless { http_notify(mut c, "notifications/initialized", "{}") }
+}
+
+/// A request with what the transport can recover from: a session the server
+/// forgot is opened again, and a request that changes nothing is sent once
+/// more after a passing failure (Pi runtime).
+priv fn http_rpc(mut c: HttpClient, method: str, params_json: str, timeout_s: u64, progress: bool) -> str needs { http.Client, std.sys.Clock, std.sys.Fs } fails { McpError } {
+    let first: Result<str, McpError> = try http_call(mut c, method, params_json, timeout_s, progress)
+    match first {
+        .Ok(resp) => resp,
+        .Err(e) => {
+            if e.status == 404 && !c.session.is_empty() {
+                let was = c.protocol.clone()
+                http_open(mut c, if was == stateless_protocol() { was } else { "" })?
+                return http_call(mut c, method, params_json, timeout_s, progress)?
+            }
+            if e.transient && method != "tools/call" { return http_call(mut c, method, params_json, timeout_s, progress)? }
+            fail e.clone()
+        },
+    }
+}
+
+/// A request on either protocol revision (see `exchange`).
+priv fn http_exchange(mut c: HttpClient, method: str, params_json: str, timeout_s: u64, progress: bool) -> str needs { http.Client, std.sys.Clock, std.sys.Fs } fails { McpError } {
+    if !c.stateless { return http_rpc(mut c, method, params_json, timeout_s, progress)? }
+    let extra = ""
+    loop (round: u64 = 0) {
+        let resp = http_rpc(mut c, method, add_members(params_json, extra.clone()), timeout_s, progress)?
+        let more = input_answer(method, resp.clone(), c.roots_dir.clone())?
+        if more.is_empty() { break resp }
+        if round + 1 >= 16 { fail McpError { message: "MCP $method still asks for input after 16 rounds" } }
+        extra = more
+        continue(round + 1)
+    }
+}
+
+priv fn http_list_all(mut c: HttpClient, method: str, key: str) -> Vec<str> needs { http.Client, std.sys.Clock, std.sys.Fs } fails { McpError } {
+    let items: Vec<str> = []
+    let seen: Vec<str> = []
+    let cursor = ""
+    let t = c.timeout_s
+    loop (page: u64 = 0) {
+        if page >= 1000 { fail McpError { message: "MCP $method exceeded 1000 pages" } }
+        let params = if cursor.is_empty() { "{}" } else { "{\"cursor\":\"${bloodpie.rpc.esc(cursor.clone())}\"}".clone() }
+        let got = page_items(http_exchange(mut c, method, params, t, false)?, method, key)?
+        for item in got.0 { items.push(move item.clone()) }
+        if got.1.is_empty() { break }
+        if seen.contains(got.1) { fail McpError { message: "MCP $method returned duplicate cursor: ${got.1}" } }
+        seen.push(move got.1.clone())
+        cursor = got.1.clone()
+        continue(page + 1)
+    }
+    items
+}
+
+/// Lists the server's tools again; `taken` are names other servers use.
+priv fn http_refresh_tools(mut c: HttpClient, taken: Vec<str>) needs { http.Client, std.sys.Clock, std.sys.Fs } fails { McpError } {
+    let listed = tools_from_items(c.server.clone(), http_list_all(mut c, "tools/list", "tools")?, taken)
+    c.tools = listed.tools.clone()
+    c.names = listed.names.clone()
+    c.tools_stale = false
+}
+
+/// Connects to a streamable-HTTP server. A passing failure (a 408, 429 or
+/// 5xx answer, or no answer) is tried again after 250 ms and after 1 s (Pi).
+/// A server Bloodpie signs in to gets the token kept under `auth_root`.
+pub fn HttpClient.connect(cfg: ServerConfig, roots_dir: str = "", taken: Vec<str> = [], auth_root: str = "") -> HttpClient needs { http.Client, std.sys.Clock, std.sys.Fs } fails { McpError } {
+    let c = HttpClient { server: cfg.name.clone(), url: cfg.url.clone(), cfg: cfg.clone(), headers: cfg.headers.clone(), exposure: cfg.exposure.clone(), tool_exposure: cfg.tool_exposure.clone(), description: cfg.description.clone(), timeout_s: if cfg.timeout_s > 0 { cfg.timeout_s } else { DEFAULT_TIMEOUT_S }, roots_dir: roots_dir.clone() }
+    if uses_oauth(cfg.clone()) {
+        c.auth_on = true
+        c.auth_root = auth_root.clone()
+        c.auth_token = bearer_for(cfg.clone(), auth_root.clone())
+    }
+    loop (attempt: u64 = 0) {
+        let opened: Result<(), McpError> = try http_open(mut c, cfg.protocol)
+        match opened {
+            .Ok(_) => break,
+            .Err(e) => {
+                if !e.transient || attempt >= 2 { fail e.clone() }
+                std.sys.Clock.sleep(std.time.millis(if attempt == 0 { 250 } else { 1000 }))
+            },
+        }
+        continue(attempt + 1)
+    }
+    // Servers without the tools capability do not answer tools/list.
+    if c.has_tools { http_refresh_tools(mut c, taken)? }
+    c
+}
+
+/// Calls a tool by the server's own name for it (see `Client.call_tool`).
+pub fn HttpClient.call_tool(mut c: HttpClient, bare_name: str, args_json: str, dir: str = "/tmp") -> bloodpie.tools.Result needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let t = c.timeout_s
+    let server = c.server.clone()
+    let args = if args_json.trim().is_empty() { "{}" } else { args_json.clone() }
+    let called: Result<str, McpError> = try http_exchange(mut c, "tools/call", "{\"name\":\"${bloodpie.rpc.esc(bare_name.clone())}\",\"arguments\":$args}", t, true)
+    match called {
+        .Ok(resp) => convert_call_result(server, bare_name, resp, dir),
+        .Err(e) => {
+            // Nobody waits for the answer any more: tell the server to stop.
+            let rid = c.next_id - 1
+            if e.message.contains("MCP request timed out") { http_notify(mut c, "notifications/cancelled", "{\"requestId\":$rid,\"reason\":\"Request timed out\"}") }
+            if e.message.contains("MCP request aborted") { http_notify(mut c, "notifications/cancelled", "{\"requestId\":$rid,\"reason\":\"Aborted\"}") }
+            bloodpie.tools.Result { text: e.message.clone(), is_error: true }
+        },
+    }
+}
+
+/// Generic request passthrough (resources/prompts/etc.): the reply as JSON.
+pub fn HttpClient.request(mut c: HttpClient, method: str, params_json: str) -> bloodpie.tools.Result needs { http.Client, std.sys.Clock, std.sys.Fs } {
+    let t = c.timeout_s
+    let asked: Result<str, McpError> = try http_exchange(mut c, method, params_json, t, false)
+    match asked {
+        .Ok(resp) => bloodpie.tools.Result { text: resp.clone(), is_error: rpc_error(resp) is .Some(_) },
+        .Err(e) => bloodpie.tools.Result { text: e.message.clone(), is_error: true },
+    }
+}
+
+/// Whether the server still answers (see `Client.ping`).
+priv fn web_ping(mut c: HttpClient) -> bool needs { http.Client, std.sys.Clock, std.sys.Fs } {
+    let t = c.timeout_s
+    let method = if c.stateless { "server/discover" } else { "ping" }
+    let asked: Result<str, McpError> = try http_rpc(mut c, method, "{}", t, false)
+    match asked {
+        .Ok(resp) => rpc_error(resp) is .None,
+        .Err(_) => false,
+    }
+}
+
+/// Gives the session back: a DELETE the server has one second to answer.
+pub fn HttpClient.close(mut c: HttpClient) needs { http.Client } {
+    if c.session.is_empty() || c.stateless { return }
+    let _gone = try http_send(mut c, "DELETE", "", [], 1000)
+    c.session = ""
+}
+
+test "server-sent events are read by the rules" {
+    let events = parse_sse(": hello\r\nevent: message\r\nid: 7\r\nretry: 250\r\ndata: {\"a\":\r\ndata: 1}\r\n\r\ndata:second\rid\r\rdata: third\n\nevent: other\ndata: skipped\n\ndata: last")
+    assert events.len() == 5
+    assert events[0].event == "message" && events[0].id == "7" && events[0].retry_ms == 250 && events[0].data == "{\"a\":\n1}"
+    assert events[1].data == "second" && events[1].id == ""
+    assert events[2].data == "third" && events[2].event == ""
+    assert events[3].event == "other"
+    assert events[4].data == "last"
+    assert parse_sse("retry: soon\ndata: x\n\n")[0].retry_ms == 0
+    // The reply is told from a notification that came before it in the stream.
+    let stream = parse_sse("event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{\"data\":\"result\"}}\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\n")
+    assert stream.len() == 2 && !(classify(stream[0].data.clone()) is .Reply(_))
+    assert classify(stream[1].data.clone()) is .Reply(id) && id == 1 && stream[1].data == "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}"
+}
+
+test "the stateless revision repeats the method and name in headers" {
+    let call = standard_headers("tools/call", "{\"name\":\"search\",\"arguments\":{}}")
+    assert call.len() == 2 && call[0].0 == "Mcp-Method" && call[0].1 == "tools/call" && call[1].0 == "Mcp-Name" && call[1].1 == "search"
+    let read = standard_headers("resources/read", "{\"uri\":\"mem://ünï\"}")
+    assert read[1].1 == "=?base64?${std.enc.base64_str(std.bytes.of_str("mem://ünï").view_of(), .Standard)}?="
+    assert standard_headers("tools/list", "{}").len() == 1
+    assert header_value(" padded") == "=?base64?IHBhZGRlZA==?="
+}
+
+test "an HTTP status says why a request failed" {
+    assert status_error("s", false, HttpReply { status: 200 }) is .None
+    let auth = status_error("s", false, HttpReply { status: 401, challenge: "Bearer resource_metadata=\"https://x/.well-known/oauth-protected-resource\"" })
+    assert auth is .Some(a) && a.status == 401 && a.message == "mcp s: MCP server requires authentication" && a.challenge.contains("resource_metadata")
+    let scope = status_error("s", false, HttpReply { status: 403, challenge: "Bearer error=\"insufficient_scope\", scope=\"files:write\"" })
+    assert scope is .Some(sc) && sc.message.contains("requires authentication")
+    let gone = status_error("s", true, HttpReply { status: 404 })
+    assert gone is .Some(g) && g.message == "mcp s: MCP session expired"
+    let busy = status_error("s", false, HttpReply { status: 503, body: "try later" })
+    assert busy is .Some(b) && b.transient && b.message == "mcp s: MCP HTTP request failed with status 503: try later"
+    // The body is quoted up to 500 bytes, and left out when there is none.
+    assert http_failure(502, "  ") == "MCP HTTP request failed with status 502"
+    let long = http_failure(500, "y".repeat(600))
+    assert long.len() == "MCP HTTP request failed with status 500: ".len() + 500 && long.ends_with("yyy...")
+    let never = status_error("s", false, HttpReply { status: 501 })
+    assert never is .Some(n) && !n.transient
+    let other = status_error("s", false, HttpReply { status: 400, body: "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32022,\"message\":\"unsupported protocol\"}}" })
+    assert other is .Some(o) && o.answered && o.code == -32022 && o.message == "unsupported protocol"
+}

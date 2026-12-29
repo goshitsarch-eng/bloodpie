@@ -1,0 +1,264 @@
+/// Which session a start opens (Pi `createSessionManager`, `resolveSessionPath`).
+namespace bloodpie.cli
+
+/// Where a run's session lives. `fork_of` names the file a new session copies;
+/// `error` and `warning` are Pi's texts without their prefix; `quit` means the
+/// user declined and the run ends with success.
+pub struct SessionChoice { path: str = "", id: str = "", fork_of: str = "", error: str = "", warning: str = "", quit: bool = false }
+
+/// The folder a session file's header records, "" when it has none.
+priv fn recorded_cwd(file: str) -> str needs { std.sys.Fs } {
+    let read: Option<str> = try std.sys.Fs.read_text(file)
+    let .Some(text) = read else { return "" }
+    if bloodpie.session.header_of(text) is .Some(.Header { cwd, .. }) { cwd.clone() } else { "" }
+}
+
+/// This project's session whose id is exactly `id`, or "".
+pub fn local_session(root: str, cwd: str, id: str) -> str needs { std.sys.Fs } {
+    if id.is_empty() { return "" }
+    for f in bloodpie.session.session_files_in("$root/${bloodpie.session.session_dir_name(cwd.clone())}") {
+        if bloodpie.session.session_id_of_file(f.clone()) == id && recorded_cwd(f.clone()) == cwd { return f.clone() }
+    }
+    ""
+}
+
+/// A session named by path or id: its file, and the folder it was recorded in
+/// when that is another project. Pi's order: a path, this project's exact id,
+/// this project's id prefix, any project's exact id, any project's prefix.
+pub fn find_session(root: str, cwd: str, reference: str) -> (str, str) needs { std.sys.Fs } {
+    if reference.contains("/") || reference.contains("\\") || reference.ends_with(".jsonl") { return (reference.clone(), "") }
+    let exact = local_session(root.clone(), cwd.clone(), reference.clone())
+    if !exact.is_empty() { return (exact, "") }
+    let prefix = bloodpie.session.find_by_id(root.clone(), cwd.clone(), reference.clone())
+    if !prefix.is_empty() { return (prefix, "") }
+    let anywhere = ""
+    let anywhere_prefix = ""
+    for f in bloodpie.session.list_sessions(root) {
+        let id = bloodpie.session.session_id_of_file(f.clone())
+        if id == reference && anywhere.is_empty() { anywhere = f.clone() }
+        else if id.starts_with(reference) && anywhere_prefix.is_empty() { anywhere_prefix = f.clone() }
+    }
+    let found = if anywhere.is_empty() { anywhere_prefix } else { anywhere }
+    if found.is_empty() { return ("", "") }
+    let elsewhere = recorded_cwd(found.clone())
+    (found, if elsewhere == cwd { "" } else { elsewhere })
+}
+
+/// One line typed on the terminal; "" when there is none or it cannot be read.
+priv fn typed_line() -> str needs { std.sys.Stdio } {
+    let reader = std.io.StdinLineReader.new(.{})
+    let read: Option<Option<str>> = try reader.next_line()
+    let .Some(line) = read else { return "" }
+    line ?? ""
+}
+
+/// Pi `promptConfirm`: the question with ` [y/N] `, yes for `y` or `yes`.
+/// Without a terminal to ask on, the answer is no.
+priv fn confirm(question: str) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !std.sys.Stdio.is_tty(0) { return false }
+    std.sys.Stdio.write_err_bytes(std.bytes.of_str("$question [y/N] ").view_of())?
+    let answer = typed_line().trim().lower()
+    answer == "y" || answer == "yes"
+}
+
+/// One line per session for the `--resume` list outside the terminal app:
+/// (file, label), newest first, this project's only.
+pub fn resume_rows(root: str, cwd: str, now: u64) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let rows: Vec<(str, str)> = []
+    for f in bloodpie.session.session_files_in("$root/${bloodpie.session.session_dir_name(cwd.clone())}") {
+        // A damaged file is not offered; choosing it could not open it.
+        let read: Option<Vec<bloodpie.session.Entry>> = try bloodpie.session.load_for_update(f.clone(), false)
+        let .Some(entries) = move read else { continue }
+        if bloodpie.session.header_cwd(entries.clone()) != cwd { continue }
+        let label = bloodpie.session.list_label(entries.clone())
+        let detail = bloodpie.session.age_detail(bloodpie.session.message_count(entries.clone()), bloodpie.session.last_used(entries), now)
+        rows.push(move (f.clone(), "${if label.is_empty() { "(empty)" } else { label }}  ·  $detail"))
+    }
+    rows
+}
+
+/// `--resume` outside the terminal app: a numbered list on the terminal, read
+/// from standard input. Answers the chosen file, or "" when none was chosen.
+/// Everything is written to standard error so the reply stays alone on stdout.
+priv fn pick_session(rows: Vec<(str, str)>) -> str needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Resume Session")
+    let shown = if rows.len() > 30 { 30 } else { rows.len() }
+    for i in 0..shown { std.sys.Stdio.eprintln("  ${i + 1}. ${rows[i].1}") }
+    let asked: Option<()> = try std.sys.Stdio.write_err_bytes(std.bytes.of_str("Session number (empty to cancel): ").view_of())
+    if asked is .None { return "" }
+    let number = std.num.parse_u64(typed_line().trim()) ?? 0u64
+    if number == 0 || number > shown { return "" }
+    rows[number - 1].0.clone()
+}
+
+/// Resolves the session flags in Pi's order: `--fork`, `--session`, `--resume`,
+/// `--continue`, `--session-id`, else a new session.
+/// `here` is the project folder; empty means the one the program works in.
+pub fn open_session(a: Args, home: str, here: str = "") -> SessionChoice needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+    let out = SessionChoice {}
+    if a.no_session { return out }
+    let root = bloodpie.config.session_root(home.clone(), a.session_dir.clone())
+    let cwd = if here.is_empty() { bloodpie.config.work_dir() } else { here.clone() }
+    if !a.fork_from.is_empty() {
+        if !local_session(root.clone(), cwd.clone(), a.session_id.clone()).is_empty() {
+            out.error = "Session already exists with id '${a.session_id}'"
+            return out
+        }
+        let source = find_session(root.clone(), cwd.clone(), a.fork_from.clone())
+        if source.0.is_empty() { out.error = "No session found matching '${a.fork_from}'"; return out }
+        out.id = if !a.session_id.is_empty() { a.session_id.clone() } else { fresh_session_id() catch { std.os.Errno { .. } => "s-fork" } }
+        out.path = bloodpie.session.new_session_file(root, cwd, out.id.clone(), now_ms())
+        out.fork_of = source.0.clone()
+        return out
+    }
+    if !a.session.is_empty() {
+        let found = find_session(root.clone(), cwd.clone(), a.session.clone())
+        if found.0.is_empty() { out.error = "No session found matching '${a.session}'"; return out }
+        if found.1.is_empty() { out.path = found.0.clone(); return out }
+        std.sys.Stdio.eprintln("Session found in different project: ${found.1}")
+        if !confirm("Fork this session into current directory?")? {
+            std.sys.Stdio.eprintln("Aborted.")
+            out.quit = true
+            return out
+        }
+        out.id = fresh_session_id() catch { std.os.Errno { .. } => "s-fork" }
+        out.path = bloodpie.session.new_session_file(root, cwd, out.id.clone(), now_ms())
+        out.fork_of = found.0.clone()
+        return out
+    }
+    if a.resume && std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(2) {
+        let rows = resume_rows(root.clone(), cwd.clone(), now_ms())
+        let picked = if rows.is_empty() { "" } else { pick_session(rows) }
+        if picked.is_empty() {
+            std.sys.Stdio.eprintln("No session selected")
+            out.quit = true
+            return out
+        }
+        out.path = picked
+        return out
+    }
+    if a.cont || a.resume {
+        let newest = bloodpie.session.newest_session(root.clone(), cwd.clone())
+        if !newest.is_empty() { out.path = newest; return out }
+    }
+    if a.session_id_set {
+        out.id = a.session_id.clone()
+        let existing = local_session(root.clone(), cwd.clone(), a.session_id.clone())
+        if !existing.is_empty() { out.path = existing; return out }
+        out.warning = "No project session found with id '${a.session_id}'; creating a new session with that id."
+        out.path = bloodpie.session.new_session_file(root, cwd, a.session_id.clone(), now_ms())
+        return out
+    }
+    out.id = fresh_session_id() catch { std.os.Errno { .. } => "s-new" }
+    out.path = bloodpie.session.new_session_file(root, cwd, out.id.clone(), now_ms())
+    out
+}
+
+/// What `apply_start` answers when the user declined and the program leaves with success.
+pub const QUIT: str = "\u{1}quit"
+
+/// Pi's question for a session whose folder is gone, asked on the plain
+/// terminal before the app draws: 1 to continue here, 2 to fork here, 0 to
+/// cancel. Without a terminal to ask on it is 0.
+pub fn ask_missing_cwd(session_cwd: str, here: str) -> u64 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Session cwd does not exist: $session_cwd")
+    if !std.sys.Stdio.is_tty(0) { return 0 }
+    std.sys.Stdio.eprintln("  1. Continue in $here (asks again next time)")
+    std.sys.Stdio.eprintln("  2. Fork into $here (new session ID, original kept)")
+    std.sys.Stdio.eprintln("  3. Cancel")
+    let asked: Option<()> = try std.sys.Stdio.write_err_bytes(std.bytes.of_str("Choice: ").view_of())
+    if asked is .None { return 0 }
+    let line = typed_line()
+    if line.trim() == "1" { 1 } else if line.trim() == "2" { 2 } else { 0 }
+}
+
+/// Where the terminal app keeps this run's sessions, and whether the folder
+/// is the run's own and is removed when it ends: `--no-session` gets a new
+/// private folder, `--session-dir` the one it names, else ("", false).
+pub fn session_folder(options: Args) -> (str, bool) needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
+    if options.no_session {
+        let base = std.sys.Env.var("XDG_RUNTIME_DIR") ?? std.sys.Env.var("TMPDIR") ?? "/tmp"
+        let id = fresh_session_id() catch { std.os.Errno { .. } => "s-ephemeral" }
+        let dir = "$base/bloodpie-unsaved-$id"
+        let made: Option<()> = try std.sys.Fs.create_dir_mode(dir.clone(), 0o700)
+        // Without the folder the sessions would land in the real one: keep them apart or say so.
+        if made is .Some(_) { return (dir, true) }
+        return ("", false)
+    }
+    if options.session_dir.is_empty() { return ("", false) }
+    (absolute_path(options.session_dir.clone(), bloodpie.config.work_dir(), std.sys.Env.var("HOME") ?? ""), false)
+}
+
+/// The environment that makes every part of the app use `folder` for sessions.
+pub fn session_patch(folder: str) -> std.sys.EnvPatch {
+    if folder.is_empty() { return std.sys.EnvPatch.new() }
+    std.sys.EnvPatch.new().set("BLOODPIE_CODING_AGENT_SESSION_DIR", folder) catch { std.Malformed { .. } => std.sys.EnvPatch.new() }
+}
+
+priv fn session_file_for_test(root: str, cwd: str, id: str, ms: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = bloodpie.session.new_session_file(root, cwd.clone(), id.clone(), ms)
+    let slash = path.rfind("/") ?? 0
+    std.sys.Fs.make_dir_all(path[0..slash].clone())?
+    std.sys.write_text(path.clone(), "{\"type\":\"session\",\"version\":3,\"id\":\"$id\",\"timestamp\":\"2026-01-01T00:00:00.000Z\",\"cwd\":\"$cwd\"}\n")?
+    path
+}
+
+test "a session is found by path, then here, then in any project" {
+    provide { std.sys.MemFs } {
+        let here = session_file_for_test("/s", "/work/a", "abc123", 1000)?
+        let other = session_file_for_test("/s", "/work/b", "zzz999", 2000)?
+        assert find_session("/s", "/work/a", "x/y.jsonl").0 == "x/y.jsonl"
+        assert find_session("/s", "/work/a", "abc123").0 == here && find_session("/s", "/work/a", "abc123").1.is_empty()
+        assert find_session("/s", "/work/a", "abc").0 == here
+        // Another project's session is found, and says where it belongs.
+        let far = find_session("/s", "/work/a", "zzz")
+        assert far.0 == other && far.1 == "/work/b"
+        assert find_session("/s", "/work/a", "nothing").0.is_empty()
+        assert local_session("/s", "/work/a", "abc").is_empty() && local_session("/s", "/work/a", "abc123") == here
+    }
+}
+
+priv fn choice_for_test(extra: Vec<str>) -> SessionChoice needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+    let argv: Vec<str> = ["--session-dir", "/s"]
+    for e in extra { argv.push(move e.clone()) }
+    open_session(parse_args(argv), "/home/u", "/work/a")?
+}
+
+test "the session flags, in pi's order and with pi's words" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Capture } {
+        let mine = session_file_for_test("/s", "/work/a", "abc123", 1000)?
+        let far = session_file_for_test("/s", "/elsewhere", "zzz999", 2000)?
+        assert choice_for_test(["--no-session"])?.path.is_empty()
+        assert choice_for_test(["--session", "abc"])?.path == mine
+        assert choice_for_test(["--session", "nope"])?.error == "No session found matching 'nope'"
+        // Another project's session asks before forking; with no terminal the answer is no.
+        let declined = choice_for_test(["--session", "zzz"])?
+        assert declined.quit && declined.path.is_empty()
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("Session found in different project: /elsewhere")
+        let forked = choice_for_test(["--fork", "zzz"])?
+        assert forked.fork_of == far && forked.path.starts_with("/s/") && forked.path != far && !forked.id.is_empty()
+        assert choice_for_test(["--fork", "nope"])?.error == "No session found matching 'nope'"
+        assert choice_for_test(["--fork", "zzz", "--session-id", "abc123"])?.error == "Session already exists with id 'abc123'"
+        assert choice_for_test(["--fork", "zzz", "--session-id", "fresh1"])?.id == "fresh1"
+        let existing = choice_for_test(["--session-id", "abc123"])?
+        assert existing.path == mine && existing.warning.is_empty()
+        let created = choice_for_test(["--session-id", "new-one"])?
+        assert created.warning == "No project session found with id 'new-one'; creating a new session with that id." && created.path.ends_with("_new-one.jsonl")
+        assert choice_for_test(["--continue"])?.path == mine
+        // Nothing asked for: a new file for this folder.
+        let fresh = choice_for_test([])?
+        assert fresh.path != mine && fresh.path.starts_with("/s/") && fresh.fork_of.is_empty()
+    }
+}
+
+test "the terminal app's session folder follows the flags" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Random.Fixed } {
+        assert session_folder(parse_args([])).0.is_empty()
+        let named = session_folder(parse_args(["--session-dir", "/var/sessions"]))
+        assert named.0 == "/var/sessions" && !named.1
+        std.sys.Fs.make_dir_all("/tmp")?
+        let own = session_folder(parse_args(["--no-session", "--session-dir", "/var/sessions"]))
+        // --no-session wins: a folder of the run's own, removed when it ends.
+        assert own.1 && own.0.contains("bloodpie-unsaved-") && std.sys.Fs.exists(own.0.clone())?
+    }
+}

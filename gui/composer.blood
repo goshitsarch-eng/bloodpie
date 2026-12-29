@@ -1,0 +1,343 @@
+/// The composer's keys: sending, steering and queueing, the completion list,
+/// line editing with a kill ring, undo, and recall of earlier prompts.
+namespace desktop
+
+/// The rows of the draft shown at once.
+pub const DRAFT_ROWS: u64 = 8
+
+/// True when the core has `ch` with these modifiers bound to an action of its
+/// own, which then wins over line editing.
+pub fn core_owns(core: bloodpie.tuiapp.State, ch: u32, mods: ui.Mods, empty: bool) -> bool {
+    let bits: u8 = 0
+    if mods.shift { bits = bits | terminal.MOD_SHIFT }
+    if mods.opt { bits = bits | terminal.MOD_ALT }
+    if mods.ctrl || mods.cmd { bits = bits | terminal.MOD_CTRL }
+    let low = if ch >= 65 && ch <= 90 { ch + 32 } else { ch }
+    let slots: Vec<(u32, u8)> = [
+        (core.key_model_code, core.key_model_mods), (core.key_cycle_code, core.key_cycle_mods), (core.key_think_code, core.key_think_mods),
+        (core.key_toggle_code, core.key_toggle_mods), (core.key_cycle_back_code, core.key_cycle_back_mods), (core.key_interrupt_code, core.key_interrupt_mods),
+        (core.key_follow_code, core.key_follow_mods), (core.key_new_code, core.key_new_mods), (core.key_tree_code, core.key_tree_mods),
+        (core.key_fork_code, core.key_fork_mods), (core.key_resume_code, core.key_resume_mods), (core.key_expand_code, core.key_expand_mods),
+    ]
+    for slot in slots {
+        if slot.0 != 0 && slot.0 == low && slot.1 == bits { return true }
+    }
+    // Leaving is the exit key's only while there is no draft to edit.
+    empty && core.key_exit_code == low && core.key_exit_mods == bits
+}
+
+/// The column the caret is at in its row on screen.
+pub fn caret_column(text: str, width: u64, caret: u64) -> u64 {
+    let rows = desktop.wrap(text, width)
+    let row: u64 = 0
+    for i in 0..rows.len() { if rows[i].0 <= caret { row = i } }
+    let column: u64 = 0
+    let at = rows[row].0
+    while at < caret && at < text.len() {
+        column += if desktop.has_wide(text[at..desktop.next_char(text, at)]) { 2 } else { 1 }
+        at = desktop.next_char(text, at)
+    }
+    column
+}
+
+/// The offset of the character after the one at `at`.
+pub fn next_char(text: str, at: u64) -> u64 {
+    let i = at + 1
+    while i < text.len() && !text.is_char_boundary(i) { i += 1 }
+    if i > text.len() { text.len() } else { i }
+}
+
+priv fn push_kill(mut chat: desktop.Chat, text: str, backward: bool, joined: bool) {
+    if text.is_empty() { return }
+    let n = chat.kills.len()
+    if joined && n > 0 {
+        let old = chat.kills[n - 1].clone()
+        chat.kills[n - 1] = if backward { "$text$old" } else { "$old$text" }
+    } else {
+        chat.kills.push(text.clone())
+        if chat.kills.len() > 30 { let _old = chat.kills.try_remove(0) }
+    }
+    chat.killed = true
+}
+
+/// Removes text as far as `motion` goes and keeps it to yank back. Kills that
+/// follow one another join into one.
+priv fn kill(mut app: desktop.App, motion: desktop.Motion, joined: bool) {
+    let backward = motion is .WordLeft || motion is .LineStart
+    let taken = app.composer.cut(motion)
+    push_kill(mut app.chat, taken, backward, joined)
+    edited(mut app)
+}
+
+priv fn yank(mut app: desktop.App) {
+    let n = app.chat.kills.len()
+    if n == 0 { return }
+    let (from, _to) = app.composer.selection()
+    app.composer.insert(app.chat.kills[n - 1])
+    app.chat.yank_from = from
+    app.chat.yank_to = app.composer.caret
+    app.chat.yank_at = n - 1
+    app.chat.yanked = true
+    edited(mut app)
+}
+
+/// Replaces what was just yanked with the kill before it.
+priv fn yank_pop(mut app: desktop.App) {
+    let n = app.chat.kills.len()
+    if n < 2 || app.chat.yank_to == 0 || app.composer.caret != app.chat.yank_to { return }
+    app.chat.yank_at = (app.chat.yank_at + n - 1) % n
+    app.composer.anchor = app.chat.yank_from
+    app.composer.insert(app.chat.kills[app.chat.yank_at])
+    app.chat.yank_to = app.composer.caret
+    app.chat.yanked = true
+    edited(mut app)
+}
+
+test "kills join, yank brings the newest back and yank-pop the one before" {
+    let chat = desktop.Chat {}
+    push_kill(mut chat, "two", false, false)
+    push_kill(mut chat, " three", false, true)
+    assert chat.kills.len() == 1 && chat.kills[0] == "two three"
+    push_kill(mut chat, "one ", true, true)
+    assert chat.kills[0] == "one two three"
+    push_kill(mut chat, "other", false, false)
+    assert chat.kills.len() == 2
+    push_kill(mut chat, "", false, false)
+    assert chat.kills.len() == 2
+}
+
+/// Text typed into the composer.
+pub fn typed(mut app: desktop.App, text: str) {
+    if app.chat.jump != 0 {
+        let forward = app.chat.jump == 1
+        app.chat.jump = 0
+        let _found = app.composer.jump(text, forward)
+        return
+    }
+    app.composer.insert(text)
+    edited(mut app)
+}
+
+/// Sends the draft: at once when the agent is idle; while it works, as a
+/// steering message, or with `follow` as a follow-up for when it has finished.
+pub fn send(mut app: desktop.App, mut cmds: ui.Cmds<desktop.Act>, follow: bool, work_sink: std.sync.Sink<bloodpie.tuiapp.Work>, cancel_box: std.sync.Shared<std.sync.Mutex<std.tasks.CancelSource>>, steer_box: std.sync.Shared<std.sync.Mutex<Vec<str>>>, ui_box: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) needs { bloodpie.ai.Classifier, bloodpie.ai.ImageGen, bloodpie.ai.Transport, std.sys.Fs, std.sys.Process, http.Client, std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Env, bloodpie.ai.Deltas, std.sys.Stdio } {
+    if app.composer.text.trim().is_empty() { return }
+    app.chat.to_end = true
+    app.chat.pinned = true
+    if app.core.busy {
+        desktop.send_while_busy(mut app, mut cmds, follow, work_sink, cancel_box, steer_box, ui_box)
+        return
+    }
+    desktop.expand_pastes(mut app)
+    let text = app.composer.text.trim().clone()
+    if text.starts_with("!") && text.len() > 1 {
+        app.chat.shell = text.clone()
+        app.chat.shell_at = app.core.lines.len()
+    }
+    submit(mut app, mut cmds, work_sink, cancel_box, steer_box, ui_box)
+    if app.composer.text.is_empty() { desktop.remember_prompt(mut app.core.prompts, text) }
+    if !app.core.busy { app.chat.shell = "" }
+}
+
+/// Up or down a row of the draft, keeping to the column the move started in;
+/// past the first or last row, an earlier or later prompt.
+priv fn arrow_kept(mut app: desktop.App, width: u64, up: bool, extend: bool, kept: u64) {
+    let column = if kept != std.u64.MAX { kept } else { desktop.caret_column(app.composer.text, width, app.composer.caret) }
+    let step = desktop.row_step(app.composer.text, width, app.composer.caret, up, column)
+    if !extend && (app.core.recall > 0 || step is .None) {
+        desktop.push_input(mut app)
+        bloodpie.tuiapp.recall_prompt(mut app.core, up)
+        desktop.pull_input(mut app)
+    } else if step is .Some(to) {
+        app.composer.caret = to
+        if !extend { app.composer.anchor = to }
+        app.chat.column = column
+    } else {
+        app.composer.go(if up { .Start } else { .End }, extend)
+    }
+}
+
+pub fn composer_key(mut app: desktop.App, mut cmds: ui.Cmds<desktop.Act>, key: ui.KeyIn, mods: ui.Mods, width: u64, work_sink: std.sync.Sink<bloodpie.tuiapp.Work>, cancel_box: std.sync.Shared<std.sync.Mutex<std.tasks.CancelSource>>, steer_box: std.sync.Shared<std.sync.Mutex<Vec<str>>>, ui_box: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) needs { bloodpie.ai.Classifier, bloodpie.ai.ImageGen, bloodpie.ai.Transport, std.sys.Fs, std.sys.Process, http.Client, std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Env, bloodpie.ai.Deltas, std.sys.Stdio } {
+    let command = mods.ctrl || mods.cmd
+    let word = command || mods.opt
+    let kept = app.chat.column
+    app.chat.column = std.u64.MAX
+    let joined = app.chat.killed
+    app.chat.killed = false
+    app.chat.columns = width
+    if app.chat.jump != 0 && !(key is .Char { .. }) { app.chat.jump = 0 }
+    // The completion list takes the keys that move in it.
+    if desktop.popup_open(app) {
+        let files = app.chat.forced || desktop.mention_at(app.composer.text, app.composer.caret) is .Some(_)
+        match key {
+            .Up => { desktop.move_pick(mut app.chat, -1); return },
+            .Down => { desktop.move_pick(mut app.chat, 1); return },
+            .PageUp => {
+                let back = if app.chat.pick < 8 { app.chat.pick } else { 8 }
+                desktop.move_pick(mut app.chat, 0 - back.to_i64())
+                return
+            },
+            .PageDown => {
+                let left = app.chat.choices.len() - 1 - app.chat.pick
+                desktop.move_pick(mut app.chat, (if left < 8 { left } else { 8 }).to_i64())
+                return
+            },
+            .Tab => {
+                if !mods.shift {
+                    desktop.accept_choice(mut app, mut cmds, app.chat.pick, work_sink, cancel_box, steer_box, ui_box)
+                    return
+                }
+            },
+            .Enter => {
+                if files && !mods.shift && !mods.opt {
+                    desktop.accept_choice(mut app, mut cmds, app.chat.pick, work_sink, cancel_box, steer_box, ui_box)
+                    return
+                }
+                // A command: the core runs the highlighted one.
+                if !files { app.core.ac_idx = app.chat.pick }
+            },
+            .Escape => {
+                app.chat.popup_off = true
+                app.chat.forced = false
+                return
+            },
+            _ => {},
+        }
+    }
+    match key {
+        .Enter => {
+            // Shift+Enter is a new line; so is Alt+Enter while nothing runs.
+            if mods.shift || (mods.opt && !app.core.busy) { app.composer.insert("\n"); edited(mut app) }
+            else { desktop.send(mut app, mut cmds, mods.opt, work_sink, cancel_box, steer_box, ui_box) }
+        },
+        .Tab => {
+            if mods.shift || app.composer.text.starts_with("/") {
+                core_key(mut app, mut cmds, key, mods, work_sink, cancel_box, steer_box, ui_box)
+            } else {
+                // Paths complete on Tab with no `@`; one answer is taken at once.
+                app.chat.forced = true
+                app.chat.popup_off = false
+                desktop.refresh_choices(mut app)
+                if app.chat.choices.len() == 1 { desktop.accept_choice(mut app, mut cmds, 0, work_sink, cancel_box, steer_box, ui_box) }
+            }
+        },
+        .Escape => {
+            if app.core.busy { desktop.stop(mut app, mut cmds, work_sink, cancel_box, steer_box, ui_box) }
+            else { core_key(mut app, mut cmds, key, mods, work_sink, cancel_box, steer_box, ui_box) }
+        },
+        .Space => { if !command { app.composer.insert(" "); edited(mut app) } },
+        .Backspace => {
+            let plain = app.composer.anchor == app.composer.caret
+            if plain && desktop.marker_before(app.composer.text, app.composer.caret) is .Some(start) {
+                // A paste marker goes as one piece.
+                app.composer.anchor = start
+                app.composer.backspace()
+                edited(mut app)
+            } else if word && plain {
+                kill(mut app, .WordLeft, joined)
+            } else {
+                app.composer.backspace()
+                edited(mut app)
+            }
+        },
+        .Delete => {
+            if word && app.composer.anchor == app.composer.caret { kill(mut app, .WordRight, joined) }
+            else { app.composer.delete_forward(); edited(mut app) }
+        },
+        .Left => app.composer.go(if word { .WordLeft } else { .Left }, mods.shift),
+        .Right => app.composer.go(if word { .WordRight } else { .Right }, mods.shift),
+        .Home => app.composer.go(if command { .Start } else { .LineStart }, mods.shift),
+        .End => app.composer.go(if command { .End } else { .LineEnd }, mods.shift),
+        .Up => {
+            // Alt+Up takes back everything that waits to be sent.
+            if mods.opt && !command { cmds.send(desktop.Act.Chat { act: .RestoreQueue }) }
+            else { arrow_kept(mut app, width, true, mods.shift, kept) }
+        },
+        .Down => arrow_kept(mut app, width, false, mods.shift, kept),
+        .PageUp => {
+            if desktop.wrap(app.composer.text, width).len() > DRAFT_ROWS {
+                for _ in 0..DRAFT_ROWS {
+                    if desktop.row_step(app.composer.text, width, app.composer.caret, true) is .Some(to) { app.composer.caret = to; app.composer.anchor = to }
+                }
+            } else { app.chat.page = -0.85 }
+        },
+        .PageDown => {
+            if desktop.wrap(app.composer.text, width).len() > DRAFT_ROWS {
+                for _ in 0..DRAFT_ROWS {
+                    if desktop.row_step(app.composer.text, width, app.composer.caret, false) is .Some(to) { app.composer.caret = to; app.composer.anchor = to }
+                }
+            } else { app.chat.page = 0.85 }
+        },
+        .Char { ch } => {
+            let low = if ch >= 65 && ch <= 90 { ch + 32 } else { ch }
+            let empty = app.composer.text.is_empty()
+            if command && mods.shift && low == 'z' { desktop.redo(mut app) }
+            else if command && !mods.opt && (low == 'z' || low == '-') { desktop.undo(mut app) }
+            else if command && mods.shift && low == 'c' {
+                // The last reply, whole.
+                let at = desktop.last_reply(app)
+                if at < app.core.lines.len() { app.copy_out = app.core.lines[at].clone() }
+            }
+            else if command && low == 'a' && !mods.opt { app.composer.select_all() }
+            else if command && low == 'v' {
+                let files = desktop.clipboard_files()
+                if files.is_empty() { app.paste_wanted = true } else { desktop.paste_paths(mut app, files) }
+            }
+            else if command && (low == 'c' || low == 'x') && !mods.opt {
+                let chosen = app.composer.selected()
+                if !chosen.is_empty() {
+                    app.copy_out = chosen
+                    if low == 'x' { app.composer.insert(""); edited(mut app) }
+                } else if low == 'c' && app.core.busy {
+                    desktop.stop(mut app, mut cmds, work_sink, cancel_box, steer_box, ui_box)
+                } else if low == 'c' && !empty {
+                    // As in Pi, Ctrl+C clears the draft; undo brings it back.
+                    app.composer = desktop.Buffer {}
+                    edited(mut app)
+                }
+            }
+            else if desktop.core_owns(app.core, ch, mods, empty) { core_key(mut app, mut cmds, key, mods, work_sink, cancel_box, steer_box, ui_box) }
+            else if command && mods.opt && low == ']' { app.chat.jump = 2 }
+            else if command && !mods.opt {
+                if low == 'b' { app.composer.go(.Left, mods.shift) }
+                else if low == 'f' { app.composer.go(.Right, mods.shift) }
+                else if low == 'e' { app.composer.go(.LineEnd, mods.shift) }
+                else if low == 'k' { kill(mut app, .LineEnd, joined) }
+                else if low == 'u' { kill(mut app, .LineStart, joined) }
+                else if low == 'w' { kill(mut app, .WordLeft, joined) }
+                else if low == 'y' { yank(mut app) }
+                else if low == 'd' && !empty { app.composer.delete_forward(); edited(mut app) }
+                else if low == ']' { app.chat.jump = 1 }
+                else if low == 'j' { app.composer.insert("\n"); edited(mut app) }
+                else { core_key(mut app, mut cmds, key, mods, work_sink, cancel_box, steer_box, ui_box) }
+            }
+            else if mods.opt && !command {
+                if low == 'b' { app.composer.go(.WordLeft, mods.shift) }
+                else if low == 'f' { app.composer.go(.WordRight, mods.shift) }
+                else if low == 'd' { kill(mut app, .WordRight, joined) }
+                else if low == 'y' { yank_pop(mut app) }
+                else { core_key(mut app, mut cmds, key, mods, work_sink, cancel_box, steer_box, ui_box) }
+            }
+            else if command { core_key(mut app, mut cmds, key, mods, work_sink, cancel_box, steer_box, ui_box) }
+        },
+        _ => core_key(mut app, mut cmds, key, mods, work_sink, cancel_box, steer_box, ui_box),
+    }
+}
+
+test "the core's own keys win over line editing, and the exit key only on an empty draft" {
+    let core = bloodpie.tuiapp.State.new()
+    // Ctrl+O expands tool output and Ctrl+T shows thinking in the core.
+    assert desktop.core_owns(core, 'o', ui.Mods { ctrl: true }, false)
+    assert desktop.core_owns(core, 't', ui.Mods { ctrl: true }, false)
+    assert !desktop.core_owns(core, 'k', ui.Mods { ctrl: true }, false)
+    assert !desktop.core_owns(core, 'o', ui.Mods {}, false)
+    assert desktop.core_owns(core, 'd', ui.Mods { ctrl: true }, true)
+    assert !desktop.core_owns(core, 'd', ui.Mods { ctrl: true }, false)
+}
+
+test "the caret's column counts what is on its row" {
+    assert desktop.caret_column("alpha beta gamma", 10, 9) == 3
+    assert desktop.caret_column("abc", 10, 3) == 3
+    assert desktop.caret_column("", 10, 0) == 0
+    assert desktop.caret_column("a\u{65E5}b", 10, 4) == 3
+}

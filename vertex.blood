@@ -2,7 +2,8 @@ namespace bloodpie.vertex
 
 // Google Vertex AI ADC: service-account RS256 JWT -> access token.
 // Blood (std + jwt pkg) has no RSA signing, so the signature is produced
-// by the system openssl (dgst -sha256 -sign).
+// by the system openssl (dgst -sha256 -sign). The private key goes to
+// openssl on a pipe; it is never written to a file.
 pub struct ServiceAccount {
     client_email: str,
     private_key: str,
@@ -36,33 +37,15 @@ pub fn jwt_signing_input(email: str, scope: str, aud: str, iat: i64, exp: i64) -
 
 fn empty_bytes() -> Vec<u8> { [] }
 
-fn run_ok(program: str, args: Vec<str>) -> str needs { std.sys.Process } {
-    let cmd = std.sys.command(program)
-    cmd.args = args.clone()
-    let o = std.sys.Process.run(cmd) catch {
-        std.sys.Nonzero { .. } => return "",
-        std.sys.IoError { .. } => return "",
-    }
-    o.stdout.clone()
-}
-
 /// RS256-sign via openssl; returns base64url signature ("" on failure).
-pub fn rs256_sign(input: str, pem: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
-    let key_path = ".bloodpie-vertex-key.pem"
-    let in_path = ".bloodpie-vertex-input"
-    let sig_path = ".bloodpie-vertex-sig"
-    std.sys.write_text(key_path, pem)?
-    std.sys.write_text(in_path, input)?
-    let signed = !run_ok("openssl", ["dgst", "-sha256", "-sign", key_path.clone(), "-out", sig_path.clone(), in_path.clone()]).is_empty() || (try { std.sys.Fs.exists(sig_path)? } catch { std.sys.IoError { .. } => false })
-    let b64 = if signed { run_ok("openssl", ["base64", "-A", "-in", sig_path.clone()]).trim() } else { "" }
-    let _a = try std.sys.Fs.remove(key_path)
-    let _b = try std.sys.Fs.remove(in_path)
-    let _c = try std.sys.Fs.remove(sig_path)
-    b64.replace("+", "-").replace("/", "_").replace("=", "").replace("\n", "")
+/// Holds no file-system capability: nothing is written anywhere.
+pub fn rs256_sign(input: str, pem: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let sig = bloodpie.oauth.openssl_sign(input, pem)?
+    if sig.is_empty() { "" } else { b64url(sig) }
 }
 
 /// Full ADC exchange; returns the access token or an error message.
-pub fn adc_access_token(sa: ServiceAccount) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } fails { std.sys.IoError } {
+pub fn adc_access_token(sa: ServiceAccount) -> str needs { std.sys.Process, std.sys.Clock, http.Client } fails { std.sys.IoError } {
     let now = std.sys.Clock.wall().ns / 1_000_000_000
     let input = jwt_signing_input(sa.client_email.clone(), "https://www.googleapis.com/auth/cloud-platform", sa.token_uri.clone(), now, now + 3600)
     let sig = rs256_sign(input.clone(), sa.private_key.clone())?
@@ -73,16 +56,201 @@ pub fn adc_access_token(sa: ServiceAccount) -> str needs { std.sys.Fs, std.sys.P
     bloodpie.tools.json_str(std.bytes.to_str(reply.view_of()) catch { std.Malformed { .. } => "" }, "access_token")
 }
 
-/// ADC from $GOOGLE_APPLICATION_CREDENTIALS; composite "token|project|location".
+/// `gcloud auth application-default login` credentials.
+pub struct UserCredentials { client_id: str, client_secret: str, refresh_token: str }
+
+pub fn parse_authorized_user(json: str) -> Option<UserCredentials> {
+    try {
+        let root = std.json.Cursor.new(std.bytes.of_str(json.clone()).view_of())
+        let kind = root.opt_str("type")? ?? ""
+        let id = root.opt_str("client_id")? ?? ""
+        let refresh = root.opt_str("refresh_token")? ?? ""
+        if kind != "authorized_user" || id.is_empty() || refresh.is_empty() { .None } else {
+            .Some(UserCredentials { client_id: id, client_secret: root.opt_str("client_secret")? ?? "", refresh_token: refresh })
+        }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+fn enc(v: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, v, .Component)
+    out
+}
+
+/// Access token for user credentials: Google's refresh-token grant ("" on failure).
+pub fn user_access_token(u: UserCredentials) -> str needs { http.Client } {
+    let form = "grant_type=refresh_token&client_id=${enc(u.client_id.clone())}&client_secret=${enc(u.client_secret.clone())}&refresh_token=${enc(u.refresh_token.clone())}"
+    let reply = try { bloodpie.oauth.post_form("https://oauth2.googleapis.com/token", form)? } catch { bloodpie.oauth.OAuthError { .. } => empty_bytes() }
+    let text: Option<str> = try { std.bytes.to_str(reply.view_of())? }
+    bloodpie.tools.json_str(text ?? "", "access_token")
+}
+
+/// Pi's default place for application-default credentials.
+pub fn default_adc_path(home: str) -> str { "$home/.config/gcloud/application_default_credentials.json" }
+
+/// What Vertex is configured with: an API key, or a credentials file with a
+/// project and a location.
+pub struct Ambient { key: str = "", credentials_path: str = "", project: str = "", location: str = "" }
+
+fn setting(root: str, name: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let stored = bloodpie.config.auth_env_in(root, "google-vertex", name.clone())
+    if stored.is_empty() { (std.sys.Env.var(name) ?? "").trim().clone() } else { stored }
+}
+
+/// Pi `vertexAuth.resolve`: the stored credential (`key`, and `env` for the
+/// project, location and credentials file) wins over the environment
+/// (`GOOGLE_CLOUD_API_KEY`, `GOOGLE_APPLICATION_CREDENTIALS`,
+/// `GOOGLE_CLOUD_PROJECT` or `GCLOUD_PROJECT`, `GOOGLE_CLOUD_LOCATION`).
+pub fn ambient(root: str, home: str) -> Ambient needs { std.sys.Env, std.sys.Fs } {
+    let stored_key = bloodpie.config.auth_key_in(root.clone(), "google-vertex")
+    let key = if stored_key.is_empty() { (std.sys.Env.var("GOOGLE_CLOUD_API_KEY") ?? "").trim().clone() } else { stored_key }
+    let named = setting(root.clone(), "GOOGLE_APPLICATION_CREDENTIALS")
+    let path = if named.is_empty() { default_adc_path(home.clone()) } else if named.starts_with("~/") { "$home/${named[2..named.len()]}".clone() } else { named }
+    let chosen = setting(root.clone(), "GOOGLE_CLOUD_PROJECT")
+    let project = if chosen.is_empty() { (std.sys.Env.var("GCLOUD_PROJECT") ?? "").trim().clone() } else { chosen }
+    Ambient { key, credentials_path: path, project, location: setting(root, "GOOGLE_CLOUD_LOCATION") }
+}
+
+fn file_there(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+}
+
+/// Pi: Vertex counts as configured with an API key, or with a credentials
+/// file plus a project and a location.
+pub fn configured(a: Ambient) -> bool needs { std.sys.Fs } {
+    !a.key.is_empty() || (file_there(a.credentials_path.clone()) && !a.project.is_empty() && !a.location.is_empty())
+}
+
+/// Why a credentials file that is there cannot be used, "" otherwise (Pi
+/// `resolveProject` and `resolveLocation`).
+pub fn problem(a: Ambient) -> str needs { std.sys.Fs } {
+    if !a.key.is_empty() || !file_there(a.credentials_path.clone()) { return "" }
+    if a.project.is_empty() { return "Vertex AI requires a project ID. Set GOOGLE_CLOUD_PROJECT/GCLOUD_PROJECT or pass project in options." }
+    if a.location.is_empty() { return "Vertex AI requires a location. Set GOOGLE_CLOUD_LOCATION or pass location in options." }
+    ""
+}
+
+/// How long an exchanged token is used: fifty minutes of Google's hour.
+pub const TOKEN_USE_MS: u64 = 3000000
+
+pub fn token_path(root: str) -> str { "$root/vertex-token.json" }
+
+/// What an exchanged token belongs to: the credentials file, the project
+/// and the location.
+pub fn source_of(a: Ambient) -> str { "${a.credentials_path}|${a.project}|${a.location}" }
+
+/// The token kept from the last exchange for `source`, while it is still
+/// good at `now` (ms): "token|project|location", else "".
+pub fn kept_token(root: str, source: str, now: u64) -> str needs { std.sys.Fs } {
+    let read: Option<str> = try { std.sys.Fs.read_text(token_path(root))? }
+    let text = read ?? ""
+    if text.is_empty() { return "" }
+    let got: Option<(str, str, u64)> = try {
+        let doc = std.json.Cursor.new(std.bytes.of_str(text).view_of())
+        (doc.opt_str("source")? ?? "", doc.opt_str("token")? ?? "", doc.opt_u64("mintedAt")? ?? 0)
+    }
+    match got {
+        .Some(g) => if g.0 == source && !g.1.is_empty() && now >= g.2 && now - g.2 < TOKEN_USE_MS { g.1.clone() } else { "" },
+        .None => "",
+    }
+}
+
+/// Exchange the credentials that `source` names (file, project, location)
+/// for "token|project|location", unless the token kept from the last
+/// exchange is still good. The token is kept in the agent directory,
+/// readable by the user only, like auth.json, and used for fifty minutes:
+/// a long session asks again in time, and a new start does not ask at all.
+/// Needs no environment, so the transport can call it during a session.
+pub fn exchange(root: str, source: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } fails { std.sys.IoError } {
+    let parts = source.split("|")
+    if parts.len() != 3 { return "" }
+    let path = parts.get_cloned(0) ?? ""
+    let project = parts.get_cloned(1) ?? ""
+    let location = parts.get_cloned(2) ?? ""
+    let now = (std.sys.Clock.wall().ns / 1000000).to_u64()
+    let kept = kept_token(root.clone(), source.clone(), now)
+    if !kept.is_empty() { return kept }
+    let read: Option<str> = try { std.sys.Fs.read_text(path)? }
+    let text = match read { .Some(t) => t, .None => return "" }
+    let tok = match parse_service_account(text.clone()) {
+        .Some(sa) => adc_access_token(sa)?,
+        .None => match parse_authorized_user(text) {
+            .Some(u) => user_access_token(u),
+            .None => "",
+        },
+    }
+    if tok.is_empty() { return "" }
+    let composite = "$tok|$project|$location"
+    // A token that cannot be kept is still good for this run: it is exchanged again at the next start.
+    bloodpie.config.write_private(token_path(root), "{\"source\":\"${bloodpie.rpc.esc(source)}\",\"token\":\"${bloodpie.rpc.esc(composite.clone())}\",\"mintedAt\":$now}") catch {
+        std.sys.IoError { .. } => return composite,
+    }
+    composite
+}
+
+/// The credential the transport uses: the API key itself, or
+/// "token|project|location" from the credentials file (a service account
+/// or user credentials). "" when Vertex is not configured or no token could
+/// be had.
+pub fn resolve(root: str, home: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } fails { std.sys.IoError } {
+    let a = ambient(root.clone(), home)
+    if !a.key.is_empty() { return a.key.clone() }
+    if !configured(a.clone()) { return "" }
+    exchange(root, source_of(a))?
+}
+
+/// The same for the user's own agent directory.
 pub fn adc_from_env() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } fails { std.sys.IoError } {
-    let path = std.sys.Env.var("GOOGLE_APPLICATION_CREDENTIALS") ?? ""
-    if path.is_empty() { return "" }
-    let text = try { std.sys.Fs.read_text(path.clone())? } catch { _ => return "" }
-    let sa = match parse_service_account(text) { .Some(sa) => sa, .None => return "" }
-    let project = std.sys.Env.var("GOOGLE_CLOUD_PROJECT") ?? sa.project_id.clone()
-    let location = std.sys.Env.var("GOOGLE_CLOUD_LOCATION") ?? "us-central1"
-    let tok = adc_access_token(sa)?
-    if tok.is_empty() { "" } else { "$tok|$project|$location" }
+    let home = std.sys.Env.var("HOME") ?? ""
+    resolve(bloodpie.config.agent_root(home.clone()), home)?
+}
+
+test "Vertex takes an API key, user credentials or a service account, with project and location as Pi requires" {
+    let user_file = "{\"type\":\"authorized_user\",\"client_id\":\"cid\",\"client_secret\":\"s&c\",\"refresh_token\":\"1//rt\"}"
+    assert parse_authorized_user(user_file) is .Some(_) && parse_authorized_user("{\"type\":\"service_account\",\"client_id\":\"c\",\"refresh_token\":\"r\"}") is .None && parse_authorized_user("nope") is .None
+    assert default_adc_path("/home/u") == "/home/u/.config/gcloud/application_default_credentials.json"
+    // The environment: an API key alone is enough.
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("GOOGLE_CLOUD_API_KEY", " env-key ")])?), std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        let a = ambient("/agent", "/home/u")
+        assert a.key == "env-key" && configured(a.clone()) && problem(a).is_empty() && resolve("/agent", "/home/u")? == "env-key"
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+    // gcloud's default file: needs a project (GCLOUD_PROJECT counts) and a location, and is exchanged for a token.
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("GCLOUD_PROJECT", "proj-1")])?), std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        std.sys.Fs.make_dir_all("/home/u/.config/gcloud")?
+        std.sys.Fs.make_dir_all("/agent")?
+        assert !configured(ambient("/agent", "/home/u")) && problem(ambient("/agent", "/home/u")).is_empty()
+        std.sys.write_text("/home/u/.config/gcloud/application_default_credentials.json", user_file)?
+        let partly = ambient("/agent", "/home/u")
+        assert partly.project == "proj-1" && !configured(partly.clone()) && problem(partly) == "Vertex AI requires a location. Set GOOGLE_CLOUD_LOCATION or pass location in options."
+        assert resolve("/agent", "/home/u")?.is_empty() && http.ClientStubCtrl.request_count() == 0
+        // The stored credential's env supplies the rest, and wins over the environment's project.
+        bloodpie.signin.save_key("/agent", "google-vertex", [("GOOGLE_CLOUD_PROJECT", "proj-stored"), ("GOOGLE_CLOUD_LOCATION", "europe-west4")])?
+        let whole = ambient("/agent", "/home/u")
+        assert whole.project == "proj-stored" && whole.location == "europe-west4" && configured(whole.clone()) && problem(whole).is_empty()
+        http.ClientStubCtrl.on_post("/token", 200, "{\"access_token\":\"ya29.user\",\"expires_in\":3599}")
+        assert resolve("/agent", "/home/u")? == "ya29.user|proj-stored|europe-west4"
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1 && sent[0].url == "https://oauth2.googleapis.com/token"
+        if sent[0].body is .Text { data: body } {
+            assert body == "grant_type=refresh_token&client_id=cid&client_secret=s%26c&refresh_token=1%2F%2Frt"
+        } else { assert false }
+        // Kept for fifty minutes, for these credentials only: no second exchange until then.
+        assert resolve("/agent", "/home/u")? == "ya29.user|proj-stored|europe-west4" && http.ClientStubCtrl.request_count() == 1
+        let source = source_of(ambient("/agent", "/home/u"))
+        assert source == "/home/u/.config/gcloud/application_default_credentials.json|proj-stored|europe-west4"
+        assert kept_token("/agent", source.clone(), 2999999) == "ya29.user|proj-stored|europe-west4" && kept_token("/agent", source, 3000000).is_empty() && kept_token("/agent", "other|p|l", 0).is_empty()
+        // A stored API key wins over the credentials file.
+        bloodpie.signin.save_key("/agent", "google-vertex", [("key", "stored-key")])?
+        assert resolve("/agent", "/home/u")? == "stored-key"
+    }
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("GOOGLE_CLOUD_PROJECT", "p")])?), std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/u/.config/gcloud")?
+        std.sys.write_text("/home/u/.config/gcloud/application_default_credentials.json", "{}")?
+        assert problem(Ambient { credentials_path: "/home/u/.config/gcloud/application_default_credentials.json", location: "us-east5" }) == "Vertex AI requires a project ID. Set GOOGLE_CLOUD_PROJECT/GCLOUD_PROJECT or pass project in options."
+    }
 }
 
 test "vertex jwt" {
@@ -93,24 +261,50 @@ test "vertex jwt" {
     assert sa.token_uri == "https://oauth2.googleapis.com/token"
 }
 
+priv fn openssl_out(args: Vec<str>) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("openssl")
+    cmd.args = args.clone()
+    let o = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { .. } => return "",
+        std.sys.IoError { .. } => return "",
+    }
+    "${o.stdout}${o.stderr}"
+}
+
+/// The public key of a PEM private key, derived by openssl over a pipe.
+priv fn public_pem(pem: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    bloodpie.oauth.run_fed("openssl", ["pkey", "-pubout"], pem)?
+}
+
 test "rs256 sign+verify via openssl" {
     provide { std.sys.Host } {
-    let _gen = run_ok("openssl", ["genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", ".bloodpie-test-key.pem"])
-    let _pub = run_ok("openssl", ["pkey", "-in", ".bloodpie-test-key.pem", "-pubout", "-out", ".bloodpie-test-pub.pem"])
-    let pem = std.sys.Fs.read_text(".bloodpie-test-key.pem")?
-    let input = jwt_signing_input("svc@x", "scope", "aud", 1, 2)
-    let sig = rs256_sign(input, pem)?
-    assert sig.len() > 300
-    std.sys.write_text(".bloodpie-test-input", input)?
-    let std64 = sig.replace("-", "+").replace("_", "/")
-    while std64.len() % 4 != 0 { std64.push("=") }
-    let raw = std.enc.base64_decode_vec(std.bytes.of_str(std64).view_of(), .Standard)?
-    std.sys.Fs.write(".bloodpie-test-sig", raw)?
-    let verdict = run_ok("openssl", ["dgst", "-sha256", "-verify", ".bloodpie-test-pub.pem", "-signature", ".bloodpie-test-sig", ".bloodpie-test-input"])
-    let _a = try std.sys.Fs.remove(".bloodpie-test-key.pem")
-    let _b = try std.sys.Fs.remove(".bloodpie-test-pub.pem")
-    let _c = try std.sys.Fs.remove(".bloodpie-test-input")
-    let _d = try std.sys.Fs.remove(".bloodpie-test-sig")
-    assert verdict.contains("Verified OK")
+        // A throw-away key, kept in memory. Only public material (the public
+        // key, the signature, the signed text) goes into a private folder
+        // under the system temp directory for openssl to verify.
+        let pem = openssl_out(["genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048"])
+        assert pem.contains("PRIVATE KEY")
+        let input = jwt_signing_input("svc@x", "scope", "aud", 1, 2)
+        let sig = rs256_sign(input.clone(), pem.clone())?
+        assert sig.len() > 300
+        let dir = "${std.sys.temp_dir()}/bloodpie-vertex-test-${std.sys.Process.pid()}"
+        let _old = try std.sys.Fs.remove_tree(dir.clone())
+        std.sys.Fs.create_dir_mode(dir.clone(), 448)?
+        let std64 = sig.replace("-", "+").replace("_", "/")
+        while std64.len() % 4 != 0 { std64.push("=") }
+        let raw = std.enc.base64_decode_vec(std.bytes.of_str(std64).view_of(), .Standard)?
+        std.sys.Fs.write("$dir/sig", raw)?
+        std.sys.write_text("$dir/input", input)?
+        // RS256 is deterministic: the same key and text give the same signature.
+        assert rs256_sign(jwt_signing_input("svc@x", "scope", "aud", 1, 2), pem.clone())? == sig
+        let pubkey = public_pem(pem.clone())?
+        std.sys.write_text("$dir/pub.pem", pubkey)?
+        let verdict = openssl_out(["dgst", "-sha256", "-verify", "$dir/pub.pem", "-signature", "$dir/sig", "$dir/input"])
+        let _gone = try std.sys.Fs.remove_tree(dir)
+        assert verdict.contains("Verified OK")
+        // Nothing was written beside the program: no key, no input, no signature.
+        for name in [".bloodpie-vertex-key.pem", ".bloodpie-vertex-input", ".bloodpie-vertex-sig"] {
+            assert !(std.sys.Fs.exists(name) catch { std.sys.IoError { .. } => false })
+        }
+        assert rs256_sign("text", "not a key")?.is_empty()
     }
 }
