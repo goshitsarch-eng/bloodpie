@@ -1,0 +1,978 @@
+/// Gitignore-aware tree listing (`listFiles`, EN-17) and indexed fuzzy file
+/// search (`searchOpen`, `searchQuery`, `complete`, EN-18) for `bloodpie env`.
+namespace bloodpie.env
+
+priv const LIST_DEFAULT_MAX_ENTRIES: u64 = 50_000
+priv const LIST_DEFAULT_MAX_BYTES: u64 = 4_194_304
+priv const SEARCH_DEFAULT_MAX_ENTRIES: u64 = 500_000
+priv const SEARCH_DEFAULT_LIMIT: u64 = 20
+priv const SEARCH_MAX_LIMIT: u64 = 200
+priv const SEARCH_HIDDEN_COST: u64 = 3
+priv const IGNORE_MAX_BYTES: u64 = 4_194_304
+
+/// Score tiers matching upstream `daemon/src/search.rs`.
+priv const TIER: u64 = 65_536
+priv const EXACT_BASE: u64 = 3 * 65_536
+priv const NAME_MATCH_BONUS: u64 = 16
+priv const ROOT_PARENT: u64 = std.u64.MAX
+
+// ---- Compact gitignore(5) matcher (shared by listFiles and SearchIndex) ----
+
+priv struct EnvGlobRule {
+    parts: Vec<str>,
+    negate: bool = false,
+    dir_only: bool = false,
+    anchored: bool = false,
+}
+
+priv struct EnvIgnoreFile {
+    rules: Vec<EnvGlobRule> = [],
+    above: Vec<str> = [],
+    depth: u64 = 0,
+}
+
+priv struct EnvIgnoreLevel {
+    has_git: bool = false,
+    gitignore: EnvIgnoreFile = EnvIgnoreFile {},
+    exclude: EnvIgnoreFile = EnvIgnoreFile {},
+}
+
+priv fn env_join_child(dir: str, name: str) -> str {
+    if dir == "/" { "/$name" } else if dir.ends_with("/") { "$dir$name" } else { "$dir/$name" }
+}
+
+priv fn env_glob_part(pat: str, name: str) -> bool {
+    let pn = pat.len()
+    let tn = name.len()
+    let p: u64 = 0
+    let t: u64 = 0
+    let star_p = std.u64.MAX
+    let star_t: u64 = 0
+    while t < tn {
+        if p < pn && pat.byte(p) == '*' {
+            star_p = p
+            star_t = t
+            p += 1
+            continue
+        }
+        if p < pn && pat.byte(p) == '?' {
+            p += 1
+            t += 1
+            continue
+        }
+        if p < pn && pat.byte(p) == '\\' && p + 1 < pn {
+            if pat.byte(p + 1) == name.byte(t) {
+                p += 2
+                t += 1
+                continue
+            }
+        } else if p < pn && pat.byte(p) == name.byte(t) {
+            p += 1
+            t += 1
+            continue
+        }
+        if star_p == std.u64.MAX { return false }
+        star_t += 1
+        p = star_p + 1
+        t = star_t
+    }
+    while p < pn && pat.byte(p) == '*' { p += 1 }
+    p == pn
+}
+
+priv fn env_glob_path(pats: Vec<str>, parts: Vec<str>) -> bool {
+    let pn = pats.len()
+    let sn = parts.len()
+    let p: u64 = 0
+    let s: u64 = 0
+    let star_p = std.u64.MAX
+    let star_s: u64 = 0
+    while s < sn {
+        if p < pn && pats[p] == "**" {
+            star_p = p
+            star_s = s
+            p += 1
+            continue
+        }
+        if p < pn && env_glob_part(pats[p], parts[s]) {
+            p += 1
+            s += 1
+            continue
+        }
+        if star_p == std.u64.MAX { return false }
+        star_s += 1
+        p = star_p + 1
+        s = star_s
+    }
+    while p < pn && pats[p] == "**" { p += 1 }
+    p == pn
+}
+
+priv fn env_parse_ignore(text: str, above: Vec<str>, depth: u64) -> EnvIgnoreFile {
+    let rules: Vec<EnvGlobRule> = []
+    let bom = std.text.from_scalar(65279)
+    let body = if text.starts_with(bom.clone()) { text[bom.len()..text.len()].clone() } else { text.clone() }
+    for raw in body.split("\n") {
+        let line = if raw.ends_with("\r") { raw[0..raw.len() - 1].clone() } else { raw.clone() }
+        while line.ends_with(" ") && !line.ends_with("\\ ") { line = line[0..line.len() - 1].clone() }
+        if line.is_empty() || line.starts_with("#") { continue }
+        let negate = line.starts_with("!")
+        if negate || line.starts_with("\\!") || line.starts_with("\\#") { line = line[1..line.len()].clone() }
+        let dir_only = line.ends_with("/")
+        if dir_only { line = line[0..line.len() - 1].clone() }
+        let anchored = line.contains("/")
+        if line.starts_with("/") { line = line[1..line.len()].clone() }
+        if line.is_empty() { continue }
+        let parts = line.split("/")
+        if !parts.is_empty() && parts[parts.len() - 1] == "**" { parts.push("*") }
+        rules.push(move EnvGlobRule { parts, negate, dir_only, anchored })
+    }
+    EnvIgnoreFile { rules, above: above.clone(), depth }
+}
+
+priv fn EnvIgnoreFile.verdict(f: EnvIgnoreFile, parts: Vec<str>, is_dir: bool) -> u8 {
+    if f.rules.is_empty() { return 0 }
+    let leaf: Vec<str> = [parts[parts.len() - 1].clone()]
+    let full: Vec<str> = []
+    let i = f.rules.len()
+    while i > 0 {
+        i -= 1
+        if f.rules[i].dir_only && !is_dir { continue }
+        let hit = if f.rules[i].anchored {
+            if full.is_empty() {
+                for a in f.above { full.push(a.clone()) }
+                for k in f.depth..parts.len() { full.push(parts[k].clone()) }
+            }
+            env_glob_path(f.rules[i].parts, full)
+        } else {
+            env_glob_part(f.rules[i].parts[0], leaf[0])
+        }
+        if hit { return if f.rules[i].negate { 2 } else { 1 } }
+    }
+    0
+}
+
+priv fn env_read_ignore(path: str, above: Vec<str>, depth: u64) -> EnvIgnoreFile needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, IGNORE_MAX_BYTES) catch {
+        std.sys.IoError { .. } => return EnvIgnoreFile {},
+    }
+    env_parse_ignore(std.text.from_utf8_lossy(bytes.view_of()), above, depth)
+}
+
+priv fn env_global_ignore(home: str) -> EnvIgnoreFile needs { std.sys.Fs } {
+    if home.is_empty() { return EnvIgnoreFile {} }
+    for config in ["$home/.gitconfig", "$home/.config/git/config"] {
+        let bytes = std.sys.Fs.read_regular_bounded(config, IGNORE_MAX_BYTES) catch {
+            std.sys.IoError { .. } => continue,
+        }
+        let text = std.text.from_utf8_lossy(bytes.view_of())
+        let in_core = false
+        for raw in text.split("\n") {
+            let line = raw.trim()
+            if line.starts_with("[") {
+                in_core = std.text.lower(line).starts_with("[core]")
+                continue
+            }
+            let eq = line.find("=") ?? std.u64.MAX
+            if !in_core || eq == std.u64.MAX { continue }
+            if std.text.lower(line[0..eq].trim()) != "excludesfile" { continue }
+            let val = line[eq + 1..line.len()].trim()
+            if val.len() >= 2 && val.starts_with("\"") && val.ends_with("\"") {
+                val = val[1..val.len() - 1].clone()
+            }
+            let resolved = if val.starts_with("~/") { "$home${val[1..val.len()]}" } else { val }
+            if !resolved.is_empty() { return env_read_ignore(resolved, [], 0) }
+        }
+    }
+    env_read_ignore("$home/.config/git/ignore", [], 0)
+}
+
+priv fn env_is_ignored(levels: Vec<EnvIgnoreLevel>, git_levels: u64, global: EnvIgnoreFile, parts: Vec<str>, is_dir: bool) -> bool {
+    if git_levels == 0 { return false }
+    let git_v: u8 = 0
+    let exc_v: u8 = 0
+    let saw_git = false
+    let i = levels.len()
+    while i > 0 {
+        i -= 1
+        if !saw_git {
+            if git_v == 0 { git_v = levels[i].gitignore.verdict(parts, is_dir) }
+            if exc_v == 0 { exc_v = levels[i].exclude.verdict(parts, is_dir) }
+        }
+        if levels[i].has_git { saw_git = true }
+    }
+    let chosen = if git_v != 0 { git_v } else { exc_v }
+    if chosen != 0 { return chosen == 1 }
+    global.verdict(parts, is_dir) == 1
+}
+
+priv fn env_add_ancestors(mut levels: Vec<EnvIgnoreLevel>, git_levels: u64, root: str) -> u64 needs { std.sys.Fs } {
+    let gl = git_levels
+    let real = std.sys.Fs.resolve(root.clone()) catch { std.sys.IoError { .. } => root }
+    if !real.starts_with("/") { return gl }
+    let parts: Vec<str> = []
+    for p in real.split("/") {
+        if !p.is_empty() { parts.push(p.clone()) }
+    }
+    let dir = ""
+    for k in 0..parts.len() {
+        if k > 0 { dir.push("/${parts[k - 1]}") }
+        let here = if dir.is_empty() { "/" } else { dir.clone() }
+        let above: Vec<str> = []
+        for j in k..parts.len() { above.push(parts[j].clone()) }
+        let has_git = std.sys.Fs.exists(env_join_child(here.clone(), ".git")) catch { std.sys.IoError { .. } => false }
+        let level = EnvIgnoreLevel { has_git }
+        level.gitignore = env_read_ignore(env_join_child(here.clone(), ".gitignore"), above.clone(), 0)
+        if has_git {
+            level.exclude = env_read_ignore(env_join_child(here, ".git/info/exclude"), above, 0)
+            gl += 1
+        }
+        levels.push(move level)
+    }
+    gl
+}
+
+priv fn env_entry_kind(e: std.sys.DirEntry, path: str) -> std.sys.FileKind needs { std.sys.Fs } {
+    if !(e.kind is .Other) { return e.kind }
+    let st: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+    match st { .Some(s) => s.kind, .None => e.kind }
+}
+
+// ---- listFiles (EN-17) ----
+
+pub struct ListFilesOpts {
+    path: str,
+    hidden: bool = true,
+    gitignore: bool = true,
+    exclude: Vec<str> = [],
+    max_entries: u64 = 50_000,
+    max_bytes: u64 = 4_194_304,
+}
+
+pub struct FileListEntry {
+    kind: str,
+    path: str,
+}
+
+pub struct FileListing {
+    entries: Vec<FileListEntry>,
+    truncated: bool = false,
+}
+
+priv struct ListWalk {
+    hidden: bool,
+    gitignore: bool,
+    exclude: Vec<str>,
+    max_entries: u64,
+    max_bytes: u64,
+    levels: Vec<EnvIgnoreLevel> = [],
+    git_levels: u64 = 0,
+    global: EnvIgnoreFile = EnvIgnoreFile {},
+    entries: Vec<FileListEntry> = [],
+    bytes_used: u64 = 0,
+    truncated: bool = false,
+}
+
+priv fn ListWalk.visit(mut w: ListWalk, dir: str, mut parts: Vec<str>) needs { std.sys.Fs } {
+    if w.truncated { return }
+    let items = std.sys.Fs.list(dir.clone()) catch { std.sys.IoError { .. } => return }
+    items.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    let level = EnvIgnoreLevel {}
+    if w.gitignore {
+        for item in items {
+            if item.name == ".git" { level.has_git = true }
+            if item.name == ".gitignore" {
+                level.gitignore = env_read_ignore(env_join_child(dir, ".gitignore"), [], parts.len())
+            }
+        }
+        if level.has_git {
+            level.exclude = env_read_ignore(env_join_child(dir, ".git/info/exclude"), [], parts.len())
+            w.git_levels += 1
+        }
+        w.levels.push(move level)
+    }
+    for item in items {
+        if w.truncated { break }
+        let name = item.name.clone()
+        if name == ".git" || w.exclude.contains(name) { continue }
+        if !w.hidden && (item.hidden || name.starts_with(".")) { continue }
+        let full = env_join_child(dir, name)
+        let kind = env_entry_kind(item, full)
+        let kind_ch = match kind {
+            .File => "f",
+            .Dir => "d",
+            .Symlink => "l",
+            .Other => continue,
+        }
+        let is_dir = kind is .Dir
+        parts.push(name)
+        if !w.gitignore || !env_is_ignored(w.levels, w.git_levels, w.global, parts, is_dir) {
+            let rel = std.text.join(parts, "/")
+            let rec_size = rel.len() + 2
+            if w.entries.len() >= w.max_entries || w.bytes_used + rec_size > w.max_bytes {
+                w.truncated = true
+            } else {
+                w.entries.push(move FileListEntry { kind: kind_ch, path: rel })
+                w.bytes_used += rec_size
+                if is_dir {
+                    w.visit(full, mut parts)
+                }
+            }
+        }
+        parts.truncate(parts.len() - 1)
+    }
+    if w.gitignore {
+        let top = w.levels.len() - 1
+        if w.levels[top].has_git { w.git_levels -= 1 }
+        w.levels.truncate(top)
+    }
+}
+
+/// Lists the tree below `opts.path` depth-first with siblings in byte order,
+/// honoring `.gitignore`, `.git/info/exclude`, global excludes, `hidden`,
+/// `exclude`, and entry/byte bounds (EN-17).
+pub fn list_files_tree(opts: ListFilesOpts, home: str = "") -> FileListing needs { std.sys.Fs } fails { DaemonError } {
+    let st = std.sys.Fs.lstat(opts.path.clone()) catch {
+        std.sys.IoError { kind, .. } => fail io_failure(kind, "scandir", opts.path),
+    }
+    if !(st.kind is .Dir) {
+        let real_dir = std.sys.Fs.resolve(opts.path.clone()) catch { std.sys.IoError { .. } => fail io_failure(.NotDir, "scandir", opts.path) }
+        let rst = std.sys.Fs.lstat(real_dir) catch { std.sys.IoError { kind, .. } => fail io_failure(kind, "scandir", opts.path) }
+        if !(rst.kind is .Dir) {
+            fail io_failure(.NotDir, "scandir", opts.path)
+        }
+    }
+    let max_bytes = if opts.max_bytes > MAX_FRAME_PAYLOAD { MAX_FRAME_PAYLOAD } else { opts.max_bytes }
+    let w = ListWalk {
+        hidden: opts.hidden,
+        gitignore: opts.gitignore,
+        exclude: opts.exclude.clone(),
+        max_entries: opts.max_entries,
+        max_bytes,
+    }
+    if opts.gitignore {
+        w.global = env_global_ignore(home)
+        w.git_levels = env_add_ancestors(mut w.levels, w.git_levels, opts.path.clone())
+    }
+    let parts: Vec<str> = []
+    w.visit(opts.path, mut parts)
+    FileListing { entries: w.entries, truncated: w.truncated }
+}
+
+pub fn file_listing_json(listing: FileListing) -> str {
+    let items: Vec<str> = []
+    for e in listing.entries {
+        items.push("{\"kind\":\"${e.kind}\",\"path\":\"${bloodpie.rpc.esc(e.path)}\"}")
+    }
+    "\"count\":${items.len()},\"truncated\":${listing.truncated},\"entries\":[${std.text.join(items, ",")}]"
+}
+
+// ---- Indexed fuzzy file search (EN-18: searchOpen, searchQuery, complete) ----
+
+pub struct SearchEntry {
+    parent: u64,
+    name: str,
+    full_path: str,
+    cost: u64,
+    dir: bool,
+}
+
+pub struct SearchMatch {
+    path: str,
+    dir: bool,
+    marks: Vec<u64> = [],
+}
+
+pub struct SearchResponse {
+    matches: Vec<SearchMatch>,
+    scanned: u64,
+    complete: bool,
+    truncated: bool,
+}
+
+priv struct DeferredDir {
+    entry_index: u64,
+    dir_path: str,
+    parts: Vec<str>,
+    cost: u64,
+    levels: Vec<EnvIgnoreLevel>,
+    git_levels: u64,
+}
+
+pub struct SearchIndex {
+    root: str,
+    gitignore: bool = true,
+    exclude: Vec<str> = [],
+    defer: Vec<str> = [],
+    max_entries: u64 = 500_000,
+    global: EnvIgnoreFile = EnvIgnoreFile {},
+    entries: Vec<SearchEntry> = [],
+    deferred: Vec<DeferredDir> = [],
+    truncated: bool = false,
+}
+
+priv fn is_deferred_name(name: str, defer_list: Vec<str>) -> bool {
+    for pat in defer_list {
+        if pat.starts_with("*.") {
+            if name.ends_with(pat[1..pat.len()].clone()) { return true }
+        } else if name == pat {
+            return true
+        }
+    }
+    false
+}
+
+priv fn search_walk_dir(
+    mut idx: SearchIndex,
+    parent: u64,
+    dir: str,
+    parts: Vec<str>,
+    cost: u64,
+    mut levels: Vec<EnvIgnoreLevel>,
+    git_levels: u64,
+    expand_deferred: bool,
+) needs { std.sys.Fs } {
+    if idx.truncated { return }
+    let items = std.sys.Fs.list(dir.clone()) catch { std.sys.IoError { .. } => return }
+    items.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    let added_level = false
+    let gl = git_levels
+    if idx.gitignore {
+        let level = EnvIgnoreLevel {}
+        for item in items {
+            if item.name == ".git" { level.has_git = true }
+            if item.name == ".gitignore" {
+                level.gitignore = env_read_ignore(env_join_child(dir, ".gitignore"), [], parts.len())
+            }
+        }
+        if level.has_git {
+            level.exclude = env_read_ignore(env_join_child(dir, ".git/info/exclude"), [], parts.len())
+            gl += 1
+        }
+        levels.push(move level)
+        added_level = true
+    }
+    for item in items {
+        if idx.truncated { break }
+        let name = item.name.clone()
+        if name == ".git" || idx.exclude.contains(name) { continue }
+        let full = env_join_child(dir, name)
+        let kind = env_entry_kind(item, full)
+        if !(kind is .File) && !(kind is .Dir) && !(kind is .Symlink) { continue }
+        let is_dir = kind is .Dir
+        let child_parts = parts.clone()
+        child_parts.push(name.clone())
+        if idx.gitignore && env_is_ignored(levels, gl, idx.global, child_parts, is_dir) {
+            continue
+        }
+        if idx.entries.len() >= idx.max_entries {
+            idx.truncated = true
+            break
+        }
+        let child_cost = cost + (if name.starts_with(".") { 1 + SEARCH_HIDDEN_COST } else { 1 })
+        let rel = std.text.join(child_parts, "/")
+        let new_idx = idx.entries.len()
+        idx.entries.push(move SearchEntry { parent, name: name.clone(), full_path: rel, cost: child_cost, dir: is_dir })
+        if is_dir {
+            if !expand_deferred && is_deferred_name(name, idx.defer) {
+                idx.deferred.push(move DeferredDir {
+                    entry_index: new_idx,
+                    dir_path: full,
+                    parts: child_parts,
+                    cost: child_cost,
+                    levels: levels.clone(),
+                    git_levels: gl,
+                })
+            } else {
+                search_walk_dir(mut idx, new_idx, full, child_parts, child_cost, mut levels, gl, false)
+            }
+        }
+    }
+    if added_level {
+        let top = levels.len() - 1
+        levels.truncate(top)
+    }
+}
+
+/// Opens and indexes `root` for fuzzy search (EN-18).
+pub fn search_open_index(
+    root: str,
+    gitignore: bool = true,
+    exclude: Vec<str> = [],
+    defer_dirs: Vec<str> = [],
+    max_entries: u64 = 500_000,
+    home: str = "",
+) -> SearchIndex needs { std.sys.Fs } fails { DaemonError } {
+    let st = std.sys.Fs.lstat(root.clone()) catch {
+        std.sys.IoError { kind, .. } => fail io_failure(kind, "scandir", root),
+    }
+    if !(st.kind is .Dir) {
+        let real = std.sys.Fs.resolve(root.clone()) catch { std.sys.IoError { .. } => fail io_failure(.NotDir, "scandir", root) }
+        let rst = std.sys.Fs.lstat(real) catch { std.sys.IoError { kind, .. } => fail io_failure(kind, "scandir", root) }
+        if !(rst.kind is .Dir) {
+            fail io_failure(.NotDir, "scandir", root)
+        }
+    }
+    let idx = SearchIndex {
+        root: root.clone(),
+        gitignore,
+        exclude: exclude.clone(),
+        defer: defer_dirs.clone(),
+        max_entries: if max_entries == 0 { SEARCH_DEFAULT_MAX_ENTRIES } else { max_entries },
+    }
+    let levels: Vec<EnvIgnoreLevel> = []
+    let git_levels: u64 = 0
+    if gitignore {
+        idx.global = env_global_ignore(home)
+        git_levels = env_add_ancestors(mut levels, git_levels, root.clone())
+    }
+    search_walk_dir(mut idx, ROOT_PARENT, root, [], 0, mut levels, git_levels, false)
+    idx
+}
+
+priv fn expand_deferred_scope(mut idx: SearchIndex, scope: u64) needs { std.sys.Fs } {
+    if scope == ROOT_PARENT { return }
+    let i: u64 = 0
+    while i < idx.deferred.len() {
+        let d = idx.deferred[i].clone()
+        let cur = d.entry_index
+        let matches = false
+        while cur != ROOT_PARENT {
+            if cur == scope { matches = true; break }
+            cur = idx.entries[cur].parent
+        }
+        if matches {
+            let last = idx.deferred.len() - 1
+            idx.deferred[i] = idx.deferred[last].clone()
+            idx.deferred.truncate(last)
+            let lv = d.levels
+            search_walk_dir(mut idx, d.entry_index, d.dir_path, d.parts, d.cost, mut lv, d.git_levels, true)
+        } else {
+            i += 1
+        }
+    }
+}
+
+// ---- fzf-style term parsing and fuzzy scoring ----
+
+priv enum AtomKind {
+    Fuzzy,
+    Exact,
+    Prefix,
+    Suffix,
+}
+
+priv struct QueryAtom {
+    kind: AtomKind,
+    text: str,
+    negate: bool = false,
+}
+
+priv fn parse_query_atoms(query: str) -> Vec<QueryAtom> {
+    let out: Vec<QueryAtom> = []
+    for raw in std.text.split_whitespace(query) {
+        let s = raw.clone()
+        if s.is_empty() { continue }
+        let negate = false
+        if s.starts_with("!") && s.len() > 1 {
+            negate = true
+            s = s[1..s.len()].clone()
+        }
+        let kind = AtomKind.Fuzzy
+        if s.starts_with("'") && s.len() > 1 {
+            kind = .Exact
+            s = s[1..s.len()].clone()
+        } else if s.starts_with("^") && s.len() > 1 {
+            kind = .Prefix
+            s = s[1..s.len()].clone()
+        } else if s.ends_with("$") && s.len() > 1 {
+            kind = .Suffix
+            s = s[0..s.len() - 1].clone()
+        }
+        out.push(move QueryAtom { kind, text: std.text.lower(s), negate })
+    }
+    out
+}
+
+priv fn is_word_boundary(prev: u8, cur: u8) -> bool {
+    if prev == '/' || prev == '\\' || prev == '_' || prev == '-' || prev == '.' || prev == ' ' { return true }
+    let prev_lower = prev >= 'a' && prev <= 'z'
+    let cur_upper = cur >= 'A' && cur <= 'Z'
+    prev_lower && cur_upper
+}
+
+/// Fuzzy subsequence match returning `(matched, score, matched_byte_indices)`.
+priv fn fuzzy_score(text: str, needle_lower: str) -> (bool, u64, Vec<u64>) {
+    if needle_lower.is_empty() { return (true, 0, []) }
+    let text_lower = std.text.lower(text.clone())
+    let ti: u64 = 0
+    let ni: u64 = 0
+    let indices: Vec<u64> = []
+    let score: u64 = 0
+    let prev_match: u64 = std.u64.MAX
+    let tn = text_lower.len()
+    let nn = needle_lower.len()
+    while ti < tn && ni < nn {
+        if text_lower.byte(ti) == needle_lower.byte(ni) {
+            score += 16
+            if prev_match != std.u64.MAX && ti == prev_match + 1 {
+                score += 10
+            } else if ti == 0 || is_word_boundary(text.byte(ti - 1), text.byte(ti)) {
+                score += 8
+            } else if prev_match != std.u64.MAX {
+                let gap = ti - prev_match - 1
+                let pen = if gap > 6 { 6 } else { gap }
+                score = if score > pen { score - pen } else { 1 }
+            }
+            if ti < text.len() {
+                indices.push(ti)
+            }
+            prev_match = ti
+            ni += 1
+        }
+        ti += 1
+    }
+    if ni != nn { return (false, 0, []) }
+    (true, score, indices)
+}
+
+priv fn match_atom(text: str, atom: QueryAtom) -> (bool, u64, Vec<u64>) {
+    let lower = std.text.lower(text.clone())
+    match atom.kind {
+        .Exact => {
+            let at = lower.find(atom.text.clone()) ?? std.u64.MAX
+            let found = at != std.u64.MAX
+            if atom.negate { return (!found, 0, []) }
+            if !found { return (false, 0, []) }
+            let marks: Vec<u64> = []
+            for k in 0..atom.text.len() { marks.push(at + k) }
+            (true, 16 * atom.text.len() + 10, marks)
+        },
+        .Prefix => {
+            let found = lower.starts_with(atom.text.clone())
+            if atom.negate { return (!found, 0, []) }
+            if !found { return (false, 0, []) }
+            let marks: Vec<u64> = []
+            for k in 0..atom.text.len() { marks.push(k) }
+            (true, 16 * atom.text.len() + 12, marks)
+        },
+        .Suffix => {
+            let found = lower.ends_with(atom.text.clone())
+            if atom.negate { return (!found, 0, []) }
+            if !found { return (false, 0, []) }
+            let start = text.len() - atom.text.len()
+            let marks: Vec<u64> = []
+            for k in 0..atom.text.len() { marks.push(start + k) }
+            (true, 16 * atom.text.len() + 10, marks)
+        },
+        .Fuzzy => {
+            let res = fuzzy_score(text, atom.text)
+            if atom.negate { return (!res.0, 0, []) }
+            res
+        },
+    }
+}
+
+priv fn stem_of_name(name: str) -> str {
+    if name.len() <= 1 { return name.clone() }
+    let dot = name[1..name.len()].find(".") ?? std.u64.MAX
+    if dot == std.u64.MAX { name.clone() } else { name[0..dot + 1].clone() }
+}
+
+priv fn byte_indices_to_utf16(text: str, byte_marks: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let utf16_pos: u64 = 0
+    let bi: u64 = 0
+    while bi < text.len() {
+        let d = env_cp_at(text, bi)
+        if byte_marks.contains(bi) && (out.is_empty() || out[out.len() - 1] != utf16_pos) {
+            out.push(utf16_pos)
+        }
+        utf16_pos += if d.0 >= 65536 { 2 } else { 1 }
+        bi += if d.1 > 0 { d.1 } else { 1 }
+    }
+    out
+}
+
+priv fn resolve_search_scope(idx: SearchIndex, query: str) -> (u64, str) {
+    let slash = query.rfind("/") ?? std.u64.MAX
+    if slash == std.u64.MAX { return (ROOT_PARENT, query.clone()) }
+    let at = ROOT_PARENT
+    let rest = query.clone()
+    let prefix = query[0..slash].clone()
+    for seg in prefix.split("/") {
+        if seg.is_empty() { break }
+        let exact = std.u64.MAX
+        let folded = std.u64.MAX
+        let seg_lower = std.text.lower(seg.clone())
+        for i in 0..idx.entries.len() {
+            if idx.entries[i].parent != at || !idx.entries[i].dir { continue }
+            if idx.entries[i].name == seg {
+                exact = i
+                break
+            }
+            if folded == std.u64.MAX && std.text.lower(idx.entries[i].name.clone()) == seg_lower {
+                folded = i
+            }
+        }
+        let chosen = if exact != std.u64.MAX { exact } else { folded }
+        if chosen == std.u64.MAX { break }
+        at = chosen
+        let cut = seg.len()
+        while cut < rest.len() && rest.byte(cut) == '/' { cut += 1 }
+        rest = rest[cut..rest.len()].clone()
+    }
+    (at, rest)
+}
+
+priv fn is_below_scope(idx: SearchIndex, entry_parent: u64, scope: u64) -> bool {
+    if scope == ROOT_PARENT { return true }
+    let cur = entry_parent
+    while cur != ROOT_PARENT {
+        if cur == scope { return true }
+        cur = idx.entries[cur].parent
+    }
+    false
+}
+
+priv struct RankedHit {
+    score: u64,
+    cost: u64,
+    name: str,
+    index: u64,
+    marks: Vec<u64>,
+}
+
+priv fn ranked_before(a: RankedHit, b: RankedHit) -> bool {
+    if a.score != b.score { return a.score > b.score }
+    if a.cost != b.cost { return a.cost < b.cost }
+    let ord = std.text.cmp(a.name, b.name)
+    if !(ord is .Equal) { return ord is .Less }
+    a.index < b.index
+}
+
+priv fn top_tier_score(cost: u64, exact: bool) -> u64 {
+    let penalty = cost * 2
+    let base = if EXACT_BASE > penalty { EXACT_BASE - penalty } else { TIER }
+    base + (if exact { 1 } else { 0 })
+}
+
+/// Queries an open `SearchIndex` with fzf-style syntax, directory-segment
+/// resolution, upstream ranking tiers, and UTF-16 match `marks` (EN-18).
+pub fn search_query(mut idx: SearchIndex, query: str, limit_arg: u64 = 20) -> SearchResponse needs { std.sys.Fs } {
+    let limit = if limit_arg == 0 { SEARCH_DEFAULT_LIMIT } else if limit_arg > SEARCH_MAX_LIMIT { SEARCH_MAX_LIMIT } else { limit_arg }
+    let scoped = resolve_search_scope(idx.clone(), query)
+    let scope = scoped.0
+    let rest = scoped.1
+    if scope != ROOT_PARENT {
+        expand_deferred_scope(mut idx, scope)
+    }
+    let scope_prefix_len: u64 = if scope == ROOT_PARENT { 0 } else { idx.entries[scope].full_path.len() + 1 }
+    if rest.trim().is_empty() {
+        let kids: Vec<u64> = []
+        for i in 0..idx.entries.len() {
+            if idx.entries[i].parent == scope { kids.push(i) }
+        }
+        kids.sort_by { a, b =>
+            let ea = idx.entries[a]
+            let eb = idx.entries[b]
+            if ea.dir != eb.dir {
+                if ea.dir { std.Ordering.Less } else { std.Ordering.Greater }
+            } else {
+                let ha = ea.name.starts_with(".")
+                let hb = eb.name.starts_with(".")
+                if ha != hb {
+                    if ha { std.Ordering.Greater } else { std.Ordering.Less }
+                } else {
+                    std.text.cmp(std.text.lower(ea.name.clone()), std.text.lower(eb.name.clone()))
+                }
+            }
+        }
+        let matches: Vec<SearchMatch> = []
+        for k in kids {
+            if matches.len() >= limit { break }
+            let e = idx.entries[k].clone()
+            let marks: Vec<u64> = []
+            for p in 0..scope_prefix_len { marks.push(p) }
+            matches.push(move SearchMatch { path: e.full_path, dir: e.dir, marks })
+        }
+        return SearchResponse { matches, scanned: idx.entries.len(), complete: idx.deferred.is_empty(), truncated: idx.truncated }
+    }
+    let atoms = parse_query_atoms(rest.clone())
+    let single_plain = atoms.len() == 1 && !atoms[0].negate && (atoms[0].kind is .Fuzzy) && !rest.contains("/")
+    let perfect: u64 = if single_plain {
+        let ps = fuzzy_score(atoms[0].text.clone(), atoms[0].text.clone())
+        if ps.1 > 0 { ps.1 } else { 1 }
+    } else { 1 }
+    let word = if single_plain { atoms[0].text.clone() } else { "" }
+    let hits: Vec<RankedHit> = []
+    let best_folder: Option<RankedHit> = .None
+    for i in 0..idx.entries.len() {
+        let entry = idx.entries[i].clone()
+        if !is_below_scope(idx, entry.parent, scope) { continue }
+        let rel = if scope_prefix_len == 0 {
+            entry.full_path.clone()
+        } else if entry.full_path.len() > scope_prefix_len {
+            entry.full_path[scope_prefix_len..entry.full_path.len()].clone()
+        } else {
+            continue
+        }
+        let all_ok = true
+        let path_score: u64 = 0
+        let raw_marks: Vec<u64> = []
+        for atom in atoms {
+            let m = match_atom(rel, atom)
+            if !m.0 { all_ok = false; break }
+            path_score += m.1
+            for bm in m.2 { raw_marks.push(scope_prefix_len + bm) }
+        }
+        if !all_ok { continue }
+        let final_score = path_score
+        let final_marks = raw_marks
+        let promote_folder = false
+        let folder_score: u64 = 0
+        if single_plain {
+            let nm = fuzzy_score(entry.name, word)
+            if nm.0 {
+                let lower_name = std.text.lower(entry.name)
+                let stem = std.text.lower(stem_of_name(entry.name))
+                let name_offset = entry.full_path.len() - entry.name.len()
+                let nmarks: Vec<u64> = []
+                for p in 0..scope_prefix_len { nmarks.push(p) }
+                for bm in nm.2 { nmarks.push(name_offset + bm) }
+                if lower_name == word || stem == word {
+                    if entry.dir {
+                        promote_folder = true
+                        folder_score = top_tier_score(entry.cost, true)
+                    } else {
+                        final_score = top_tier_score(entry.cost, true)
+                    }
+                    final_marks = nmarks
+                } else if lower_name.starts_with(word) {
+                    if entry.dir {
+                        promote_folder = true
+                        folder_score = top_tier_score(entry.cost, false)
+                    } else {
+                        final_score = top_tier_score(entry.cost, false)
+                    }
+                    final_marks = nmarks
+                } else if (!entry.dir && nm.1 * 4 >= perfect * 3) || (entry.dir && nm.1 * 10 >= perfect * 9) {
+                    final_score = TIER + nm.1
+                    final_marks = nmarks
+                } else if !entry.dir && nm.1 + NAME_MATCH_BONUS > final_score {
+                    final_score = nm.1 + NAME_MATCH_BONUS
+                    final_marks = nmarks
+                }
+            }
+        }
+        if promote_folder {
+            let fh = RankedHit { score: folder_score, cost: entry.cost, name: entry.name.clone(), index: i, marks: final_marks.clone() }
+            if best_folder is .Some(prev) {
+                if ranked_before(fh.clone(), prev) { best_folder = .Some(fh) }
+            } else {
+                best_folder = .Some(fh)
+            }
+        }
+        hits.push(move RankedHit { score: final_score, cost: entry.cost, name: entry.name, index: i, marks: final_marks })
+    }
+    if best_folder is .Some(bf) {
+        for j in 0..hits.len() {
+            if hits[j].index == bf.index {
+                hits[j] = bf
+                break
+            }
+        }
+    }
+    hits.sort_by { a, b =>
+        if ranked_before(a, b) { std.Ordering.Less } else if ranked_before(b, a) { std.Ordering.Greater } else { std.Ordering.Equal }
+    }
+    let matches: Vec<SearchMatch> = []
+    for h in hits {
+        if matches.len() >= limit { break }
+        let e = idx.entries[h.index].clone()
+        let byte_marks: Vec<u64> = []
+        for p in 0..scope_prefix_len { byte_marks.push(p) }
+        for bm in h.marks { byte_marks.push(bm) }
+        let marks = byte_indices_to_utf16(e.full_path.clone(), byte_marks)
+        matches.push(move SearchMatch { path: e.full_path, dir: e.dir, marks })
+    }
+    SearchResponse { matches, scanned: idx.entries.len(), complete: idx.deferred.is_empty(), truncated: idx.truncated }
+}
+
+pub fn search_response_json(resp: SearchResponse) -> str {
+    let items: Vec<str> = []
+    for m in resp.matches {
+        let mark_strs: Vec<str> = []
+        for mk in m.marks { mark_strs.push("$mk") }
+        let marks_part = if mark_strs.is_empty() { "" } else { ",\"marks\":[${std.text.join(mark_strs, ",")}]" }
+        items.push("{\"path\":\"${bloodpie.rpc.esc(m.path)}\",\"dir\":${m.dir}$marks_part}")
+    }
+    "\"matches\":[${std.text.join(items, ",")}],\"scanned\":${resp.scanned},\"complete\":${resp.complete},\"truncated\":${resp.truncated}"
+}
+
+// ---- Tests ----
+
+test "listFiles respects hidden, exclude, gitignore, byte order, kinds and truncation" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo/.git/info")?
+        std.sys.Fs.make_dir_all("/repo/src")?
+        std.sys.Fs.make_dir_all("/repo/build")?
+        std.sys.write_text("/repo/.gitignore", "build/\n*.log\n!keep.log\n")?
+        std.sys.write_text("/repo/.hidden", "x")?
+        std.sys.write_text("/repo/a.txt", "a")?
+        std.sys.write_text("/repo/b.log", "b")?
+        std.sys.write_text("/repo/keep.log", "k")?
+        std.sys.write_text("/repo/build/out.o", "o")?
+        std.sys.write_text("/repo/src/main.blood", "m")?
+        std.sys.write_text("/repo/.git/config", "g")?
+        let listed = list_files_tree(ListFilesOpts { path: "/repo", hidden: true, gitignore: true })?
+        assert !listed.truncated
+        let paths: Vec<str> = []
+        for e in listed.entries { paths.push("${e.kind}:${e.path}") }
+        assert paths == ["f:.gitignore", "f:.hidden", "f:a.txt", "f:keep.log", "d:src", "f:src/main.blood"]
+        let no_hid = list_files_tree(ListFilesOpts { path: "/repo", hidden: false, gitignore: true, exclude: ["src"] })?
+        let nh: Vec<str> = []
+        for e in no_hid.entries { nh.push(e.path.clone()) }
+        assert nh == ["a.txt", "keep.log"]
+        let cut = list_files_tree(ListFilesOpts { path: "/repo", max_entries: 2 })?
+        assert cut.truncated && cut.entries.len() == 2
+        assert (try list_files_tree(ListFilesOpts { path: "/repo/a.txt" })) is .Err(e) && e.code == "ENOTDIR"
+        assert (try list_files_tree(ListFilesOpts { path: "/repo/missing" })) is .Err(e) && e.code == "ENOENT"
+    }
+}
+
+test "fuzzy search ranks exact/stem and shallow folder, resolves directory scope, supports fzf syntax and marks" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj/Development/pi/apps/p2")?
+        std.sys.Fs.make_dir_all("/proj/Development/other/src")?
+        std.sys.Fs.make_dir_all("/proj/src")?
+        std.sys.Fs.make_dir_all("/proj/node_modules/pkg")?
+        std.sys.write_text("/proj/Development/pi/apps/p2/DEV.md", "")?
+        std.sys.write_text("/proj/Development/other/src/dev.js", "")?
+        std.sys.write_text("/proj/src/index.ts", "")?
+        std.sys.write_text("/proj/src/indexer.ts", "")?
+        std.sys.write_text("/proj/src/notes.txt", "")?
+        std.sys.write_text("/proj/node_modules/pkg/dep.js", "")?
+        let idx = search_open_index("/proj", true, [], ["node_modules"])?
+        // Deferred directory is not descended until queried.
+        let before = search_query(mut idx, "'dep.js", 10)
+        assert before.matches.is_empty() && !before.complete
+        // Exact/prefix ranking: Development/ promoted once, then shallowest match.
+        let dev = search_query(mut idx, "dev", 3)
+        assert dev.matches.len() == 3
+        assert dev.matches[0].path == "Development" && dev.matches[0].dir
+        assert dev.matches[1].path == "Development/other/src/dev.js"
+        assert dev.matches[2].path == "Development/pi/apps/p2/DEV.md"
+        assert dev.matches[0].marks == [0, 1, 2]
+        // At same depth, exact stem beats prefix.
+        let idxs = search_query(mut idx, "index", 5)
+        assert idxs.matches[0].path == "src/index.ts" && idxs.matches[1].path == "src/indexer.ts"
+        // fzf syntax: suffix, exact, negation.
+        let suf = search_query(mut idx, ".ts$ !indexer", 10)
+        assert suf.matches.len() == 1 && suf.matches[0].path == "src/index.ts"
+        // Directory scope expands deferred directory.
+        let nm = search_query(mut idx, "node_modules/dep", 10)
+        assert nm.matches.len() == 1 && nm.matches[0].path == "node_modules/pkg/dep.js"
+        assert nm.complete
+    }
+}
