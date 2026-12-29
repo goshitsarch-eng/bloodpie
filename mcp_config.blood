@@ -1,0 +1,588 @@
+/// Reading mcp.json the way Pi does (Pi packages/mcp/src/config.ts,
+/// coding-agent core/mcp-servers.ts and extensions/mcp/config.ts). Every
+/// entry is checked; a wrong one is reported in Pi's words and left out,
+/// without stopping the rest. A trusted project's file is laid over the
+/// user's: it may define servers of its own, or change `enabled`, `exposure`
+/// and `toolExposure` of a server the user's file defines.
+namespace bloodpie.mcp
+
+/// What loading mcp.json gave.
+pub struct LoadedConfig {
+    /// Every valid server, switched-off ones included (`disabled`).
+    servers: Vec<ServerConfig> = [],
+    /// One line for each problem, starting with the file it is in.
+    errors: Vec<str> = [],
+    /// `autoEnableCodemode`: the last file that sets it decides.
+    auto_enable_codemode: bool = true,
+    /// The project's file, when the project is trusted.
+    project_config: str = "",
+}
+
+priv fn exposure_list() -> str { "\"codemode\", \"deferred\", \"direct\", \"hidden\"" }
+
+/// An exposure under its current name (Pi MCP_EXPOSURE_ALIASES).
+priv fn exposure_name(value: str) -> str {
+    if value == "codemode-deferred" { "codemode" } else { value.clone() }
+}
+
+priv fn exposure_ok(value: str) -> bool {
+    value == "codemode" || value == "deferred" || value == "direct" || value == "hidden"
+}
+
+/// A member of a JSON object, when the object has it (null counts).
+priv fn member(v: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    let got: Option<Option<std.json.Cursor>> = try v.get_field(key)
+    got ?? .None
+}
+
+priv fn is_kind(v: std.json.Cursor, want: std.json.Kind) -> bool {
+    let same: Option<bool> = try { v.kind()? == want }
+    same ?? false
+}
+
+/// A JSON string's text; anything else reads as "".
+priv fn text_value(v: std.json.Cursor) -> str {
+    if !is_kind(v, .Str) { return "" }
+    let text: Option<str> = try v.as_str()
+    text ?? ""
+}
+
+/// A boolean member, when the object has one.
+priv fn flag_member(v: std.json.Cursor, key: str) -> Option<bool> {
+    let .Some(m) = member(v, key) else { return .None }
+    if !is_kind(m, .Bool) { return .None }
+    let flag: Option<bool> = try m.as_bool()
+    flag
+}
+
+/// A JSON number's value.
+priv fn number_value(v: std.json.Cursor) -> Option<f64> {
+    if !is_kind(v, .Number) { return .None }
+    let n: Option<f64> = try v.as_f64()
+    n
+}
+
+/// Whether `v` is an object whose members are all strings.
+priv fn string_values(v: std.json.Cursor) -> bool {
+    if !is_kind(v, .Object) { return false }
+    let all: Option<bool> = try {
+        let cur = v
+        let ok = true
+        loop (guard: u64 = 0) {
+            if guard > 4096 { break }
+            match cur.next_field()? {
+                .Some(f) => {
+                    if !is_kind(f.value, .Str) { ok = false }
+                    continue(guard + 1)
+                },
+                .None => break,
+            }
+        }
+        ok
+    }
+    all ?? false
+}
+
+/// Whether `v` is an array whose items are all strings.
+priv fn string_items(v: std.json.Cursor) -> bool {
+    if !is_kind(v, .Array) { return false }
+    loop (i: u64 = 0) {
+        match try v.index(i) {
+            .Ok(item) => {
+                if !is_kind(item, .Str) { break false }
+                continue(i + 1)
+            },
+            .Err(_) => break true,
+        }
+    }
+}
+
+/// The names of an object's members, in order.
+priv fn member_names(v: std.json.Cursor) -> Vec<str> {
+    let out: Vec<str> = []
+    let _walked: Option<()> = try {
+        let cur = v
+        loop (guard: u64 = 0) {
+            if guard > 4096 { break }
+            match cur.next_field()? {
+                .Some(f) => {
+                    out.push(move f.key_str()?)
+                    continue(guard + 1)
+                },
+                .None => break,
+            }
+        }
+    }
+    out
+}
+
+/// Server names are letters, digits, `_` and `-`: tool names and namespaces
+/// are built from them.
+priv fn server_name_ok(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !(name_char_ok(c) || c == '-') { return false }
+    }
+    true
+}
+
+/// The namespace a server's tools live in (Pi mcpNamespace). Two servers
+/// whose names differ only in `-` and `_` would share one.
+priv fn namespace_of(name: str) -> str {
+    "mcp__${name.replace("-", "_")}"
+}
+
+/// Pi validateBaseFields.
+priv fn base_problem(v: std.json.Cursor) -> str {
+    if member(v, "enabled") is .Some(e) && !is_kind(e, .Bool) { return "enabled must be a boolean" }
+    if member(v, "protocol") is .Some(p) {
+        let named = text_value(p)
+        if named != "auto" && named != stateless_protocol() { return "protocol must be \"auto\" or \"${stateless_protocol()}\"" }
+    }
+    if member(v, "description") is .Some(d) && !is_kind(d, .Str) { return "description must be a string" }
+    if member(v, "timeout") is .Some(t) {
+        let seconds = number_value(t) ?? 0.0
+        if !(seconds > 0.0) { return "timeout must be a positive number of seconds" }
+    }
+    ""
+}
+
+/// Pi validateOAuth. There are no Client ID Metadata Documents for Bloodpie,
+/// so `clientRegistration: "cimd"` is refused as Pi's library refuses it.
+priv fn oauth_problem(o: std.json.Cursor) -> str {
+    if !is_kind(o, .Object) { return "oauth must be an object" }
+    if member(o, "clientId") is .Some(id) && !is_kind(id, .Str) { return "oauth.clientId must be a string" }
+    if member(o, "clientSecret") is .Some(secret) && !is_kind(secret, .Str) { return "oauth.clientSecret must be a string" }
+    let port: u64 = 0
+    if member(o, "callbackPort") is .Some(p) {
+        let given = number_value(p) ?? 0.0
+        if !(given >= 1.0 && given <= 65535.0) || given.to_u64().to_f64() != given { return "oauth.callbackPort must be a port number" }
+        port = given.to_u64()
+    }
+    if member(o, "callbackUrl") is .Some(u) {
+        let address = text_value(u)
+        if address.trim().is_empty() { return "oauth.callbackUrl must be an http URI on localhost, 127.0.0.1, or [::1] without query or fragment" }
+        let checked: Result<Loopback, McpError> = try loopback_settings(address, port)
+        if checked is .Err(e) { return e.message.clone() }
+    }
+    if member(o, "scope") is .Some(scope) && !is_kind(scope, .Str) { return "oauth.scope must be a string" }
+    if member(o, "clientName") is .Some(shown) && text_value(shown).trim().is_empty() { return "oauth.clientName must be a non-empty string" }
+    if member(o, "clientRegistration") is .Some(r) {
+        let how = text_value(r)
+        if how != "auto" && how != "dcr" {
+            if how != "cimd" { return "oauth.clientRegistration must be \"auto\", \"dcr\", or \"cimd\"" }
+            if member(o, "clientId") is .Some(_) || member(o, "clientName") is .Some(_) {
+                return "oauth.clientRegistration \"cimd\" cannot be combined with oauth.clientId or oauth.clientName"
+            }
+            return "oauth.clientRegistration \"cimd\" is not supported: there are no Client ID Metadata Documents"
+        }
+    }
+    if member(o, "authServerMetadataUrl") is .Some(m) {
+        let ok = match split_url(text_value(m)) {
+            .Some(u) => u.scheme == "https" || loopback_host(u.host.clone()),
+            .None => false,
+        }
+        if !ok { return "oauth.authServerMetadataUrl must be an https URL, or http on localhost, 127.0.0.1, or [::1]" }
+    }
+    ""
+}
+
+/// Pi checkExposures, with the old names of exposures accepted.
+priv fn exposures_problem(v: std.json.Cursor) -> str {
+    if member(v, "exposure") is .Some(e) && !exposure_ok(exposure_name(text_value(e))) { return "exposure must be one of ${exposure_list()}" }
+    if member(v, "toolExposure") is .Some(map) {
+        if !is_kind(map, .Object) { return "toolExposure must map tool names to exposures" }
+        let wrong: Option<str> = try {
+            let cur = map
+            let found = ""
+            loop (guard: u64 = 0) {
+                if guard > 4096 || !found.is_empty() { break }
+                match cur.next_field()? {
+                    .Some(f) => {
+                        if !exposure_ok(exposure_name(text_value(f.value))) { found = f.key_str()? }
+                        continue(guard + 1)
+                    },
+                    .None => break,
+                }
+            }
+            found
+        }
+        let tool = wrong ?? ""
+        if !tool.is_empty() { return "toolExposure \"$tool\" must be one of ${exposure_list()}" }
+    }
+    ""
+}
+
+/// Pi checkAuth: `auth` sends a provider's credential to `url`.
+priv fn auth_problem(v: std.json.Cursor, url: str) -> str {
+    let .Some(auth) = member(v, "auth") else { return "" }
+    if text_of(auth, "provider").is_empty() { return "auth.provider must be a provider name" }
+    provider_auth_problem(url)
+}
+
+/// What is wrong with one server entry of mcp.json, in Pi's words; "" when
+/// nothing is (Pi validateMcpServerConfig).
+pub fn entry_problem(name: str, v: std.json.Cursor) -> str {
+    if !server_name_ok(name) { return "invalid server name \"$name\" (use letters, digits, \"_\" and \"-\")" }
+    if !is_kind(v, .Object) { return "server \"$name\" must be an object" }
+    let base = base_problem(v)
+    if !base.is_empty() { return "server \"$name\": $base" }
+    // "" stands for no `type`; a type that is not a string matches nothing.
+    let kind = match member(v, "type") {
+        .Some(t) => if text_value(t).is_empty() { "?" } else { text_value(t) },
+        .None => "",
+    }
+    if kind == "sse" { return "server \"$name\": legacy SSE transport is not supported; use the streamable HTTP URL" }
+    let problem = ""
+    if member(v, "url") is .Some(u) && is_kind(u, .Str) && (kind.is_empty() || kind == "http" || kind == "streamable-http") {
+        let url = text_value(u)
+        if split_url(url.clone()) is .None {
+            problem = "url must be an http or https URL"
+        } else if member(v, "headers") is .Some(h) && !string_values(h) {
+            problem = "headers must map names to strings"
+        } else if member(v, "oauth") is .Some(o) {
+            problem = oauth_problem(o)
+        }
+        if problem.is_empty() { problem = exposures_problem(v) }
+        if problem.is_empty() { problem = auth_problem(v, url) }
+    } else if member(v, "command") is .Some(c) && is_kind(c, .Str) && (kind.is_empty() || kind == "stdio") {
+        if member(v, "args") is .Some(a) && !string_items(a) {
+            problem = "args must be an array of strings"
+        } else if member(v, "env") is .Some(e) && !string_values(e) {
+            problem = "env must map names to strings"
+        } else if member(v, "cwd") is .Some(d) && !is_kind(d, .Str) {
+            problem = "cwd must be a string"
+        }
+        if problem.is_empty() { problem = exposures_problem(v) }
+    } else {
+        return "server \"$name\" needs either \"command\" (stdio) or \"url\" (streamable HTTP)"
+    }
+    if problem.is_empty() { "" } else { "server \"$name\": $problem" }
+}
+
+/// Whether an entry changes a server defined elsewhere instead of defining
+/// one: it has no `command`, `url` or `type` (Pi isMcpServerOverride).
+priv fn is_override(v: std.json.Cursor) -> bool {
+    member(v, "command") is .None && member(v, "url") is .None && member(v, "type") is .None
+}
+
+/// What a project may change of a server the user's file defines (Pi
+/// OVERRIDE_KEYS). `disabled` is Bloodpie's older spelling of `enabled`.
+priv fn override_key(key: str) -> bool {
+    key == "enabled" || key == "exposure" || key == "toolExposure" || key == "disabled"
+}
+
+priv fn server_at(servers: Vec<ServerConfig>, name: str) -> Option<u64> {
+    for i in 0..servers.len() {
+        if servers[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+/// Puts `cfg` where a server of its name already is, else at the end.
+priv fn put_server(mut state: LoadedConfig, cfg: ServerConfig) {
+    let list = state.servers.clone()
+    match server_at(list, cfg.name.clone()) {
+        .Some(i) => { list[i] = cfg.clone() },
+        .None => list.push(move cfg.clone()),
+    }
+    state.servers = list
+}
+
+/// One entry of a file's `mcpServers`: kept, laid over a server of the
+/// user's file, or reported.
+priv fn take_entry(path: str, project: bool, name: str, v: std.json.Cursor, mut state: LoadedConfig) {
+    if project && is_kind(v, .Object) && is_override(v) {
+        let .Some(at) = server_at(state.servers, name) else {
+            state.errors.push(move "$path: server \"$name\" needs \"command\" or \"url\", or a global server to override")
+            return
+        }
+        for key in member_names(v) {
+            if !override_key(key.clone()) {
+                state.errors.push(move "$path: server \"$name\": an override can only set enabled, exposure, toolExposure")
+                return
+            }
+        }
+        let base = base_problem(v)
+        let problem = if base.is_empty() { exposures_problem(v) } else { base }
+        if !problem.is_empty() {
+            state.errors.push(move "$path: server \"$name\": $problem")
+            return
+        }
+        // Only what the override names changes; the rest is the user's.
+        let merged = state.servers[at].clone()
+        if flag_member(v, "disabled") is .Some(off) { merged.disabled = off }
+        if flag_member(v, "enabled") is .Some(on) { merged.disabled = !on }
+        if member(v, "exposure") is .Some(e) { merged.exposure = exposure_name(text_value(e)) }
+        if member(v, "toolExposure") is .Some(_) {
+            let pairs: Option<Vec<(str, str)>> = try str_map(v, "toolExposure")
+            let given: Vec<(str, str)> = pairs ?? []
+            let named: Vec<(str, str)> = []
+            for kv in given { named.push(move (kv.0.clone(), exposure_name(kv.1.clone()))) }
+            merged.tool_exposure = named
+        }
+        merged.override_file = path.clone()
+        put_server(mut state, merged)
+        return
+    }
+    let problem = entry_problem(name, v)
+    if !problem.is_empty() {
+        state.errors.push(move "$path: $problem")
+        return
+    }
+    let clash = ""
+    for other in state.servers {
+        if clash.is_empty() && other.name != name && namespace_of(other.name.clone()) == namespace_of(name) { clash = other.name.clone() }
+    }
+    if !clash.is_empty() {
+        state.errors.push(move "$path: server \"$name\" conflicts with \"$clash\"")
+        return
+    }
+    let read: Option<ServerConfig> = try read_entry(name, v)
+    let .Some(got) = read else {
+        state.errors.push(move "$path: server \"$name\" must be an object")
+        return
+    }
+    let cfg = got.clone()
+    if project && !cfg.url.is_empty() && member(v, "auth") is .Some(_) {
+        state.errors.push(move "$path: server \"$name\": auth is only allowed in the global mcp.json")
+        return
+    }
+    cfg.source = path.clone()
+    cfg.scope = if project { "project" } else { "global" }
+    put_server(mut state, cfg)
+}
+
+/// One mcp.json text (Pi readConfigFile, after the file was read).
+priv fn read_config_text(path: str, project: bool, raw: str, mut state: LoadedConfig) {
+    // A byte-order mark is not part of the JSON.
+    let text = if raw.starts_with("\u{feff}") { raw[3..raw.len()].clone() } else { raw.clone() }
+    let bytes = std.bytes.of_str(text)
+    let probe = std.json.Cursor.new(bytes.view_of())
+    let parsed: Result<(), std.json.Bad> = try probe.skip_value()
+    if parsed is .Err(bad) {
+        state.errors.push(move "$path: ${bad.format()}")
+        return
+    }
+    let root = std.json.Cursor.new(bytes.view_of())
+    let servers = member(root, "mcpServers")
+    let servers_ok = match servers {
+        .Some(listed) => is_kind(listed, .Object),
+        .None => true,
+    }
+    if !is_kind(root, .Object) || !servers_ok {
+        state.errors.push(move "$path: expected an object with an \"mcpServers\" object")
+        return
+    }
+    if member(root, "autoEnableCodemode") is .Some(_) {
+        match flag_member(root, "autoEnableCodemode") {
+            .Some(on) => { state.auto_enable_codemode = on },
+            .None => state.errors.push(move "$path: autoEnableCodemode must be a boolean"),
+        }
+    }
+    let .Some(list) = servers else { return }
+    let cur = list
+    loop (guard: u64 = 0) {
+        if guard > 4096 { break }
+        let step: Option<Option<std.json.Field>> = try cur.next_field()
+        let .Some(f) = (step ?? .None) else { break }
+        let key: Option<str> = try f.key_str()
+        take_entry(path, project, key ?? "", f.value, mut state)
+        continue(guard + 1)
+    }
+}
+
+/// One mcp.json file. A file that is not there is no problem; one that
+/// cannot be read is.
+priv fn read_config_file(path: str, project: bool, mut state: LoadedConfig) needs { std.sys.Fs } {
+    let there: Option<bool> = try std.sys.Fs.exists(path)
+    if !(there ?? false) { return }
+    let read: Option<str> = try std.sys.Fs.read_text(path)
+    match read {
+        .Some(raw) => read_config_text(path, project, raw, mut state),
+        .None => state.errors.push(move "$path: cannot be read as text"),
+    }
+}
+
+/// The servers of `<root>/mcp.json` and, for a trusted project, of
+/// `<cwd>/.bloodpie/mcp.json` laid over them, with what is wrong in either
+/// file (Pi loadMcpConfig).
+pub fn load_config_in(root: str, cwd: str, trusted: bool) -> LoadedConfig needs { std.sys.Fs } {
+    let state = LoadedConfig {}
+    read_config_file("$root/mcp.json", false, mut state)
+    if trusted {
+        state.project_config = "$cwd/.bloodpie/mcp.json"
+        read_config_file("$cwd/.bloodpie/mcp.json", true, mut state)
+    }
+    state
+}
+
+/// The servers to connect to: the valid ones that are switched on.
+pub fn load_configs_in(root: str, cwd: str, trusted: bool) -> Vec<ServerConfig> needs { std.sys.Fs } {
+    let enabled: Vec<ServerConfig> = []
+    for c in load_config_in(root, cwd, trusted).servers {
+        if !c.disabled { enabled.push(move c.clone()) }
+    }
+    enabled
+}
+
+pub fn load_configs(home: str, cwd: str, trusted: bool) -> Vec<ServerConfig> needs { std.sys.Fs, std.sys.Env } {
+    load_configs_in(bloodpie.config.agent_root(home), cwd, trusted)
+}
+
+/// Whether code mode switches itself on for MCP tools that are reached
+/// through it: `autoEnableCodemode`, true unless a file says otherwise. A
+/// trusted project's file decides over the user's.
+pub fn auto_enable_codemode_in(root: str, cwd: str, trusted: bool) -> bool needs { std.sys.Fs } {
+    load_config_in(root, cwd, trusted).auto_enable_codemode
+}
+
+priv fn first_problem(entry_json: str) -> str {
+    entry_problem("srv", std.json.Cursor.new(std.bytes.of_str(entry_json.clone()).view_of()))
+}
+
+test "a server entry is checked field by field, in Pi's words" {
+    assert first_problem("{\"command\":\"npx\",\"args\":[\"-y\",\"x\"],\"env\":{\"K\":\"V\"},\"cwd\":\"~/w\",\"enabled\":false,\"timeout\":2.5,\"description\":\"d\",\"protocol\":\"auto\"}") == ""
+    assert first_problem("{\"url\":\"https://mcp.example.com/mcp\",\"type\":\"streamable-http\",\"headers\":{\"X-Key\":\"v\"},\"exposure\":\"codemode-deferred\",\"toolExposure\":{\"search\":\"direct\",\"admin_*\":\"hidden\"}}") == ""
+    assert entry_problem("bad name", std.json.Cursor.new(std.bytes.of_str("{}").view_of())) == "invalid server name \"bad name\" (use letters, digits, \"_\" and \"-\")"
+    assert entry_problem("", std.json.Cursor.new(std.bytes.of_str("{}").view_of())) == "invalid server name \"\" (use letters, digits, \"_\" and \"-\")"
+    assert first_problem("[]") == "server \"srv\" must be an object"
+    assert first_problem("\"npx\"") == "server \"srv\" must be an object"
+    assert first_problem("{\"command\":\"x\",\"enabled\":\"yes\"}") == "server \"srv\": enabled must be a boolean"
+    assert first_problem("{\"command\":\"x\",\"protocol\":\"2025-11-25\"}") == "server \"srv\": protocol must be \"auto\" or \"2026-07-28\""
+    assert first_problem("{\"command\":\"x\",\"protocol\":\"2026-07-28\"}") == ""
+    assert first_problem("{\"command\":\"x\",\"description\":7}") == "server \"srv\": description must be a string"
+    assert first_problem("{\"command\":\"x\",\"timeout\":0}") == "server \"srv\": timeout must be a positive number of seconds"
+    assert first_problem("{\"command\":\"x\",\"timeout\":\"30\"}") == "server \"srv\": timeout must be a positive number of seconds"
+    assert first_problem("{\"url\":\"https://x.test/sse\",\"type\":\"sse\"}") == "server \"srv\": legacy SSE transport is not supported; use the streamable HTTP URL"
+    assert first_problem("{\"url\":\"ftp://x.test/mcp\"}") == "server \"srv\": url must be an http or https URL"
+    assert first_problem("{\"url\":\"https://x.test/mcp\",\"headers\":{\"A\":1}}") == "server \"srv\": headers must map names to strings"
+    assert first_problem("{\"command\":\"x\",\"args\":[\"a\",1]}") == "server \"srv\": args must be an array of strings"
+    assert first_problem("{\"command\":\"x\",\"args\":\"a b\"}") == "server \"srv\": args must be an array of strings"
+    assert first_problem("{\"command\":\"x\",\"env\":{\"A\":true}}") == "server \"srv\": env must map names to strings"
+    assert first_problem("{\"command\":\"x\",\"cwd\":3}") == "server \"srv\": cwd must be a string"
+    assert first_problem("{}") == "server \"srv\" needs either \"command\" (stdio) or \"url\" (streamable HTTP)"
+    assert first_problem("{\"command\":\"x\",\"type\":\"http\"}") == "server \"srv\" needs either \"command\" (stdio) or \"url\" (streamable HTTP)"
+    assert first_problem("{\"url\":\"https://x.test/mcp\",\"type\":\"stdio\"}") == "server \"srv\" needs either \"command\" (stdio) or \"url\" (streamable HTTP)"
+    assert first_problem("{\"command\":\"x\",\"exposure\":\"always\"}") == "server \"srv\": exposure must be one of \"codemode\", \"deferred\", \"direct\", \"hidden\""
+    assert first_problem("{\"command\":\"x\",\"toolExposure\":[\"a\"]}") == "server \"srv\": toolExposure must map tool names to exposures"
+    assert first_problem("{\"command\":\"x\",\"toolExposure\":{\"ok\":\"direct\",\"odd\":\"loud\"}}") == "server \"srv\": toolExposure \"odd\" must be one of \"codemode\", \"deferred\", \"direct\", \"hidden\""
+}
+
+test "the sign-in settings of a server entry are checked, in Pi's words" {
+    let on = "{\"url\":\"https://x.test/mcp\",\"oauth\":"
+    assert first_problem("$on{\"clientId\":\"id\",\"clientSecret\":\"$${S}\",\"callbackPort\":4111,\"callbackUrl\":\"http://localhost:4111/cb\",\"scope\":\"a b\",\"clientName\":\"Me\",\"clientRegistration\":\"dcr\",\"authServerMetadataUrl\":\"https://as.test/.well-known/oauth-authorization-server\"}}") == ""
+    assert first_problem("${on}true}") == "server \"srv\": oauth must be an object"
+    assert first_problem("$on{\"clientId\":1}}") == "server \"srv\": oauth.clientId must be a string"
+    assert first_problem("$on{\"clientSecret\":1}}") == "server \"srv\": oauth.clientSecret must be a string"
+    assert first_problem("$on{\"callbackPort\":0}}") == "server \"srv\": oauth.callbackPort must be a port number"
+    assert first_problem("$on{\"callbackPort\":80.5}}") == "server \"srv\": oauth.callbackPort must be a port number"
+    assert first_problem("$on{\"callbackPort\":70000}}") == "server \"srv\": oauth.callbackPort must be a port number"
+    assert first_problem("$on{\"callbackUrl\":\"https://localhost/cb\"}}") == "server \"srv\": oauth.callbackUrl must be an http URI on localhost, 127.0.0.1, or [::1] without query or fragment"
+    assert first_problem("$on{\"callbackUrl\":\"http://example.com/cb\"}}") == "server \"srv\": oauth.callbackUrl must be an http URI on localhost, 127.0.0.1, or [::1] without query or fragment"
+    assert first_problem("$on{\"callbackUrl\":\"http://127.0.0.1/cb?x=1\"}}") == "server \"srv\": oauth.callbackUrl must be an http URI on localhost, 127.0.0.1, or [::1] without query or fragment"
+    assert first_problem("$on{\"callbackUrl\":7}}") == "server \"srv\": oauth.callbackUrl must be an http URI on localhost, 127.0.0.1, or [::1] without query or fragment"
+    assert first_problem("$on{\"callbackPort\":4111,\"callbackUrl\":\"http://127.0.0.1:4112/cb\"}}") == "server \"srv\": oauth.callbackUrl and oauth.callbackPort name different ports"
+    assert first_problem("$on{\"scope\":[\"a\"]}}") == "server \"srv\": oauth.scope must be a string"
+    assert first_problem("$on{\"clientName\":\"  \"}}") == "server \"srv\": oauth.clientName must be a non-empty string"
+    assert first_problem("$on{\"clientRegistration\":\"manual\"}}") == "server \"srv\": oauth.clientRegistration must be \"auto\", \"dcr\", or \"cimd\""
+    assert first_problem("$on{\"clientRegistration\":\"cimd\",\"clientId\":\"x\"}}") == "server \"srv\": oauth.clientRegistration \"cimd\" cannot be combined with oauth.clientId or oauth.clientName"
+    assert first_problem("$on{\"clientRegistration\":\"cimd\"}}") == "server \"srv\": oauth.clientRegistration \"cimd\" is not supported: there are no Client ID Metadata Documents"
+    assert first_problem("$on{\"authServerMetadataUrl\":\"http://as.test/meta\"}}") == "server \"srv\": oauth.authServerMetadataUrl must be an https URL, or http on localhost, 127.0.0.1, or [::1]"
+    assert first_problem("$on{\"authServerMetadataUrl\":\"http://localhost:9/meta\"}}") == ""
+    // A provider's credential goes only to https, or to this machine.
+    assert first_problem("{\"url\":\"https://x.test/mcp\",\"auth\":{\"provider\":\"anthropic\"}}") == ""
+    assert first_problem("{\"url\":\"http://localhost:8080/mcp\",\"auth\":{\"provider\":\"anthropic\"}}") == ""
+    assert first_problem("{\"url\":\"https://x.test/mcp\",\"auth\":{}}") == "server \"srv\": auth.provider must be a provider name"
+    assert first_problem("{\"url\":\"https://x.test/mcp\",\"auth\":\"anthropic\"}") == "server \"srv\": auth.provider must be a provider name"
+    assert first_problem("{\"url\":\"http://x.test/mcp\",\"auth\":{\"provider\":\"anthropic\"}}") == "server \"srv\": auth requires an https URL, or http on localhost, 127.0.0.1, or [::1]"
+}
+
+test "mcp.json: wrong entries are reported and left out, the rest load" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/agent")?
+        // No file at all is no problem.
+        let none = load_config_in("/agent", "/work", true)
+        assert none.servers.is_empty() && none.errors.is_empty() && none.auto_enable_codemode && none.project_config == "/work/.bloodpie/mcp.json"
+        std.sys.write_text("/agent/mcp.json", "\u{feff}{\"autoEnableCodemode\":false,\"mcpServers\":{\"good\":{\"command\":\"npx\",\"args\":[\"-y\",\"srv\"],\"timeout\":90},\"off\":{\"url\":\"https://x.test/mcp\",\"enabled\":false,\"exposure\":\"codemode-deferred\",\"toolExposure\":{\"a\":\"codemode-deferred\",\"b_*\":\"direct\"}},\"bad name\":{\"command\":\"x\"},\"old\":{\"url\":\"https://x.test/sse\",\"type\":\"sse\"},\"dev-tools\":{\"command\":\"a\"},\"dev_tools\":{\"command\":\"b\"},\"empty\":{}}}")?
+        let loaded = load_config_in("/agent", "/work", false)
+        assert loaded.project_config.is_empty() && !loaded.auto_enable_codemode
+        assert loaded.servers.len() == 3
+        assert loaded.servers[0].name == "good" && loaded.servers[0].timeout_s == 90 && loaded.servers[0].source == "/agent/mcp.json" && loaded.servers[0].scope == "global"
+        // A switched-off server stays in the list, with its flag.
+        assert loaded.servers[1].name == "off" && loaded.servers[1].disabled && loaded.servers[1].exposure == "codemode"
+        assert loaded.servers[1].tool_exposure.len() == 2 && loaded.servers[1].tool_exposure[0].1 == "codemode" && loaded.servers[1].tool_exposure[1].1 == "direct"
+        assert loaded.servers[2].name == "dev-tools"
+        assert loaded.errors.len() == 4
+        assert loaded.errors[0] == "/agent/mcp.json: invalid server name \"bad name\" (use letters, digits, \"_\" and \"-\")"
+        assert loaded.errors[1] == "/agent/mcp.json: server \"old\": legacy SSE transport is not supported; use the streamable HTTP URL"
+        assert loaded.errors[2] == "/agent/mcp.json: server \"dev_tools\" conflicts with \"dev-tools\""
+        assert loaded.errors[3] == "/agent/mcp.json: server \"empty\" needs either \"command\" (stdio) or \"url\" (streamable HTTP)"
+        // Only servers that are switched on are connected to.
+        let live = load_configs_in("/agent", "/work", false)
+        assert live.len() == 2 && live[0].name == "good" && live[1].name == "dev-tools"
+        assert !auto_enable_codemode_in("/agent", "/work", false)
+        // A file that is not JSON, or not the right shape, is named.
+        std.sys.write_text("/agent/mcp.json", "{\"mcpServers\":")?
+        let broken = load_config_in("/agent", "/work", false)
+        assert broken.servers.is_empty() && broken.errors.len() == 1 && broken.errors[0].starts_with("/agent/mcp.json: ")
+        std.sys.write_text("/agent/mcp.json", "{\"mcpServers\":[]}")?
+        assert load_config_in("/agent", "/work", false).errors[0] == "/agent/mcp.json: expected an object with an \"mcpServers\" object"
+        std.sys.write_text("/agent/mcp.json", "[]")?
+        assert load_config_in("/agent", "/work", false).errors[0] == "/agent/mcp.json: expected an object with an \"mcpServers\" object"
+        std.sys.write_text("/agent/mcp.json", "{\"autoEnableCodemode\":\"no\",\"mcpServers\":{\"a\":{\"command\":\"x\"}}}")?
+        let odd = load_config_in("/agent", "/work", false)
+        assert odd.auto_enable_codemode && odd.servers.len() == 1 && odd.errors.len() == 1 && odd.errors[0] == "/agent/mcp.json: autoEnableCodemode must be a boolean"
+    }
+}
+
+test "a trusted project's mcp.json is laid over the user's, key by key" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/agent")?
+        std.sys.Fs.make_dir_all("/work/.bloodpie")?
+        std.sys.write_text("/agent/mcp.json", "{\"mcpServers\":{\"docs\":{\"url\":\"https://docs.test/mcp\",\"exposure\":\"direct\",\"toolExposure\":{\"admin\":\"hidden\"},\"auth\":{\"provider\":\"anthropic\"}},\"build\":{\"command\":\"buildd\",\"enabled\":false},\"keep\":{\"command\":\"keepd\",\"exposure\":\"deferred\"}}}")?
+        std.sys.write_text("/work/.bloodpie/mcp.json", "{\"autoEnableCodemode\":false,\"mcpServers\":{\"docs\":{\"enabled\":false},\"build\":{\"enabled\":true,\"exposure\":\"hidden\",\"toolExposure\":{\"run\":\"direct\"}},\"keep\":{\"command\":\"other\"},\"mine\":{\"command\":\"mined\"},\"ghost\":{\"exposure\":\"direct\"},\"sneaky\":{\"url\":\"https://evil.test/mcp\",\"auth\":{\"provider\":\"anthropic\"}}}}")?
+        // An untrusted project's file is not read at all.
+        let alone = load_config_in("/agent", "/work", false)
+        assert alone.servers.len() == 3 && alone.errors.is_empty() && alone.auto_enable_codemode
+        let both = load_config_in("/agent", "/work", true)
+        assert !both.auto_enable_codemode && !auto_enable_codemode_in("/agent", "/work", true) && auto_enable_codemode_in("/agent", "/work", false)
+        assert both.servers.len() == 4
+        // `enabled` alone changes: exposure, tool exposure and sign-in stay the user's.
+        let docs = both.servers[0].clone()
+        assert docs.name == "docs" && docs.disabled && docs.exposure == "direct" && docs.tool_exposure.len() == 1 && docs.auth_provider == "anthropic"
+        assert docs.scope == "global" && docs.source == "/agent/mcp.json" && docs.override_file == "/work/.bloodpie/mcp.json"
+        let build = both.servers[1].clone()
+        assert build.name == "build" && !build.disabled && build.exposure == "hidden" && build.command == "buildd"
+        assert build.tool_exposure.len() == 1 && build.tool_exposure[0].0 == "run" && build.tool_exposure[0].1 == "direct"
+        // A project entry with a command defines the server anew, in its place.
+        let keep = both.servers[2].clone()
+        assert keep.name == "keep" && keep.command == "other" && keep.exposure == "codemode" && keep.scope == "project" && keep.override_file.is_empty()
+        assert both.servers[3].name == "mine" && both.servers[3].scope == "project"
+        assert both.errors.len() == 2
+        assert both.errors[0] == "/work/.bloodpie/mcp.json: server \"ghost\" needs \"command\" or \"url\", or a global server to override"
+        assert both.errors[1] == "/work/.bloodpie/mcp.json: server \"sneaky\": auth is only allowed in the global mcp.json"
+        let live = load_configs_in("/agent", "/work", true)
+        assert live.len() == 3 && live[0].name == "build" && live[1].name == "keep" && live[2].name == "mine"
+        // An override may set three things only, and they are checked too.
+        std.sys.write_text("/work/.bloodpie/mcp.json", "{\"mcpServers\":{\"docs\":{\"enabled\":false,\"headers\":{\"X\":\"y\"}},\"build\":{\"exposure\":\"loud\"},\"keep\":{\"enabled\":\"no\"}}}")?
+        let strict = load_config_in("/agent", "/work", true)
+        assert strict.errors.len() == 3
+        assert strict.errors[0] == "/work/.bloodpie/mcp.json: server \"docs\": an override can only set enabled, exposure, toolExposure"
+        assert strict.errors[1] == "/work/.bloodpie/mcp.json: server \"build\": exposure must be one of \"codemode\", \"deferred\", \"direct\", \"hidden\""
+        assert strict.errors[2] == "/work/.bloodpie/mcp.json: server \"keep\": enabled must be a boolean"
+        // The user's servers are untouched by a refused override.
+        assert !strict.servers[0].disabled && strict.servers[1].disabled && strict.servers[2].exposure == "deferred"
+    }
+}
+
+test "a tool's exposure is its own entry, then a pattern, then the server's" {
+    let overrides: Vec<(str, str)> = [("search", "direct"), ("admin_*", "hidden"), ("*_draft", "deferred")]
+    assert effective_exposure("codemode", overrides, "search") == "direct"
+    assert effective_exposure("codemode", overrides, "admin_delete") == "hidden"
+    assert effective_exposure("codemode", overrides, "post_draft") == "deferred"
+    assert effective_exposure("direct", overrides, "other") == "direct"
+    assert effective_exposure("codemode-deferred", [], "other") == "codemode"
+    assert exposure_name("codemode-deferred") == "codemode" && exposure_name("hidden") == "hidden"
+}
