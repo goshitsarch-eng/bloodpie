@@ -23,6 +23,10 @@ pub enum Msg {
     EditorText { text: str },
     Saved { file: str, revision: str },
     SaveFailed,
+    /// A reply's words before it goes on to call tools.
+    Said { text: str },
+    ToolStart { id: str, name: str, args: str },
+    ToolEnd { id: str, failed: bool, output: str },
     Navigated { summary: str, revision: str },
     Compacted { summary: str, cut: u64, cost_micro: u64 = 0, details: str = "", tokens_before: u64 = 0 },
     LlamaList { items: Vec<str>, note: str = "", picker: str = "llama", repo: str = "" },
@@ -84,12 +88,21 @@ pub layer ChannelDeltas(sink: std.sync.Shared<std.sync.Mutex<std.sync.Sink<Msg>>
             let _woke = waker.wake()
         }
         if kind == "tool_execution_start" {
-            let name = bloodpie.tools.json_str(text, "toolName")
-            let path = bloodpie.tools.json_str(text, "path")
-            let command = bloodpie.tools.json_str(text, "command")
-            let detail = if path.is_empty() { command } else { path }
-            send_msg(sink, move Msg.Note("[tool] $name  ${bloodpie.tui.fit(detail, 120)}"))
+            let call = bloodpie.toolview.started(text)
+            send_msg(sink, move Msg.ToolStart { id: call.id.clone(), name: call.name.clone(), args: call.args.clone() })
             let _woke = waker.wake()
+        }
+        if kind == "tool_execution_end" {
+            let done = bloodpie.toolview.ended(text)
+            send_msg(sink, move Msg.ToolEnd { id: done.id.clone(), failed: done.failed, output: done.output.clone() })
+            let _woke = waker.wake()
+        }
+        if kind == "message_end" {
+            let said = bloodpie.toolview.said_before_tools(text)
+            if !said.is_empty() {
+                send_msg(sink, move Msg.Said { text: said })
+                let _woke = waker.wake()
+            }
         }
     }
 }
@@ -173,6 +186,14 @@ pub struct State {
     session_file: str = "", revision: str = "",
     /// The last save failed, so the file lacks part of the conversation.
     unsaved: bool = false,
+    /// Calls still running: the agent's id and the transcript entry to finish.
+    running: Vec<(str, u64)> = [],
+    /// Ctrl+O shows all of every call's output.
+    expand_tools: bool = false,
+    /// Esc was pressed and the reply has not ended yet.
+    stopping: bool = false,
+    key_expand_code: u32 = 111,
+    key_expand_mods: u8 = 4,
     output_pad: u64 = 1,
     editor_pad: u64 = 0,
     session_root: str = "",
@@ -221,11 +242,35 @@ pub fn State.new() -> State {
 fn theme_fg(s: State, token: str, fallback: str = "") -> tui.Color {
     let packed = bloodpie.tui.theme_lookup(s.theme_colors, token.clone())
     let p2 = if packed == 0 && !fallback.is_empty() { bloodpie.tui.theme_lookup(s.theme_colors, fallback) } else { packed }
-    if p2 == 0 && token == "error" { return tui.Color.rgb(235, 92, 92) }
+    if p2 == 0 && (token == "error" || token == "toolDiffRemoved") { return tui.Color.rgb(235, 92, 92) }
+    if p2 == 0 && (token == "success" || token == "toolDiffAdded") {
+        return if s.theme_name == "light" { tui.Color.rgb(22, 120, 55) } else { tui.Color.rgb(111, 207, 128) }
+    }
     if p2 == 0 && (token == "accent" || fallback == "accent") {
         return if s.theme_name == "light" { tui.Color.rgb(0, 98, 147) } else { tui.Color.rgb(107, 203, 231) }
     }
     if p2 == 0 { tui.Color.default() } else { tui.Color.rgb(((p2 / 65536) % 256).to_u8(), ((p2 / 256) % 256).to_u8(), (p2 % 256).to_u8()) }
+}
+
+/// The band behind a call's title: a tint of how it went.
+fn tool_back(s: State, token: str) -> tui.Color {
+    let themed = theme_fg(s, token)
+    if bloodpie.tui.theme_lookup(s.theme_colors, token) != 0 { return themed }
+    let light = s.theme_name == "light"
+    if token == "toolSuccessBg" { return if light { tui.Color.rgb(228, 242, 230) } else { tui.Color.rgb(27, 36, 31) } }
+    if token == "toolErrorBg" { return if light { tui.Color.rgb(250, 230, 230) } else { tui.Color.rgb(46, 28, 30) } }
+    if light { tui.Color.rgb(232, 236, 244) } else { tui.Color.rgb(30, 33, 42) }
+}
+
+/// "✓ title  ·  summary": the mark in its colour, the summary quiet.
+fn draw_call(mut v: tui.View<Msg>, line: str, mark: tui.Color, back: tui.Color) {
+    let lead = line.find(" ") ?? line.len()
+    let tail = line.rfind("  ·  ") ?? line.len()
+    v.rich(.{ width: .Fill, background: back }) { mut v =>
+        v.span(line[0..lead], .{ bold: true, foreground: mark })
+        v.span(line[lead..tail], .{ bold: true })
+        if tail < line.len() { v.span(line[tail..line.len()], .{ dim: true }) }
+    }
 }
 
 fn draw_md_line(mut v: tui.View<Msg>, line: str, in_code: bool, s: State) {
@@ -323,15 +368,78 @@ fn draw_md_line(mut v: tui.View<Msg>, line: str, in_code: bool, s: State) {
 }
 
 @derive(Copy)
-priv enum RowKind { Body, User, Code, Table, Error, Note, Thinking }
+priv enum RowKind {
+    Body, User, Code, Table, Error, Note, Thinking,
+    ToolRun, ToolDone, ToolFailed, ToolText, ToolError, ToolAdded, ToolRemoved, ToolHunk, ToolMore,
+}
 priv struct TranscriptRow { text: str, kind: RowKind }
 priv struct Transcript {
     width: u64 = 0,
     indexed: u64 = 0,
     rows: Vec<TranscriptRow> = [],
+    /// The row each indexed entry starts at, to redraw it when it changes.
+    starts: Vec<u64> = [],
     above_tail: u64 = 0,
     previous_count: u64 = 0,
     page: u64 = 1,
+}
+
+/// Drops the rows from entry `at` on, so it is laid out again.
+fn Transcript.forget_from(mut t: Transcript, at: u64) {
+    if at >= t.indexed || at >= t.starts.len() { return }
+    let keep = t.starts[at]
+    while t.rows.len() > keep { let _row = t.rows.try_pop() }
+    while t.starts.len() > at { let _start = t.starts.try_pop() }
+    t.indexed = at
+}
+
+/// A one-line entry that can sit directly under another: a call with nothing to
+/// show, or a notice.
+fn is_compact(entry: str, expanded: bool) -> bool {
+    if bloodpie.toolview.parse(entry) is .Some(call) { return bloodpie.toolview.body(call, expanded).is_empty() }
+    entry.starts_with("(") && !entry.contains("\n")
+}
+
+/// Lays out entry `at`, with a blank row above it unless both it and the one
+/// before are single lines that belong together.
+fn index_entry_at(mut t: Transcript, lines: Vec<str>, at: u64, width: u64, hide_thinking: bool, expanded: bool) {
+    t.starts.push(t.rows.len())
+    if hide_thinking && lines[at].starts_with("thinking: ") { return }
+    if !t.rows.is_empty() {
+        let before = at
+        while before > 0 && hide_thinking && lines[before - 1].starts_with("thinking: ") { before -= 1 }
+        let joined = before > 0 && is_compact(lines[at], expanded) && is_compact(lines[before - 1], expanded)
+        if !joined { t.rows.push(move TranscriptRow { text: "", kind: .Body }) }
+    }
+    index_entry(mut t.rows, lines[at], width, expanded)
+}
+
+fn index_call(mut rows: Vec<TranscriptRow>, call: bloodpie.toolview.Call, width: u64, expanded: bool) {
+    let glyph = match call.state { .Running => "•", .Done => "✓", .Failed => "✗" }
+    let kind: RowKind = match call.state { .Running => .ToolRun, .Done => .ToolDone, .Failed => .ToolFailed }
+    let tail = bloodpie.toolview.summary(call)
+    let note = if tail.is_empty() { "" } else { "  ·  $tail" }
+    let room = if width > bloodpie.tui.str_width(note) + 8 { width - bloodpie.tui.str_width(note) - 2 } else { width }
+    let head = terminal.sanitize(bloodpie.toolview.title(call))
+    let shown = bloodpie.tui.fit(head, room)
+    rows.push(move TranscriptRow { text: "$glyph $shown$note", kind })
+    let inner = if width > 12 { width - 2 } else { width }
+    for line in bloodpie.toolview.body(call, expanded) {
+        let tone: RowKind = match line.tone {
+            .Plain => .ToolText, .Added => .ToolAdded, .Removed => .ToolRemoved,
+            .Hunk => .ToolHunk, .Error => .ToolError, .More => .ToolMore,
+        }
+        let text = terminal.sanitize(line.text.replace("\t", "    "))
+        if expanded {
+            let cursor: u64 = 0
+            while cursor <= text.len() {
+                let run = ui.tokens.next_wrapped_line(text, inner, mut cursor)
+                rows.push(move TranscriptRow { text: "  ${text[run.start..run.end]}", kind: tone })
+            }
+        } else {
+            rows.push(move TranscriptRow { text: "  ${bloodpie.tui.fit(text, inner)}", kind: tone })
+        }
+    }
 }
 
 fn wrap_rows(mut rows: Vec<TranscriptRow>, line: str, width: u64, kind: RowKind) {
@@ -343,7 +451,16 @@ fn wrap_rows(mut rows: Vec<TranscriptRow>, line: str, width: u64, kind: RowKind)
 }
 
 // One entry may contain a whole reply. Keep fence state local to that reply.
-fn index_entry(mut rows: Vec<TranscriptRow>, entry: str, width: u64) {
+fn index_entry(mut rows: Vec<TranscriptRow>, entry: str, width: u64, expanded: bool = false) {
+    if bloodpie.toolview.parse(entry) is .Some(call) { index_call(mut rows, call, width, expanded); return }
+    // A `!command` the user ran reads like a call, with all of its output.
+    if entry.starts_with("$$ ") {
+        let at = entry.find("\n") ?? entry.len()
+        let output = if at < entry.len() { entry[at + 1..entry.len()].clone() } else { "" }
+        let call = bloodpie.toolview.Call { name: "bash", detail: entry[2..at].clone(), state: .Done, output }
+        index_call(mut rows, call, width, true)
+        return
+    }
     let user = entry.starts_with("you: ")
     let body = if user { "› ${entry[5..entry.len()]}" } else { entry.clone() }
     let lines = terminal.sanitize(body.replace("\t", "    ")).split("\n")
@@ -464,13 +581,14 @@ fn draw(mut s: State, mut v: tui.View<Msg>) {
     let page = if height > used { height - used } else { 0 }
     if width != s.view.width || s.view.indexed > s.lines.len() { s.view = Transcript { width } }
     while s.view.indexed < s.lines.len() {
-        if !s.hide_thinking || !s.lines[s.view.indexed].starts_with("thinking: ") {
-            index_entry(mut s.view.rows, s.lines[s.view.indexed], width)
-        }
+        index_entry_at(mut s.view, s.lines, s.view.indexed, width, s.hide_thinking, s.expand_tools)
         s.view.indexed += 1
     }
     let live: Vec<TranscriptRow> = []
-    if s.busy && !s.live.is_empty() { index_entry(mut live, s.live, width) }
+    if s.busy && !s.live.is_empty() {
+        if !s.view.rows.is_empty() { live.push(move TranscriptRow { text: "", kind: .Body }) }
+        index_entry(mut live, s.live, width)
+    }
     let count = s.view.rows.len() + live.len()
     if s.view.above_tail > 0 && count > s.view.previous_count { s.view.above_tail += count - s.view.previous_count }
     s.view.previous_count = count
@@ -502,12 +620,21 @@ fn draw(mut s: State, mut v: tui.View<Msg>) {
                     .Error => v.text_untrusted(text, .{ bold: true, foreground: theme_fg(s, "error") }),
                     .Thinking => v.text_untrusted(text, .{ dim: true, italic: true }),
                     .Note => v.text_untrusted(text, .{ dim: true }),
+                    .ToolRun => draw_call(mut v, text, theme_fg(s, "accent"), tool_back(s, "toolPendingBg")),
+                    .ToolDone => draw_call(mut v, text, theme_fg(s, "success"), tool_back(s, "toolSuccessBg")),
+                    .ToolFailed => draw_call(mut v, text, theme_fg(s, "error"), tool_back(s, "toolErrorBg")),
+                    .ToolText => v.text_untrusted(text, .{ dim: true, width: .Fill }),
+                    .ToolError => v.text_untrusted(text, .{ foreground: theme_fg(s, "error"), width: .Fill }),
+                    .ToolAdded => v.text_untrusted(text, .{ foreground: theme_fg(s, "toolDiffAdded"), width: .Fill }),
+                    .ToolRemoved => v.text_untrusted(text, .{ foreground: theme_fg(s, "toolDiffRemoved"), width: .Fill }),
+                    .ToolHunk => v.text_untrusted(text, .{ dim: true, foreground: theme_fg(s, "accent"), width: .Fill }),
+                    .ToolMore => v.text_untrusted(text, .{ dim: true, italic: true, width: .Fill }),
                 }
             }
         }
         if s.busy && !login {
             let frames: Vec<str> = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"]
-            let status = if s.live.is_empty() { "Working…" } else { "Streaming" }
+            let status = if s.stopping { "Stopping…" } else if s.live.is_empty() { "Working…" } else { "Streaming" }
             v.text("  ${frames[s.live.len() % 8]}  $status   ·   Esc interrupt", .{ foreground: accent })
         }
         if picking {
@@ -654,6 +781,7 @@ fn reset_session(mut s: State) {
     s.session_name = ""
     s.live = ""
     s.unsaved = false
+    s.running.clear()
 }
 
 fn apply_entries(mut s: State, entries: Vec<bloodpie.session.Entry>, upto: u64) {
@@ -663,6 +791,8 @@ fn apply_entries(mut s: State, entries: Vec<bloodpie.session.Entry>, upto: u64) 
     { let st = bloodpie.session.system_state(entries.clone()); if !st.0.is_empty() || !st.1.is_empty() { s.system_extra = bloodpie.session.system_fragment(st.0.clone(), bloodpie.session.system_tools_json(entries.clone())) } }
     let edits = bloodpie.session.context_edits(entries)
     let positions = Map.new<str, u64>()
+    // Each call's arguments, so its result can say what it was about.
+    let calls: Vec<(str, str)> = []
     let n: u64 = 0
     for e in entries {
         match e {
@@ -675,9 +805,27 @@ fn apply_entries(mut s: State, entries: Vec<bloodpie.session.Entry>, upto: u64) 
                     let m = bloodpie.session.entry_message(role.clone(), text.clone(), blocks.clone(), tool_call_id.clone(), tool_name.clone(), is_error, model_key.clone(), api.clone(), thinking_level.clone())
                     m.usage = bloodpie.ai.Usage { input: input_tokens, output: output_tokens, cache_read, cache_write, total: input_tokens + output_tokens + cache_read + cache_write }
                     s.total_tokens += m.usage.total
+                    for c in m.content { if c is .ToolCall { id: call_id, arguments, .. } { calls.push(move (call_id.clone(), arguments.clone())) } }
                     if role == "user" { s.lines.push(move "you: $text") }
-                    else if role == "toolResult" { s.lines.push(move "[tool] $tool_name\n$text") }
-                    else if role == "assistant" && !text.is_empty() { s.lines.push(move text.clone()) }
+                    else if role == "toolResult" {
+                        let about = ""
+                        let shown = text.clone()
+                        for c in calls {
+                            if c.0 == tool_call_id {
+                                about = bloodpie.toolview.detail(tool_name, c.1)
+                                if tool_name == "write" && !is_error { shown = bloodpie.toolview.written(c.1) }
+                            }
+                        }
+                        let state: bloodpie.toolview.State = if is_error { .Failed } else { .Done }
+                        s.lines.push(move bloodpie.toolview.entry(tool_name.clone(), about, state, shown))
+                    }
+                    else if role == "assistant" {
+                        // The saved summary names the calls; each has its own block.
+                        let called = false
+                        for c in m.content { if c is .ToolCall { .. } { called = true } }
+                        let said = if called { bloodpie.ai.message_text(m) } else { text.clone() }
+                        if !said.is_empty() { s.lines.push(move said) }
+                    }
                     if !(edit.0 && edit.1) { s.history.push(move if edit.0 { let rc = bloodpie.session.replacement_content(edit.2.clone()); bloodpie.session.entry_message(role.clone(), rc.0, rc.1, tool_call_id.clone(), tool_name.clone(), is_error, model_key.clone(), api.clone(), thinking_level.clone()) } else { m }) }
                 }
             },
@@ -1096,7 +1244,7 @@ pub fn submit(mut s: State) needs { bloodpie.ai.Classifier, bloodpie.ai.ImageGen
     }
     if text == "/new" {
         reset_session(mut s)
-        s.revision = ""; s.session_file = bloodpie.session.new_session_file(bloodpie.config.session_root(s.home.clone()), std.sys.Env.var("PWD") ?? ".", bloodpie.cli.fresh_session_id() catch { std.os.Errno { .. } => "s-new" }, bloodpie.cli.now_ms())
+        s.revision = ""; s.session_file = bloodpie.session.new_session_file(bloodpie.config.session_root(s.home.clone()), bloodpie.config.work_dir(), bloodpie.cli.fresh_session_id() catch { std.os.Errno { .. } => "s-new" }, bloodpie.cli.now_ms())
         s.lines.push(move "(new session)")
         return
     }
@@ -1134,7 +1282,7 @@ pub fn submit(mut s: State) needs { bloodpie.ai.Classifier, bloodpie.ai.ImageGen
     }
     if text.starts_with("/trust") {
         let arg = if text.len() > 7 { text[7..text.len()].trim().clone() } else { "".clone() }
-        let cwd_abs = std.sys.Env.var("PWD") ?? "."
+        let cwd_abs = bloodpie.config.work_dir()
         if arg == "on" || arg == "off" {
             s.trusted = arg == "on"
             match try bloodpie.config.set_trust(s.home.clone(), cwd_abs, s.trusted) {
@@ -1176,15 +1324,15 @@ pub fn submit(mut s: State) needs { bloodpie.ai.Classifier, bloodpie.ai.ImageGen
             s.lines.push(move "could not import: $path".clone())
         } else {
             apply_entries(mut s, entries, 0)
-            s.revision = ""; s.session_file = bloodpie.session.new_session_file(bloodpie.config.session_root(s.home.clone()), std.sys.Env.var("PWD") ?? ".", bloodpie.cli.fresh_session_id() catch { std.os.Errno { .. } => "s-import" }, bloodpie.cli.now_ms())
+            s.revision = ""; s.session_file = bloodpie.session.new_session_file(bloodpie.config.session_root(s.home.clone()), bloodpie.config.work_dir(), bloodpie.cli.fresh_session_id() catch { std.os.Errno { .. } => "s-import" }, bloodpie.cli.now_ms())
             s.lines.push(move "(imported ${s.history.len()} messages into a new session)".clone())
         }
         return
     }
     if text == "/clone" {
-        let new_file = bloodpie.session.new_session_file(bloodpie.config.session_root(s.home.clone()), std.sys.Env.var("PWD") ?? ".", bloodpie.cli.fresh_session_id() catch { std.os.Errno { .. } => "s-clone" }, bloodpie.cli.now_ms())
+        let new_file = bloodpie.session.new_session_file(bloodpie.config.session_root(s.home.clone()), bloodpie.config.work_dir(), bloodpie.cli.fresh_session_id() catch { std.os.Errno { .. } => "s-clone" }, bloodpie.cli.now_ms())
         let cloned = ""
-        let head = header_for(new_file, "", std.sys.Env.var("PWD") ?? ".")
+        let head = header_for(new_file, "", bloodpie.config.work_dir())
         let origin = if s.revision.is_empty() { "".clone() } else { s.session_file.clone() }
         let copied = match records_on_disk(s.session_file, s.revision, s.unsaved) {
             .Some(records) => {
@@ -1207,7 +1355,7 @@ pub fn submit(mut s: State) needs { bloodpie.ai.Classifier, bloodpie.ai.ImageGen
         return
     }
     if text == "/reload" {
-        s.system = bloodpie.coding.load_system_prompt(s.home.clone(), std.sys.Env.var("PWD") ?? ".", s.trusted)
+        s.system = bloodpie.coding.load_system_prompt(s.home.clone(), bloodpie.config.work_dir(), s.trusted)
         apply_keybindings(mut s, s.home.clone())
         s.lines.push(move "(reloaded system prompt, skills, prompts, keybindings; extensions reload each turn)".clone())
         return
@@ -1340,6 +1488,22 @@ fn on(mut s: State, move msg: Msg) -> tui.Action {
             .Redraw
         },
         .Delta(t) => { s.live.push(t); .Redraw },
+        .Said { text } => {
+            s.live = ""
+            s.lines.push(move text.clone())
+            .Redraw
+        },
+        .ToolStart { id, name, args } => {
+            let about = bloodpie.toolview.detail(name, args)
+            let preview = if name == "write" { bloodpie.toolview.written(args) } else { "" }
+            s.running.push(move (id.clone(), s.lines.len()))
+            s.lines.push(move bloodpie.toolview.entry(name, about, .Running, preview))
+            .Redraw
+        },
+        .ToolEnd { id, failed, output } => {
+            finish_tool(mut s, id, failed, output)
+            .Redraw
+        },
         .Note { text } => {
             s.lines.push(move text.clone())
             tui.Action.Redraw
@@ -1448,15 +1612,24 @@ fn on(mut s: State, move msg: Msg) -> tui.Action {
             s.history = history
             s.context_tokens = bloodpie.ai.estimate_tokens(s.history)
             if compacted > 0 { s.lines.push(move "(compacted $compacted messages)") }
+            s.running.clear()
+            s.stopping = false
             { let xi: u64 = 0; for xt in extra_texts { s.history.push(move bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text(xt.clone())] }); if extra_show.get_cloned(xi) ?? true { s.lines.push(move xt.clone()) }; xi += 1 } }
-            s.lines.push(move text)
+            if !text.is_empty() { s.lines.push(move text) }
             if !s.followups.is_empty() { s.pending_followup = true }
             .Redraw
         },
         .Failed(t) => {
             s.busy = false
+            s.stopping = false
+            // What had arrived stays on screen.
+            if !s.live.is_empty() { s.lines.push(move s.live.clone()) }
             s.live = ""
-            s.lines.push(move if t == "aborted" { "(stopped)" } else { "error: $t".clone() })
+            while !s.running.is_empty() {
+                let id = s.running[0].0.clone()
+                finish_tool(mut s, id, true, "stopped before it finished")
+            }
+            s.lines.push(move if t == "aborted" { "(stopped)" } else { "error: ${bloodpie.toolview.pretty_error(t)}" })
             if !s.followups.is_empty() {
                 s.lines.push(move "(queue cleared · Up recalls previous prompts)")
                 s.followups.clear()
@@ -1464,6 +1637,23 @@ fn on(mut s: State, move msg: Msg) -> tui.Action {
             .Redraw
         },
     }
+}
+
+fn finish_tool(mut s: State, id: str, failed: bool, output: str) {
+    let at: Option<u64> = .None
+    let left: Vec<(str, u64)> = []
+    for r in s.running {
+        if r.0 == id && at is .None { at = .Some(r.1) } else { left.push(move (r.0.clone(), r.1)) }
+    }
+    s.running = left
+    let .Some(i) = at else { return }
+    if i >= s.lines.len() { return }
+    let .Some(call) = bloodpie.toolview.parse(s.lines[i]) else { return }
+    // A write shows what it wrote; its result only repeats the path.
+    let shown = if call.name == "write" && !failed { call.output.clone() } else { output.clone() }
+    let state: bloodpie.toolview.State = if failed { .Failed } else { .Done }
+    s.lines[i] = bloodpie.toolview.entry(call.name.clone(), call.detail.clone(), state, shown)
+    s.view.forget_from(i)
 }
 
 // Preserve the scrollback in the session file without resending it to the model.
@@ -1997,7 +2187,7 @@ fn enqueue_or_submit(mut s: State, sink: std.sync.Sink<Work>, cancel_box: std.sy
         let shared_cancel9 = std.tasks.CancelSource.new()
         let steer9: Vec<str> = []
         let steer_box9 = std.sync.Shared.new_mutex(move steer9)
-        let wrk9 = Work { unsaved: s.unsaved, workspace: std.sys.Env.var("PWD") ?? ".", prompt: instructions, model: s.model.clone(), system: s.system.clone(), history: s.history.clone(), archive: s.archive.clone(), thinking: s.thinking, cancel: shared_cancel9, steer: steer_box9.share(), shell: bloodpie.tools.shell_for_bash(), home: s.home.clone(), agent_root: s.agent_root.clone(), session_file: s.session_file.clone(), revision: s.revision.clone(), session_name: s.session_name.clone(), trusted: s.trusted, kind: "compact", virtual_state: s.virtual_state.clone(), system_extra: s.system_extra.clone(), ui: ui_box.share() }
+        let wrk9 = Work { unsaved: s.unsaved, workspace: bloodpie.config.work_dir(), prompt: instructions, model: s.model.clone(), system: s.system.clone(), history: s.history.clone(), archive: s.archive.clone(), thinking: s.thinking, cancel: shared_cancel9, steer: steer_box9.share(), shell: bloodpie.tools.shell_for_bash(), home: s.home.clone(), agent_root: s.agent_root.clone(), session_file: s.session_file.clone(), revision: s.revision.clone(), session_name: s.session_name.clone(), trusted: s.trusted, kind: "compact", virtual_state: s.virtual_state.clone(), system_extra: s.system_extra.clone(), ui: ui_box.share() }
         match sink.try_send(move wrk9) {
             .Ok(_) => {},
             .Err(.Full { item }) => { let Work { cancel: cc, steer: stc, ui: uc, .. } = item; std.tasks.CancelSource.close(move cc); std.sync.Shared.release_mutex(move stc); std.sync.Shared.release_mutex(move uc); s.busy = false; s.lines.push(move "error: Worker unavailable. Retry your request.") },
@@ -2009,7 +2199,7 @@ fn enqueue_or_submit(mut s: State, sink: std.sync.Sink<Work>, cancel_box: std.sy
     if is_shell_command(text) && !s.busy {
         s.input.clear()
         s.busy = true
-        let job = Work { kind: "bash", unsaved: s.unsaved, workspace: std.sys.Env.var("PWD") ?? ".", prompt: text, model: s.model.clone(), system: "", history: s.history.clone(), archive: s.archive.clone(),
+        let job = Work { kind: "bash", unsaved: s.unsaved, workspace: bloodpie.config.work_dir(), prompt: text, model: s.model.clone(), system: "", history: s.history.clone(), archive: s.archive.clone(),
             thinking: s.thinking, cancel: reset_cancel(cancel_box), steer: steer_box.share(), ui: ui_box.share(),
             shell: bloodpie.tools.shell_for_bash(), home: s.home.clone(), agent_root: s.agent_root.clone(), trusted: s.trusted, session_file: s.session_file.clone(), revision: s.revision.clone(),
             session_name: s.session_name.clone(), virtual_state: s.virtual_state.clone(), system_extra: s.system_extra.clone() }
@@ -2065,7 +2255,7 @@ fn enqueue_or_submit(mut s: State, sink: std.sync.Sink<Work>, cancel_box: std.sy
     s.live = ""
     let sys = if s.system.is_empty() { bloodpie.coding.default_system_prompt() } else { s.system.clone() }
     let shared_cancel = reset_cancel(cancel_box)
-    match sink.try_send(move Work { unsaved: s.unsaved, workspace: std.sys.Env.var("PWD") ?? ".", prompt: text, model: s.model.clone(), system: sys, history: s.history.clone(), archive: s.archive.clone(), thinking: s.thinking, cancel: shared_cancel, steer: steer_box.share(), shell: bloodpie.tools.shell_for_bash(), compact_on: s.compact_on, home: s.home.clone(), agent_root: s.agent_root.clone(), session_file: s.session_file.clone(), revision: s.revision.clone(), session_name: s.session_name.clone(), trusted: s.trusted, budgets: bloodpie.config.thinking_budgets(bloodpie.config.load_settings(s.home.clone())), retention: std.sys.Env.var("PI_CACHE_RETENTION") ?? "", route_catalog: if s.model.is_virtual { s.models.clone() } else { [] }, virtual_state: s.virtual_state.clone(), system_extra: s.system_extra.clone(), ui: ui_box.share() }) {
+    match sink.try_send(move Work { unsaved: s.unsaved, workspace: bloodpie.config.work_dir(), prompt: text, model: s.model.clone(), system: sys, history: s.history.clone(), archive: s.archive.clone(), thinking: s.thinking, cancel: shared_cancel, steer: steer_box.share(), shell: bloodpie.tools.shell_for_bash(), compact_on: s.compact_on, home: s.home.clone(), agent_root: s.agent_root.clone(), session_file: s.session_file.clone(), revision: s.revision.clone(), session_name: s.session_name.clone(), trusted: s.trusted, budgets: bloodpie.config.thinking_budgets(bloodpie.config.load_settings(s.home.clone())), retention: std.sys.Env.var("PI_CACHE_RETENTION") ?? "", route_catalog: if s.model.is_virtual { s.models.clone() } else { [] }, virtual_state: s.virtual_state.clone(), system_extra: s.system_extra.clone(), ui: ui_box.share() }) {
         .Ok(_) => {},
         .Err(.Full { item }) => { let Work { cancel: c1, steer: st1, ui: u1, .. } = item; std.tasks.CancelSource.close(move c1); std.sync.Shared.release_mutex(move st1); std.sync.Shared.release_mutex(move u1); s.busy = false; s.lines.push(move "error: Worker unavailable. Retry your request.") },
         .Err(.Closed { item }) => { let Work { cancel: c2, steer: st2, ui: u2, .. } = item; std.tasks.CancelSource.close(move c2); std.sync.Shared.release_mutex(move st2); std.sync.Shared.release_mutex(move u2); s.busy = false; s.lines.push(move "error: Worker unavailable. Retry your request.") },
@@ -2163,6 +2353,7 @@ fn apply_keybindings(mut s: State, home: str) needs { std.sys.Fs, std.sys.Env } 
         else if kv.0 == "cycle-model-back" { s.key_cycle_back_code = chord.0; s.key_cycle_back_mods = chord.1 }
         else if kv.0 == "cycle-thinking" { s.key_think_code = chord.0; s.key_think_mods = chord.1 }
         else if kv.0 == "toggle-thinking" { s.key_toggle_code = chord.0; s.key_toggle_mods = chord.1 }
+        else if kv.0 == "expand-tools" { s.key_expand_code = chord.0; s.key_expand_mods = chord.1 }
         else if kv.0 == "follow-up" { s.key_follow_code = chord.0; s.key_follow_mods = chord.1 }
         else if kv.0 == "session-new" { s.key_new_code = chord.0; s.key_new_mods = chord.1 }
         else if kv.0 == "session-tree" { s.key_tree_code = chord.0; s.key_tree_mods = chord.1 }
@@ -2192,7 +2383,7 @@ fn boot_state(settings: bloodpie.config.Settings, theme_setting: str, theme_colo
     let startup_regs = bloodpie.ext.all_provider_regs(startup_exts.clone())
     if !startup_regs.is_empty() { state.models = bloodpie.catalog.apply_provider_regs(state.models.clone(), startup_regs) }
     for vm in bloodpie.ext.virtual_models(startup_exts.clone()) { state.models.push(move vm.clone()) }
-    let dir = std.sys.Env.var("PWD") ?? "."
+    let dir = bloodpie.config.work_dir()
     state.cwd = if !home.is_empty() && dir.starts_with("$home/") { "~${dir[home.len()..dir.len()]}" } else { dir }
     state.home = home.clone()
     state.http_transport = bloodpie.providers.http_transport_enabled(home.clone())
@@ -2213,11 +2404,11 @@ fn boot_state(settings: bloodpie.config.Settings, theme_setting: str, theme_colo
         }
     }
     let tui_discovered = bloodpie.ext.resources_discover(startup_exts.clone(), ".", "startup")
-    state.system = bloodpie.coding.load_system_prompt(home.clone(), std.sys.Env.var("PWD") ?? ".", trusted, false, false, tui_discovered.0.clone())
+    state.system = bloodpie.coding.load_system_prompt(home.clone(), bloodpie.config.work_dir(), trusted, false, false, tui_discovered.0.clone())
     state.home = home.clone()
     state.agent_root = bloodpie.config.agent_root(home.clone())
     state.session_root = bloodpie.config.session_root(home.clone())
-    state.session_file = bloodpie.session.new_session_file(state.session_root.clone(), std.sys.Env.var("PWD") ?? ".", bloodpie.cli.fresh_session_id() catch { std.os.Errno { .. } => "s-tui" }, bloodpie.cli.now_ms())
+    state.session_file = bloodpie.session.new_session_file(state.session_root.clone(), bloodpie.config.work_dir(), bloodpie.cli.fresh_session_id() catch { std.os.Errno { .. } => "s-tui" }, bloodpie.cli.now_ms())
     state.theme_name = settings.theme.clone()
     state.llama_url = std.sys.Env.var("LLAMA_BASE_URL") ?? ""
     state.hf_token = bloodpie.llama.find_hf_token(home.clone())
@@ -2447,7 +2638,7 @@ fn handle_event(mut s: State, ev: terminal.Event, rx: [u8], work_sink: std.sync.
                 let cfg2 = bloodpie.config.load_settings(s.home.clone())
                 if upto < total_msgs && !cfg2.branch_skip_prompt && !s.busy {
                     s.pending_nav_entries = entries.clone()
-                    s.pending_nav_path = bloodpie.session.new_session_file(s.session_root, std.sys.Env.var("PWD") ?? ".", bloodpie.cli.fresh_session_id() catch { _ => "s-nav" }, bloodpie.cli.now_ms())
+                    s.pending_nav_path = bloodpie.session.new_session_file(s.session_root, bloodpie.config.work_dir(), bloodpie.cli.fresh_session_id() catch { _ => "s-nav" }, bloodpie.cli.now_ms())
                     s.pending_nav_upto = upto
                     s.picker_kind = "branch-choice".clone()
                     s.picker.clear()
@@ -2460,12 +2651,12 @@ fn handle_event(mut s: State, ev: terminal.Event, rx: [u8], work_sink: std.sync.
                         s.fork_mode = false
                         let fork_text2 = message_text_at(entries.clone(), upto)
                         apply_entries(mut s, entries, if upto > 0 { upto - 1 } else { 0 })
-                        s.revision = ""; s.session_file = bloodpie.session.new_session_file(bloodpie.config.session_root(s.home.clone()), std.sys.Env.var("PWD") ?? ".", bloodpie.cli.fresh_session_id() catch { std.os.Errno { .. } => "s-fork" }, bloodpie.cli.now_ms())
+                        s.revision = ""; s.session_file = bloodpie.session.new_session_file(bloodpie.config.session_root(s.home.clone()), bloodpie.config.work_dir(), bloodpie.cli.fresh_session_id() catch { std.os.Errno { .. } => "s-fork" }, bloodpie.cli.now_ms())
                         if !fork_text2.is_empty() { s.input.set_text(move fork_text2) }
                         s.lines.push(move "(forked into a new session; message restored to editor)".clone())
                     } else {
                         s.revision = ""
-                        s.session_file = bloodpie.session.new_session_file(s.session_root, std.sys.Env.var("PWD") ?? ".", bloodpie.cli.fresh_session_id() catch { _ => "s-nav" }, bloodpie.cli.now_ms())
+                        s.session_file = bloodpie.session.new_session_file(s.session_root, bloodpie.config.work_dir(), bloodpie.cli.fresh_session_id() catch { _ => "s-nav" }, bloodpie.cli.now_ms())
                         apply_entries(mut s, entries, upto)
                         s.lines.push(move "(navigated to message $upto; new prompts branch from here)".clone())
                     }
@@ -2495,7 +2686,7 @@ fn handle_event(mut s: State, ev: terminal.Event, rx: [u8], work_sink: std.sync.
                     s.fork_mode = false
                     let fork_text4 = message_text_at(s.pending_nav_entries.clone(), s.pending_nav_upto)
                     apply_entries(mut s, s.pending_nav_entries.clone(), if s.pending_nav_upto > 0 { s.pending_nav_upto - 1 } else { 0 })
-                    s.revision = ""; s.session_file = bloodpie.session.new_session_file(bloodpie.config.session_root(s.home.clone()), std.sys.Env.var("PWD") ?? ".", bloodpie.cli.fresh_session_id() catch { std.os.Errno { .. } => "s-fork" }, bloodpie.cli.now_ms())
+                    s.revision = ""; s.session_file = bloodpie.session.new_session_file(bloodpie.config.session_root(s.home.clone()), bloodpie.config.work_dir(), bloodpie.cli.fresh_session_id() catch { std.os.Errno { .. } => "s-fork" }, bloodpie.cli.now_ms())
                     if !fork_text4.is_empty() { s.input.set_text(move fork_text4) }
                     s.lines.push(move "(forked into a new session; message restored to editor)".clone())
                 } else {
@@ -2634,7 +2825,7 @@ fn handle_event(mut s: State, ev: terminal.Event, rx: [u8], work_sink: std.sync.
         std.sync.Shared.with_mutex<std.tasks.CancelSource, ()>(cancel_box, { mut src => src.cancel() })
         s.followups.clear()
         std.sync.Shared.with_mutex<Vec<str>, ()>(steer_box, { mut v => v.clear() })
-        s.lines.push(move "(aborting…)".clone())
+        s.stopping = true
         .Redraw
     } else if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) {
         if s.view.above_tail > 0 { s.view.above_tail = 0; .Redraw } else {
@@ -2701,6 +2892,10 @@ fn handle_event(mut s: State, ev: terminal.Event, rx: [u8], work_sink: std.sync.
             bloodpie.ext.emit(s.exts.clone(), "thinking_level_select", "{\"level\":\"$nxt2\",\"previousLevel\":\"$prev_t\"}", ".", .None)
             s.lines.push(move "thinking: $nxt2".clone())
         }
+        .Redraw
+    } else if tui.matches_chord(tui.chord(s.key_expand_code, s.key_expand_mods), ev) {
+        s.expand_tools = !s.expand_tools
+        s.view = Transcript {}
         .Redraw
     } else if tui.matches_chord(tui.chord(s.key_toggle_code, s.key_toggle_mods), ev) {
         s.hide_thinking = !s.hide_thinking
@@ -3104,6 +3299,37 @@ test "worker context preserves summaries and tool exchanges through resume" {
     assert bloodpie.ai.message_text(s.history[4]) == "answer"
     bloodpie.cli.compact_history(mut s.history, 2, "", "", 0)
     assert s.history.len() == 5
+}
+
+test "a turn keeps its words, shows how its calls went and survives Esc" {
+    let s = State.new()
+    s.busy = true
+    s.live.push("I'll look.")
+    let _a = on(mut s, .Said { text: "I'll look." })
+    let _b = on(mut s, .ToolStart { id: "1", name: "read", args: "{\"path\":\"a.py\"}" })
+    let _c = on(mut s, .ToolStart { id: "2", name: "bash", args: "{\"command\":\"make\"}" })
+    assert s.live.is_empty()
+    let first = s.lines.len() - 2
+    let _d = on(mut s, .ToolEnd { id: "1", failed: false, output: "x\ny\n" })
+    assert s.lines[first] == bloodpie.toolview.entry("read", "a.py", .Done, "x\ny\n")
+    assert s.running.len() == 1
+    s.live.push("half a sent")
+    let _e = on(mut s, .Failed("aborted"))
+    assert s.running.is_empty()
+    assert bloodpie.toolview.parse(s.lines[first + 1]) is .Some(call) && call.state is .Failed
+    assert s.lines[s.lines.len() - 2] == "half a sent"
+    assert s.lines[s.lines.len() - 1] == "(stopped)"
+}
+
+test "a resumed session shows each call with what it was about" {
+    let s = State.new()
+    s.history.push(move bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text("go")] })
+    s.history.push(move bloodpie.ai.Message { role: .Assistant, content: [bloodpie.ai.Content.Text("Reading."), bloodpie.ai.Content.ToolCall { id: "abc", name: "read", arguments: "{\"path\":\"a.py\"}" }] })
+    s.history.push(move bloodpie.ai.Message { role: .ToolResult, content: [bloodpie.ai.Content.Text("data\n")], tool_call_id: "abc", tool_name: "read" })
+    let entries = bloodpie.session.from_jsonl(bloodpie.session.to_jsonl(entries_of_history(s.history, "", "", "", [], s.archive)))
+    apply_entries(mut s, entries, 0)
+    assert s.lines[s.lines.len() - 2] == "Reading."
+    assert s.lines[s.lines.len() - 1] == bloodpie.toolview.entry("read", "a.py", .Done, "data\n")
 }
 
 test "resume keeps messages referenced by a later checkpoint" {

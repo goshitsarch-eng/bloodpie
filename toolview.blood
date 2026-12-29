@@ -1,0 +1,345 @@
+/// How a tool call reads on screen, shared by the terminal and desktop apps.
+///
+/// A call is one transcript entry: "[tool] name  detail", then its state and
+/// output after unit separators, so both apps go on keeping plain strings.
+namespace bloodpie.toolview
+
+@derive(Copy)
+pub enum State { Running, Done, Failed }
+
+/// What a line of a call's output is, for colouring.
+@derive(Copy)
+pub enum Tone { Plain, Added, Removed, Hunk, Error, More }
+
+pub struct Line { text: str, tone: Tone }
+
+pub struct Call { name: str, detail: str, state: State, output: str }
+
+/// A finished call as the agent reports it.
+pub struct Ended { id: str, failed: bool, output: str }
+
+/// A call about to run as the agent reports it.
+pub struct Started { id: str, name: str, args: str }
+
+/// Changed lines shown before a diff is cut short.
+priv const DIFF_PREVIEW: u64 = 16
+/// Lines of command output or error shown before it is cut short.
+priv const PREVIEW: u64 = 6
+/// Lines an entry keeps at each end of very long output.
+priv const KEEP: u64 = 200
+
+priv fn read_field(json: str, key: str) -> Option<str> fails { std.json.Bad } {
+    let root = std.json.Cursor.new(std.bytes.of_str(json.clone()).view_of())
+    root.opt_str(key)?
+}
+
+/// A string argument, or "" when the model sent none or sent no object at all.
+priv fn string_field(json: str, key: str) -> str {
+    let read: Option<Option<str>> = try read_field(json, key)
+    if read is .Some(.Some(value)) { value } else { "" }
+}
+
+/// The one argument that says what a call is about.
+pub fn detail(name: str, args: str) -> str {
+    if name == "bash" || name == "shell" {
+        let command = string_field(args, "command")
+        let at = command.find("\n") ?? command.len()
+        return if at < command.len() { "${command[0..at]} …" } else { command }
+    }
+    if name == "grep" || name == "find" {
+        let pattern = string_field(args, "pattern")
+        let place = string_field(args, "path")
+        return if place.is_empty() { pattern } else { "$pattern in $place" }
+    }
+    for key in ["path", "file_path", "filePath", "command", "query", "url", "pattern", "name"] {
+        let value = string_field(args, key)
+        if !value.is_empty() { return value }
+    }
+    ""
+}
+
+/// The text a `write` call is putting in its file.
+pub fn written(args: str) -> str { string_field(args, "content") }
+
+priv fn lines_of(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.split("\n") { out.push(move line.clone()) }
+    while !out.is_empty() && out[out.len() - 1].is_empty() { let _blank = out.try_pop() }
+    out
+}
+
+/// Long output keeps both ends; the middle is what a reader skips.
+priv fn kept(output: str) -> str {
+    let lines = lines_of(output)
+    if lines.len() <= KEEP * 2 { return output.clone() }
+    let out = ""
+    for i in 0..KEEP { out.push(lines[i]); out.push("\n") }
+    out.push("… ${lines.len() - KEEP * 2} lines not kept here\n")
+    for i in lines.len() - KEEP..lines.len() { out.push(lines[i]); out.push("\n") }
+    out
+}
+
+/// The transcript entry for a call.
+pub fn entry(name: str, about: str, state: State, output: str) -> str {
+    let mark = match state { .Running => "run", .Done => "ok", .Failed => "err" }
+    let one_line = about.replace("\n", " ")
+    let body = kept(output)
+    "[tool] $name  $one_line\x1f$mark\x1f$body"
+}
+
+pub fn parse(text: str) -> Option<Call> {
+    if !text.starts_with("[tool] ") { return .None }
+    let rest = text[7..text.len()].clone()
+    let first = rest.find("\x1f") ?? rest.len()
+    let head = rest[0..first].clone()
+    let gap = head.find("  ") ?? head.len()
+    let name = head[0..gap].clone()
+    let about = if gap + 2 <= head.len() { head[gap + 2..head.len()].clone() } else { "" }
+    let state: State = .Done
+    let output = ""
+    if first < rest.len() {
+        let tail = rest[first + 1..rest.len()].clone()
+        let second = tail.find("\x1f") ?? tail.len()
+        let mark = tail[0..second].clone()
+        state = if mark == "run" { .Running } else if mark == "err" { .Failed } else { .Done }
+        if second < tail.len() { output = tail[second + 1..tail.len()].clone() }
+    }
+    .Some(Call { name, detail: about, state, output })
+}
+
+/// What was run, as a person would write it.
+pub fn title(c: Call) -> str {
+    if c.name == "bash" || c.name == "shell" { return "$$ ${c.detail}" }
+    if c.detail.is_empty() { c.name.clone() } else { "${c.name} ${c.detail}" }
+}
+
+priv fn is_diff(c: Call) -> bool { c.name == "edit" && c.state is .Done && c.output.contains("\n@@") }
+
+/// The hunks of a diff, without the file header lines the title already says.
+priv fn diff_lines(output: str) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let inside = false
+    for line in lines_of(output) {
+        if line.starts_with("@@") {
+            inside = true
+            out.push(move Line { text: line.clone(), tone: .Hunk })
+        } else if inside {
+            let tone: Tone = if line.starts_with("+") { .Added } else if line.starts_with("-") { .Removed } else { .Plain }
+            out.push(move Line { text: line.clone(), tone })
+        }
+    }
+    out
+}
+
+/// A few words on how it went, for the title line.
+pub fn summary(c: Call) -> str {
+    if c.state is .Running { return "" }
+    if c.state is .Failed { return "failed" }
+    if is_diff(c) {
+        let added: u64 = 0
+        let removed: u64 = 0
+        for line in diff_lines(c.output) {
+            if line.tone is .Added { added += 1 }
+            if line.tone is .Removed { removed += 1 }
+        }
+        return "+$added −$removed"
+    }
+    let n = lines_of(c.output).len()
+    if n == 0 { "" } else if n == 1 { "1 line" } else { "$n lines" }
+}
+
+priv fn more(count: u64, which: str) -> Line {
+    let noun = if count == 1 { "line" } else { "lines" }
+    Line { text: "… $count $which $noun (Ctrl+O)", tone: .More }
+}
+
+/// The output lines to draw under the title. Reading and searching show none
+/// until expanded: the model wanted the content, the reader wants to know.
+pub fn body(c: Call, expanded: bool) -> Vec<Line> {
+    let diff = is_diff(c)
+    let all: Vec<Line> = []
+    if diff {
+        all = diff_lines(c.output)
+    } else {
+        let tone: Tone = if c.state is .Failed { .Error } else { .Plain }
+        for line in lines_of(c.output) { all.push(move Line { text: line.clone(), tone }) }
+    }
+    if expanded { return all }
+    let shell = c.name == "bash" || c.name == "shell"
+    let shown: u64 = if diff { DIFF_PREVIEW } else if shell || c.name == "write" || c.state is .Failed { PREVIEW } else { 0 }
+    if all.len() <= shown { return all }
+    let out: Vec<Line> = []
+    if shown == 0 { return out }
+    // A command's last lines say how it ended.
+    if shell {
+        out.push(move more(all.len() - shown, "earlier"))
+        for i in all.len() - shown..all.len() { out.push(move Line { text: all[i].text.clone(), tone: all[i].tone }) }
+    } else {
+        for i in 0..shown { out.push(move Line { text: all[i].text.clone(), tone: all[i].tone }) }
+        out.push(move more(all.len() - shown, "more"))
+    }
+    out
+}
+
+/// Reads a `tool_execution_start` event.
+pub fn started(event: str) -> Started {
+    try {
+        let root = std.json.Cursor.new(std.bytes.of_str(event.clone()).view_of())
+        let id = root.opt_str("toolCallId")? ?? ""
+        let name = root.opt_str("toolName")? ?? ""
+        let args = match root.get_field("args")? {
+            .Some(a) => std.text.from_utf8_lossy(a.raw()?),
+            .None => "{}",
+        }
+        Started { id, name, args }
+    } catch {
+        std.json.Bad { .. } => Started { id: "", name: "", args: "{}" },
+    }
+}
+
+/// Reads a `tool_execution_end` event.
+pub fn ended(event: str) -> Ended {
+    try {
+        let root = std.json.Cursor.new(std.bytes.of_str(event.clone()).view_of())
+        let id = root.opt_str("toolCallId")? ?? ""
+        let failed = match root.get_field("isError")? { .Some(f) => f.as_bool()?, .None => false }
+        let output = ""
+        if root.get_field("result")? is .Some(result) {
+            if result.get_field("content")? is .Some(content) {
+                loop (i: u64 = 0) {
+                    let item = try content.index(i)
+                    match item {
+                        .Ok(part) => { output.push(part.opt_str("text")? ?? ""); continue(i + 1) },
+                        .Err(_) => break,
+                    }
+                }
+            }
+        }
+        Ended { id, failed, output }
+    } catch {
+        std.json.Bad { .. } => Ended { id: "", failed: false, output: "" },
+    }
+}
+
+/// The text of a finished assistant message that goes on to call tools, from a
+/// `message_end` event; "" for any other message. The last message of a turn
+/// arrives with the turn's result instead.
+pub fn said_before_tools(event: str) -> str {
+    let read: Option<str> = try read_said(event)
+    read ?? ""
+}
+
+priv fn read_said(event: str) -> str fails { std.json.Bad } {
+    let root = std.json.Cursor.new(std.bytes.of_str(event.clone()).view_of())
+    let text = ""
+    let calls = false
+    if root.get_field("message")? is .Some(message) {
+        if (message.opt_str("role")? ?? "") != "assistant" { return "" }
+        if message.get_field("content")? is .Some(content) {
+            loop (i: u64 = 0) {
+                let item = try content.index(i)
+                match item {
+                    .Ok(part) => {
+                        let kind = part.opt_str("type")? ?? ""
+                        if kind == "text" { text.push(part.opt_str("text")? ?? "") }
+                        if kind == "toolCall" { calls = true }
+                        continue(i + 1)
+                    },
+                    .Err(_) => break,
+                }
+            }
+        }
+    }
+    if calls { text } else { "" }
+}
+
+priv fn read_error(body: str) -> str fails { std.json.Bad } {
+    let root = std.json.Cursor.new(std.bytes.of_str(body.clone()).view_of())
+    match root.get_field("error")? {
+        .Some(e) => {
+            let nested: Option<Option<str>> = try e.opt_str("message")
+            if nested is .Some(.Some(m)) { return m }
+            let plain: Option<str> = try e.as_str()
+            plain ?? ""
+        },
+        .None => root.opt_str("message")? ?? "",
+    }
+}
+
+/// The message inside a provider's JSON error, or "" when it is not one.
+priv fn error_message(body: str) -> str {
+    let read: Option<str> = try read_error(body)
+    read ?? ""
+}
+
+/// A provider's refusal as a sentence, not its JSON envelope.
+pub fn pretty_error(text: str) -> str {
+    if !text.starts_with("provider ") { return text.clone() }
+    let colon = text.find(": ") ?? text.len()
+    if colon <= 9 || colon + 2 >= text.len() { return text.clone() }
+    let status = text[9..colon].clone()
+    let said = error_message(text[colon + 2..text.len()].clone())
+    if said.is_empty() { return text.clone() }
+    let hint = if status == "401" || status == "403" { " · /login updates the key" } else { "" }
+    "$said (HTTP $status)$hint"
+}
+
+test "a call names what it is about" {
+    assert bloodpie.toolview.detail("bash", r#"{"command":"python3 -c \"print(1)\"","timeout":5}"#) == "python3 -c \"print(1)\""
+    assert bloodpie.toolview.detail("bash", r#"{"command":"one\ntwo"}"#) == "one …"
+    assert bloodpie.toolview.detail("read", r#"{"path":"calc.py","limit":3}"#) == "calc.py"
+    assert bloodpie.toolview.detail("grep", r#"{"pattern":"add","path":"src"}"#) == "add in src"
+    assert bloodpie.toolview.detail("read", "not json") == ""
+}
+
+test "an entry reads back as the call it was written from" {
+    let text = bloodpie.toolview.entry("bash", "ls -la", .Failed, "one\ntwo\n")
+    assert text.starts_with("[tool] bash  ls -la")
+    let c = bloodpie.toolview.parse(text) ?? bloodpie.toolview.Call { name: "", detail: "", state: .Running, output: "" }
+    assert c.name == "bash" && c.detail == "ls -la" && c.state is .Failed && c.output == "one\ntwo\n"
+    assert bloodpie.toolview.title(c) == "$$ ls -la"
+    assert bloodpie.toolview.summary(c) == "failed"
+    assert bloodpie.toolview.parse("plain reply") is .None
+}
+
+test "an edit shows what changed" {
+    let out = "edited calc.py\n--- a/calc.py\n+++ b/calc.py\n@@ -1,2 +1,2 @@\n def add(a, b):\n-    return a - b\n+    return a + b\n"
+    let c = bloodpie.toolview.Call { name: "edit", detail: "calc.py", state: .Done, output: out }
+    assert bloodpie.toolview.summary(c) == "+1 −1"
+    let lines = bloodpie.toolview.body(c, false)
+    assert lines.len() == 4
+    assert lines[0].tone is .Hunk && lines[2].tone is .Removed && lines[3].tone is .Added
+}
+
+test "a command keeps its last lines and a read shows none until asked" {
+    let out = ""
+    for i in 0..20 { out.push("line $i\n") }
+    let run = bloodpie.toolview.Call { name: "bash", detail: "make", state: .Done, output: out.clone() }
+    let shown = bloodpie.toolview.body(run, false)
+    assert shown.len() == 7
+    assert shown[0].text == "… 14 earlier lines (Ctrl+O)"
+    assert shown[6].text == "line 19"
+    assert bloodpie.toolview.body(run, true).len() == 20
+    let read = bloodpie.toolview.Call { name: "read", detail: "a", state: .Done, output: out }
+    assert bloodpie.toolview.body(read, false).is_empty()
+    assert bloodpie.toolview.summary(read) == "20 lines"
+}
+
+test "the agent's events become calls and words" {
+    let s = bloodpie.toolview.started(r#"{"toolCallId":"c1","toolName":"edit","args":{"path":"a.py"}}"#)
+    assert s.id == "c1" && s.name == "edit" && bloodpie.toolview.detail(s.name, s.args) == "a.py"
+    let e = bloodpie.toolview.ended(r#"{"toolCallId":"c1","toolName":"bash","result":{"content":[{"type":"text","text":"ran \"ok\"\n"}]},"isError":true}"#)
+    assert e.id == "c1" && e.failed && e.output == "ran \"ok\"\n"
+    let said = r#"{"message":{"role":"assistant","content":[{"type":"text","text":"Looking."},{"type":"toolCall","id":"c1","name":"read","arguments":{}}]}}"#
+    assert bloodpie.toolview.said_before_tools(said) == "Looking."
+    assert bloodpie.toolview.said_before_tools(r#"{"message":{"role":"assistant","content":[{"type":"text","text":"Done."}]}}"#) == ""
+    assert bloodpie.toolview.said_before_tools(r#"{"message":{"role":"user","content":[]}}"#) == ""
+}
+
+test "a refusal reads as a sentence" {
+    let raw = r#"provider 401: {"error": {"message": "Incorrect API key provided.", "type": "invalid_request_error"}}"#
+    assert bloodpie.toolview.pretty_error(raw) == "Incorrect API key provided. (HTTP 401) · /login updates the key"
+    assert bloodpie.toolview.pretty_error(r#"provider 500: {"error":"overloaded"}"#) == "overloaded (HTTP 500)"
+    assert bloodpie.toolview.pretty_error("provider 502: <html>bad gateway</html>") == "provider 502: <html>bad gateway</html>"
+    assert bloodpie.toolview.pretty_error("aborted") == "aborted"
+}
