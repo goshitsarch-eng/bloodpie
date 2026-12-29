@@ -89,6 +89,12 @@ Probed with a scripted model making awkward calls. Fixed:
 - A single long line was sent to the model whole (3 MB in the probe), and shell output was limited by lines only. Both now stop at 50 KB; shell output keeps its end, where errors are.
 - Edits failed on files with Windows line endings, and `~` paths failed.
 
+## Setup, configuration and RPC input
+
+- With no API key, a first prompt came back as `faux(faux-1): …` from the built-in echo model. One-shot runs now fail and say what to set; interactive modes warn and keep working so `/login` is reachable.
+- A damaged `settings.json`, `models.json` or `auth.json` was ignored in silence. It is now named.
+- RPC: a cut-off JSON command ran anyway; a prompt with no message reported success; a line over 1 MiB (a prompt with an image) or with invalid UTF-8 closed the session silently.
+
 ## MCP
 
 The stdio client treated its own 50 ms read timeout as a broken connection, so a server that took longer than that to start or to run a tool failed (anything launched with `npx` or `uvx`). The fixture answered instantly, so the test passed. Also fixed: a server that exited was reported as a timeout, a late reply could answer the next request, and server logging accumulated in memory. Tool calls now get 5 minutes and other requests 30 s.
