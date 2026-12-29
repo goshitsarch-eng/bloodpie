@@ -70,7 +70,11 @@ def run(binary, catalog, home):
     result = subprocess.run([binary, "--mode", "rpc"], cwd=home, env=env,
                             input="".join(json.dumps(q) + "\n" for q in queries),
                             capture_output=True, check=True, text=True, timeout=60)
-    replies = [json.loads(line) for line in result.stdout.splitlines()]
+    events = [json.loads(line) for line in result.stdout.splitlines()]
+    for ev in events:
+        if ev.get("type") != "response":
+            assert ev.get("type") == "thinking_level_changed" and ev.get("level"), ev
+    replies = [ev for ev in events if ev.get("type") == "response"]
     assert len(replies) == len(queries)
     for pair, reply in zip(expected, replies):
         assert reply["success"], (pair, reply)
