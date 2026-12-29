@@ -93,4 +93,3 @@ No screen reader support, no input method under Wayland, no horizontal scrolling
 
 - Apple Developer ID (notarization) and a Windows code-signing certificate, if signed releases are wanted.
 - Approval before renting a Mac (24 h minimum, about $16) or an ARM test machine (t4g.small, about $0.017/h).
-- Whether verified work may be merged into `main`.
