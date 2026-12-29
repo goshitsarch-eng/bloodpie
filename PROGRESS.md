@@ -65,7 +65,22 @@ A native window over the same core as the terminal UI. Clicks and keys become te
 
 The release packages carry IBM Plex in `fonts/` beside the program. Without it, a system without Plex drew the tool marks and list arrows as empty boxes. The window has no colour fonts, so emoji are shown as plain marks; copying gives the original.
 
-The sidebar shows how long ago each session was used and lists other projects; clicking one, or `/open DIR`, opens it in a new window with its own trust decision.
+The sidebar shows how long ago each session was used and lists other projects. `/open DIR` opens a folder in a new window with its own trust decision.
+
+### Projects, settings and session management
+
+The first build a person tested had no way to change project or settings except typed commands. Added, each as its own screen in place of the conversation (`gui/pages.blood`, logic in `gui/actions.blood`, styles in `gui/theme.blood`):
+
+- **Projects** (header button, Ctrl+Shift+O, `/open`): recent folders and a folder browser, since `ui.desktop` has no file dialog. Opening a folder starts a window on it and closes this one, because the process's working directory, trust and worker belong to one project; while a reply runs it asks first. Started from a menu (home folder, no terminal), the app returns to the last folder, and the first time opens on this screen.
+- **Settings** (header button, Ctrl+,, `/settings`): General (theme, text size, session list, thinking, tool output, compaction, retries, steering and queue modes, cache warming, trust for new folders), Models (model and thinking level, searchable), Accounts (API keys and ChatGPT sign-in for every provider), Project (trust, instruction files, MCP servers, prompt commands), Shortcuts, About. Each control writes the same `settings.json` and `auth.json` as the terminal app; what only the window has goes in `desktop.json` (`gui/prefs.blood`).
+- **Sessions**: search, and a menu per session to rename, delete, export, duplicate or compact. `tuiapp.rename_session` and `tuiapp.delete_session` are new; the terminal's Ctrl+D in `/resume` now uses the latter, which reports success only if the file is really gone (it used to count any run of `trash` as success). A rename of the open session during a reply waits for the reply to be saved, since the save refuses a file that changed under it.
+- **Composer buttons**: Add file, Commands, Send, and Stop and Queue while a reply runs.
+- **Trust**: a folder with its own tools and no decision gets a panel above the composer instead of a terminal prompt (`boot_state` takes `ask_trust: false` from the window).
+- Light theme and four text sizes; every size in the window goes through `Look.pt`.
+
+Checked by `rich-drive.sh` (24 checks with real clicks under Xvfb: each control against the file it writes, key saved to `auth.json` at mode 600 and absent from sessions, rename, delete, project switch, trust, Stop, Send) and the older `interact.sh` (22), both passing, plus screenshots of every screen in dark, light, narrow and largest text.
+
+The built-in model list called Claude Sonnet 4.5 "Muse"; corrected.
 
 The conversation sits in a column at most 880 wide. In a narrow window the header drops the name, then the folder, and the status bar drops the key hints. With no usable graphics adapter the app exits with a reason instead of retrying forever.
 

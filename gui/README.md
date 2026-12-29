@@ -12,15 +12,23 @@ reads and writes `~/.bloodpie/agent`.
 
 ![Model picker](screenshots/models.jpg)
 
+![Settings](screenshots/settings.jpg)
+
+![Opening a project](screenshots/projects.jpg)
+
 The screenshots were taken against a local stand-in for a model provider.
 
 ## Run
 
-    bloodpie-desktop [--project DIR] [--prompt TEXT | --draft TEXT] [--size WxH] [--screenshot FILE.png]
+    bloodpie-desktop [--project DIR] [--prompt TEXT | --draft TEXT] [--view NAME] [--size WxH] [--screenshot FILE.png]
 
 - `--project DIR` is the directory the agent works in. Without it, the current
-  directory is used; a menu launcher usually starts in your home folder.
+  directory is used. Started from a menu, which runs programs in your home
+  folder, the app goes back to the last project you opened; the first time, it
+  opens on the project screen.
 - `--prompt` sends a message on start. `--draft` only fills the composer.
+- `--view` opens on another screen: `projects`, `settings`, or a settings tab
+  (`general`, `models`, `accounts`, `project`, `shortcuts`, `about`).
 - `--screenshot` renders one frame to a PNG without opening a window, then exits.
 - `BLOODPIE_HTTP=0` runs offline, as for the terminal program.
 
@@ -33,19 +41,62 @@ scales an XWayland window can look soft.
 
 ## Projects
 
-The sidebar lists this project's sessions and, under them, up to five other
-projects with saved sessions. Click one, or type `/open DIR`, to open it in a
-new window. Each window has its own project, trust decision and running reply.
+**Project: name** in the header, **Open folder…** under the session list,
+Ctrl+Shift+O or `/open` shows the project screen:
 
-`/resume` lists saved sessions from every project and narrows as you type.
+- **Recent** lists the folders you have opened and others with saved sessions.
+- **Browse** walks the disk: click a folder to go into it, type a path and
+  press Enter, or use **Up one folder** and **Home**. Hidden folders are shown
+  on request.
+- **Open this folder** switches the window to the folder. **New window** keeps
+  this one as it is and opens another.
+
+Switching replaces the window with one on the new folder, so each window has
+one project, trust decision and running reply. If a reply is running, the app
+asks whether to open a new window or stop the reply first. `/open DIR` opens a
+folder in a new window directly.
+
+## Sessions
+
+The sidebar lists this project's saved sessions; click one to open it. **Search
+sessions** narrows the list as you type. The **…** beside a session renames or
+deletes it, and for the open one also exports it as a web page, duplicates it or
+summarises it to free up context. A deleted session goes to the desktop's trash
+where there is one (`gio trash` or `trash`); otherwise its file is removed.
+
+`/resume` lists saved sessions from every project and narrows as you type. In a
+window too narrow for the sidebar, **Sessions** opens that list.
+
+Under the composer, **Add file** starts an `@file` mention, **Commands** lists
+the slash commands, **Send** sends, and while a reply runs **Stop** ends it and
+**Queue** adds a follow-up.
+
+## Settings
+
+**Settings** in the header, Ctrl+, or `/settings`. Changes apply at once and are
+saved; Esc goes back to the conversation.
+
+| Tab | What it holds |
+|---|---|
+| General | Theme, text size, the session list, thinking and tool output, summarising long sessions, retries, steering and queued messages, cache warming, and whether new folders are trusted |
+| Models | The model and thinking level, with a searchable list of the models of connected providers |
+| Accounts | Every provider: add, replace or remove an API key, or sign in with ChatGPT. Keys from environment variables are shown as connected |
+| Project | The folder, its trust, and the instruction files, MCP servers and prompt commands it brings |
+| Shortcuts | The keys |
+| About | The version and where Bloodpie keeps its files |
+
+Theme, model, thinking level and the agent's options are written to the
+`settings.json` the terminal app uses, and keys to `auth.json` (mode 600), so
+both programs agree. What only the window has (text size, the session list,
+tool output and recent folders) is kept in `desktop.json` beside them.
 
 ## Project trust
 
 A project's MCP servers, extensions, skills and prompt files are used only once
-you trust it, as in the terminal UI. The app uses the saved decision. Started
-from a terminal in a project with no decision, it asks there before the window
-opens. Started from a menu, it leaves the project untrusted; run `bloodpie` once
-in the project to decide.
+you trust it, as in the terminal UI. The app uses the saved decision. In a
+folder that brings such files and has no decision, a panel above the composer
+asks: **Trust this folder** turns them on and reloads, **Keep them off** records
+the refusal. Either can be changed later under Settings, Project.
 
 ## Keys
 
@@ -59,6 +110,8 @@ in the project to decide.
 | Tab | Complete a command or `@file`; matches show as you type `@` |
 | Ctrl+O | Show or hide all of every tool call's output |
 | Ctrl+A, C, X, V | Select all, copy, cut, paste in the composer |
+| Ctrl+, | Settings |
+| Ctrl+Shift+O | Open a project |
 | Ctrl+L | Choose a model |
 | Ctrl+P, Ctrl+Shift+P | Cycle models |
 | Shift+Tab | Cycle the thinking level |
@@ -136,5 +189,6 @@ These come from Blood 0.0.25's `ui` library on Linux: no screen-reader support,
 no input method under Wayland, no horizontal scrolling and no file dialogs.
 
 In this app: transcript text cannot be selected with the mouse (use the Copy
-button under a reply), and opening another project means starting another window
-with `--project`.
+button under a reply). There is no system file dialog, so folders are chosen on
+the app's own project screen. GitHub Copilot and Google AI Ultra sign in from a
+terminal (`bloodpie auth login NAME`); the Accounts tab copies the command.
