@@ -1,11 +1,13 @@
 # Bloodpie engineering progress
 
-Branch: `claude/mission` (separate from `main`, which another agent is also editing). Last updated 2026-12-28.
+Branch: `claude/mission`. `main` (which another agent also edits) has the two security fixes below; the owner approved merging verified work into it. Last updated 2026-12-28.
 
 ## How to work on this
 
 - **Never compile Blood on the owner's laptop.** A `bloodpie` build needed 20.5 GiB and was crashing it. Build on AWS.
-- Build machine: `bloodpie-dev`, r8i.xlarge (4 vCPU, 32 GiB), `us-west-2`, Ubuntu 26.04, Blood 0.0.25. Scripts live in `~/bloodpie-aws/` on the owner's machine: `box.sh start|run|sync|stop`, `provision.sh`, `gui-setup.sh`, `e2e.sh`, `cross-arm.sh`.
+- Build machine: `bloodpie-dev`, r8i.xlarge (4 vCPU, 32 GiB), `us-west-2`, Ubuntu 26.04, Blood 0.0.25. Scripts live in `~/bloodpie-aws/` on the owner's machine: `box.sh start|run|sync|stop`, `provision.sh`, `gui-setup.sh`, `e2e.sh`, `cross-arm.sh`, `interact.sh` (drives the real window), `shots.sh`.
+- Release: `scripts/release-linux.sh` builds and packages in an Ubuntu 22.04 container; `scripts/test-packages.sh` installs the packages in clean distributions.
+- Don't run a build on the machine while the end-to-end tests run there: the 25-turn terminal test fails under load.
 - AWS only (no GitHub Actions runners). Ask before adding billable machines.
 
 ## Done
@@ -15,6 +17,15 @@ Branch: `claude/mission` (separate from `main`, which another agent is also edit
 - One compiled copy of the agent per entry point instead of one per provider setup.
 - Linux ARM64 cross-compile from x86-64 with `--target linux-arm64`; `--version` ran under QEMU. Not yet run on ARM hardware.
 - Desktop toolchain on the build machine: Clang 21, wgpu-native 29.0.1.1, software Vulkan, IBM Plex.
+
+## Security fixes (also on `main`)
+
+Each has a regression test in `scripts/test-session-contracts.py` that fails on the previous build.
+
+- `./catalog.json` overrode the installed catalog, so a cloned repository could send the user's API key to its own server. The catalog now comes from the agent directory, else from beside the executable.
+- A project could act without being trusted: `--repl` started its MCP servers (commands) before asking; `mcp tools|resources|read|login|list --local` started them without asking; `SYSTEM.md` and `APPEND_SYSTEM.md` loaded even when trust was refused; `.pi/skills` and `.pi/settings.json` never prompted. The `trusted` parameter no longer has a default.
+
+Still read from a project without trust, judged low risk: `AGENTS.md`/`CLAUDE.md` context files (as in Pi), `.bloodpie/keybindings.json`, `.bloodpie/codemode-store.json`. The `chord` server loads `chord-plugins/*.lua` from its working directory.
 
 ## Measurements (cold build, 4 vCPU)
 
@@ -46,10 +57,8 @@ A native window over the same core as the terminal UI. Clicks and keys become te
 
 ## Next
 
-1. Screenshot review and polish of the desktop app.
-2. Release builds against an older glibc (current output needs glibc 2.42).
-3. ARM64 cross-build of this branch.
-4. TUI, CLI and RPC improvements; packaging; docs.
+1. TUI, CLI and RPC improvements.
+2. Desktop: opening another project from the window; long-session soak test; memory use (about 175 MB resident with software rendering).
 
 ## Platform status
 
