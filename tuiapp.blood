@@ -30,7 +30,7 @@ pub enum Msg {
     ToolStart { id: str, name: str, args: str },
     ToolEnd { id: str, failed: bool, output: str },
     Navigated { summary: str, revision: str },
-    Compacted { summary: str, cut: u64, cost_micro: u64 = 0, details: str = "", tokens_before: u64 = 0 },
+    Compacted { summary: str, cut: u64, cost_micro: u64 = 0, details: str = "", tokens_before: u64 = 0, problem: str = "" },
     LlamaList { items: Vec<str>, note: str = "", picker: str = "llama", repo: str = "" },
 }
 
@@ -991,14 +991,14 @@ fn apply_entries(mut s: State, entries: Vec<bloodpie.session.Entry>, upto: u64) 
                 let tail = s.history.slice(cut, s.history.len())
                 archive_prefix(mut s.archive, s.history, cut)
                 s.history.clear()
-                s.history.push(move bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text("(session summary) $summary")], is_compaction: true, compact_details: details.clone(), compact_tokens_before: tokens_before })
+                s.history.push(move bloodpie.agent.summary_message(summary.clone(), details.clone(), tokens_before))
                 for m in tail { s.history.push(move m.clone()) }
                 let next = Map.new<str, u64>()
                 positions.for_each { key, value => if value >= cut { next.insert(move key.clone(), value - cut + 1) } }
                 positions = next
                 s.lines.push(move "(earlier messages summarized)")
             },
-            .BranchSummary { summary, .. } => s.history.push(move bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text("${bloodpie.agent.branch_summary_preamble()}$summary")] }),
+            .BranchSummary { summary, .. } => s.history.push(move bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text(bloodpie.agent.branch_summary_text(summary.clone()))] }),
             _ => {}
         }
     }
@@ -1788,8 +1788,11 @@ fn on(mut s: State, move msg: Msg) -> tui.Action {
             }
             .Redraw
         },
-        .Compacted { summary, cut, cost_micro, details, tokens_before } => {
-            if cut == 0 || summary.trim().is_empty() {
+        .Compacted { summary, cut, cost_micro, details, tokens_before, problem } => {
+            if !problem.is_empty() {
+                // Nothing was summarised and nothing written (Pi's wording).
+                s.lines.push(move if problem == "Compaction cancelled" { "(compaction cancelled)" } else { "error: $problem" })
+            } else if cut == 0 || summary.trim().is_empty() {
                 s.lines.push(move "(nothing to compact)".clone())
             } else {
                 archive_prefix(mut s.archive, s.history, cut)
@@ -1825,7 +1828,7 @@ fn on(mut s: State, move msg: Msg) -> tui.Action {
             s.pending_nav_entries.clear()
             if !summary.is_empty() {
                 let upto2 = s.pending_nav_upto
-                s.history.push(move bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text("${bloodpie.agent.branch_summary_preamble()}$summary")] })
+                s.history.push(move bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text(bloodpie.agent.branch_summary_text(summary.clone()))] })
                 s.lines.push(move "(navigated to message $upto2 with branch summary attached)".clone())
             } else {
                 s.lines.push(move "(navigated to message ${s.pending_nav_upto}; new prompts branch from here)".clone())
@@ -2094,41 +2097,34 @@ fn worker(work: std.sync.Channel<Work>, inbox: std.sync.Shared<std.sync.Mutex<st
                     continue(guard + 1)
                 }
                 if kind == "compact" {
-                    let cut = bloodpie.agent.compact_cut(history.clone(), bloodpie.cli.keep_for(bloodpie.config.load_settings_in(agent_root.clone()), model.clone()))
-                    let compact_cost: u64 = 0
-                    let compact_details2 = ""
-                    let problem = ""
-                    let summary = if cut == 0 { "".clone() } else {
-                        match try bloodpie.agent.summarize_with_usage(model.clone(), history.slice(0, cut), prompt.clone()) {
-                            .Ok(pair) => { compact_cost = bloodpie.ai.usage_cost_micro(model.clone(), pair.1.clone()); compact_details2 = pair.2.clone(); pair.0.clone() },
-                            .Err(e) => { problem = e.message.clone(); "".clone() },
-                        }
+                    let compact_cfg = bloodpie.config.load_settings_in(agent_root.clone())
+                    let compact_exts = bloodpie.ext.load_extensions_in(agent_root.clone(), home.clone(), ".", trusted)
+                    let on_disk = records_on_disk(session_file, revision, unsaved)
+                    let records: Vec<bloodpie.session.Entry> = match on_disk { .Some(found) => found.clone(), .None => [] }
+                    let whole = history.clone()
+                    // A summary that fails or is stopped leaves the conversation and
+                    // its file exactly as they were.
+                    let made = bloodpie.cli.compact_now(model.clone(), system.clone(), mut history, records.clone(), bloodpie.cli.keep_for(compact_cfg.clone(), model.clone()), bloodpie.cli.reserve_for(compact_cfg.clone(), model.clone()), prompt.clone(), bloodpie.ai.Options { thinking, abort: .Some(cancel.token()), thinking_budgets: budgets, session_id: bloodpie.session.session_id_of_file(session_file.clone()) }, compact_exts.clone(), ".", ui)
+                    if !made.0.ok {
+                        send_msg(inbox, move Msg.Compacted { summary: "", cut: 0, problem: bloodpie.cli.compaction_problem(made.0.clone()) })
+                    } else {
+                        let cut = made.0.first_kept
+                        let entry_id = "${records.len()}"
+                        archive_prefix(mut archive, whole, cut)
+                        let kept_on_disk = if on_disk is .Some(_) {
+                            let had = records.len()
+                            records.push(move bloodpie.cli.compaction_entry(made.0.clone(), entry_id.clone(), bloodpie.cli.last_entry_id(records), made.1.clone()))
+                            extend_session(session_file, mut records, had, session_name, mut revision)
+                        } else { persist_history(workspace, home, agent_root, session_file, mut revision, session_name, history, virtual_state, system_extra, [], archive) }
+                        if !kept_on_disk {
+                            send_msg(inbox, move Msg.SaveFailed)
+                        } else { send_msg(inbox, move Msg.Saved { file: session_file.clone(), revision }) }
+                        bloodpie.cli.compaction_finished(made.0.clone(), entry_id, made.1.clone(), made.2, compact_exts, ".", ui)
+                        send_msg(inbox, move Msg.Compacted { summary: made.0.summary.clone(), cut, cost_micro: bloodpie.ai.usage_cost_micro(model.clone(), made.0.usage.clone()), details: made.0.details.clone(), tokens_before: made.0.tokens_before })
                     }
                     std.sync.Shared.release_mutex(move ui)
                     std.tasks.CancelSource.close(move cancel)
                     std.sync.Shared.release_mutex(move steer)
-                    if !problem.is_empty() {
-                        send_msg(inbox, move Msg.Failed("Compaction failed: $problem"))
-                    } else {
-                        let before = bloodpie.ai.estimate_tokens(history)
-                        if cut > 0 && !summary.trim().is_empty() {
-                            let context_len = history.len()
-                            archive_prefix(mut archive, history, cut)
-                            bloodpie.cli.compact_history(mut history, cut, summary, compact_details2, before)
-                            let kept_on_disk = match records_on_disk(session_file, revision, unsaved) {
-                                .Some(records) => {
-                                    let had = records.len()
-                                    records.push(move bloodpie.session.Entry.Compaction { id: "$had", parent: bloodpie.cli.last_entry_id(records), summary: summary.clone(), first_kept: bloodpie.cli.first_kept_id(records, context_len - cut), tokens_before: before, details: bloodpie.agent.merge_file_ops_json(compact_details2.clone(), bloodpie.session.latest_compaction_details(records)) })
-                                    extend_session(session_file, mut records, had, session_name, mut revision)
-                                },
-                                .None => persist_history(workspace, home, agent_root, session_file, mut revision, session_name, history, virtual_state, system_extra, [], archive),
-                            }
-                            if !kept_on_disk {
-                                send_msg(inbox, move Msg.SaveFailed)
-                            } else { send_msg(inbox, move Msg.Saved { file: session_file.clone(), revision }) }
-                        }
-                        send_msg(inbox, move Msg.Compacted { summary, cut, cost_micro: compact_cost, details: compact_details2, tokens_before: before })
-                    }
                     let _woke3 = waker.wake()
                     continue(guard + 1)
                 }
@@ -2285,7 +2281,7 @@ fn worker(work: std.sync.Channel<Work>, inbox: std.sync.Shared<std.sync.Mutex<st
 fn record_of(m: bloodpie.ai.Message, id: str, parent: str, next: str) -> bloodpie.session.Entry {
     if m.is_compaction {
         let raw = bloodpie.ai.message_text(m)
-        let summ = if raw.starts_with("(session summary) ") { raw[18..raw.len()].clone() } else { raw }
+        let summ = bloodpie.agent.summary_in(raw)
         return bloodpie.session.Entry.Compaction { id: id.clone(), parent: parent.clone(), summary: summ, first_kept: next.clone(), tokens_before: m.compact_tokens_before, details: m.compact_details.clone() }
     }
     if !m.bash_command.is_empty() {
@@ -2519,7 +2515,8 @@ fn enqueue_or_submit(mut s: State, sink: std.sync.Sink<Work>, cancel_box: std.sy
         s.input.clear()
         s.busy = true
         s.lines.push(move "(compacting...)".clone())
-        let shared_cancel9 = std.tasks.CancelSource.new()
+        // The interrupt key stops it, as it stops a turn.
+        let shared_cancel9 = reset_cancel(cancel_box)
         let steer9: Vec<str> = []
         let steer_box9 = std.sync.Shared.new_mutex(move steer9)
         let wrk9 = Work { unsaved: s.unsaved, workspace: bloodpie.config.work_dir(), prompt: instructions, model: s.model.clone(), system: s.system.clone(), history: s.history.clone(), archive: s.archive.clone(), thinking: s.thinking, cancel: shared_cancel9, steer: steer_box9.share(), shell: bloodpie.tools.shell_for_bash(), home: s.home.clone(), agent_root: s.agent_root.clone(), session_file: s.session_file.clone(), revision: s.revision.clone(), session_name: s.session_name.clone(), trusted: s.trusted, kind: "compact", virtual_state: s.virtual_state.clone(), system_extra: s.system_extra.clone(), ui: ui_box.share() }

@@ -804,14 +804,52 @@ fn session_cwd(entries: Vec<bloodpie.session.Entry>, current: str) -> (str, str)
 /// compacted them saw it.
 pub fn compact_history(mut history: Vec<bloodpie.ai.Message>, cut: u64, summary: str, details: str, before: u64) {
     if cut == 0 || cut > history.len() || summary.trim().is_empty() { return }
-    let kept = history.slice(cut, history.len())
-    history.clear()
-    history.push(move summary_message(summary, details, before))
-    for m in kept { history.push(move m.clone()) }
+    bloodpie.agent.apply_compaction(mut history, cut, summary, details, before)
 }
 
-fn summary_message(summary: str, details: str, before: u64) -> bloodpie.ai.Message {
-    bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text("(session summary) $summary")], is_compaction: true, compact_details: details.clone(), compact_tokens_before: before }
+/// What a person is told when `/compact` did not compact (Pi): "Compaction
+/// cancelled" after a stop, otherwise "Compaction failed: " and the reason.
+pub fn compaction_problem(done: bloodpie.agent.Compacted) -> str {
+    if done.aborted { "Compaction cancelled" } else { "Compaction failed: ${done.error}" }
+}
+
+/// `/compact` for every host (Pi AgentSession.compact). Announces the start,
+/// then compacts `history` in place and returns the result, the id of the
+/// first entry it kept and Pi's estimate of the context afterwards. When the
+/// summary fails or is stopped, or there is nothing to compact, `history` is
+/// left as it was, the end is announced with Pi's error text, `ok` is false
+/// and the caller must write nothing. After a success the caller appends
+/// `compaction_entry`, saves, and calls `compaction_finished`.
+pub fn compact_now(model: bloodpie.ai.Model, system: str, mut history: Vec<bloodpie.ai.Message>, entries: Vec<bloodpie.session.Entry>, keep_recent: u64, reserve: u64, instructions: str, opts: bloodpie.ai.Options, exts: Vec<bloodpie.ext.Extension>, cwd: str, ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) -> (bloodpie.agent.Compacted, str, u64) needs { std.tasks.Tasks, bloodpie.ai.Transport, bloodpie.ai.Deltas, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    bloodpie.ai.Deltas.event("compaction_start", "{\"reason\":\"manual\"}")
+    let ids = resume_context(entries.clone()).1
+    let known: Vec<str> = if ids.len() == history.len() { ids } else { [] }
+    let already = !entries.is_empty() && (entries[entries.len() - 1] is .Compaction { .. })
+    let before = bloodpie.agent.context_size(system.clone(), history.clone(), [])
+    let done = bloodpie.agent.compact_once(model, history.clone(), keep_recent, reserve, before, instructions, "manual", false, opts, exts.clone(), cwd.clone(), ui, known, already)
+    if !done.ok {
+        let shown = if done.aborted { "" } else { ",\"errorMessage\":\"${bloodpie.rpc.esc(compaction_problem(done.clone()))}\"" }
+        bloodpie.ai.Deltas.event("compaction_end", "{\"reason\":\"manual\",\"aborted\":${done.aborted},\"willRetry\":false$shown}")
+        let _told = bloodpie.ext.emit(exts, "session_compact_failed", "{\"reason\":\"manual\",\"aborted\":${done.aborted},\"willRetry\":false,\"fromExtension\":false$shown,\"error\":\"${bloodpie.rpc.esc(done.error.clone())}\"}", cwd, .Some(ui.share()))
+        return (done, "", 0)
+    }
+    let first = first_kept_id(entries, history.len() - done.first_kept)
+    bloodpie.agent.apply_compaction(mut history, done.first_kept, done.summary.clone(), done.details.clone(), done.tokens_before)
+    (done, first, bloodpie.agent.messages_tokens(history.clone()))
+}
+
+/// The session record of a finished compaction. `first_kept` is the entry the
+/// summary keeps from; without one the checkpoint keeps from `parent` on.
+pub fn compaction_entry(done: bloodpie.agent.Compacted, id: str, parent: str, first_kept: str, system_extra: str = "") -> bloodpie.session.Entry {
+    bloodpie.session.Entry.Compaction { id: id.clone(), parent: parent.clone(), summary: done.summary.clone(), first_kept: if first_kept.is_empty() { parent.clone() } else { first_kept.clone() }, tokens_before: done.tokens_before, system_extra: system_extra.clone(), usage_input: done.usage.input + done.usage.cache_read + done.usage.cache_write, usage_output: done.usage.output, details: done.details.clone() }
+}
+
+/// Tells extensions and listeners that a manual compaction is done and saved
+/// (Pi: `session_compact`, then `compaction_end` with the result).
+pub fn compaction_finished(done: bloodpie.agent.Compacted, entry_id: str, first_kept: str, tokens_after: u64, exts: Vec<bloodpie.ext.Extension>, cwd: str, ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) needs { bloodpie.ai.Deltas, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let record = "{\"type\":\"compaction\",\"id\":\"${bloodpie.rpc.esc(entry_id.clone())}\",\"summary\":\"${bloodpie.rpc.esc(done.summary.clone())}\",\"firstKeptEntryId\":\"${bloodpie.rpc.esc(first_kept.clone())}\",\"tokensBefore\":${done.tokens_before},\"fromHook\":${done.from_hook}}"
+    let _told = bloodpie.ext.emit(exts, "session_compact", "{\"compactionEntry\":$record,\"summary\":\"${bloodpie.rpc.esc(done.summary.clone())}\",\"tokensBefore\":${done.tokens_before},\"dropped\":${done.first_kept},\"fromExtension\":${done.from_hook},\"reason\":\"manual\",\"willRetry\":false}", cwd, .Some(ui.share()))
+    bloodpie.ai.Deltas.event("compaction_end", "{\"reason\":\"manual\",\"result\":${bloodpie.agent.compaction_result_json(done, first_kept, tokens_after)},\"aborted\":false,\"willRetry\":false}")
 }
 
 /// The model context a saved conversation resumes with, and the id of the entry
@@ -846,7 +884,7 @@ pub fn resume_context(entries: Vec<bloodpie.session.Entry>) -> (Vec<bloodpie.ai.
                 // Providers reject a tool result whose call was summarised away,
                 // and older sessions can record a boundary that falls on one.
                 while cut > 0 && cut < history.len() && history[cut].role is .ToolResult { cut -= 1 }
-                let next: Vec<bloodpie.ai.Message> = [summary_message(summary, details, tokens_before)]
+                let next: Vec<bloodpie.ai.Message> = [bloodpie.agent.summary_message(summary, details, tokens_before)]
                 let next_ids: Vec<str> = [id.clone()]
                 for i in cut..history.len() {
                     next.push(move history[i].clone())
@@ -859,7 +897,7 @@ pub fn resume_context(entries: Vec<bloodpie.session.Entry>) -> (Vec<bloodpie.ai.
                 positions = moved
             },
             .BranchSummary { id, summary, .. } => {
-                history.push(move bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text("${bloodpie.agent.branch_summary_preamble()}$summary")] })
+                history.push(move bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text(bloodpie.agent.branch_summary_text(summary))] })
                 ids.push(move id.clone())
             },
             _ => {}
@@ -1453,22 +1491,20 @@ pub fn repl(models: Vec<bloodpie.ai.Model>, model: bloodpie.ai.Model, thinking: 
             }
             continue
         }
-        if line == "/compact" {
-            bloodpie.ai.Deltas.event("compaction_start", "{\"reason\":\"manual\"}")
-            let cut = bloodpie.agent.compact_cut(history.clone(), keep_for(bloodpie.config.load_settings(home.clone()), current.clone()))
-            if cut > 0 {
-                let dropped = history.slice(0, cut)
-                let kept = history.slice(cut, history.len())
-                let summary = bloodpie.agent.summarize(current.clone(), dropped, "", "manual") catch { bloodpie.ai.ProviderError { .. } => "(compacted $cut messages; summary unavailable)" }
-                let first_kept = first_kept_id(entries, history.len() - cut)
-                history.clear()
-                history.push(move bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text("(session summary) $summary")] })
-                for m in kept { history.push(move m.clone()) }
-                entry_seq += 1
-                entries.push(move bloodpie.session.Entry.Compaction { id: "$entry_seq", parent: last_entry_id(entries.clone()), summary: summary.clone(), first_kept: first_kept.clone(), tokens_before: bloodpie.ai.estimate_tokens(dropped.clone()), system_extra: bloodpie.session.compaction_system_json(sys_live.clone(), "[]", now_ms()), details: bloodpie.agent.merge_file_ops_json(bloodpie.agent.file_ops_details(dropped.clone()), bloodpie.session.latest_compaction_details(entries.clone())) })
-                save_repl_entries(repl_session_file, entries, mut repl_revision, mut saved_count)
-                bloodpie.ai.Deltas.event("compaction_end", "{\"reason\":\"manual\",\"result\":{\"summary\":\"${bloodpie.rpc.esc(summary.clone())}\",\"firstKeptEntryId\":\"${first_kept}\",\"tokensBefore\":${bloodpie.ai.estimate_tokens(dropped.clone())},\"estimatedTokensAfter\":${bloodpie.ai.estimate_tokens(history.clone())}},\"aborted\":false,\"willRetry\":false}")
+        if line == "/compact" || line.starts_with("/compact ") {
+            // Pi: anything after the command is what the summary should focus on.
+            let focus = if line.len() > 9 { line[9..line.len()].trim().clone() } else { "" }
+            let compact_cfg = bloodpie.config.load_settings(home)
+            let made = compact_now(current.clone(), sys_live.clone(), mut history, entries.clone(), keep_for(compact_cfg.clone(), current.clone()), reserve_for(compact_cfg.clone(), current.clone()), focus, bloodpie.ai.Options { thinking: think_live, api_key: options.api_key.clone(), thinking_budgets: bloodpie.config.thinking_budgets(compact_cfg), session_id: repl_session_id.clone() }, exts.clone(), repl_cwd, ui)
+            if !made.0.ok {
+                // Nothing was summarised: the conversation and its file stay as they were.
+                std.sys.Stdio.write_out("${compaction_problem(made.0.clone())}\n")?
+                continue
             }
+            entry_seq += 1
+            entries.push(move compaction_entry(made.0.clone(), "$entry_seq", last_entry_id(entries.clone()), made.1.clone(), bloodpie.session.compaction_system_json(sys_live.clone(), "[]", now_ms())))
+            save_repl_entries(repl_session_file, entries, mut repl_revision, mut saved_count)
+            compaction_finished(made.0.clone(), "$entry_seq", made.1.clone(), made.2, exts.clone(), repl_cwd, ui)
             std.sys.Stdio.write_out("compacted; ${history.len()} messages kept\n")?
             continue
         }
@@ -2634,13 +2670,79 @@ test "resume leaves out what a checkpoint summarised" {
     ]
     let context = resume_context(entries.clone())
     assert context.0.len() == 3
-    assert bloodpie.ai.message_text(context.0[0].clone()) == "(session summary) gist"
+    // The model reads the summary in Pi's framing; the file keeps it bare.
+    assert bloodpie.ai.message_text(context.0[0].clone()) == "The conversation history before this point was compacted into the following summary:\n\n<summary>\ngist\n</summary>"
     assert bloodpie.ai.message_text(context.0[1].clone()) == "kept"
     assert context.1[1] == "4"
     assert first_kept_id(entries.clone(), 2) == "4"
     assert first_kept_id(entries.clone(), 1) == "6"
     assert first_kept_id(entries.clone(), 0) == ""
     assert first_kept_id(entries, 9) == "5"
+}
+
+test "a manual compaction that fails or is stopped changes nothing" {
+    provide { bloodpie.agent.Scripted, bloodpie.ai.NoDeltas, std.sys.Clock.Fixed, std.tasks.PoolTasks, std.sys.MemFs, std.sys.Process.Test, std.sys.SystemStdio } {
+        let model = bloodpie.ai.Model { id: "demo", name: "Demo", provider: "faux", api: .PiMessages }
+        let ui = bloodpie.codemode.ui_new("")
+        defer std.sync.Shared.release_mutex(move ui)
+        // The test provider fails a summary whose conversation says "summary:fail".
+        let entries: Vec<bloodpie.session.Entry> = [
+            bloodpie.session.Entry.Header { id: "h", cwd: ".", timestamp: 0 },
+            bloodpie.session.Entry.Message { id: "1", parent: "h", role: "user", text: "first summary:fail" },
+            bloodpie.session.Entry.Message { id: "2", parent: "1", role: "assistant", text: "noted" },
+            bloodpie.session.Entry.Message { id: "3", parent: "2", role: "user", text: "second" },
+            bloodpie.session.Entry.Message { id: "4", parent: "3", role: "assistant", text: "done" },
+        ]
+        let history = resume_context(entries.clone()).0
+        let failed = compact_now(model, "sys", mut history, entries.clone(), 2, 16384, "", bloodpie.ai.Options {}, [], ".", ui)
+        assert !failed.0.ok && !failed.0.aborted && failed.1.is_empty()
+        // RPC answers with Pi's error; a person reads it after "Compaction failed: ".
+        assert failed.0.error == "Summarization failed: provider 400: no summary today"
+        assert compaction_problem(failed.0.clone()) == "Compaction failed: Summarization failed: provider 400: no summary today"
+        assert history.len() == 4 && !history[0].is_compaction && bloodpie.ai.message_text(history[0].clone()) == "first summary:fail"
+        // Stopped: the same, with Pi's "Compaction cancelled".
+        let src = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move src)
+        src.cancel()
+        let stopped = compact_now(model, "sys", mut history, entries.clone(), 2, 16384, "", bloodpie.ai.Options { abort: .Some(src.token()) }, [], ".", ui)
+        assert !stopped.0.ok && stopped.0.aborted && stopped.0.error == "Compaction cancelled"
+        assert compaction_problem(stopped.0.clone()) == "Compaction cancelled"
+        assert history.len() == 4 && !history[0].is_compaction
+        // Too little to summarise.
+        let short: Vec<bloodpie.ai.Message> = [bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text("hi")] }]
+        let small = compact_now(model, "sys", mut short, [], 20000, 16384, "", bloodpie.ai.Options {}, [], ".", ui)
+        assert small.0.error == "Nothing to compact (session too small)" && short.len() == 1
+    }
+}
+
+test "a manual compaction keeps the newest turn and records where it kept from" {
+    provide { bloodpie.agent.Scripted, bloodpie.ai.NoDeltas, std.sys.Clock.Fixed, std.tasks.PoolTasks, std.sys.MemFs, std.sys.Process.Test, std.sys.SystemStdio } {
+        let model = bloodpie.ai.Model { id: "demo", name: "Demo", provider: "faux", api: .PiMessages }
+        let ui = bloodpie.codemode.ui_new("")
+        defer std.sync.Shared.release_mutex(move ui)
+        let entries: Vec<bloodpie.session.Entry> = [
+            bloodpie.session.Entry.Header { id: "h", cwd: ".", timestamp: 0 },
+            bloodpie.session.Entry.Message { id: "1", parent: "h", role: "user", text: "first" },
+            bloodpie.session.Entry.Message { id: "2", parent: "1", role: "assistant", text: "noted" },
+            bloodpie.session.Entry.Message { id: "3", parent: "2", role: "user", text: "second" },
+            bloodpie.session.Entry.Message { id: "4", parent: "3", role: "assistant", text: "done" },
+        ]
+        let history = resume_context(entries.clone()).0
+        let made = compact_now(model, "sys", mut history, entries.clone(), 2, 16384, "", bloodpie.ai.Options {}, [], ".", ui)
+        assert made.0.ok && made.0.summary == "FIRST SUMMARY" && made.0.first_kept == 2
+        // Kept from entry 3 on; Pi's estimate afterwards is the summary and the two kept messages.
+        assert made.1 == "3" && made.2 == 7
+        assert history.len() == 3 && history[0].is_compaction && bloodpie.ai.message_text(history[1].clone()) == "second"
+        assert bloodpie.agent.compaction_result_json(made.0.clone(), made.1.clone(), made.2).starts_with("{\"summary\":\"FIRST SUMMARY\",\"firstKeptEntryId\":\"3\",\"tokensBefore\":${made.0.tokens_before},\"estimatedTokensAfter\":7,\"usage\":{\"input\":10,\"output\":5,")
+        // The record reads back as the same context.
+        entries.push(move compaction_entry(made.0.clone(), "5", "4", made.1.clone()))
+        let again = resume_context(entries.clone())
+        assert again.0.len() == 3 && bloodpie.ai.message_text(again.0[0].clone()) == bloodpie.ai.message_text(history[0].clone())
+        assert again.1[1] == "3"
+        // Pi: the last record is a checkpoint, so there is nothing more to do.
+        let twice = compact_now(model, "sys", mut history, entries.clone(), 2, 16384, "", bloodpie.ai.Options {}, [], ".", ui)
+        assert twice.0.error == "Already compacted" && history.len() == 3
+    }
 }
 
 test "a checkpoint boundary never orphans a tool result" {
