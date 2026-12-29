@@ -635,11 +635,13 @@ handlers = { probe = function(args) return "fixture-ran" end }
         """Settings and a summarising hook under which one long turn compacts."""
         root = self.home / '.bloodpie/agent'
         (root / 'extensions').mkdir(parents=True)
+        # A 6,000 token budget. Keeping one token keeps just the new prompt: the
+        # offline provider echoes prompts, so an older reply would stay large.
         (root / 'settings.json').write_text(json.dumps(dict(compaction=dict(
-            enabled=True, reserveTokens=125000, keepRecentTokens=200))))
+            enabled=True, reserveTokens=122000, keepRecentTokens=1))))
         (root / 'extensions/short.lua').write_text(
             'return { on_session_before_compact = function() return { summary = "SHORT-SUMMARY" } end }\n')
-        return 'BULK ' * 2000
+        return 'BULK ' * 8000
 
     def assert_summarised_once(self, output):
         self.assertEqual(output.count('"type":"compaction_start"'), 1, 'it summarised again')
