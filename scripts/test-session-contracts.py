@@ -214,6 +214,21 @@ class Contracts(unittest.TestCase):
         self.assertEqual(settled[0]['error'], 'session_save_failed')
         self.assertFalse(list(directory.iterdir()))
 
+    @unittest.skipIf(os.geteuid() == 0, 'root bypasses directory write permissions')
+    def test_failed_save_is_reported_without_losing_the_reply(self):
+        directory = self.home / 'locked'
+        directory.mkdir(mode=0o500)
+        self.addCleanup(directory.chmod, 0o700)
+        printed = self.invoke('--session', directory / 'chat.jsonl', '-p', 'paid-for', check=False)
+        self.assertNotEqual(printed.returncode, 0)
+        self.assertIn('paid-for', printed.stdout)
+        self.assertIn('could not save', printed.stderr)
+        # An RPC client reads the protocol, not stderr.
+        remote = self.invoke('--mode', 'rpc', '--session', directory / 'chat.jsonl',
+                             stdin=json.dumps(dict(id='1', type='prompt', message='hello')) + '\n')
+        events = [json.loads(line) for line in remote.stdout.splitlines()]
+        self.assertIn('session_save_failed', [e['type'] for e in events])
+
     def test_literal_agent_dir_is_prompt_text(self):
         override = self.home / 'not-an-option'
         self.invoke('-p', '--', 'explain', '--agent-dir', override)
