@@ -1,0 +1,341 @@
+/// The boxes and notes of the conversation that are not a message or a call:
+/// compaction and branch summaries that open, what an extension put in, the
+/// billing notices, and what the line above the editor says while a turn waits.
+/// Texts are Pi's (compaction-summary-message.ts, branch-summary-message.ts,
+/// compacted-history-notice.ts, custom-message.ts, status-indicator.ts).
+namespace bloodpie.tuiapp
+
+/// A box that stands for entry `at`. `line` is that entry, which a front end
+/// without boxes shows; when the entry is no longer that line the box is stale.
+/// `kind` is "compaction", "branch" or the type of an extension's message.
+struct Card { at: u64, line: str, kind: str, tokens: u64 = 0, text: str = "" }
+
+/// Adds an entry that a box stands for.
+fn put_card(mut s: State, kind: str, line: str, tokens: u64, text: str) {
+    s.cards.push(move Card { at: s.lines.len(), line: line.clone(), kind: kind.clone(), tokens, text: text.clone() })
+    s.lines.push(move line.clone())
+}
+
+fn card_for(cards: Vec<Card>, lines: Vec<str>, at: u64) -> Option<Card> {
+    for card in cards {
+        if card.at == at && at < lines.len() && lines[at] == card.line { return .Some(card.clone()) }
+    }
+    .None
+}
+
+priv fn band_row(runs: Vec<Run>, at: u64) -> TranscriptRow {
+    TranscriptRow { text: "", kind: .Rich, runs: runs.clone(), band: 2, entry: at }
+}
+
+/// A box as Pi draws it: its label in bold, a blank row, then one line that
+/// says how to open it, or its text.
+fn index_card(mut rows: Vec<TranscriptRow>, card: Card, look: Layout, at: u64) {
+    let width = if look.width > look.pad + 4 { look.width - look.pad } else { look.width }
+    let none: Vec<Run> = []
+    let label = "[${card.kind}]"
+    let tokens = grouped(card.tokens)
+    let body: Vec<Vec<Run>> = []
+    if card.kind != "compaction" && card.kind != "branch" {
+        body = md_rows(terminal.sanitize(card.text.replace("\t", "    ")), width, Run { tint: .Custom })
+    } else if look.opens(at, look.expanded) {
+        let head = if card.kind == "compaction" { "**Compacted from $tokens tokens**" } else { "**Branch Summary**" }
+        body = md_rows(terminal.sanitize("$head\n\n${card.text}".replace("\t", "    ")), width, Run { tint: .Custom })
+    } else {
+        let said = if card.kind == "compaction" { "Compacted from $tokens tokens (" } else { "Branch summary (" }
+        let line: Vec<Run> = [Run { text: said, tint: .Custom }, Run { text: look.key.clone(), tint: .Dim }, Run { text: " to expand)", tint: .Custom }]
+        body = wrap_runs(line, width)
+    }
+    rows.push(band_row(none, at))
+    rows.push(band_row([Run { text: label, tint: .Label, bold: true }], at))
+    rows.push(band_row(none, at))
+    for row in body { rows.push(band_row(row, at)) }
+    rows.push(band_row(none, at))
+}
+
+/// Dollars to the nearest cent: "$0.05".
+priv fn cents(micro: u64) -> str { money(micro + 5000) }
+
+/// What a compaction or a branch summary cost, as Pi words it:
+/// "Compaction: 12k tokens billed (~$0.04)".
+fn billed_note(branch: bool, used: Spent) -> str {
+    let label = if branch { "Branch summary" } else { "Compaction" }
+    let cost = if used.cost_micro >= 10000 { " (~${cents(used.cost_micro)})" } else { "" }
+    "$label: ${footer_tokens(used.tokens())} tokens billed$cost"
+}
+
+/// What a reply paid again for a prompt the provider no longer held, as Pi
+/// words it: "Cache miss after model switch: 40k tokens re-billed (~$0.12)".
+fn cache_miss_note(missed: u64, cost_micro: u64, idle_ms: u64, model_changed: bool) -> str {
+    let label = if model_changed { "Cache miss after model switch" } else if idle_ms >= 300000 { "Cache miss after ${(idle_ms + 30000) / 60000}m idle" } else { "Cache miss" }
+    let cost = if cost_micro >= 10000 { " (~${cents(cost_micro)})" } else { "" }
+    "$label: ${footer_tokens(missed)} tokens re-billed$cost"
+}
+
+/// What keeping the provider's cache warm cost: "Cache warmed: $0.001234".
+fn warmed_note(cost_micro: u64) -> str {
+    let whole = cost_micro / 1000000
+    let part = "${cost_micro % 1000000}"
+    while part.len() < 6 { part = "0$part" }
+    // At least three places, as Pi writes it.
+    let end = part.len()
+    while end > 3 && part.byte(end - 1) == '0' { end -= 1 }
+    "Cache warmed: $$${whole}.${part[0..end]}"
+}
+
+/// Notes what a cache-warming request cost. Warms one after another are one
+/// line with their sum, as in Pi.
+fn note_warmed(mut s: State, cost_micro: u64) {
+    let n = s.lines.len()
+    if n > 0 && s.warmed_at == n - 1 {
+        s.warmed_micro += cost_micro
+        s.lines[n - 1] = warmed_note(s.warmed_micro)
+        s.view.forget_from(n - 1)
+        return
+    }
+    s.warmed_at = n
+    s.warmed_micro = cost_micro
+    s.lines.push(move warmed_note(cost_micro))
+}
+
+/// The colour of a note that is neither a notice in brackets nor a reply.
+fn note_tint(entry: str) -> Option<Tint> {
+    if entry.contains("\n") { return .None }
+    if (entry.starts_with("Compaction: ") || entry.starts_with("Branch summary: ")) && entry.contains(" tokens billed") { return .Some(.Warning) }
+    if entry.starts_with("Cache miss") && entry.contains(" tokens re-billed") { return .Some(.Warning) }
+    if entry.starts_with("Cache warmed") || entry.starts_with("Session compacted ") { return .Some(.Dim) }
+    .None
+}
+
+/// Says what a compaction or branch summary cost, where the user asked to be told.
+fn note_billed(mut s: State, branch: bool, used: Spent) {
+    if s.notice_compaction_costs && used.tokens() > 0 { s.lines.push(move billed_note(branch, used)) }
+}
+
+/// A note of how a setting now stands. It takes the place of the one before
+/// it when nothing came between, as Pi's status line does.
+fn status_note(mut s: State, text: str) {
+    let n = s.lines.len()
+    if n > 0 && s.status_at == n - 1 {
+        s.lines[n - 1] = text.clone()
+        s.view.forget_from(n - 1)
+        return
+    }
+    s.status_at = n
+    s.lines.push(move text.clone())
+}
+
+/// The events that change the line above the editor.
+fn noted_kind(kind: str) -> bool {
+    kind == "compaction_start" || kind == "compaction_end" || kind == "auto_retry_start" || kind == "auto_retry_end"
+}
+
+priv struct Waited { reason: str = "", attempt: u64 = 0, most: u64 = 0, delay: u64 = 0, failed: bool = false }
+
+priv fn read_waited(text: str) -> Waited fails { std.json.Bad } {
+    let root = std.json.Cursor.new(std.bytes.of_str(text.clone()).view_of())
+    Waited {
+        reason: root.str_or("reason", "")?,
+        attempt: root.u64_or("attempt", 0)?,
+        most: root.u64_or("maxAttempts", 0)?,
+        delay: root.u64_or("delayMs", 0)?,
+        failed: !(root.opt_bool("success")? ?? true),
+    }
+}
+
+/// Takes one of `noted_kind`'s events: a compaction says which kind it is
+/// while it runs, a retry counts down to its next attempt.
+fn note_event(mut s: State, kind: str, text: str) {
+    let read: Option<Waited> = try read_waited(text.clone())
+    let got = read ?? Waited {}
+    if kind == "compaction_start" {
+        s.activity = if got.reason == "overflow" { "Context overflow detected, Auto-compacting... (escape to cancel)" } else if got.reason == "manual" { "Compacting context... (escape to cancel)" } else { "Auto-compacting... (escape to cancel)" }
+    } else if kind == "compaction_end" {
+        s.activity = ""
+    } else if kind == "auto_retry_start" {
+        s.retry_attempt = got.attempt
+        s.retry_most = got.most
+        s.retry_until_ms = s.clock_ms + got.delay
+    } else if kind == "auto_retry_end" {
+        s.retry_most = 0
+        s.retry_failed = if got.failed { got.attempt } else { 0 }
+    }
+}
+
+/// What the line above the editor says while a turn runs.
+fn busy_text(s: State) -> str {
+    if s.stopping { return "Stopping…" }
+    if s.retry_most > 0 {
+        let left = if s.retry_until_ms > s.clock_ms { (s.retry_until_ms - s.clock_ms + 999) / 1000 } else { 0 }
+        return "Retrying (${s.retry_attempt}/${s.retry_most}) in ${left}s... (escape to cancel)"
+    }
+    if !s.activity.is_empty() { return s.activity.clone() }
+    // `/compact` runs with a note of its own and no event.
+    if !s.lines.is_empty() && s.lines[s.lines.len() - 1] == "(compacting...)" { return "Compacting context... (escape to cancel)" }
+    if s.live.is_empty() { "Working…" } else { "Streaming" }
+}
+
+/// The error a turn ended with, naming the attempts when retries ran out.
+fn failed_text(mut s: State, why: str) -> str {
+    let tried = s.retry_failed
+    s.retry_failed = 0
+    s.retry_most = 0
+    s.activity = ""
+    if tried > 0 { "error: Retry failed after $tried attempts: $why" } else { "error: $why" }
+}
+
+/// Markdown tables as aligned text, which is how a log can show them.
+priv fn plain_tables(text: str) -> str {
+    if !text.contains("|") { return text.clone() }
+    let lines = text.split("\n")
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < lines.len() {
+        if lines[i].trim().starts_with("|") && i + 1 < lines.len() && bloodpie.tui.is_table_separator(lines[i + 1]) {
+            let rows: Vec<Vec<str>> = []
+            rows.push(move bloodpie.tui.table_cells(lines[i]))
+            let aligns: Vec<str> = []
+            for cell in bloodpie.tui.table_cells(lines[i + 1]) {
+                let mark = cell.trim()
+                aligns.push(move if mark.starts_with(":") && mark.ends_with(":") { "center" } else if mark.ends_with(":") { "right" } else { "" })
+            }
+            i += 2
+            while i < lines.len() && lines[i].trim().starts_with("|") {
+                rows.push(move bloodpie.tui.table_cells(lines[i]))
+                i += 1
+            }
+            for row in bloodpie.tui.format_table(rows, aligns) { out.push(move row.clone()) }
+            continue
+        }
+        out.push(move lines[i].clone())
+        i += 1
+    }
+    std.text.join(out, "\n")
+}
+
+/// How full the model's context is, for the debug log.
+fn debug_context(s: State) -> str {
+    "=== context ===\n${bloodpie.toolview.context_use(context_now(s.history), s.model.context_window)}"
+}
+
+/// An entry as the debug log writes it: a call as its header, how it went and
+/// what it printed; a table as aligned text; anything else as it is.
+fn rendered_entry(entry: str) -> str {
+    let .Some(call) = bloodpie.toolview.parse(entry) else { return plain_tables(entry) }
+    let went = bloodpie.toolview.summary(call)
+    let out = if went.is_empty() { bloodpie.toolview.title(call) } else { "${bloodpie.toolview.title(call)}  [$went]" }
+    for line in bloodpie.toolview.body(call, true) {
+        out.push("\n    ")
+        out.push(line.text)
+    }
+    out
+}
+
+test "a compaction is a box that Ctrl+O or a click opens to its summary" {
+    let s = State.new()
+    s.lines.clear()
+    put_card(mut s, "compaction", "(compacted 4 messages)", 12345, "## Goal\nShip the *footer*.")
+    let app = tui.TestApp.new<Msg>(60, 16)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("[compaction]") && app.contains("Compacted from 12,345 tokens (ctrl+o to expand)")
+    assert !app.contains("(compacted 4 messages)") && !app.contains("Ship the")
+    let _a = on(mut s, .ToggleRow { at: 0 })
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("Compacted from 12,345 tokens") && !app.contains("to expand") && app.contains("Goal") && app.contains("Ship the footer.")
+    let _b = on(mut s, .ToggleRow { at: 0 })
+    s.expand_tools = true
+    s.row_open.clear()
+    s.view = Transcript {}
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("Ship the footer.")
+}
+
+test "a branch summary and an extension's message are boxes" {
+    let s = State.new()
+    s.lines.clear()
+    s.lines.push(move "(a note)")
+    put_card(mut s, "branch", "(branch summary)", 0, "Tried the other fix.")
+    put_card(mut s, "todo", "- [ ] write tests", 0, "- [ ] write tests")
+    let app = tui.TestApp.new<Msg>(100, 30)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("[branch]") && app.contains("Branch summary (ctrl+o to expand)") && !app.contains("Tried the other fix.")
+    assert app.contains("[todo]") && app.contains("- [ ] write tests")
+    // A box whose entry was replaced is gone with it.
+    s.lines[1] = "(something else)"
+    s.view = Transcript {}
+    app.draw { mut v => draw(mut s, mut v) }
+    assert !app.contains("[branch]") && app.contains("(something else)")
+}
+
+test "billing notes are worded as Pi words them" {
+    assert billed_note(false, Spent { input: 11000, output: 1345, cost_micro: 43210 }) == "Compaction: 12k tokens billed (~$$0.04)"
+    assert billed_note(true, Spent { input: 900, output: 50, cost_micro: 900 }) == "Branch summary: 950 tokens billed"
+    assert cache_miss_note(40000, 120000, 0, true) == "Cache miss after model switch: 40k tokens re-billed (~$$0.12)"
+    assert cache_miss_note(25000, 50000, 420000, false) == "Cache miss after 7m idle: 25k tokens re-billed (~$$0.05)"
+    assert cache_miss_note(25000, 5000, 1000, false) == "Cache miss: 25k tokens re-billed"
+    assert warmed_note(1234) == "Cache warmed: $$0.001234"
+    assert warmed_note(1200000) == "Cache warmed: $$1.200"
+    assert note_tint("Compaction: 12k tokens billed") is .Some(.Warning)
+    assert note_tint("Cache warmed: $$0.001") is .Some(.Dim)
+    assert note_tint("Compaction: what it is") is .None
+}
+
+test "cache warming is one line however often it ran" {
+    let s = State.new()
+    s.lines.clear()
+    note_warmed(mut s, 1000)
+    note_warmed(mut s, 234)
+    assert s.lines.len() == 1 && s.lines[0] == "Cache warmed: $$0.001234"
+    s.lines.push(move "you: hi")
+    note_warmed(mut s, 500)
+    assert s.lines.len() == 3 && s.lines[2] == "Cache warmed: $$0.0005"
+}
+
+test "a status note takes the place of the last one" {
+    let s = State.new()
+    s.lines.clear()
+    status_note(mut s, "(thinking level: high)")
+    status_note(mut s, "(thinking level: low)")
+    assert s.lines.len() == 1 && s.lines[0] == "(thinking level: low)"
+    s.lines.push(move "you: hello")
+    status_note(mut s, "(thinking level: off)")
+    assert s.lines.len() == 3
+}
+
+test "the line above the editor counts a retry down and names a compaction" {
+    let s = State.new()
+    s.busy = true
+    s.clock_ms = 10000
+    assert busy_text(s) == "Working…"
+    let _a = on(mut s, .Stream { kind: "auto_retry_start", text: "{\"attempt\":2,\"maxAttempts\":3,\"delayMs\":4000,\"errorMessage\":\"overloaded\"}" })
+    assert busy_text(s) == "Retrying (2/3) in 4s... (escape to cancel)"
+    s.clock_ms = 12500
+    assert busy_text(s) == "Retrying (2/3) in 2s... (escape to cancel)"
+    let app = tui.TestApp.new<Msg>(80, 14)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("Retrying (2/3) in 2s... (escape to cancel)") && !app.contains("Esc interrupt")
+    // Retries that ran out are named in the error.
+    let _b = on(mut s, .Stream { kind: "auto_retry_end", text: "{\"success\":false,\"attempt\":3,\"finalError\":\"overloaded\"}" })
+    let _c = on(mut s, .Failed("overloaded"))
+    assert s.lines[s.lines.len() - 1] == "error: Retry failed after 3 attempts: overloaded"
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("Error: Retry failed after 3 attempts: overloaded")
+    s.busy = true
+    let _d = on(mut s, .Stream { kind: "compaction_start", text: "{\"reason\":\"overflow\"}" })
+    assert busy_text(s) == "Context overflow detected, Auto-compacting... (escape to cancel)"
+    let _e = on(mut s, .Stream { kind: "compaction_start", text: "{\"reason\":\"threshold\"}" })
+    assert busy_text(s) == "Auto-compacting... (escape to cancel)"
+    let _f = on(mut s, .Stream { kind: "compaction_end", text: "{}" })
+    assert busy_text(s) == "Working…"
+}
+
+test "the debug log writes a call as its header and output" {
+    let call = bloodpie.toolview.Call { name: "bash", detail: "ls", state: .Done, output: "a\nb" }
+    let text = rendered_entry(bloodpie.toolview.entry_of(call))
+    assert text.starts_with("$$ ls") && text.contains("\n    a\n    b")
+    assert rendered_entry("plain words") == "plain words"
+    let table = rendered_entry("so:\n| file | lines |\n|---|---:|\n| a.py | 7 |\nend")
+    assert table.starts_with("so:\n") && table.ends_with("\nend") && !table.contains("|---|") && table.contains("a.py") && table.contains("lines")
+    let s = State.new()
+    s.model.context_window = 128000
+    assert debug_context(s) == "=== context ===\n0% of 128k"
+}
