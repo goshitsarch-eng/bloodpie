@@ -20,7 +20,7 @@ class H(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             return
         if method == "initialize":
-            result = {"protocolVersion": "2025-06-18", "capabilities": {},
+            result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
                       "serverInfo": {"name": "fake-http", "version": "1"}}
         elif method == "tools/list":
             result = {"tools": [{"name": "echo", "description": "echoes",
