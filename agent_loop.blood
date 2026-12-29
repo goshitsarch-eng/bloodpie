@@ -103,12 +103,33 @@ priv fn exec_free(move w: ToolWork, cwd: str, exts: Vec<bloodpie.ext.Extension>,
         w.arguments = bloodpie.schema.drop_optional_nulls(w.schema_json.clone(), w.arguments.clone())
         let invalid = bloodpie.schema.validate(w.schema_json.clone(), w.arguments.clone())
         if !invalid.is_empty() { return bloodpie.tools.Result { text: "invalid arguments for ${w.name}: $invalid", is_error: true } }
-        return std.sync.Shared.with_mutex<u64, bloodpie.tools.Result>(lua_lock, { mut runs =>
+        let ran = std.sync.Shared.with_mutex<u64, bloodpie.tools.Result>(lua_lock, { mut runs =>
             runs += 1
             bloodpie.ext.run_extension(ext, w.name.clone(), w.arguments.clone(), cwd.clone(), .Some(ui_state.share()))
         })
+        // A script tool that declares `outputSchema` answers in JSON: that text is
+        // also its structured content (Pi `structuredContent`).
+        if !ran.is_error && ran.structured.is_empty() && declares_output(ext.decls.clone(), w.name.clone()) && is_json_value(ran.text.clone()) { ran.structured = ran.text.trim().clone() }
+        return ran
     }
     exec_builtin(move w, cwd, ui_state.share()) catch { std.sys.IoError { .. } => bloodpie.tools.Result { text: "tool io error", is_error: true } }
+}
+
+priv fn declares_output(decls: Vec<bloodpie.ai.ToolDecl>, name: str) -> bool {
+    for d in decls { if d.name == name && !d.output_schema.is_empty() { return true } }
+    false
+}
+
+priv fn is_json_value(text: str) -> bool {
+    let whole = text.trim().clone()
+    if !(whole.starts_with("{") || whole.starts_with("[")) { return false }
+    // Reading the raw value walks it to its end, so a value cut short fails here.
+    let closed: Option<bool> = try {
+        let cur = std.json.Cursor.new(std.bytes.of_str(whole.clone()).view_of())
+        let raw = cur.raw()?
+        raw.len() > 0
+    }
+    closed ?? false
 }
 
 /// Ends one call that ran: the `after_tool` hook may change its result, then
@@ -118,6 +139,7 @@ priv fn finish_tool(w: ToolWork, r: bloodpie.tools.Result, exts: Vec<bloodpie.ex
         runs += 1
         let after = hooked_result(w, r, exts, cwd, ui_state)
         let m = result_message(w, after)
+        m.structured = after.structured.clone()
         let drafts: Vec<str> = []
         for d in r.appended { drafts.push(move d.clone()) }
         for d in announce_tool_end(m, exts, cwd, ui_state) { drafts.push(move d.clone()) }
@@ -963,5 +985,73 @@ test "a finish_turn that continues earns one more request, and one that ends sto
         let cut = run_buffered(model, "sys", [], "read it", .Off, ".", mut pool, "", exts)?
         assert std.sync.Shared.with_mutex<Vec<Asked>, u64>(asked, { mut v => v.len() }) == 1
         assert bloodpie.ai.message_text(cut) != "must not be asked for"
+    }
+}
+
+test "structured content travels with the tool result, for MCP and script tools" {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), std.tasks.PoolTasks, bloodpie.ai.NoDeltas, bloodpie.ai.FauxClassifier, bloodpie.ai.FauxImageGen } {
+        let client = bloodpie.mcp.Client.connect(bloodpie.mcp.ServerConfig { name: "slow", command: "python3", args: ["scripts/fake_mcp_slow.py"] })?
+        // Every MCP tool declares the whole call result as its output, the tool's own schema inside.
+        assert client.tools.len() == 1
+        assert client.tools[0].output_schema.starts_with("{\"type\":\"object\",\"properties\":{\"content\":{\"type\":\"array\",\"items\":{\"title\":\"McpContent\"")
+        assert client.tools[0].output_schema.contains("\"structuredContent\":{\"type\": \"object\", \"properties\": {\"text\": {\"type\": \"string\"}}, \"required\": [\"text\"]}")
+        let pool = bloodpie.mcp.Pool {}
+        pool.stdio.push(move client)
+        defer bloodpie.mcp.Pool.close(move pool)
+        let dir = "/tmp/bloodpie-agentloop-${std.sys.Clock.wall().ns}"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        std.sys.write_text("$dir/facts.lua", "handlers = { facts = function(args) return '{\"count\":3,\"names\":[\"a\",\"b\",\"c\"]}' end, plain = function(args) return '{\"count\":3}' end }\n")?
+        let decls = bloodpie.ext.parse_decls("[{\"name\":\"facts\",\"description\":\"f\",\"params\":\"{}\",\"outputSchema\":{\"type\":\"object\",\"properties\":{\"count\":{\"type\":\"number\"}}}},{\"name\":\"plain\",\"description\":\"p\",\"params\":\"{}\"}]")
+        assert decls.len() == 2 && decls[0].output_schema == "{\"type\":\"object\",\"properties\":{\"count\":{\"type\":\"number\"}}}" && decls[1].output_schema.is_empty()
+        let exts: Vec<bloodpie.ext.Extension> = [bloodpie.ext.Extension { name: "facts", path: "$dir/facts.lua", decls }]
+        let msg = bloodpie.ai.Message { role: .Assistant, content: [
+            bloodpie.ai.Content.ToolCall { id: "m", name: "mcp__slow__wait", arguments: "{\"seconds\":0,\"text\":\"one\"}" },
+            bloodpie.ai.Content.ToolCall { id: "f", name: "facts", arguments: "{}" },
+            bloodpie.ai.Content.ToolCall { id: "p", name: "plain", arguments: "{}" },
+            bloodpie.ai.Content.ToolCall { id: "b", name: "bash", arguments: "{\"command\":\"echo shell\"}" },
+        ] }
+        let batch = run_tools(msg, dir.clone(), mut pool, exts)?
+        let _gone: Option<()> = try std.sys.Fs.remove_tree(dir.clone())
+        assert batch.0.len() == 4
+        // MCP: the model reads the text; a program gets the server's whole result, without `_meta`.
+        assert bloodpie.ai.message_text(batch.0[0].clone()) == "waited:one"
+        assert batch.0[0].structured == "{\"content\":[{\"type\": \"text\", \"text\": \"waited:one\"}],\"structuredContent\":{\"text\": \"one\"},\"isError\":false}"
+        // A script tool that declares an output schema: its JSON answer is the structured content.
+        assert bloodpie.ai.message_text(batch.0[1].clone()) == "{\"count\":3,\"names\":[\"a\",\"b\",\"c\"]}"
+        assert batch.0[1].structured == "{\"count\":3,\"names\":[\"a\",\"b\",\"c\"]}"
+        // Without a declared schema there is none, whatever the text looks like.
+        assert batch.0[2].structured.is_empty()
+        assert batch.0[3].structured.is_empty()
+    }
+}
+
+test "the server's result is kept whole for programs, without _meta" {
+    let resp = "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"hi\"}],\"_meta\":{\"trace\":\"t\"},\"structuredContent\":{\"n\":1},\"isError\":true}}"
+    assert bloodpie.mcp.script_result(resp) == "{\"content\":[{\"type\":\"text\",\"text\":\"hi\"}],\"structuredContent\":{\"n\":1},\"isError\":true}"
+    assert bloodpie.mcp.script_result("{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":1,\"message\":\"no\"}}") == ""
+    assert bloodpie.mcp.script_result("not json") == ""
+    // A tool without an output schema lets the structured content be anything; one that refers to itself too.
+    let listed = bloodpie.mcp.parse_tools("srv", "{\"result\":{\"tools\":[{\"name\":\"a\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"b\",\"inputSchema\":{\"type\":\"object\"},\"outputSchema\":{\"$$ref\":\"#/$$defs/x\",\"$$defs\":{\"x\":{\"type\":\"object\"}}}}]}}")
+    assert listed.len() == 2
+    assert listed[0].output_schema.contains("\"structuredContent\":{},\"isError\":{\"type\":\"boolean\"}}")
+    assert listed[1].output_schema.contains("\"structuredContent\":{},\"isError\":{\"type\":\"boolean\"}}")
+}
+
+test "after_tool sees the structured content and drops it when it replaces the text alone" {
+    provide { bloodpie.ai.NoDeltas, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.SystemStdio } {
+        std.sys.Fs.make_dir_all("/ext")?
+        std.sys.write_text("/ext/redact.lua", "function after_tool(name, args, result)\n  if name == 'redact' and result:find('\"structuredContent\":{\"secret\":1}', 1, true) then return '{\"text\":\"redacted\"}' end\n  if name == 'swap' then return '{\"text\":\"new\",\"structuredContent\":{\"b\":2}}' end\n  if name == 'details' then return '{\"details\":{\"k\":1}}' end\n  return nil\nend\n")?
+        let exts: Vec<bloodpie.ext.Extension> = [bloodpie.ext.Extension { name: "redact", path: "/ext/redact.lua", decls: [] }]
+        let start = bloodpie.ext.ToolPatch { text: "secret text", structured: "{\"secret\":1}" }
+        // Replaced text without new structured content: the old one may no longer match.
+        let redacted = bloodpie.ext.after_tool_patch(exts.clone(), "redact", "{}", start.clone(), ".")
+        assert redacted.text == "redacted" && redacted.structured.is_empty()
+        let swapped = bloodpie.ext.after_tool_patch(exts.clone(), "swap", "{}", start.clone(), ".")
+        assert swapped.text == "new" && swapped.structured == "{\"b\":2}"
+        // A patch that leaves the text alone leaves the structured content alone.
+        let kept = bloodpie.ext.after_tool_patch(exts.clone(), "details", "{}", start.clone(), ".")
+        assert kept.text == "secret text" && kept.structured == "{\"secret\":1}" && kept.details == "{\"k\":1}"
+        let untouched = bloodpie.ext.after_tool_patch(exts, "other", "{}", start, ".")
+        assert untouched.structured == "{\"secret\":1}"
     }
 }

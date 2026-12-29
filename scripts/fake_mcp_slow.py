@@ -13,11 +13,11 @@ for line in sys.stdin:
     if method == "initialize":
         out = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "slow", "version": "0"}}
     elif method == "tools/list":
-        out = {"tools": [{"name": "wait", "description": "waits, then answers", "inputSchema": {"type": "object", "properties": {"seconds": {"type": "number"}, "text": {"type": "string"}}}}]}
+        out = {"tools": [{"name": "wait", "description": "waits, then answers", "inputSchema": {"type": "object", "properties": {"seconds": {"type": "number"}, "text": {"type": "string"}}}, "outputSchema": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}}]}
     elif method == "tools/call":
         args = (req.get("params") or {}).get("arguments", {})
         time.sleep(float(args.get("seconds", 0)))
-        out = {"content": [{"type": "text", "text": "waited:" + str(args.get("text", ""))}], "isError": False}
+        out = {"content": [{"type": "text", "text": "waited:" + str(args.get("text", ""))}], "structuredContent": {"text": str(args.get("text", ""))}, "isError": False, "_meta": {"trace": "t-1"}}
     elif method.startswith("notifications/"):
         continue
     else:
