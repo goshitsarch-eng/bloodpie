@@ -1,0 +1,1146 @@
+/// The conversation's own state and messages. `Act` reaches them through its
+/// `Chat` variant and `App` through its `chat` field, so the transcript and the
+/// composer can grow without touching the rest of the window.
+namespace desktop
+
+pub enum ChatAct {
+    /// Opens or closes one block of the transcript: thinking, a tool row, a
+    /// shell command or a summary. `index` is its place in `core.lines`.
+    Toggle { index: u64 },
+    /// Brings back the entries above the ones drawn.
+    Earlier,
+    /// Scrolls to the newest entry and follows new ones again.
+    Latest,
+    /// Scrolls the transcript by most of its height.
+    Page { up: bool },
+    /// Copies what an entry says, without the marks the transcript stores with it.
+    Copy { index: u64 },
+    /// Takes a waiting message out of the queue.
+    Unqueue { steering: bool, index: u64 },
+    /// Puts a waiting message back in the composer.
+    EditQueued { steering: bool, index: u64 },
+    /// Puts every waiting message back in the composer.
+    RestoreQueue,
+    /// Sends the draft to run after the reply in progress.
+    FollowUp,
+    /// Takes row `index` of the completion list.
+    Complete { index: u64 },
+    /// Moves the highlighted row of the completion list.
+    Highlight { by: i64 },
+    ClosePopup,
+    Undo,
+    Redo,
+    /// Pastes the clipboard into the composer (right click).
+    Paste,
+    OpenLink { address: str },
+    /// The next step of a `BLOODPIE_DESKTOP_SCRIPT`.
+    ScriptNext,
+}
+
+/// How many entries are drawn before "Show earlier messages" is needed.
+pub const ENTRY_WINDOW: u64 = 80
+
+/// What a transcript entry is, read from how the core writes it.
+@derive(Copy, Eq)
+pub enum Kind { Skip, User, Steer, Thinking, Tool, Shell, Error, Retry, Summary, Notice, Reply }
+
+pub fn kind_of(text: str) -> desktop.Kind {
+    if text.is_empty() || text.starts_with("Enter sends") { return .Skip }
+    if text.starts_with("you: ") { return .User }
+    if text.starts_with("thinking: ") { return .Thinking }
+    if text.starts_with("[tool] ") { return .Tool }
+    if text.starts_with("$$ ") { return .Shell }
+    if text.starts_with("error:") { return .Error }
+    if !bloodpie.toolview.is_notice(text) { return .Reply }
+    // The queue above the composer shows a follow-up until it is sent, and the
+    // status bar names the model a request was routed to.
+    if text.starts_with("(queued follow-up: ") || text.starts_with("(routed: ") || text == "(compacting...)" { return .Skip }
+    if text.starts_with("(steering: ") { return .Steer }
+    if text.starts_with("(retry ") { return .Retry }
+    if text.starts_with("(compacted ") || text == "(earlier messages summarized)" || text.contains("with branch summary attached)") { return .Summary }
+    .Notice
+}
+
+test "entries are told apart by how the core writes them" {
+    assert desktop.kind_of("you: hi") == .User
+    assert desktop.kind_of("thinking: hm") == .Thinking
+    assert desktop.kind_of("[tool] read  a.txt\x1fok\x1fbody") == .Tool
+    assert desktop.kind_of("$$ ls\na") == .Shell
+    assert desktop.kind_of("error: no") == .Error
+    assert desktop.kind_of("(stopped)") == .Notice
+    assert desktop.kind_of("(retry 1 of 3 in 2s: overloaded)") == .Retry
+    assert desktop.kind_of("(compacted 12 messages)") == .Summary
+    // Shown as the working line while it lasts, and gone when it is over.
+    assert desktop.kind_of("(compacting...)") == .Skip
+    assert desktop.kind_of("(steering: use tabs)") == .Steer
+    assert desktop.kind_of("(queued follow-up: then test)") == .Skip
+    assert desktop.kind_of("(routed: gpt-5)") == .Skip
+    assert desktop.kind_of("Enter sends  ·  Shift+Enter newline") == .Skip
+    assert desktop.kind_of("(1) one\n(2) two") == .Reply
+    assert desktop.kind_of("") == .Skip
+}
+
+/// A tool call's clock: when its row appeared and when it finished.
+pub struct Timed { pub index: u64, pub start: u64, pub end: u64 = 0 }
+
+/// A tool call as the agent announced it, with all of its arguments.
+pub struct Started { pub id: str, pub name: str, pub args: str, pub line: u64 = std.u64.MAX }
+
+/// A tool call the model is still writing.
+pub struct Pending { pub slot: u64 = 0, pub id: str = "", pub name: str = "", pub args: str = "" }
+
+/// What is arriving for the reply in progress, beyond its text.
+pub struct Live {
+    /// The thinking of the message being written.
+    pub thinking: str = "",
+    /// Tool calls being written, in the order the model started them.
+    pub calls: Vec<desktop.Pending> = [],
+    /// Output so far of the tools that are running, by call id.
+    pub partial: Vec<(str, str)> = [],
+    /// Why the context is being summarized: "manual", "threshold" or "overflow".
+    pub compacting: str = "",
+    pub retry_attempt: u64 = 0,
+    pub retry_most: u64 = 0,
+    /// When the next attempt starts, in the clock `App.now_ms` uses.
+    pub retry_until: u64 = 0,
+}
+
+pub struct Script {
+    pub steps: Vec<str> = [],
+    pub at: u64 = 0,
+    /// The last step asked for the picture to be taken as things stand.
+    pub frozen: bool = false,
+    /// True while a `sleep` step waits.
+    pub sleeping: bool = false,
+}
+
+/// A row of the completion list.
+pub struct Choice {
+    /// What accepting the row writes.
+    pub insert: str,
+    pub label: str,
+    pub detail: str = "",
+    pub folder: bool = false,
+}
+
+/// An image the window has shown or should show: `id` is 0 until the window
+/// loop has given the pixels to the graphics card.
+pub struct Picture { pub key: str, pub kind: str = "", pub id: u32 = 0, pub w: u64 = 0, pub h: u64 = 0, pub failed: bool = false }
+
+pub struct Chat {
+    /// Entries whose block is not in its usual state.
+    pub flipped: Vec<u64> = [],
+    /// The first entry drawn.
+    pub first: u64 = 0,
+    pub seen: u64 = 0,
+    pub session: str = "",
+    pub head: u64 = 0,
+    /// The global switches as last seen; a change puts every block back.
+    pub seen_expand: bool = false,
+    pub seen_hide: bool = false,
+    /// A hash of each entry, so an unchanged one is not drawn again.
+    pub hashes: Vec<u64> = [],
+    /// Status notes that the next status note replaced.
+    pub stale: Vec<bool> = [],
+    /// Where the transcript ended when the reply being written began.
+    pub run_from: u64 = 0,
+    // Scrolling. The library keeps the offset; this follows what it does.
+    /// The view follows the newest entry.
+    pub pinned: bool = true,
+    /// How far the transcript could scroll when last looked at.
+    pub most: f32 = 0.0,
+    pub to_end: bool = false,
+    /// Pages to move, up when negative.
+    pub page: f32 = 0.0,
+    /// Entries were added above: keep what is on screen where it is.
+    pub hold: bool = false,
+    // Tool rows.
+    pub clock: Vec<desktop.Timed> = [],
+    pub starts: Vec<desktop.Started> = [],
+    pub tool_scan: u64 = 0,
+    pub live: desktop.Live = desktop.Live {},
+    /// The `!` command that is running, as typed.
+    pub shell: str = "",
+    /// Where the transcript ended when that command was started.
+    pub shell_at: u64 = 0,
+    /// When the retry notice last changed, to count down from.
+    pub retry_line: str = "",
+    pub retry_seen: u64 = 0,
+    // The queue, copied from the box the agent reads it from.
+    pub steering: Vec<str> = [],
+    // The composer.
+    pub undo: Vec<desktop.Buffer> = [],
+    pub redo: Vec<desktop.Buffer> = [],
+    pub undoing: bool = false,
+    pub typing: bool = false,
+    pub kills: Vec<str> = [],
+    pub killed: bool = false,
+    /// The range the last yank wrote, for yank-pop to replace.
+    pub yank_from: u64 = 0,
+    pub yank_to: u64 = 0,
+    pub yank_at: u64 = 0,
+    pub yanked: bool = false,
+    /// The column Up and Down keep to across short rows.
+    pub column: u64 = std.u64.MAX,
+    /// 1 or 2 while the next typed character is one to jump to, forward or back.
+    pub jump: u8 = 0,
+    /// The text of each `[paste #N ...]` marker.
+    pub pastes: Vec<str> = [],
+    /// The columns the composer had when last used.
+    pub columns: u64 = 80,
+    // Completion.
+    pub choices: Vec<desktop.Choice> = [],
+    pub pick: u64 = 0,
+    pub popup_off: bool = false,
+    /// Tab asked for paths at the caret, with no `@`.
+    pub forced: bool = false,
+    pub files: Vec<str> = [],
+    pub files_at: u64 = 0,
+    pub files_for: str = "",
+    // Images.
+    pub pictures: Vec<desktop.Picture> = [],
+    pub pictures_seen: u64 = 0,
+    /// How many images have been decoded, or given up on.
+    pub pictures_ready: u64 = 0,
+    /// An image or file to take from the clipboard before any text.
+    pub paste_files: bool = false,
+    // Startup.
+    pub skills: Vec<str> = [],
+    pub themes: Vec<str> = [],
+    pub problems: Vec<str> = [],
+    pub billing: str = "",
+    pub providers: u64 = 0,
+    /// The system has an italic face for emphasis.
+    pub italic: bool = false,
+    pub totals: desktop.Totals = desktop.Totals {},
+    /// The model the last request was routed to.
+    pub routed: str = "",
+    pub was_busy: bool = false,
+    pub title: str = "",
+    pub script: desktop.Script = desktop.Script {},
+}
+
+/// True when entry `index` shows its body.
+pub fn is_open(app: desktop.App, index: u64, kind: desktop.Kind) -> bool {
+    let usual = match kind {
+        .Thinking => !app.core.hide_thinking,
+        .Tool => app.core.expand_tools,
+        .Shell => app.core.expand_tools,
+        // Ctrl+O opens a summary with the tool output, as in Pi.
+        .Summary => app.core.expand_tools,
+        _ => false,
+    }
+    if app.chat.flipped.contains(index) { !usual } else { usual }
+}
+
+priv fn flip(mut chat: desktop.Chat, index: u64) {
+    let kept: Vec<u64> = []
+    let had = false
+    for i in chat.flipped {
+        if i == index { had = true } else { kept.push(i) }
+    }
+    if !had { kept.push(index) }
+    chat.flipped = kept
+}
+
+priv fn mix(h: u64, x: u64) -> u64 {
+    (h ^ x).wrapping_mul(1099511628211).wrapping_add(x << 7)
+}
+
+/// What decides how entry `index` is drawn besides its text.
+pub fn entry_rev(app: desktop.App, index: u64, kind: desktop.Kind, open: bool, width: f32) -> u64 {
+    let text = if index < app.chat.hashes.len() { app.chat.hashes[index] } else { app.core.lines[index].hash() }
+    let h = mix(text, if open { 3 } else { 5 })
+    h = mix(h, width.to_u64())
+    h = mix(h, if app.light { 11 } else { 13 })
+    h = mix(h, app.prefs.zoom + 17)
+    match kind {
+        .Tool => {
+            h = mix(h, app.chat.pictures.len() * 4096 + app.chat.pictures_ready)
+            // Both lists are in the order of the rows, so the search stops early
+            // however many calls a long session has made.
+            let c = app.chat.clock.len()
+            while c > 0 {
+                c -= 1
+                if app.chat.clock[c].index < index { break }
+                if app.chat.clock[c].index == index {
+                    let until = if app.chat.clock[c].end > 0 { app.chat.clock[c].end } else { app.now_ms }
+                    h = mix(h, if until > app.chat.clock[c].start { (until - app.chat.clock[c].start) / 1000 } else { 0 })
+                    h = mix(h, if app.chat.clock[c].end > 0 { 1 } else { 2 })
+                    break
+                }
+            }
+            let j = app.chat.starts.len()
+            while j > 0 {
+                j -= 1
+                if app.chat.starts[j].line == std.u64.MAX { continue }
+                if app.chat.starts[j].line < index { break }
+                if app.chat.starts[j].line == index { h = mix(h, app.chat.starts[j].args.len() + 1) }
+            }
+            for part in app.chat.live.partial { h = mix(h, part.1.len()) }
+        },
+        .Retry => {
+            h = mix(h, desktop.retry_left(app))
+            h = mix(h, if index + 1 == app.core.lines.len() && app.core.busy { 1 } else { 2 })
+        },
+        .Summary => h = mix(h, app.core.history.len()),
+        .Shell => h = mix(h, app.core.history.len()),
+        .Reply => {
+            h = mix(h, if index + 1 < app.core.lines.len() && app.core.lines[index + 1].starts_with("[tool] ") { 1 } else { 2 })
+            // A reply is the model's while it runs, and afterwards because the history holds it.
+            h = mix(h, if app.core.busy && index >= app.chat.run_from { 7 } else { 9 })
+            // The newest replies are checked against the messages as they are stored.
+            if index + 6 > app.core.lines.len() { h = mix(h, app.core.history.len() + 1) }
+        },
+        .User => h = mix(h, app.chat.pictures.len() * 4096 + app.chat.pictures_ready),
+        _ => {},
+    }
+    h
+}
+
+/// The newest entry the model wrote, which carries the reply's buttons.
+pub fn last_reply(app: desktop.App) -> u64 {
+    let i = app.core.lines.len()
+    while i > 0 {
+        i -= 1
+        if desktop.kind_of(app.core.lines[i]) == .Reply { return i }
+    }
+    std.u64.MAX
+}
+
+/// Seconds until the next attempt, 0 when none is waiting.
+pub fn retry_left(app: desktop.App) -> u64 {
+    let until = if app.chat.live.retry_until > 0 { app.chat.live.retry_until } else { app.chat.retry_seen + desktop.retry_seconds(app.chat.retry_line) * 1000 }
+    if until > app.now_ms { (until - app.now_ms + 999) / 1000 } else { 0 }
+}
+
+/// The wait a "(retry A of M in Ns: why)" notice names.
+pub fn retry_seconds(note: str) -> u64 {
+    let at = note.find(" in ") ?? note.len()
+    if at + 4 >= note.len() { return 0 }
+    let rest = note[at + 4..note.len()].clone()
+    let end: u64 = 0
+    while end < rest.len() && rest.byte(end) >= 48 && rest.byte(end) <= 57 { end += 1 }
+    if end == 0 { return 0 }
+    std.num.parse_u64(rest[0..end]) ?? 0u64
+}
+
+/// "(retry 2 of 5 in 8s: overloaded)" as (2, 5, "overloaded").
+pub fn retry_parts(note: str) -> (u64, u64, str) {
+    let words = note.split(" ")
+    let attempt: u64 = 0
+    let most: u64 = 0
+    if words.len() > 3 {
+        attempt = std.num.parse_u64(words[1]) ?? 0u64
+        most = std.num.parse_u64(words[3]) ?? 0u64
+    }
+    let colon = note.find(": ") ?? note.len()
+    let why = if colon + 2 < note.len() { note[colon + 2..note.len() - 1].clone() } else { "" }
+    (attempt, most, why)
+}
+
+test "a retry notice gives its attempt, limit, wait and reason" {
+    assert desktop.retry_seconds("(retry 2 of 5 in 8s: overloaded)") == 8
+    assert desktop.retry_seconds("(stopped)") == 0
+    let (attempt, most, why) = desktop.retry_parts("(retry 2 of 5 in 8s: overloaded)")
+    assert attempt == 2 && most == 5 && why == "overloaded"
+}
+
+/// The messages waiting to be sent while the agent works: steering ones go in
+/// after the tool calls in hand, follow-ups when it has finished.
+priv fn steering_of(steer_box: std.sync.Shared<std.sync.Mutex<Vec<str>>>) -> Vec<str> {
+    std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(steer_box, { mut q => q.clone() })
+}
+
+priv fn set_steering(steer_box: std.sync.Shared<std.sync.Mutex<Vec<str>>>, items: Vec<str>) {
+    std.sync.Shared.with_mutex<Vec<str>, ()>(steer_box, { mut q =>
+        q.clear()
+        for item in items { q.push(item.clone()) }
+    })
+}
+
+/// Every waiting message as one draft, steering first.
+pub fn queue_text(steering: Vec<str>, followups: Vec<str>) -> str {
+    let out = ""
+    for item in steering {
+        if !out.is_empty() { out.push("\n\n") }
+        out.push(item)
+    }
+    for item in followups {
+        if !out.is_empty() { out.push("\n\n") }
+        out.push(item)
+    }
+    out
+}
+
+/// Blanks the last transcript notice that reports `text` as queued one way.
+/// The entry keeps its place, so the entries after it keep their numbers.
+pub fn drop_notice(mut lines: Vec<str>, prefix: str, text: str) {
+    let wanted = "$prefix$text)"
+    let i = lines.len()
+    while i > 0 {
+        i -= 1
+        if lines[i] == wanted {
+            lines[i] = ""
+            return
+        }
+    }
+}
+
+test "a withdrawn message leaves the transcript without moving the entries after it" {
+    let lines: Vec<str> = ["you: go", "(steering: use tabs)", "[tool] read  a.txt\x1fok\x1fbody", "(steering: use tabs)"]
+    desktop.drop_notice(mut lines, "(steering: ", "use tabs")
+    assert lines.len() == 4 && lines[3] == "" && lines[1] == "(steering: use tabs)"
+    assert desktop.kind_of(lines[3]) == .Skip && desktop.kind_of(lines[2]) == .Tool
+}
+
+/// Whether the steering message of entry `index` still waits to be delivered:
+/// the queue above the composer shows it until then.
+pub fn steer_waiting(app: desktop.App, index: u64) -> bool {
+    let line = app.core.lines[index]
+    for item in app.chat.steering { if line == "(steering: $item)" { return true } }
+    false
+}
+
+/// Sends the draft while a reply runs. Pi's keys: Enter steers the reply and
+/// Alt+Enter queues a follow-up. The core decides where its own keys put the
+/// text; whichever queue it chose, the text ends in the one that was asked for.
+pub fn send_while_busy(mut app: desktop.App, mut cmds: ui.Cmds<desktop.Act>, follow: bool, work_sink: std.sync.Sink<bloodpie.tuiapp.Work>, cancel_box: std.sync.Shared<std.sync.Mutex<std.tasks.CancelSource>>, steer_box: std.sync.Shared<std.sync.Mutex<Vec<str>>>, ui_box: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) needs { bloodpie.ai.Classifier, bloodpie.ai.ImageGen, bloodpie.ai.Transport, std.sys.Fs, std.sys.Process, http.Client, std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Env, bloodpie.ai.Deltas, std.sys.Stdio } {
+    desktop.expand_pastes(mut app)
+    let text = app.composer.text.trim().clone()
+    if text.is_empty() { return }
+    let steered = steering_of(steer_box).len()
+    let queued = app.core.followups.len()
+    // A command is the core's to run or to queue: it is never a message to steer with.
+    if desktop.is_command(text) {
+        let before = app.core.lines.len()
+        submit(mut app, mut cmds, work_sink, cancel_box, steer_box, ui_box)
+        let ran = app.core.followups.len() == queued && steering_of(steer_box).len() == steered
+        if text.starts_with("!") && text.len() > 1 && ran && app.core.busy {
+            app.chat.shell = text.clone()
+            app.chat.shell_at = before
+        }
+        if app.composer.text.is_empty() { desktop.remember_prompt(mut app.core.prompts, text) }
+        return
+    }
+    if follow { core_key(mut app, mut cmds, .Enter, ui.Mods { opt: true }, work_sink, cancel_box, steer_box, ui_box) }
+    else { submit(mut app, mut cmds, work_sink, cancel_box, steer_box, ui_box) }
+    if !app.core.busy { return }
+    let now_steered = steering_of(steer_box)
+    if follow && now_steered.len() > steered {
+        // The core steered with it: make it a follow-up.
+        let rest: Vec<str> = []
+        for i in 0..now_steered.len() { if i + 1 < now_steered.len() { rest.push(now_steered[i].clone()) } }
+        set_steering(steer_box, rest)
+        app.core.followups.push(move text.clone())
+        drop_notice(mut app.core.lines, "(steering: ", text)
+    } else if !follow && app.core.followups.len() > queued {
+        // The core queued it as a follow-up: steer with it.
+        let _moved = app.core.followups.try_pop()
+        std.sync.Shared.with_mutex<Vec<str>, ()>(steer_box, { mut q => q.push(move text.clone()) })
+        drop_notice(mut app.core.lines, "(queued follow-up: ", text)
+        app.core.lines.push(move "(steering: $text)")
+    }
+    desktop.remember_prompt(mut app.core.prompts, text)
+}
+
+/// True for a short line of plain words, the shape of the app's own status notes ("thinking blocks: hidden").
+pub fn one_line(line: str) -> bool {
+    if line.is_empty() || line.len() > 200 || line.contains("\n") || desktop.kind_of(line) != .Reply { return false }
+    let first = line.byte(0)
+    // Markdown that needs drawing: a heading, a list, a quote, a table, code.
+    !(first == 35 || first == 45 || first == 42 || first == 62 || first == 124 || first == 96)
+}
+
+/// True when the app wrote `line` about itself: it is one short line and the model did not say it.
+pub fn status_note(line: str, history: Vec<bloodpie.ai.Message>, archive: Vec<bloodpie.ai.Message>) -> bool {
+    desktop.one_line(line) && !desktop.from_model(line, history) && !desktop.from_model(line, archive)
+}
+
+/// Marks the status notes that the next status note replaced, as Pi replaces one status with the
+/// next. Entries from `model_from` on are being written by the model and are left alone.
+pub fn mark_stale(mut stale: Vec<bool>, lines: Vec<str>, history: Vec<bloodpie.ai.Message>, archive: Vec<bloodpie.ai.Message>, model_from: u64) {
+    let n = lines.len()
+    if stale.len() > n { stale.truncate(n) }
+    while stale.len() < n {
+        let at = stale.len()
+        stale.push(false)
+        if at == 0 || at >= model_from { continue }
+        // The cheap test first: two short lines in a row are rare.
+        if !desktop.one_line(lines[at]) || !desktop.one_line(lines[at - 1]) { continue }
+        if desktop.status_note(lines[at], history, archive) && desktop.status_note(lines[at - 1], history, archive) { stale[at - 1] = true }
+    }
+}
+
+test "a status note replaces the status note before it" {
+    let history: Vec<bloodpie.ai.Message> = [bloodpie.ai.Message { role: .Assistant, content: [bloodpie.ai.Content.Text("Done.")] }]
+    let lines: Vec<str> = ["you: hi", "Done.", "thinking blocks: hidden", "thinking blocks: visible", "tool output: expanded", "you: more", "Reading.", "Now the tests."]
+    let stale: Vec<bool> = []
+    // The last two are being written by the model, which the history does not hold yet.
+    desktop.mark_stale(mut stale, lines, history, [], 6)
+    assert stale == [false, false, true, true, false, false, false, false]
+    // The model's own short answer is not a status, and neither is a list or a long text.
+    assert !desktop.status_note("Done.", history, []) && desktop.status_note("thinking blocks: hidden", history, [])
+    assert !desktop.one_line("- a list") && !desktop.one_line("two\nlines") && !desktop.one_line("(a notice)") && !desktop.one_line("")
+}
+
+/// True for a draft the app itself acts on: a slash command or a shell command.
+pub fn is_command(text: str) -> bool {
+    let said = text.trim()
+    (said.starts_with("/") && !said.starts_with("//")) || (said.starts_with("!") && said.len() > 1)
+}
+
+test "commands are not messages to steer a reply with" {
+    assert desktop.is_command("/model") && desktop.is_command("!ls") && desktop.is_command("  !!git status")
+    assert !desktop.is_command("use tabs") && !desktop.is_command("!") && !desktop.is_command("")
+}
+
+/// Keeps `text` as the newest prompt to recall, once.
+pub fn remember_prompt(mut prompts: Vec<str>, text: str) {
+    if text.trim().is_empty() { return }
+    let kept: Vec<str> = []
+    for old in prompts { if old != text { kept.push(old.clone()) } }
+    kept.push(text.clone())
+    let from = if kept.len() > 200 { kept.len() - 200 } else { 0 }
+    let out: Vec<str> = []
+    for i in from..kept.len() { out.push(kept[i].clone()) }
+    prompts = out
+}
+
+test "a repeated prompt moves to the newest place and commands are kept" {
+    let prompts: Vec<str> = ["one", "two", "three"]
+    desktop.remember_prompt(mut prompts, "one")
+    assert prompts.len() == 3 && prompts[2] == "one" && prompts[0] == "two"
+    desktop.remember_prompt(mut prompts, "/model")
+    assert prompts.len() == 4 && prompts[3] == "/model"
+    desktop.remember_prompt(mut prompts, "  ")
+    assert prompts.len() == 4
+}
+
+/// Stops the reply and puts what was waiting back in the composer, so nothing
+/// typed is lost.
+pub fn stop(mut app: desktop.App, mut cmds: ui.Cmds<desktop.Act>, work_sink: std.sync.Sink<bloodpie.tuiapp.Work>, cancel_box: std.sync.Shared<std.sync.Mutex<std.tasks.CancelSource>>, steer_box: std.sync.Shared<std.sync.Mutex<Vec<str>>>, ui_box: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) needs { bloodpie.ai.Classifier, bloodpie.ai.ImageGen, bloodpie.ai.Transport, std.sys.Fs, std.sys.Process, http.Client, std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Env, bloodpie.ai.Deltas, std.sys.Stdio } {
+    let steered: Vec<str> = if app.core.busy { steering_of(steer_box) } else { [] }
+    let waiting = if app.core.busy { desktop.queue_text(steered, app.core.followups) } else { "" }
+    core_key(mut app, mut cmds, .Escape, ui.Mods {}, work_sink, cancel_box, steer_box, ui_box)
+    if waiting.is_empty() { return }
+    let left = steering_of(steer_box).len() + app.core.followups.len()
+    // What was never delivered is not part of the conversation.
+    if left == 0 { for item in steered { drop_notice(mut app.core.lines, "(steering: ", item) } }
+    // A core that restores the queue itself has already put it in the draft.
+    if left == 0 && !app.composer.text.contains(waiting) {
+        let draft = app.composer.text.clone()
+        app.composer = desktop.Buffer.of(if draft.trim().is_empty() { waiting } else { "$waiting\n\n$draft" })
+        desktop.push_input(mut app)
+    }
+}
+
+pub fn chat_act(mut app: desktop.App, move act: desktop.ChatAct, mut cmds: ui.Cmds<desktop.Act>, work_sink: std.sync.Sink<bloodpie.tuiapp.Work>, cancel_box: std.sync.Shared<std.sync.Mutex<std.tasks.CancelSource>>, steer_box: std.sync.Shared<std.sync.Mutex<Vec<str>>>, ui_box: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) needs { bloodpie.ai.Classifier, bloodpie.ai.ImageGen, bloodpie.ai.Transport, std.sys.Fs, std.sys.Process, http.Client, std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Env, bloodpie.ai.Deltas, std.sys.Stdio } {
+    match move act {
+        .Toggle { index } => flip(mut app.chat, index),
+        .Earlier => desktop.show_earlier(mut app.chat),
+        .Latest => {
+            app.chat.to_end = true
+            app.chat.pinned = true
+            cmds.focus(desktop.composer_id())
+        },
+        .Page { up } => app.chat.page = if up { -0.85 } else { 0.85 },
+        .Copy { index } => {
+            if index < app.core.lines.len() { app.copy_out = desktop.entry_text(app.core.lines[index]) }
+            cmds.focus(desktop.composer_id())
+        },
+        .Unqueue { steering, index } => {
+            if steering {
+                let items = steering_of(steer_box)
+                let kept: Vec<str> = []
+                for i in 0..items.len() {
+                    if i != index { kept.push(items[i].clone()) } else { drop_notice(mut app.core.lines, "(steering: ", items[i]) }
+                }
+                set_steering(steer_box, kept)
+            } else {
+                let _gone = app.core.followups.try_remove(index)
+            }
+            cmds.focus(desktop.composer_id())
+        },
+        .EditQueued { steering, index } => {
+            let text = ""
+            if steering {
+                let items = steering_of(steer_box)
+                let kept: Vec<str> = []
+                for i in 0..items.len() {
+                    if i == index { text = items[i].clone() } else { kept.push(items[i].clone()) }
+                }
+                set_steering(steer_box, kept)
+                drop_notice(mut app.core.lines, "(steering: ", text)
+            } else if app.core.followups.try_remove(index) is .Some(found) {
+                text = found
+            }
+            if !text.is_empty() {
+                let draft = app.composer.text.clone()
+                app.composer = desktop.Buffer.of(if draft.trim().is_empty() { text } else { "$text\n\n$draft" })
+                desktop.push_input(mut app)
+            }
+            cmds.focus(desktop.composer_id())
+        },
+        .RestoreQueue => {
+            let waiting = desktop.queue_text(steering_of(steer_box), app.core.followups)
+            if !waiting.is_empty() {
+                for item in steering_of(steer_box) { drop_notice(mut app.core.lines, "(steering: ", item) }
+                set_steering(steer_box, [])
+                app.core.followups.clear()
+                let draft = app.composer.text.clone()
+                app.composer = desktop.Buffer.of(if draft.trim().is_empty() { waiting } else { "$waiting\n\n$draft" })
+                desktop.push_input(mut app)
+            }
+            cmds.focus(desktop.composer_id())
+        },
+        .FollowUp => {
+            if app.core.busy { desktop.send_while_busy(mut app, mut cmds, true, work_sink, cancel_box, steer_box, ui_box) }
+            else { submit(mut app, mut cmds, work_sink, cancel_box, steer_box, ui_box) }
+            app.chat.to_end = true
+            cmds.focus(desktop.composer_id())
+        },
+        .Complete { index } => {
+            desktop.accept_choice(mut app, mut cmds, index, work_sink, cancel_box, steer_box, ui_box)
+            cmds.focus(desktop.composer_id())
+        },
+        .Highlight { by } => desktop.move_pick(mut app.chat, by),
+        .ClosePopup => {
+            app.chat.popup_off = true
+            app.chat.forced = false
+        },
+        .Undo => desktop.undo(mut app),
+        .Redo => desktop.redo(mut app),
+        .Paste => {
+            app.chat.paste_files = true
+            app.paste_wanted = true
+        },
+        .OpenLink { address } => desktop.open_link(address, bloodpie.config.work_dir()),
+        .ScriptNext => desktop.script_next(mut app, mut cmds),
+    }
+}
+
+/// Opens a web address or a file in whatever the desktop uses for it.
+priv fn open_link(address: str, here: str) needs { std.sys.Process } {
+    let target = desktop.link_target(address, here)
+    if target.is_empty() { return }
+    let command = std.sys.command("sh")
+    command.args = ["-c", "setsid xdg-open \"$$0\" >/dev/null 2>&1 </dev/null &", target]
+    let _started: Option<std.sys.Output> = try std.sys.Process.run(command)
+}
+
+/// What to hand the desktop for a link: web and mail addresses as written, a
+/// file path made absolute. Empty for anything else, which is never run.
+pub fn link_target(address: str, here: str) -> str {
+    let link = address.trim().clone()
+    if link.is_empty() || link.contains("\n") { return "" }
+    if link.starts_with("https://") || link.starts_with("http://") || link.starts_with("mailto:") { return link }
+    if link.starts_with("file://") { return link }
+    if link.contains("://") || link.starts_with("-") { return "" }
+    let path = link[0..(link.find("#") ?? link.len())].clone()
+    if path.is_empty() { return "" }
+    if path.starts_with("/") { path } else { "$here/$path" }
+}
+
+test "links open web addresses and files, and nothing else" {
+    assert desktop.link_target("https://example.org/a", "/p") == "https://example.org/a"
+    assert desktop.link_target("docs/guide.md#top", "/p") == "/p/docs/guide.md"
+    assert desktop.link_target("/etc/hosts", "/p") == "/etc/hosts"
+    assert desktop.link_target("javascript://x", "/p").is_empty()
+    assert desktop.link_target("-rf", "/p").is_empty()
+    assert desktop.link_target("", "/p").is_empty()
+}
+
+/// An entry as a person would paste it: a tool's output, a command's output,
+/// a prompt without its label.
+pub fn entry_text(raw: str) -> str {
+    match desktop.kind_of(raw) {
+        .User => raw[5..raw.len()].clone(),
+        .Thinking => raw[10..raw.len()].clone(),
+        .Tool => match bloodpie.toolview.parse(raw) {
+            .Some(call) => if call.output.is_empty() { bloodpie.toolview.title(call) } else { call.output.clone() },
+            .None => raw.clone(),
+        },
+        .Shell => raw[2..raw.len()].clone(),
+        .Error => raw[6..raw.len()].trim().clone(),
+        .Steer => raw[11..raw.len() - 1].clone(),
+        _ => raw.clone(),
+    }
+}
+
+test "copying an entry leaves out the transcript's own marks" {
+    assert desktop.entry_text("you: hello") == "hello"
+    assert desktop.entry_text("[tool] bash  ls\x1fok\x1fa\nb") == "a\nb"
+    assert desktop.entry_text("[tool] read  a.txt\x1frun\x1f") == "read a.txt"
+    assert desktop.entry_text("$$ ls\na") == "ls\na"
+    assert desktop.entry_text("error: no key") == "no key"
+    assert desktop.entry_text("(steering: use tabs)") == "use tabs"
+    assert desktop.entry_text("plain reply") == "plain reply"
+}
+
+/// Brings the conversation's own state up to date after any input: which
+/// entries exist, which tools run, what waits in the queue.
+pub fn after_act(mut app: desktop.App, before: desktop.Buffer, steer_box: std.sync.Shared<std.sync.Mutex<Vec<str>>>) needs { std.sys.Fs, std.sys.Env } {
+    let n = app.core.lines.len()
+    let head = if n > 1 { app.core.lines[1].hash() } else { 0 }
+    let other = !app.chat.session.is_empty() && !app.core.session_file.is_empty() && app.chat.session != app.core.session_file
+    if n < app.chat.seen || other || (app.chat.seen > 1 && n > 1 && head != app.chat.head) {
+        app.chat.flipped = []
+        app.chat.clock = []
+        app.chat.hashes = []
+        app.chat.stale = []
+        app.chat.run_from = 0
+        app.chat.starts = []
+        app.chat.tool_scan = 0
+        app.chat.live = desktop.Live {}
+        app.chat.routed = ""
+        app.chat.pictures_seen = 0
+        app.chat.first = if n > ENTRY_WINDOW { n - ENTRY_WINDOW } else { 0 }
+        app.chat.pinned = true
+        app.chat.to_end = true
+        // The prompts of the session opened are the ones to recall.
+        for line in app.core.lines {
+            if line.starts_with("you: ") { desktop.remember_prompt(mut app.core.prompts, line[5..line.len()].clone()) }
+        }
+    }
+    // What is written while a reply runs is the model's, before the history says so.
+    if app.core.busy && !app.chat.was_busy { app.chat.run_from = if app.chat.seen < n { app.chat.seen } else { n } }
+    desktop.mark_stale(mut app.chat.stale, app.core.lines, app.core.history, app.core.archive, if app.core.busy { app.chat.run_from } else { n })
+    app.chat.seen = n
+    app.chat.head = head
+    app.chat.session = app.core.session_file.clone()
+    if app.chat.seen_expand != app.core.expand_tools || app.chat.seen_hide != app.core.hide_thinking {
+        app.chat.flipped = []
+        app.chat.seen_expand = app.core.expand_tools
+        app.chat.seen_hide = app.core.hide_thinking
+    }
+    // A long conversation keeps a bounded number of entries on screen.
+    if app.chat.pinned && n > app.chat.first + 2 * ENTRY_WINDOW { app.chat.first = n - ENTRY_WINDOW }
+    if app.chat.first > n { app.chat.first = 0 }
+    // Hashes: new entries, and the ones that can still change.
+    if app.chat.hashes.len() > n { app.chat.hashes.truncate(n) }
+    while app.chat.hashes.len() < n { app.chat.hashes.push(app.core.lines[app.chat.hashes.len()].hash()) }
+    let tail = if n > 4 { n - 4 } else { 0 }
+    for i in tail..n { app.chat.hashes[i] = app.core.lines[i].hash() }
+    for timed in mut app.chat.clock {
+        if timed.end > 0 || timed.index >= n { continue }
+        app.chat.hashes[timed.index] = app.core.lines[timed.index].hash()
+        let running = false
+        for job in app.core.running { if job.1 == timed.index { running = true } }
+        if !running { timed.end = app.now_ms }
+    }
+    for job in app.core.running {
+        let known = false
+        for timed in app.chat.clock { if timed.index == job.1 { known = true } }
+        if !known { app.chat.clock.push(desktop.Timed { index: job.1, start: app.now_ms }) }
+    }
+    // Calls the agent announced find their rows, in order.
+    for call in mut app.chat.starts {
+        if call.line != std.u64.MAX { continue }
+        let at = app.chat.tool_scan
+        let wanted = bloodpie.toolview.detail(call.name, call.args).replace("\n", " ")
+        while at < n {
+            if bloodpie.toolview.parse(app.core.lines[at]) is .Some(row) && row.name == call.name && row.detail == wanted { break }
+            at += 1
+        }
+        if at >= n { break }
+        call.line = at
+        app.chat.tool_scan = at + 1
+    }
+    // The retry notice starts its countdown when it changes.
+    let note = ""
+    for i in tail..n { if app.core.lines[i].starts_with("(retry ") { note = app.core.lines[i].clone() } }
+    if note != app.chat.retry_line {
+        app.chat.retry_line = note
+        app.chat.retry_seen = app.now_ms
+    }
+    if !app.core.busy {
+        app.chat.shell = ""
+        app.chat.live = desktop.Live {}
+    }
+    // A shell command is done when its own entry is in the transcript.
+    if !app.chat.shell.is_empty() {
+        for i in app.chat.shell_at..n { if app.core.lines[i].starts_with("$$ ") { app.chat.shell = "" } }
+    }
+    app.chat.steering = steering_of(steer_box)
+    desktop.note_pictures(mut app)
+    if app.chat.totals.seen != app.core.history.len() + app.core.archive.len() { app.chat.totals = desktop.totals_of(app.core.archive, app.core.history) }
+    for i in tail..n { if app.core.lines[i].starts_with("(routed: ") { app.chat.routed = app.core.lines[i][9..app.core.lines[i].len() - 1].clone() } }
+    // A reply may have changed the branch: look again when it ends.
+    if app.chat.was_busy && !app.core.busy { app.core.branch = bloodpie.toolview.git_branch(bloodpie.config.work_dir()) }
+    app.chat.was_busy = app.core.busy
+    // Undo: one step per edit, a run of typed letters counting as one.
+    if app.chat.undoing {
+        app.chat.undoing = false
+    } else if before.text != app.composer.text {
+        let grown = app.composer.text.len() == before.text.len() + 1 && app.composer.caret == before.caret + 1
+        let word = grown && app.composer.caret > 0 && app.composer.text.byte(app.composer.caret - 1) != 32 && app.composer.text.byte(app.composer.caret - 1) != 10
+        if !(word && app.chat.typing) {
+            app.chat.undo.push(before.clone())
+            if app.chat.undo.len() > 200 { let _old = app.chat.undo.try_remove(0) }
+        }
+        app.chat.typing = grown
+        app.chat.redo = []
+        app.chat.popup_off = false
+        app.chat.pick = 0
+        if !app.chat.yanked { app.chat.yank_to = 0 }
+    } else if before.caret != app.composer.caret {
+        app.chat.typing = false
+    }
+    app.chat.yanked = false
+    desktop.refresh_choices(mut app)
+    let title = desktop.window_title(app)
+    if title != app.chat.title { app.chat.title = title }
+}
+
+/// The window's title: the session's name, then the project.
+pub fn window_title(app: desktop.App) -> str {
+    let project = desktop.project_of(app.core.cwd).name
+    let name = if !app.core.custom_title.is_empty() { app.core.custom_title.clone() } else { app.core.session_name.clone() }
+    let out = ""
+    if !name.is_empty() { out.push("$name — ") }
+    if !project.is_empty() && app.core.cwd != app.core.home { out.push("$project — ") }
+    out.push("Bloodpie")
+    out
+}
+
+pub fn undo(mut app: desktop.App) {
+    let .Some(earlier) = app.chat.undo.try_pop() else { return }
+    app.chat.redo.push(app.composer.clone())
+    app.composer = earlier
+    app.chat.undoing = true
+    app.chat.typing = false
+    desktop.push_input(mut app)
+}
+
+pub fn redo(mut app: desktop.App) {
+    let .Some(later) = app.chat.redo.try_pop() else { return }
+    app.chat.undo.push(app.composer.clone())
+    app.composer = later
+    app.chat.undoing = true
+    app.chat.typing = false
+    desktop.push_input(mut app)
+}
+
+/// Reads the stream events the core has no message for. They are named as Pi
+/// names them: `message_update` carrying `thinking_delta`, `toolcall_start`,
+/// `toolcall_delta` or `toolcall_end`; `tool_execution_start`,
+/// `tool_execution_update`, `tool_execution_end`; `auto_retry_start`,
+/// `compaction_start` and `compaction_end`. True when something to draw changed.
+pub fn stream_event(mut chat: desktop.Chat, kind: str, payload: str, now_ms: u64) -> bool {
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(payload)
+    let .Some(json) = move parsed else { return false }
+    let name = kind.clone()
+    let body = json.clone()
+    if kind == "message_update" {
+        if json.get_view("assistantMessageEvent") is .Some(inner) {
+            name = text_of(inner, "type")
+            body = inner.to_owned()
+        }
+    }
+    if name == "thinking_start" { chat.live.thinking = ""; return true }
+    if name == "thinking_delta" {
+        chat.live.thinking.push(text_of(body, "delta"))
+        return true
+    }
+    if name == "toolcall_start" || name == "toolcall_delta" || name == "toolcall_end" {
+        let slot = number_of(body, "contentIndex")
+        let at = chat.live.calls.len()
+        for i in 0..chat.live.calls.len() { if chat.live.calls[i].slot == slot { at = i } }
+        if at == chat.live.calls.len() { chat.live.calls.push(desktop.Pending { slot }) }
+        if name == "toolcall_delta" { chat.live.calls[at].args.push(text_of(body, "delta")) }
+        // The call as far as it has been written, where the event carries it.
+        for key in ["toolCall", "partial"] {
+            if body.get_view(key) is .Some(call) {
+                let id = text_of(call, "id")
+                let tool = text_of(call, "name")
+                if !id.is_empty() { chat.live.calls[at].id = id }
+                if !tool.is_empty() { chat.live.calls[at].name = tool }
+                if name == "toolcall_end" && call.get_view("arguments") is .Some(args) { chat.live.calls[at].args = std.json.Value.encode(args) }
+            }
+        }
+        return true
+    }
+    if name == "tool_execution_start" {
+        let id = text_of(body, "toolCallId")
+        let args = match body.get_view("args") { .Some(found) => std.json.Value.encode(found), .None => "{}" }
+        chat.starts.push(desktop.Started { id: id.clone(), name: text_of(body, "toolName"), args })
+        // Its row takes over from the call that was being written.
+        let kept: Vec<desktop.Pending> = []
+        for call in chat.live.calls { if call.id != id { kept.push(desktop.Pending { slot: call.slot, id: call.id.clone(), name: call.name.clone(), args: call.args.clone() }) } }
+        chat.live.calls = kept
+        return true
+    }
+    if name == "tool_execution_update" {
+        let id = text_of(body, "toolCallId")
+        let so_far = ""
+        if body.get_view("partialResult") is .Some(result) && result.get_view("content") is .Some(parts) {
+            for i in 0..parts.len() {
+                if parts.at_view(i) is .Some(part) { so_far.push(text_of(part, "text")) }
+            }
+        }
+        for part in mut chat.live.partial {
+            if part.0 == id { part.1 = so_far; return true }
+        }
+        chat.live.partial.push((id, so_far))
+        return true
+    }
+    if name == "tool_execution_end" {
+        let id = text_of(body, "toolCallId")
+        let kept: Vec<(str, str)> = []
+        for part in chat.live.partial { if part.0 != id { kept.push((part.0.clone(), part.1.clone())) } }
+        chat.live.partial = kept
+        return true
+    }
+    if name == "message_end" || name == "turn_end" {
+        chat.live.thinking = ""
+        chat.live.calls = []
+        return true
+    }
+    if name == "auto_retry_start" {
+        chat.live.retry_attempt = number_of(body, "attempt")
+        chat.live.retry_most = number_of(body, "maxAttempts")
+        chat.live.retry_until = now_ms + number_of(body, "delayMs")
+        return true
+    }
+    if name == "auto_retry_end" { chat.live.retry_until = 0; return true }
+    if name == "compaction_start" { chat.live.compacting = text_of(body, "reason"); return true }
+    if name == "compaction_end" { chat.live.compacting = ""; return true }
+    false
+}
+
+priv fn text_of(json: std.json.Value, key: str) -> str {
+    match json.get_view(key) {
+        .Some(found) => found.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn number_of(json: std.json.Value, key: str) -> u64 {
+    match json.get_view(key) {
+        .Some(found) => found.as_u64() ?? 0u64,
+        .None => 0,
+    }
+}
+
+/// The stream events the window keeps for itself.
+pub fn tapped(kind: str) -> bool {
+    kind == "message_update" || kind == "thinking_start" || kind == "thinking_delta" || kind == "toolcall_start" || kind == "toolcall_delta" || kind == "toolcall_end"
+        || kind == "tool_execution_start" || kind == "tool_execution_update" || kind == "tool_execution_end" || kind == "message_end" || kind == "turn_end"
+        || kind == "auto_retry_start" || kind == "auto_retry_end" || kind == "compaction_start" || kind == "compaction_end"
+}
+
+test "thinking and tool calls build up from Pi's stream events" {
+    let chat = desktop.Chat {}
+    assert desktop.stream_event(mut chat, "message_update", "{\"assistantMessageEvent\":{\"type\":\"thinking_delta\",\"contentIndex\":0,\"delta\":\"Let me \"}}", 0)
+    assert desktop.stream_event(mut chat, "message_update", "{\"assistantMessageEvent\":{\"type\":\"thinking_delta\",\"contentIndex\":0,\"delta\":\"look.\"}}", 0)
+    assert chat.live.thinking == "Let me look."
+    assert desktop.stream_event(mut chat, "message_update", "{\"assistantMessageEvent\":{\"type\":\"toolcall_start\",\"contentIndex\":1,\"partial\":{\"id\":\"c1\",\"name\":\"edit\"}}}", 0)
+    assert desktop.stream_event(mut chat, "message_update", "{\"assistantMessageEvent\":{\"type\":\"toolcall_delta\",\"contentIndex\":1,\"delta\":\"{\\\"path\\\":\"}}", 0)
+    assert desktop.stream_event(mut chat, "toolcall_delta", "{\"contentIndex\":1,\"delta\":\"\\\"a.py\\\"}\"}", 0)
+    assert chat.live.calls.len() == 1 && chat.live.calls[0].name == "edit" && chat.live.calls[0].args == "{\"path\":\"a.py\"}"
+    assert desktop.stream_event(mut chat, "tool_execution_start", "{\"toolCallId\":\"c1\",\"toolName\":\"edit\",\"args\":{\"path\":\"a.py\"}}", 0)
+    assert chat.live.calls.is_empty() && chat.starts.len() == 1 && chat.starts[0].args == "{\"path\":\"a.py\"}"
+    assert desktop.stream_event(mut chat, "tool_execution_update", "{\"toolCallId\":\"c1\",\"partialResult\":{\"content\":[{\"type\":\"text\",\"text\":\"line 1\\n\"}]}}", 0)
+    assert chat.live.partial.len() == 1 && chat.live.partial[0].1 == "line 1\n"
+    assert desktop.stream_event(mut chat, "tool_execution_end", "{\"toolCallId\":\"c1\"}", 0)
+    assert chat.live.partial.is_empty()
+    assert desktop.stream_event(mut chat, "auto_retry_start", "{\"attempt\":2,\"maxAttempts\":5,\"delayMs\":4000,\"errorMessage\":\"overloaded\"}", 1000)
+    assert chat.live.retry_attempt == 2 && chat.live.retry_most == 5 && chat.live.retry_until == 5000
+    assert desktop.stream_event(mut chat, "compaction_start", "{\"reason\":\"overflow\"}", 0) && chat.live.compacting == "overflow"
+    assert !desktop.stream_event(mut chat, "agent_start", "{}", 0)
+    assert !desktop.stream_event(mut chat, "thinking_delta", "not json", 0)
+}
+
+/// Hands the stream events the core has no message for to the window: they
+/// wait in `box` until the window loop takes them, and `wake` is its socket.
+pub layer StreamTap(box: std.sync.Shared<std.sync.Mutex<Vec<str>>>, wake: i32): bloodpie.ai.Deltas needs { bloodpie.ai.Deltas, std.os.Libc } {
+    fn delta(text: str) { bloodpie.ai.Deltas.delta(text) }
+    fn event(kind: str, text: str) {
+        if desktop.tapped(kind) {
+            std.sync.Shared.with_mutex<Vec<str>, ()>(box, { mut q => q.push(move "$kind\x1f$text") })
+            let _woke = try std.os.write_raw_all(wake, [1u8])
+        }
+        bloodpie.ai.Deltas.event(kind, text)
+    }
+}
+
+/// Takes what the tap collected. True when the window should be drawn again.
+pub fn drain_stream(mut app: desktop.App, box: std.sync.Shared<std.sync.Mutex<Vec<str>>>) -> bool {
+    let waiting: Vec<str> = std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(box, { mut q =>
+        let taken = q.clone()
+        q.clear()
+        taken
+    })
+    let changed = false
+    for item in waiting {
+        let cut = item.find("\x1f") ?? item.len()
+        if cut >= item.len() { continue }
+        if desktop.stream_event(mut app.chat, item[0..cut], item[cut + 1..item.len()], app.now_ms) { changed = true }
+    }
+    changed
+}
+
+/// Brings another screenful of earlier entries into the transcript, keeping
+/// what is being read where it is.
+pub fn show_earlier(mut chat: desktop.Chat) {
+    chat.first = if chat.first > ENTRY_WINDOW { chat.first - ENTRY_WINDOW } else { 0 }
+    chat.hold = true
+    chat.pinned = false
+}
+
+test "earlier entries come a windowful at a time" {
+    let chat = desktop.Chat { first: 2 * ENTRY_WINDOW + 5 }
+    desktop.show_earlier(mut chat)
+    assert chat.first == ENTRY_WINDOW + 5 && chat.hold && !chat.pinned
+    desktop.show_earlier(mut chat)
+    desktop.show_earlier(mut chat)
+    assert chat.first == 0
+}
+
+/// The scrolling transcript's identity, as `desktop.transcript` declares it.
+pub fn transcript_id() -> ui.Id {
+    ui.key("app").child("root").child("body").child("main").child("transcript")
+}
+
+/// Keeps the transcript at its end while replies arrive, unless the reader has
+/// scrolled away, and performs page moves. The library owns the scroll offset
+/// and offers no way to set it from `update`, so the window loop calls this
+/// with the scene after each turn. True when the window must be drawn again.
+pub fn follow(mut chat: desktop.Chat, mut scene: ui.Scene<desktop.Act>) -> bool {
+    let id = desktop.transcript_id()
+    let .Some(range) = scene.scroll_range_for(id.bits) else { return false }
+    let at = scene.eph.scroll_of(id)
+    // PageUp at the top of what is shown asks for the entries before it.
+    if chat.page < 0.0 && at <= 0.5 && chat.first > 0 {
+        desktop.show_earlier(mut chat)
+        chat.page = 0.0
+        chat.most = range.most
+        return true
+    }
+    let (by, pinned) = desktop.scroll_plan(chat.pinned, chat.to_end, chat.hold, chat.page, at, range.most, chat.most, range.height)
+    let moved = by != 0.0 && scene.eph.scroll_by(id, by, range.most, scene.now_ns)
+    // The button that jumps to the end comes and goes with `pinned`.
+    let changed = moved || pinned != chat.pinned
+    if chat.hold && range.most != chat.most { chat.hold = false }
+    chat.page = 0.0
+    chat.to_end = false
+    chat.pinned = pinned
+    chat.most = range.most
+    changed
+}
+
+/// One step of a script, which exists so that every state of the window can be
+/// photographed: `BLOODPIE_DESKTOP_SCRIPT` names a file with a step a line.
+///   type TEXT       types TEXT (`\n` is a new line)
+///   key NAME        presses a key: enter, esc, tab, up, ctrl+o, alt+enter, shift+tab, x
+///   paste TEXT      pastes TEXT
+///   wait            waits for the reply to end
+///   sleep MS        waits
+///   open N          opens or closes the block of transcript entry N
+///   earlier, latest, pageup, pagedown, followup, restore, send, stop
+///   shoot           takes the picture now, even while a reply runs
+pub fn script_start(mut app: desktop.App, mut cmds: ui.Cmds<desktop.Act>) needs { std.sys.Fs, std.sys.Env } {
+    let file = std.sys.Env.var("BLOODPIE_DESKTOP_SCRIPT") ?? ""
+    if file.is_empty() { return }
+    let read: Option<str> = try std.sys.Fs.read_text(file)
+    let .Some(text) = move read else { return }
+    for line in text.split("\n") {
+        if !line.trim().is_empty() { app.chat.script.steps.push(line.clone()) }
+    }
+    if !app.chat.script.steps.is_empty() { cmds.after(std.time.millis(200), desktop.Act.Chat { act: .ScriptNext }) }
+}
+
+/// True while a script still has steps to run.
+pub fn scripting(app: desktop.App) -> bool {
+    app.chat.script.at < app.chat.script.steps.len()
+}
+
+/// A key as a script names it.
+pub fn script_key(name: str) -> Option<(ui.KeyIn, ui.Mods)> {
+    let mods = ui.Mods {}
+    let rest = name.trim().clone()
+    loop {
+        if rest.starts_with("ctrl+") { mods.ctrl = true; rest = rest[5..rest.len()].clone() }
+        else if rest.starts_with("alt+") { mods.opt = true; rest = rest[4..rest.len()].clone() }
+        else if rest.starts_with("shift+") { mods.shift = true; rest = rest[6..rest.len()].clone() }
+        else { break }
+    }
+    let key: ui.KeyIn = if rest == "enter" { .Enter } else if rest == "esc" { .Escape } else if rest == "tab" { .Tab }
+        else if rest == "up" { .Up } else if rest == "down" { .Down } else if rest == "left" { .Left } else if rest == "right" { .Right }
+        else if rest == "backspace" { .Backspace } else if rest == "delete" { .Delete } else if rest == "home" { .Home } else if rest == "end" { .End }
+        else if rest == "pageup" { .PageUp } else if rest == "pagedown" { .PageDown } else if rest == "space" { .Space }
+        else {
+            let found: Option<u32> = .None
+            for ch in rest.chars() { if found is .None { found = .Some(ch.to_u64().to_u32()) } }
+            let .Some(ch) = found else { return .None }
+            .Char { ch }
+        }
+    .Some((key, mods))
+}
+
+test "script keys carry their modifiers" {
+    let .Some((key, mods)) = desktop.script_key("ctrl+o") else { assert false; return }
+    assert key is .Char { ch } && ch == 111 && mods.ctrl && !mods.opt
+    let .Some((enter, held)) = desktop.script_key("alt+enter") else { assert false; return }
+    assert enter is .Enter && held.opt
+    assert desktop.script_key("") is .None
+}
+
+priv fn script_next(mut app: desktop.App, mut cmds: ui.Cmds<desktop.Act>) {
+    if !desktop.scripting(app) { return }
+    let step = app.chat.script.steps[app.chat.script.at].clone()
+    let space = step.find(" ") ?? step.len()
+    let verb = step[0..space].clone()
+    let rest = if space + 1 < step.len() { step[space + 1..step.len()].clone() } else { "" }
+    let pause: i64 = 80
+    if verb == "wait" {
+        if app.core.busy {
+            cmds.after(std.time.millis(100), desktop.Act.Chat { act: .ScriptNext })
+            return
+        }
+    } else if verb == "sleep" {
+        // The script is still running while it sleeps, also at its end.
+        if !app.chat.script.sleeping {
+            app.chat.script.sleeping = true
+            cmds.after(std.time.millis((std.num.parse_u64(rest) ?? 100u64).to_i64()), desktop.Act.Chat { act: .ScriptNext })
+            return
+        }
+        app.chat.script.sleeping = false
+        pause = 20
+    } else if verb == "type" {
+        cmds.send(desktop.Act.Typed { text: rest.replace("\\n", "\n") })
+    } else if verb == "paste" {
+        desktop.paste(mut app, rest.replace("\\n", "\n"))
+    } else if verb == "key" {
+        if desktop.script_key(rest) is .Some((key, mods)) { cmds.send(desktop.Act.Key { key, mods, width: app.chat.columns }) }
+    } else if verb == "open" {
+        cmds.send(desktop.Act.Chat { act: .Toggle { index: std.num.parse_u64(rest) ?? 0u64 } })
+    } else if verb == "earlier" { cmds.send(desktop.Act.Chat { act: .Earlier }) }
+    else if verb == "latest" { cmds.send(desktop.Act.Chat { act: .Latest }) }
+    else if verb == "pageup" { cmds.send(desktop.Act.Chat { act: .Page { up: true } }) }
+    else if verb == "pagedown" { cmds.send(desktop.Act.Chat { act: .Page { up: false } }) }
+    else if verb == "followup" { cmds.send(desktop.Act.Chat { act: .FollowUp }) }
+    else if verb == "restore" { cmds.send(desktop.Act.Chat { act: .RestoreQueue }) }
+    else if verb == "send" { cmds.send(desktop.Act.Send) }
+    else if verb == "stop" { cmds.send(desktop.Act.Stop) }
+    else if verb == "shoot" { app.chat.script.frozen = true }
+    app.chat.script.at += 1
+    if desktop.scripting(app) { cmds.after(std.time.millis(pause), desktop.Act.Chat { act: .ScriptNext }) }
+}
+
+test "a block opens and closes on its own; hidden thinking stays one line" {
+    let app = desktop.App { core: bloodpie.tuiapp.State.new() }
+    app.core.hide_thinking = true
+    app.core.expand_tools = false
+    assert !desktop.is_open(app, 3, .Thinking) && !desktop.is_open(app, 5, .Tool)
+    flip(mut app.chat, 3)
+    assert desktop.is_open(app, 3, .Thinking) && !desktop.is_open(app, 4, .Thinking)
+    flip(mut app.chat, 3)
+    assert !desktop.is_open(app, 3, .Thinking)
+    app.core.expand_tools = true
+    app.core.hide_thinking = false
+    assert desktop.is_open(app, 5, .Tool) && desktop.is_open(app, 6, .Shell) && desktop.is_open(app, 3, .Thinking)
+    flip(mut app.chat, 5)
+    assert !desktop.is_open(app, 5, .Tool)
+}
