@@ -4,13 +4,26 @@
 
 ## Install
 
+### Linux packages
+
+`scripts/release-linux.sh` builds `tar.gz`, `deb` and `rpm` packages for x86-64, and for the command-line programs on ARM64. It needs podman, not a Blood compiler. They run with glibc 2.34 or newer and are not signed, so check them against `SHA256SUMS`.
+
+```sh
+sudo apt install ./bloodpie_*_amd64.deb          # Ubuntu, Debian
+sudo dnf install ./bloodpie-[0-9]*.x86_64.rpm    # Fedora, RHEL and rebuilds
+```
+
+The desktop window is a second package, `bloodpie-desktop`, installed the same way with the first one. See [the desktop guide](gui/README.md).
+
+### Archive from Releases
+
 On Linux ARM64, download the complete `.tar.gz` from [Releases](https://github.com/goshitsarch-eng/bloodpie/releases). Extract it and run `./bloodpie` from that folder to try the terminal interface. The archive includes the model catalog and the Chord server.
 
 To use Bloodpie from any project, run these commands from the extracted folder. They preserve an existing catalog.
 
 ```sh
 mkdir -p "$HOME/.local/bin" "$HOME/.bloodpie/agent"
-cp bloodpie bloodpie-tui bloodpie-chord "$HOME/.local/bin/"
+cp bloodpie bloodpie-tui bloodpie-chord bloodpie-goal.py bloodpie_memory.py "$HOME/.local/bin/"
 test -e "$HOME/.bloodpie/agent/catalog.json" || cp catalog.json "$HOME/.bloodpie/agent/"
 export PATH="$HOME/.local/bin:$PATH"
 ```
