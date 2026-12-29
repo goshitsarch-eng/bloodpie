@@ -2310,6 +2310,14 @@ pub layer Scripted: bloodpie.ai.Transport {
     }
 }
 
+/// An event sink for tests: keeps the compaction events, in order.
+pub layer Noted(log: std.sync.Shared<std.sync.Mutex<Vec<str>>>): bloodpie.ai.Deltas {
+    fn delta(text: str) {}
+    fn event(kind: str, text: str) {
+        if kind.starts_with("compaction_") { std.sync.Shared.with_mutex<Vec<str>, ()>(log, { mut kept => kept.push(move "$kind $text") }) }
+    }
+}
+
 priv fn says(role: bloodpie.ai.Role, text: str) -> bloodpie.ai.Message {
     bloodpie.ai.Message { role: role.clone(), content: [bloodpie.ai.Content.Text(text.clone())] }
 }
@@ -2592,6 +2600,57 @@ test "an extension is asked before a branch is left" {
         assert moved.contains("\"newLeafId\":\"b1\",\"oldLeafId\":\"6\",\"summaryEntry\":{\"type\":\"branch_summary\",\"id\":\"b1\"") && moved.contains("\"fromHook\":true}") && moved.contains("\"fromExtension\":true,\"targetId\":\"2\"}")
         tree_changed(watch, ".", ui, "2", "", "6")
         assert std.sys.Fs.read_text("/moved.json")?.contains("{\"newLeafId\":null,\"oldLeafId\":\"6\",\"targetId\":\"2\"}")
+    }
+}
+
+test "compaction events come in pairs and name the first entry kept" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { Scripted, Noted(log), std.sys.MemFs, std.sys.Process.Test, std.sys.Dns.Memory, std.sys.Poll.Test, std.sys.TlsRoots.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) , std.sys.SystemStdio, std.sys.SystemEnv, bloodpie.ai.FauxClassifier, bloodpie.ai.FauxImageGen } {
+        let pool = bloodpie.mcp.Pool.empty()
+        defer bloodpie.mcp.Pool.close(move pool)
+        let history: Vec<bloodpie.ai.Message> = []
+        for i in 0..10 { history.push(move says(.User, "message $i")) }
+        let base = context_size("", history, assemble_tools([], pool, []).0)
+        // A window the conversation overfills by ten tokens, with 100 held back.
+        let small = bloodpie.ai.Model { id: "demo", name: "Demo", provider: "faux", api: .PiMessages, context_window: base + 90 }
+        let ids: Vec<str> = ["m0", "m1", "m2", "m3", "m4", "m5", "m6", "m7", "m8", "m9"]
+        let turn = run_hosted_traced(small, "", history, "hello", .Off, ".", mut pool, "", [], .None, .None,
+            "sh", [], true, 100, 6, "one-at-a-time", "", false, .None, .None, true, [], "", "", "", "", [], 3, 2000, 60000, false, ids)?
+        assert turn.compacted == 8
+        let seen: Vec<str> = []
+        std.sync.Shared.with_mutex<Vec<str>, ()>(log, { mut kept => for line in kept { seen.push(move line.clone()) }; kept.clear() })
+        // One start, one end, and the end names the entry the context now starts from.
+        assert seen.len() == 2 && seen[0] == "compaction_start {\"reason\":\"threshold\"}"
+        assert seen[1].starts_with("compaction_end {\"reason\":\"threshold\",\"result\":{\"summary\":\"FIRST SUMMARY\",\"firstKeptEntryId\":\"m8\",\"tokensBefore\":$base,\"estimatedTokensAfter\":")
+        assert seen[1].ends_with(",\"usage\":{\"input\":10,\"output\":5,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":15}},\"aborted\":false,\"willRetry\":false}")
+
+        // Room enough: nothing is announced.
+        let roomy = bloodpie.ai.Model { id: "demo", name: "Demo", provider: "faux", api: .PiMessages, context_window: base + 5000 }
+        let _calm = run_hosted_traced(roomy, "", history, "hello", .Off, ".", mut pool, "", [], .None, .None,
+            "sh", [], true, 100, 6, "one-at-a-time", "", false, .None, .None, true, [], "", "", "", "", [], 3, 2000, 60000, false)?
+        // Over the threshold with nothing that can be cut: nothing is announced either.
+        let lone: Vec<bloodpie.ai.Message> = [says(.User, std.text.repeat("word ", 200))]
+        let lone_size = context_size("", lone, assemble_tools([], pool, []).0)
+        let tight = bloodpie.ai.Model { id: "demo", name: "Demo", provider: "faux", api: .PiMessages, context_window: lone_size + 90 }
+        let _whole = run_hosted_traced(tight, "", lone, "hello", .Off, ".", mut pool, "", [], .None, .None,
+            "sh", [], true, 100, 6, "one-at-a-time", "", false, .None, .None, true, [], "", "", "", "", [], 3, 2000, 60000, false)?
+        let stray: Vec<str> = []
+        std.sync.Shared.with_mutex<Vec<str>, ()>(log, { mut kept => for line in kept { stray.push(move line.clone()) } })
+        assert stray.is_empty()
+
+        // A summary that fails: the pair is still complete, the end says why, and the turn goes on.
+        let sour: Vec<bloodpie.ai.Message> = []
+        for i in 0..10 { sour.push(move says(.User, "summary:fail $i")) }
+        let sour_size = context_size("", sour, assemble_tools([], pool, []).0)
+        let narrow = bloodpie.ai.Model { id: "demo", name: "Demo", provider: "faux", api: .PiMessages, context_window: sour_size + 90 }
+        let went_on = run_hosted_traced(narrow, "", sour, "hello", .Off, ".", mut pool, "", [], .None, .None,
+            "sh", [], true, 100, 6, "one-at-a-time", "", false, .None, .None, true, [], "", "", "", "", [], 3, 2000, 60000, false)?
+        assert went_on.compacted == 0 && went_on.late.is_empty() && bloodpie.ai.message_text(went_on.reply.clone()) == "scripted: hello"
+        let after: Vec<str> = []
+        std.sync.Shared.with_mutex<Vec<str>, ()>(log, { mut kept => for line in kept { after.push(move line.clone()) } })
+        assert after.len() == 2 && after[0] == "compaction_start {\"reason\":\"threshold\"}"
+        assert after[1] == "compaction_end {\"reason\":\"threshold\",\"aborted\":false,\"willRetry\":false,\"errorMessage\":\"Auto-compaction failed: Summarization failed: provider 400: no summary today\"}"
     }
 }
 
