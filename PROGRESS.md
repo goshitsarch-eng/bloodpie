@@ -20,6 +20,7 @@ Work happens on `claude/mission` and is fast-forwarded into `main` (which anothe
 - Desktop toolchain on the build machine: Clang 21, wgpu-native 29.0.1.1, software Vulkan, IBM Plex.
 - Transcript, both apps: each tool call shows whether it worked, a summary, an edit's diff or the end of a command's output, and Ctrl+O shows all of it (`toolview.blood`); a resumed session shows the same. Text written before a tool call and the partial reply after Esc stay on screen. A provider's refusal reads as a sentence.
 - A turn stopped with Esc is kept in the terminal and desktop apps, with its prompt and finished tool calls. RPC and print mode still discard it.
+- `/resume` rows show the session's size and age instead of a filename, newest first, and name the project when it is another one. Both apps head each list with the same words.
 - The working line shows how long the turn has run, and the spinner keeps moving while a provider or tool is silent. A ticker in the worker beats only during a job (10 times a second in the terminal, once on the desktop); idle CPU is still zero.
 - `@` lists project files as it is typed. Code blocks are highlighted (`syntax.blood`), the desktop shows inline code and bold, and both show the git branch and how full the context is.
 
