@@ -633,6 +633,8 @@ def theme_json(name, accent, appearance="dark"):
     listed = re.search(r"pub fn theme_tokens\(\) -> Vec<str> \{\n\s*\[(.*?)\]\n", source, re.S).group(1)
     colors = {token: "#808080" for token in re.findall(r'"([A-Za-z0-9]+)"', listed)}
     colors["accent"] = accent
+    # Editor border uses thinkingOff at default Off level (Pi theme token).
+    colors["thinkingOff"] = accent
     return json.dumps({"name": name, "appearance": appearance, "colors": colors})
 
 
@@ -695,12 +697,14 @@ def case_theme(binary):
         # The picker shows the highlighted theme at once and Escape takes it back.
         app = dark
         app.send(b"/settings\r")
-        app.wait_screen("theme")
+        app.wait_screen("Settings")
+        app.send(b"theme")
+        app.wait_screen("/ theme")
         app.send(b"\r")
         app.wait_screen("ocean")
         show("the theme picker", app.term.screen_lines())
         assert magenta not in app.out
-        app.send(b"\x1b[B" * 3)
+        app.send(b"ocean")
         app.wait_out(magenta)
         mark = len(app.out)
         app.send(b"\x1b")
@@ -710,10 +714,12 @@ def case_theme(binary):
         assert json.loads(Path(home, ".bloodpie/agent/settings.json").read_text()).get("theme") is None
         # Enter keeps it, from that moment and in the settings.
         app.send(b"/settings\r")
-        app.wait_screen("theme")
+        app.wait_screen("Settings")
+        app.send(b"theme")
+        app.wait_screen("/ theme")
         app.send(b"\r")
         app.wait_screen("ocean")
-        app.send(b"\x1b[B" * 3)
+        app.send(b"ocean")
         app.pump(0.3)
         mark = len(app.out)
         app.send(b"\r")

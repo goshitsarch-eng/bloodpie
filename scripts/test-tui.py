@@ -157,9 +157,13 @@ def run(binary, home, count, track_mouse=False):
         # directory before asking the UI to recover the full chat into a clone.
         original = path.read_bytes()
         os.write(master, b"/tree\r")
-        wait_for(master, b"#1 ")
+        wait_for_screen(master, term, "Jump to a message")
+        # Filter on a short message that fits inside /tree's 44-char row preview
+        # (the 500-word end-of-stream prompt is truncated before its tail).
+        os.write(master, b"question after")
+        wait_for_screen(master, term, "question after stream")
         os.write(master, b"\r")
-        wait_for(master, b"Summarize abandoned")
+        wait_for_screen(master, term, "Summarize abandoned")
         hidden = sessions.with_name("paused-sessions")
         sessions.rename(hidden)
         try:
