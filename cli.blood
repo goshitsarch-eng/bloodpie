@@ -541,15 +541,8 @@ pub fn run(options: Args) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio,
             return 1
         }
         let cwd = cwd_resolved.0.clone()
-        let edits = bloodpie.session.context_edits(prior.clone())
-        for e in prior.clone() {
-            match e {
-                .Message { id, role, text, blocks, tool_call_id, tool_name, is_error, model_key, api, extra, thinking_level, .. } => { if role != "system" || extra.is_empty() { if bloodpie.session.edited_entry_message(id.clone(), role.clone(), text.clone(), blocks.clone(), tool_call_id.clone(), tool_name.clone(), is_error, edits.clone(), model_key.clone(), api.clone(), thinking_level.clone()) is .Some(m2) { history.push(move m2) } } },
-                .CustomMessage { text, blocks, .. } => history.push(move bloodpie.session.entry_message("user", text.clone(), blocks.clone(), "", "", false)),
-                .BashExecution { command: bcmd, output: bout, exit_code: bexit, cancelled: bcan, truncated: btrunc, full_output_path: bfop, excluded: bexcl, .. } => { if !bexcl { history.push(move bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text(bloodpie.session.bash_execution_text(bcmd.clone(), bout.clone(), bexit, bcan, btrunc, bfop.clone()))] }) } },
-                _ => {}
-            }
-        }
+        history = resume_context(prior.clone()).0
+        let history_len = history.len()
         let sys_prompt = run_system_prompt(a.clone(), home.clone(), std.sys.Env.var("PWD") ?? cwd.clone(), trusted, discovered.0.clone())
         if model.provider == "github-copilot" && a.api_key.is_empty() {
             let gh = bloodpie.config.auth_key(home.clone(), "github-copilot")
@@ -618,7 +611,7 @@ pub fn run(options: Args) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio,
             let seq = entries.len()
             let par = last_entry_id(entries.clone())
             if turn.compacted > 0 {
-                entries.push(move bloodpie.session.Entry.Compaction { id: "$seq", parent: par.clone(), summary: turn.summary.clone(), first_kept: bloodpie.session.entry_id_at_message(prior.clone(), turn.compacted), tokens_before: turn.tokens_before, system_extra: bloodpie.session.compaction_system_json(turn.system_final.clone(), turn.tools_json.clone(), now_ms()), usage_input: turn.compact_input, usage_output: turn.compact_output, details: bloodpie.agent.merge_file_ops_json(turn.compact_details.clone(), bloodpie.session.latest_compaction_details(prior.clone())) })
+                entries.push(move bloodpie.session.Entry.Compaction { id: "$seq", parent: par.clone(), summary: turn.summary.clone(), first_kept: first_kept_id(prior.clone(), history_len - turn.compacted), tokens_before: turn.tokens_before, system_extra: bloodpie.session.compaction_system_json(turn.system_final.clone(), turn.tools_json.clone(), now_ms()), usage_input: turn.compact_input, usage_output: turn.compact_output, details: bloodpie.agent.merge_file_ops_json(turn.compact_details.clone(), bloodpie.session.latest_compaction_details(prior.clone())) })
                 par = "$seq"
                 seq += 1
             }
@@ -727,9 +720,82 @@ fn session_cwd(entries: Vec<bloodpie.session.Entry>, current: str) -> (str, str)
     if exists { (recorded, "".clone()) } else { (current.clone(), recorded) }
 }
 
-fn append_compaction_entry(mut entries: Vec<bloodpie.session.Entry>, turn: bloodpie.agent.Turn, seq: u64, prefix: str) -> u64 needs { std.sys.Clock } {
+/// Replaces the `cut` oldest messages with their summary, as the turn that
+/// compacted them saw it.
+pub fn compact_history(mut history: Vec<bloodpie.ai.Message>, cut: u64, summary: str, details: str, before: u64) {
+    if cut == 0 || cut > history.len() || summary.trim().is_empty() { return }
+    let kept = history.slice(cut, history.len())
+    history.clear()
+    history.push(move summary_message(summary, details, before))
+    for m in kept { history.push(move m.clone()) }
+}
+
+fn summary_message(summary: str, details: str, before: u64) -> bloodpie.ai.Message {
+    bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text("(session summary) $summary")], is_compaction: true, compact_details: details.clone(), compact_tokens_before: before }
+}
+
+/// The model context a saved conversation resumes with, and the id of the entry
+/// behind each message. What a checkpoint summarised is left out.
+pub fn resume_context(entries: Vec<bloodpie.session.Entry>) -> (Vec<bloodpie.ai.Message>, Vec<str>) {
+    let edits = bloodpie.session.context_edits(entries.clone())
+    let history: Vec<bloodpie.ai.Message> = []
+    let ids: Vec<str> = []
+    // Where each message entry starts, for checkpoints that point back at one.
+    let positions = Map.new<str, u64>()
+    for e in entries {
+        match e {
+            // System messages with `extra` record prompt changes, not conversation.
+            .Message { id, role, text, blocks, tool_call_id, tool_name, is_error, model_key, api, extra, thinking_level, .. } => if role != "system" || extra.is_empty() {
+                positions.insert(move id.clone(), history.len())
+                if bloodpie.session.edited_entry_message(id.clone(), role.clone(), text.clone(), blocks.clone(), tool_call_id.clone(), tool_name.clone(), is_error, edits.clone(), model_key.clone(), api.clone(), thinking_level.clone()) is .Some(m) {
+                    history.push(move m)
+                    ids.push(move id.clone())
+                }
+            },
+            .CustomMessage { id, text, blocks, .. } => {
+                history.push(move bloodpie.session.entry_message("user", text.clone(), blocks.clone(), "", "", false))
+                ids.push(move id.clone())
+            },
+            .BashExecution { id, command, output, exit_code, cancelled, truncated, full_output_path, excluded, .. } => if !excluded {
+                history.push(move bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text(bloodpie.session.bash_execution_text(command.clone(), output.clone(), exit_code, cancelled, truncated, full_output_path.clone()))] })
+                ids.push(move id.clone())
+            },
+            .Compaction { id, summary, tokens_before, details, first_kept, .. } => {
+                // The checkpoint may follow the messages it retained.
+                let cut = positions.get(first_kept) ?? history.len()
+                let next: Vec<bloodpie.ai.Message> = [summary_message(summary.clone(), details.clone(), tokens_before)]
+                let next_ids: Vec<str> = [id.clone()]
+                for i in cut..history.len() {
+                    next.push(move history[i].clone())
+                    next_ids.push(move ids[i].clone())
+                }
+                history = next
+                ids = next_ids
+                let moved = Map.new<str, u64>()
+                positions.for_each { key, value => if value >= cut { moved.insert(move key.clone(), value - cut + 1) } }
+                positions = moved
+            },
+            .BranchSummary { id, summary, .. } => {
+                history.push(move bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text("${bloodpie.agent.branch_summary_preamble()}$summary")] })
+                ids.push(move id.clone())
+            },
+            _ => {}
+        }
+    }
+    (history, ids)
+}
+
+/// The entry behind the oldest of the `kept` newest context messages, which a
+/// checkpoint records as the first one it did not summarise.
+pub fn first_kept_id(entries: Vec<bloodpie.session.Entry>, kept: u64) -> str {
+    let ids = resume_context(entries).1
+    if kept == 0 || ids.is_empty() { return "" }
+    ids[if kept < ids.len() { ids.len() - kept } else { 0 }].clone()
+}
+
+fn append_compaction_entry(mut entries: Vec<bloodpie.session.Entry>, turn: bloodpie.agent.Turn, seq: u64, prefix: str, first_kept: str) -> u64 needs { std.sys.Clock } {
     if turn.compacted == 0 { return seq }
-    entries.push(move bloodpie.session.Entry.Compaction { id: "$prefix$seq", parent: last_entry_id(entries.clone()), summary: turn.summary.clone(), first_kept: bloodpie.session.entry_id_at_message(entries.clone(), turn.compacted), tokens_before: turn.tokens_before, system_extra: bloodpie.session.compaction_system_json(turn.system_final.clone(), turn.tools_json.clone(), now_ms()), usage_input: turn.compact_input, usage_output: turn.compact_output, details: bloodpie.agent.merge_file_ops_json(turn.compact_details.clone(), bloodpie.session.latest_compaction_details(entries.clone())) })
+    entries.push(move bloodpie.session.Entry.Compaction { id: "$prefix$seq", parent: last_entry_id(entries.clone()), summary: turn.summary.clone(), first_kept: if first_kept.is_empty() { last_entry_id(entries.clone()) } else { first_kept.clone() }, tokens_before: turn.tokens_before, system_extra: bloodpie.session.compaction_system_json(turn.system_final.clone(), turn.tools_json.clone(), now_ms()), usage_input: turn.compact_input, usage_output: turn.compact_output, details: bloodpie.agent.merge_file_ops_json(turn.compact_details.clone(), bloodpie.session.latest_compaction_details(entries.clone())) })
     seq + 1
 }
 
@@ -904,18 +970,8 @@ pub fn repl(models: Vec<bloodpie.ai.Model>, model: bloodpie.ai.Model, thinking: 
         let prior: Vec<bloodpie.session.Entry> = if repl_session_file.is_empty() { [] } else { bloodpie.session.decode_for_update(repl_revision, repl_session_file)? }
         repl_vstate = latest_virtual_state(prior.clone())
         for e in prior.clone() { match e { .Header { id, .. } => if !id.is_empty() && id != "h" { repl_session_id = id.clone() }, _ => {} } }
-        let edits = bloodpie.session.context_edits(prior.clone())
-        for e in prior.clone() { entries.push(move e.clone()) }
-        for e in prior {
-            match e {
-                .Message { id, role, text, blocks, tool_call_id, tool_name, is_error, model_key, api, extra, thinking_level, .. } => { if role != "system" || extra.is_empty() { if bloodpie.session.edited_entry_message(id.clone(), role.clone(), text.clone(), blocks.clone(), tool_call_id.clone(), tool_name.clone(), is_error, edits.clone(), model_key.clone(), api.clone(), thinking_level.clone()) is .Some(m2) { history.push(move m2) } } },
-                .CustomMessage { text, blocks, .. } => history.push(move bloodpie.session.entry_message("user", text.clone(), blocks.clone(), "", "", false)),
-                .BashExecution { command: bcmd, output: bout, exit_code: bexit, cancelled: bcan, truncated: btrunc, full_output_path: bfop, excluded: bexcl, .. } => { if !bexcl { history.push(move bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text(bloodpie.session.bash_execution_text(bcmd.clone(), bout.clone(), bexit, bcan, btrunc, bfop.clone()))] }) } },
-                .Compaction { summary, .. } => history.push(move bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text("(session summary) $summary")] }),
-                .BranchSummary { summary, .. } => history.push(move bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text("(branch summary) $summary")] }),
-                _ => {}
-            }
-        }
+        history = resume_context(prior.clone()).0
+        for e in prior { entries.push(move e.clone()) }
         if history.len() > 0 { std.sys.Stdio.write_out("(resumed ${history.len()} messages)\n")? }
         if entries.is_empty() { repl_session_id = fresh_session_id() catch { std.os.Errno { .. } => "s-repl" }; if !no_session { repl_session_file = bloodpie.session.new_session_file(repl_root, workspace, repl_session_id, now_ms()) }; entries.push(move bloodpie.session.Entry.Header { id: repl_session_id.clone(), cwd: std.sys.Env.var("PWD") ?? ".", timestamp: 0 }) }
     }
@@ -1009,12 +1065,14 @@ pub fn repl(models: Vec<bloodpie.ai.Model>, model: bloodpie.ai.Model, thinking: 
             }
             let reply3 = turn_reply3.reply.clone()
             if !turn_reply3.virtual_state.is_empty() { repl_vstate = turn_reply3.virtual_state.clone() }
+            let first_kept = if turn_reply3.compacted > 0 { first_kept_id(entries.clone(), history.len() - turn_reply3.compacted) } else { "".clone() }
+            compact_history(mut history, turn_reply3.compacted, turn_reply3.summary.clone(), turn_reply3.compact_details.clone(), turn_reply3.tokens_before)
             history.push(move bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text(composed.clone())] })
             if turn_reply3.transcript.is_empty() { history.push(move reply3.clone()) } else { for tm in turn_reply3.transcript { history.push(move tm.clone()) } }
             { let patch = bloodpie.session.system_patch(entries.clone(), turn_reply3.system_final.clone(), turn_reply3.tools_json.clone()); if !patch.is_empty() { entry_seq += 1; entries.push(move bloodpie.session.Entry.Message { id: "$entry_seq", parent: last_entry_id(entries.clone()), role: "system", text: "", extra: patch }) } }
             entry_seq += 1
             entries.push(move bloodpie.session.Entry.Message { id: "$entry_seq", parent: last_entry_id(entries.clone()), role: "user", text: composed })
-            entry_seq = append_compaction_entry(mut entries, turn_reply3.clone(), entry_seq + 1, "") - 1
+            entry_seq = append_compaction_entry(mut entries, turn_reply3.clone(), entry_seq + 1, "", first_kept) - 1
             { let tes = transcript_entries(turn_reply3.clone(), entry_seq + 1, "", last_entry_id(entries.clone()), if turn_reply3.routed_model.is_empty() { "${current.provider}/${current.id}" } else { turn_reply3.routed_model.clone() }, reply3.clone()); entry_seq += tes.len(); for te in tes { entries.push(move te.clone()) } }
             entry_seq = append_drafts(mut entries, turn_reply3.appended_entries.clone(), entry_seq, "", repl_models.clone())
             for de in turn_reply3.appended_entries { match de { .CustomMessage { text, blocks, .. } => history.push(move bloodpie.session.entry_message("user", text.clone(), blocks.clone(), "", "", false)), _ => {} } }
@@ -1076,16 +1134,8 @@ pub fn repl(models: Vec<bloodpie.ai.Model>, model: bloodpie.ai.Model, thinking: 
             } else {
                 entries = imported.clone()
                 saved_count = 0
-                history.clear()
-                entry_seq = 0
-                for e in imported {
-                    entry_seq += 1
-                    match e {
-                        .Message { role, text, extra, .. } => { if role != "system" || extra.is_empty() { history.push(move bloodpie.ai.Message { role: if role == "assistant" { .Assistant } else if role == "system" { .System } else { .User }, content: [bloodpie.ai.Content.Text(text.clone())] }) } },
-                        .Compaction { summary, .. } => history.push(move bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text("(session summary) $summary")] }),
-                        _ => {}
-                    }
-                }
+                history = resume_context(imported.clone()).0
+                entry_seq = imported.len()
                 save_repl_entries(repl_session_file, entries, mut repl_revision, mut saved_count)
                 std.sys.Stdio.write_out("imported ${history.len()} messages from $path\n")?
             }
@@ -1286,13 +1336,14 @@ pub fn repl(models: Vec<bloodpie.ai.Model>, model: bloodpie.ai.Model, thinking: 
                 let dropped = history.slice(0, cut)
                 let kept = history.slice(cut, history.len())
                 let summary = bloodpie.agent.summarize(current.clone(), dropped, "", "manual") catch { bloodpie.ai.ProviderError { .. } => "(compacted $cut messages; summary unavailable)" }
+                let first_kept = first_kept_id(entries.clone(), history.len() - cut)
                 history.clear()
                 history.push(move bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text("(session summary) $summary")] })
                 for m in kept { history.push(move m.clone()) }
                 entry_seq += 1
-                entries.push(move bloodpie.session.Entry.Compaction { id: "$entry_seq", parent: last_entry_id(entries.clone()), summary: summary.clone(), first_kept: bloodpie.session.entry_id_at_message(entries.clone(), cut), tokens_before: bloodpie.ai.estimate_tokens(dropped.clone()), system_extra: bloodpie.session.compaction_system_json(sys_live.clone(), "[]", now_ms()), details: bloodpie.agent.merge_file_ops_json(bloodpie.agent.file_ops_details(dropped.clone()), bloodpie.session.latest_compaction_details(entries.clone())) })
+                entries.push(move bloodpie.session.Entry.Compaction { id: "$entry_seq", parent: last_entry_id(entries.clone()), summary: summary.clone(), first_kept: first_kept.clone(), tokens_before: bloodpie.ai.estimate_tokens(dropped.clone()), system_extra: bloodpie.session.compaction_system_json(sys_live.clone(), "[]", now_ms()), details: bloodpie.agent.merge_file_ops_json(bloodpie.agent.file_ops_details(dropped.clone()), bloodpie.session.latest_compaction_details(entries.clone())) })
                 save_repl_entries(repl_session_file, entries, mut repl_revision, mut saved_count)
-                bloodpie.ai.Deltas.event("compaction_end", "{\"reason\":\"manual\",\"result\":{\"summary\":\"${bloodpie.rpc.esc(summary.clone())}\",\"firstKeptEntryId\":\"${bloodpie.session.entry_id_at_message(entries.clone(), cut)}\",\"tokensBefore\":${bloodpie.ai.estimate_tokens(dropped.clone())},\"estimatedTokensAfter\":${bloodpie.ai.estimate_tokens(history.clone())}},\"aborted\":false,\"willRetry\":false}")
+                bloodpie.ai.Deltas.event("compaction_end", "{\"reason\":\"manual\",\"result\":{\"summary\":\"${bloodpie.rpc.esc(summary.clone())}\",\"firstKeptEntryId\":\"${first_kept}\",\"tokensBefore\":${bloodpie.ai.estimate_tokens(dropped.clone())},\"estimatedTokensAfter\":${bloodpie.ai.estimate_tokens(history.clone())}},\"aborted\":false,\"willRetry\":false}")
             }
             std.sys.Stdio.write_out("compacted; ${history.len()} messages kept\n")?
             continue
@@ -1394,12 +1445,14 @@ pub fn repl(models: Vec<bloodpie.ai.Model>, model: bloodpie.ai.Model, thinking: 
                 }
                 let reply2 = turn_reply2.reply.clone()
                 if !turn_reply2.virtual_state.is_empty() { repl_vstate = turn_reply2.virtual_state.clone() }
+                let first_kept = if turn_reply2.compacted > 0 { first_kept_id(entries.clone(), history.len() - turn_reply2.compacted) } else { "".clone() }
+                compact_history(mut history, turn_reply2.compacted, turn_reply2.summary.clone(), turn_reply2.compact_details.clone(), turn_reply2.tokens_before)
                 history.push(move bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text(expanded.clone())] })
                 if turn_reply2.transcript.is_empty() { history.push(move reply2.clone()) } else { for tm in turn_reply2.transcript { history.push(move tm.clone()) } }
                 { let patch = bloodpie.session.system_patch(entries.clone(), turn_reply2.system_final.clone(), turn_reply2.tools_json.clone()); if !patch.is_empty() { entry_seq += 1; entries.push(move bloodpie.session.Entry.Message { id: "$entry_seq", parent: last_entry_id(entries.clone()), role: "system", text: "", extra: patch }) } }
                 entry_seq += 1
                 entries.push(move bloodpie.session.Entry.Message { id: "$entry_seq", parent: last_entry_id(entries.clone()), role: "user", text: expanded.clone() })
-                entry_seq = append_compaction_entry(mut entries, turn_reply2.clone(), entry_seq + 1, "") - 1
+                entry_seq = append_compaction_entry(mut entries, turn_reply2.clone(), entry_seq + 1, "", first_kept) - 1
             { let tes = transcript_entries(turn_reply2.clone(), entry_seq + 1, "", last_entry_id(entries.clone()), "${current.provider}/${current.id}", reply2.clone()); entry_seq += tes.len(); for te in tes { entries.push(move te.clone()) } }
                 entry_seq = append_drafts(mut entries, turn_reply2.appended_entries.clone(), entry_seq, "", repl_models.clone())
                 for de in turn_reply2.appended_entries { match de { .CustomMessage { text, blocks, .. } => history.push(move bloodpie.session.entry_message("user", text.clone(), blocks.clone(), "", "", false)), _ => {} } }
@@ -1437,12 +1490,14 @@ pub fn repl(models: Vec<bloodpie.ai.Model>, model: bloodpie.ai.Model, thinking: 
         }
         let reply = turn_main.reply.clone()
         if !turn_main.virtual_state.is_empty() { repl_vstate = turn_main.virtual_state.clone() }
+        let first_kept = if turn_main.compacted > 0 { first_kept_id(entries.clone(), history.len() - turn_main.compacted) } else { "".clone() }
+        compact_history(mut history, turn_main.compacted, turn_main.summary.clone(), turn_main.compact_details.clone(), turn_main.tokens_before)
         history.push(move bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text(line.clone())] })
         if turn_main.transcript.is_empty() { history.push(move reply.clone()) } else { for tm in turn_main.transcript { history.push(move tm.clone()) } }
         { let patch = bloodpie.session.system_patch(entries.clone(), turn_main.system_final.clone(), turn_main.tools_json.clone()); if !patch.is_empty() { entry_seq += 1; entries.push(move bloodpie.session.Entry.Message { id: "$entry_seq", parent: last_entry_id(entries.clone()), role: "system", text: "", extra: patch }) } }
         entry_seq += 1
         entries.push(move bloodpie.session.Entry.Message { id: "$entry_seq", parent: last_entry_id(entries.clone()), role: "user", text: line.clone() })
-        entry_seq = append_compaction_entry(mut entries, turn_main.clone(), entry_seq + 1, "") - 1
+        entry_seq = append_compaction_entry(mut entries, turn_main.clone(), entry_seq + 1, "", first_kept) - 1
             { let tes = transcript_entries(turn_main.clone(), entry_seq + 1, "", last_entry_id(entries.clone()), "${current.provider}/${current.id}", reply.clone()); entry_seq += tes.len(); for te in tes { entries.push(move te.clone()) } }
         entry_seq = append_drafts(mut entries, turn_main.appended_entries.clone(), entry_seq, "", repl_models.clone())
         for de in turn_main.appended_entries { match de { .CustomMessage { text, blocks, .. } => history.push(move bloodpie.session.entry_message("user", text.clone(), blocks.clone(), "", "", false)), _ => {} } }

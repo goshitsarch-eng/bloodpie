@@ -631,6 +631,46 @@ handlers = { probe = function(args) return "fixture-ran" end }
             state, = self.rpc(dict(type='get_state'), flags=('--no-session',))
             self.assertEqual(state['data']['autoCompactionEnabled'], enabled)
 
+    def compaction_setup(self):
+        """Settings and a summarising hook under which one long turn compacts."""
+        root = self.home / '.bloodpie/agent'
+        (root / 'extensions').mkdir(parents=True)
+        (root / 'settings.json').write_text(json.dumps(dict(compaction=dict(
+            enabled=True, reserveTokens=125000, keepRecentTokens=200))))
+        (root / 'extensions/short.lua').write_text(
+            'return { on_session_before_compact = function() return { summary = "SHORT-SUMMARY" } end }\n')
+        return 'BULK ' * 2000
+
+    def assert_summarised_once(self, output):
+        self.assertEqual(output.count('"type":"compaction_start"'), 1, 'it summarised again')
+
+    def test_rpc_compaction_shortens_the_conversation_once(self):
+        bulk = self.compaction_setup()
+        prompts = [dict(type='prompt', message=m) for m in (bulk, 'second', 'third', 'fourth')]
+        result = self.invoke('--mode', 'rpc', stdin=''.join(json.dumps(p) + '\n' for p in prompts))
+        self.assert_summarised_once(result.stdout)
+        messages, = self.rpc(dict(type='get_messages'), flags=('--continue',))
+        text = json.dumps(messages['data'])
+        self.assertIn('SHORT-SUMMARY', text)
+        self.assertIn('fourth', text)
+        self.assertNotIn('BULK', text, 'resuming brought back what was summarised')
+
+    def test_repl_compaction_shortens_the_conversation_once(self):
+        bulk = self.compaction_setup()
+        result = self.invoke('--repl', stdin=f'{bulk}\nsecond\nthird\nfourth\n/quit\n')
+        session, = self.session_files()
+        self.assertEqual(session.read_text().count('"type":"compaction"'), 1)
+        result = self.invoke('--repl', stdin='fifth\n/quit\n')
+        self.assertEqual(session.read_text().count('"type":"compaction"'), 1, 'resuming summarised again')
+
+    def test_print_compaction_shortens_the_conversation_once(self):
+        bulk = self.compaction_setup()
+        self.invoke('-p', bulk)
+        for prompt in ('second', 'third', 'fourth'):
+            self.invoke('--continue', '-p', prompt)
+        session, = self.session_files()
+        self.assertEqual(session.read_text().count('"type":"compaction"'), 1)
+
     def test_rpc_no_session_writes_nothing(self):
         self.rpc(dict(type='prompt', message='unsaved-turn'), dict(type='set_session_name', name='unsaved-name'),
                  flags=('--no-session',))

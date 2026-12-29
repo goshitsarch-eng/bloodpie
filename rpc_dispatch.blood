@@ -88,28 +88,6 @@ fn rpc_done(ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>, done
     })
 }
 
-/// The model context a saved conversation resumes with.
-fn rpc_history_of(entries: Vec<bloodpie.session.Entry>) -> Vec<bloodpie.ai.Message> {
-    let edits = bloodpie.session.context_edits(entries.clone())
-    let out: Vec<bloodpie.ai.Message> = []
-    for e in entries {
-        match e {
-            // System messages with `extra` record prompt changes, not conversation.
-            .Message { id, role, text, blocks, tool_call_id, tool_name, is_error, model_key, api, extra, thinking_level, .. } => if role != "system" || extra.is_empty() {
-                if bloodpie.session.edited_entry_message(id.clone(), role.clone(), text.clone(), blocks.clone(), tool_call_id.clone(), tool_name.clone(), is_error, edits.clone(), model_key.clone(), api.clone(), thinking_level.clone()) is .Some(m) { out.push(move m) }
-            },
-            .CustomMessage { text, blocks, .. } => out.push(move bloodpie.session.entry_message("user", text.clone(), blocks.clone(), "", "", false)),
-            .BashExecution { command, output, exit_code, cancelled, truncated, full_output_path, excluded, .. } => if !excluded {
-                out.push(move bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text(bloodpie.session.bash_execution_text(command.clone(), output.clone(), exit_code, cancelled, truncated, full_output_path.clone()))] })
-            },
-            .Compaction { summary, .. } => out.push(move bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text("(session summary) $summary")] }),
-            .BranchSummary { summary, .. } => out.push(move bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text("${bloodpie.agent.branch_summary_preamble()}$summary")] }),
-            _ => {}
-        }
-    }
-    out
-}
-
 /// The highest entry number in use, so ids stay unique in a reloaded session.
 fn rpc_last_seq(entries: Vec<bloodpie.session.Entry>) -> u64 {
     let last: u64 = 0
@@ -240,7 +218,7 @@ pub fn rpc_loop(model: bloodpie.ai.Model, thinking: bloodpie.ai.ThinkingLevel, o
     let system = if rpc_discovered.0.is_empty() { system.clone() } else { run_system_prompt(options.clone(), home.clone(), ".", rpc_trusted, rpc_discovered.0.clone()) }
     let total_cost_micro: u64 = 0
     let total_tokens: u64 = 0
-    let history = rpc_history_of(rpc_entries.clone())
+    let history = resume_context(rpc_entries.clone()).0
     let rpc_vstate = latest_virtual_state(rpc_entries.clone())
     let budgets = bloodpie.config.thinking_budgets(bloodpie.config.load_settings(home.clone()))
     let warm_mode = bloodpie.config.load_settings(home.clone()).cache_warming
@@ -348,12 +326,14 @@ pub fn rpc_loop(model: bloodpie.ai.Model, thinking: bloodpie.ai.ThinkingLevel, o
             }
             let user_content: Vec<bloodpie.ai.Content> = [bloodpie.ai.Content.Text(message.clone())]
             for pim in prompt_images { user_content.push(move bloodpie.ai.Content.Image { data: pim.0.clone(), mime: pim.1.clone() }) }
+            let first_kept = if turn_rpc.compacted > 0 { first_kept_id(rpc_entries.clone(), history.len() - turn_rpc.compacted) } else { "".clone() }
+            compact_history(mut history, turn_rpc.compacted, turn_rpc.summary.clone(), turn_rpc.compact_details.clone(), turn_rpc.tokens_before)
             history.push(move bloodpie.ai.Message { role: .User, content: user_content.clone() })
             if turn_rpc.transcript.is_empty() { history.push(move reply.clone()) } else { for tm in turn_rpc.transcript { history.push(move tm.clone()) } }
             { let patch = bloodpie.session.system_patch(rpc_entries.clone(), turn_rpc.system_final.clone(), turn_rpc.tools_json.clone()); if !patch.is_empty() { rpc_entry_seq += 1; rpc_entries.push(move bloodpie.session.Entry.Message { id: "e$rpc_entry_seq", parent: last_entry_id(rpc_entries.clone()), role: "system", text: "", extra: patch }) } }
             rpc_entry_seq += 1
             rpc_entries.push(move bloodpie.session.Entry.Message { id: "e$rpc_entry_seq", parent: last_entry_id(rpc_entries.clone()), role: "user", text: message.clone(), blocks: bloodpie.session.blocks_json(user_content.clone()) })
-            rpc_entry_seq = append_compaction_entry(mut rpc_entries, turn_rpc.clone(), rpc_entry_seq + 1, "e") - 1
+            rpc_entry_seq = append_compaction_entry(mut rpc_entries, turn_rpc.clone(), rpc_entry_seq + 1, "e", first_kept) - 1
             { let tes = transcript_entries(turn_rpc.clone(), rpc_entry_seq + 1, "e", last_entry_id(rpc_entries.clone()), if turn_rpc.routed_model.is_empty() { "${model.provider}/${model.id}" } else { turn_rpc.routed_model.clone() }, reply.clone()); rpc_entry_seq += tes.len(); for te in tes { rpc_entries.push(move te.clone()) } }
             rpc_entry_seq = append_drafts(mut rpc_entries, turn_rpc.appended_entries.clone(), rpc_entry_seq, "e", all_models.clone())
             for de in turn_rpc.appended_entries { match de { .CustomMessage { text, blocks, .. } => history.push(move bloodpie.session.entry_message("user", text.clone(), blocks.clone(), "", "", false)), _ => {} } }
@@ -548,14 +528,15 @@ pub fn rpc_loop(model: bloodpie.ai.Model, thinking: bloodpie.ai.ThinkingLevel, o
                             std.tasks.Task.join_ok(move watcher); ()
                         }
                     }
+                    let first_kept = first_kept_id(rpc_entries.clone(), history.len() - cut)
                     rpc_entry_seq += 1
-                    rpc_entries.push(move bloodpie.session.Entry.Compaction { id: "e$rpc_entry_seq", parent: last_entry_id(rpc_entries.clone()), summary: summary.clone(), first_kept: bloodpie.session.entry_id_at_message(rpc_entries.clone(), cut), tokens_before: bloodpie.ai.estimate_tokens(dropped.clone()), details: bloodpie.agent.merge_file_ops_json(bloodpie.agent.file_ops_details(dropped.clone()), bloodpie.session.latest_compaction_details(rpc_entries.clone())) })
+                    rpc_entries.push(move bloodpie.session.Entry.Compaction { id: "e$rpc_entry_seq", parent: last_entry_id(rpc_entries.clone()), summary: summary.clone(), first_kept: first_kept.clone(), tokens_before: bloodpie.ai.estimate_tokens(dropped.clone()), details: bloodpie.agent.merge_file_ops_json(bloodpie.agent.file_ops_details(dropped.clone()), bloodpie.session.latest_compaction_details(rpc_entries.clone())) })
                     history.clear()
                     history.push(move bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text("(session summary) $summary")] })
                     for m in kept { history.push(move m.clone()) }
                     if !no_session { persist_rpc(rpc_sessions, rpc_workspace(rpc_cwd), mut session_file_live, mut rpc_entries, mut rpc_revision, mut rpc_saved) }
-                    bloodpie.ai.Deltas.event("compaction_end", "{\"reason\":\"manual\",\"result\":{\"summary\":\"${bloodpie.rpc.esc(summary.clone())}\",\"firstKeptEntryId\":\"${bloodpie.session.entry_id_at_message(rpc_entries.clone(), cut)}\",\"tokensBefore\":${bloodpie.ai.estimate_tokens(dropped.clone())},\"estimatedTokensAfter\":${bloodpie.ai.estimate_tokens(history.clone())}},\"aborted\":false,\"willRetry\":false}")
-                    std.sys.Stdio.write_out("${bloodpie.rpc.response_data(id, "compact", "{\"summary\":\"${bloodpie.rpc.esc(summary.clone())}\",\"firstKeptEntryId\":\"${bloodpie.session.entry_id_at_message(rpc_entries.clone(), cut)}\",\"tokensBefore\":${bloodpie.ai.estimate_tokens(dropped.clone())}}")}\n")?
+                    bloodpie.ai.Deltas.event("compaction_end", "{\"reason\":\"manual\",\"result\":{\"summary\":\"${bloodpie.rpc.esc(summary.clone())}\",\"firstKeptEntryId\":\"${first_kept}\",\"tokensBefore\":${bloodpie.ai.estimate_tokens(dropped.clone())},\"estimatedTokensAfter\":${bloodpie.ai.estimate_tokens(history.clone())}},\"aborted\":false,\"willRetry\":false}")
+                    std.sys.Stdio.write_out("${bloodpie.rpc.response_data(id, "compact", "{\"summary\":\"${bloodpie.rpc.esc(summary.clone())}\",\"firstKeptEntryId\":\"${first_kept}\",\"tokensBefore\":${bloodpie.ai.estimate_tokens(dropped.clone())}}")}\n")?
                 }
             },
             "get_available_thinking_levels" => {
@@ -646,7 +627,7 @@ pub fn rpc_loop(model: bloodpie.ai.Model, thinking: bloodpie.ai.ThinkingLevel, o
                 if found2 {
                     rpc_entries.clear()
                     for e in kept2 { rpc_entries.push(move e.clone()) }
-                    let rebuilt = rpc_history_of(rpc_entries.clone())
+                    let rebuilt = resume_context(rpc_entries.clone()).0
                     history.clear()
                     for m2 in rebuilt { history.push(move m2.clone()) }
                     // The fork gets its own file, so the original keeps its history.
@@ -719,7 +700,7 @@ pub fn rpc_loop(model: bloodpie.ai.Model, thinking: bloodpie.ai.ThinkingLevel, o
                     for e in loaded { rpc_entries.push(move e.clone()) }
                     rpc_entry_seq = rpc_last_seq(rpc_entries.clone())
                     rpc_vstate = latest_virtual_state(rpc_entries.clone())
-                    let rebuilt2 = rpc_history_of(rpc_entries.clone())
+                    let rebuilt2 = resume_context(rpc_entries.clone()).0
                     history.clear()
                     for m3 in rebuilt2 { history.push(move m3.clone()) }
                     session_file_live = path2.clone()
