@@ -61,12 +61,12 @@ check() { # name image script
     rm -f "$log"
 }
 
-apt='export DEBIAN_FRONTEND=noninteractive; apt-get update -qq; apt-get install -y -qq'
+apt='export DEBIAN_FRONTEND=noninteractive; apt-get update -qq; apt-get install -y -qq -o Dpkg::Options::="--path-include=/usr/share/doc/bloodpie/*"'
 for image in ubuntu:22.04 ubuntu:24.04 debian:12; do
     check "deb, $image" "docker.io/library/$image" "$apt /pkg/bloodpie_*.deb >/dev/null; DOCDIR=/usr/share/doc/bloodpie; $smoke"
 done
 for image in docker.io/library/fedora:latest docker.io/library/rockylinux:9; do
-    check "rpm, ${image##*/}" "$image" "dnf install -y -q /pkg/bloodpie-[0-9]*.rpm >/dev/null; DOCDIR=/usr/share/doc/bloodpie; $smoke"
+    check "rpm, ${image##*/}" "$image" "dnf install -y -q --setopt=tsflags= /pkg/bloodpie-[0-9]*.rpm >/dev/null; DOCDIR=/usr/share/doc/bloodpie; $smoke"
 done
 check "tar.gz, debian:12" docker.io/library/debian:12 \
     'mkdir /tmp/t; tar -xzf /pkg/bloodpie-[0-9]*.tar.gz -C /tmp/t; DOCDIR="$(echo /tmp/t/*)"; PATH="$DOCDIR:$PATH"; '"$smoke"
