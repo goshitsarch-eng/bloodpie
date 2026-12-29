@@ -1,0 +1,339 @@
+/// MCP manager panel: server list, config errors, connection status,
+/// ping/reconnect, tool change notices, enable/exposure patching (preserving
+/// unknown fields via `bloodpie.jsonedit`), and OAuth sign-in/sign-out.
+namespace desktop
+
+pub fn refresh_mcp_panel(mut app: desktop.App) needs { std.sys.Fs, std.sys.Env } {
+    let cwd = bloodpie.config.work_dir()
+    let loaded = bloodpie.mcp.load_config_in(app.core.agent_root.clone(), cwd, app.core.trusted)
+    let signed: Vec<str> = []
+    for s in loaded.servers {
+        if bloodpie.mcp.uses_oauth(s) {
+            let stored = bloodpie.mcp.load_stored_auth(app.core.agent_root.clone(), s.name.clone(), s.url.clone())
+            if !stored.access.is_empty() { signed.push(s.name.clone()) }
+        }
+    }
+    app.panels.mcp.loaded = loaded
+    app.panels.mcp.signed_in = signed
+    // Sync compact list used in Project tab and startup card.
+    let names: Vec<str> = []
+    for s in app.panels.mcp.loaded.servers {
+        names.push(if s.disabled { "${s.name} (off)" } else { s.name.clone() })
+    }
+    app.mcp = names
+}
+
+pub fn mcp_start_check(mut app: desktop.App, only: str, panel_sink: std.sync.Sink<desktop.PanelJob>) needs { std.sys.Env, std.sys.Fs } {
+    let seq = desktop.next_panel_seq(mut app.panels)
+    app.panels.mcp.seq = seq
+    app.panels.mcp.checking = true
+    app.panels.mcp.notice = if only.is_empty() { "Checking MCP servers…" } else { "Checking $only…" }
+    let job = desktop.PanelJob.McpCheck {
+        root: app.core.agent_root.clone(),
+        cwd: bloodpie.config.work_dir(),
+        trusted: app.core.trusted,
+        only: only.clone(),
+        seq,
+    }
+    if !desktop.post_panel_job(panel_sink, move job) {
+        app.panels.mcp.checking = false
+        app.panels.mcp.notice = "Could not start MCP check."
+    }
+}
+
+pub fn on_mcp_checked(mut app: desktop.App, seq: u64, statuses: Vec<(str, bool, str)>, changed: Vec<str>) {
+    if app.panels.mcp.seq != seq { return }
+    app.panels.mcp.checking = false
+    for incoming in statuses {
+        let updated = false
+        for cur in mut app.panels.mcp.statuses {
+            if cur.0 == incoming.0 { cur.1 = incoming.1; cur.2 = incoming.2.clone(); updated = true }
+        }
+        if !updated { app.panels.mcp.statuses.push(incoming.clone()) }
+    }
+    for name in changed {
+        if !app.panels.mcp.tool_changes.contains(name.clone()) { app.panels.mcp.tool_changes.push(name.clone()) }
+    }
+    app.panels.mcp.notice = if app.panels.mcp.tool_changes.is_empty() {
+        "MCP check complete."
+    } else {
+        "Tool list changed on: ${std.text.join(app.panels.mcp.tool_changes, ", ")}."
+    }
+}
+
+priv fn mcp_server_named(app: desktop.App, name: str) -> Option<bloodpie.mcp.ServerConfig> {
+    for s in app.panels.mcp.loaded.servers {
+        if s.name == name { return .Some(s.clone()) }
+    }
+    .None
+}
+
+/// Patches one field on `mcpServers.<name>` in `path`, keeping every other field untouched.
+priv fn patch_mcp_field(path: str, server: str, field: str, raw_val: str) -> str needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path.clone()) catch {
+        std.sys.IoError { kind: .NotFound, .. } => "{}",
+        std.sys.IoError { .. } => return "Could not read $path",
+        std.Malformed { .. } => return "$path is not valid UTF-8",
+    }
+    let .Some(existing_servers_raw) = bloodpie.jsonedit.field_raw(text, "mcpServers") else {
+        // File has no mcpServers yet: create an override object.
+        let inner = bloodpie.jsonedit.object([(field.clone(), raw_val.clone())])
+        let servers = bloodpie.jsonedit.object([(server.clone(), inner)])
+        let .Some(next) = bloodpie.jsonedit.set_field(text, "mcpServers", servers) else {
+            return "$path is not a JSON object"
+        }
+        let dir = path[0..(path.rfind("/") ?? 0)].clone()
+        if !dir.is_empty() { let _mk: Option<()> = try std.sys.Fs.make_dir_all(dir) }
+        return match try std.sys.write_text(path.clone(), next) {
+            .Ok(_) => "",
+            .Err(_) => "Could not write $path",
+        }
+    }
+    let existing_entry = bloodpie.jsonedit.field_raw(existing_servers_raw, server) ?? "{}"
+    let .Some(updated_entry) = bloodpie.jsonedit.set_field(existing_entry, field, raw_val) else {
+        return "Server \"$server\" in $path is not a JSON object"
+    }
+    let .Some(updated_servers) = bloodpie.jsonedit.set_field(existing_servers_raw, server, updated_entry.trim().clone()) else {
+        return "mcpServers in $path is not a JSON object"
+    }
+    let .Some(updated_doc) = bloodpie.jsonedit.set_field(text, "mcpServers", updated_servers.trim().clone()) else {
+        return "$path is not a JSON object"
+    }
+    match try std.sys.write_text(path.clone(), updated_doc) {
+        .Ok(_) => "",
+        .Err(_) => "Could not write $path",
+    }
+}
+
+pub fn mcp_toggle_enabled(mut app: desktop.App, name: str) needs { std.sys.Fs, std.sys.Env } {
+    let .Some(cfg) = mcp_server_named(app, name.clone()) else { return }
+    let target_file = if cfg.scope == "project" && !cfg.source.is_empty() { cfg.source.clone() }
+        else if !cfg.override_file.is_empty() { cfg.override_file.clone() }
+        else if !cfg.source.is_empty() { cfg.source.clone() }
+        else { "${app.core.agent_root}/mcp.json" }
+    let next_on = cfg.disabled
+    let err = patch_mcp_field(target_file, name.clone(), "enabled", if next_on { "true" } else { "false" })
+    if !err.is_empty() {
+        app.panels.mcp.notice = err
+        return
+    }
+    app.panels.mcp.notice = if next_on { "Enabled $name (reload session to apply)." } else { "Disabled $name (reload session to apply)." }
+    desktop.refresh_mcp_panel(mut app)
+}
+
+pub fn mcp_cycle_exposure(mut app: desktop.App, name: str) needs { std.sys.Fs, std.sys.Env } {
+    let .Some(cfg) = mcp_server_named(app, name.clone()) else { return }
+    let next = if cfg.exposure == "codemode" { "deferred" }
+        else if cfg.exposure == "deferred" { "direct" }
+        else if cfg.exposure == "direct" { "hidden" }
+        else { "codemode" }
+    let target_file = if cfg.scope == "project" && !cfg.source.is_empty() { cfg.source.clone() }
+        else if !cfg.override_file.is_empty() { cfg.override_file.clone() }
+        else if !cfg.source.is_empty() { cfg.source.clone() }
+        else { "${app.core.agent_root}/mcp.json" }
+    let err = patch_mcp_field(target_file, name.clone(), "exposure", bloodpie.jsonedit.quote(next.clone()))
+    if !err.is_empty() {
+        app.panels.mcp.notice = err
+        return
+    }
+    app.panels.mcp.notice = "Set $name exposure to $next."
+    desktop.refresh_mcp_panel(mut app)
+}
+
+pub fn mcp_start_oauth(mut app: desktop.App, name: str, panel_sink: std.sync.Sink<desktop.PanelJob>) {
+    let .Some(cfg) = mcp_server_named(app, name.clone()) else { return }
+    let redirect = if !cfg.oauth_callback_url.is_empty() { cfg.oauth_callback_url.clone() }
+        else if cfg.oauth_callback_port > 0 { "http://127.0.0.1:${cfg.oauth_callback_port}/callback" }
+        else { "http://127.0.0.1:4111/callback" }
+    let seq = desktop.next_panel_seq(mut app.panels)
+    app.panels.mcp.seq = seq
+    app.panels.mcp.oauth_server = name.clone()
+    app.panels.mcp.oauth_cfg = cfg.clone()
+    app.panels.mcp.oauth_start = bloodpie.mcp.SignInStart {}
+    app.panels.mcp.oauth_paste = ""
+    app.panels.mcp.oauth_busy = true
+    app.panels.mcp.oauth_error = ""
+    let job = desktop.PanelJob.McpOAuthStart { cfg, root: app.core.agent_root.clone(), redirect, seq }
+    if !desktop.post_panel_job(panel_sink, move job) {
+        app.panels.mcp.oauth_busy = false
+        app.panels.mcp.oauth_error = "Could not start MCP sign-in worker."
+    }
+}
+
+pub fn on_mcp_oauth_ready(mut app: desktop.App, seq: u64, server: str, start: bloodpie.mcp.SignInStart) {
+    if app.panels.mcp.seq != seq || app.panels.mcp.oauth_server != server { return }
+    app.panels.mcp.oauth_busy = false
+    app.panels.mcp.oauth_start = start.clone()
+}
+
+pub fn mcp_finish_oauth(mut app: desktop.App, panel_sink: std.sync.Sink<desktop.PanelJob>) {
+    let input = app.panels.mcp.oauth_paste.trim().clone()
+    if input.is_empty() {
+        app.panels.mcp.oauth_error = "Paste the redirect URL from your browser first."
+        return
+    }
+    let seq = desktop.next_panel_seq(mut app.panels)
+    app.panels.mcp.seq = seq
+    app.panels.mcp.oauth_busy = true
+    app.panels.mcp.oauth_error = ""
+    let job = desktop.PanelJob.McpOAuthFinish {
+        cfg: app.panels.mcp.oauth_cfg.clone(),
+        root: app.core.agent_root.clone(),
+        start: app.panels.mcp.oauth_start.clone(),
+        input,
+        seq,
+    }
+    if !desktop.post_panel_job(panel_sink, move job) {
+        app.panels.mcp.oauth_busy = false
+        app.panels.mcp.oauth_error = "Could not finish MCP sign-in."
+    }
+}
+
+pub fn on_mcp_oauth_done(mut app: desktop.App, seq: u64, server: str) needs { std.sys.Fs, std.sys.Env } {
+    if app.panels.mcp.seq != seq { return }
+    app.panels.mcp.oauth_busy = false
+    app.panels.mcp.oauth_server = ""
+    app.panels.mcp.oauth_start = bloodpie.mcp.SignInStart {}
+    app.panels.mcp.oauth_paste = ""
+    app.panels.mcp.notice = "Signed in to MCP server \"$server\"."
+    desktop.refresh_mcp_panel(mut app)
+}
+
+pub fn on_mcp_oauth_failed(mut app: desktop.App, seq: u64, server: str, message: str) {
+    if app.panels.mcp.seq != seq { return }
+    app.panels.mcp.oauth_busy = false
+    app.panels.mcp.oauth_error = "MCP \"$server\" sign-in failed: $message"
+}
+
+pub fn mcp_cancel_oauth(mut app: desktop.App) {
+    app.panels.mcp.oauth_server = ""
+    app.panels.mcp.oauth_start = bloodpie.mcp.SignInStart {}
+    app.panels.mcp.oauth_paste = ""
+    app.panels.mcp.oauth_busy = false
+    app.panels.mcp.oauth_error = ""
+}
+
+pub fn mcp_logout(mut app: desktop.App, name: str) needs { std.sys.Fs, std.sys.Env } {
+    if bloodpie.config.remove_auth_entry_in(app.core.agent_root.clone(), "mcp:$name") {
+        app.panels.mcp.notice = "Signed out of MCP server \"$name\"."
+    } else {
+        app.panels.mcp.notice = "No stored OAuth token for \"$name\"."
+    }
+    desktop.refresh_mcp_panel(mut app)
+}
+
+priv fn status_for(statuses: Vec<(str, bool, str)>, name: str) -> (bool, bool, str) {
+    for s in statuses {
+        if s.0 == name { return (true, s.1, s.2.clone()) }
+    }
+    (false, false, "")
+}
+
+pub fn mcp_panel_view(app: desktop.App, mut v: ui.View<desktop.Act>, k: desktop.Look, t: desktop.Tones) {
+    let st = app.panels.mcp.clone()
+    section(mut v, k, "mcp", "MCP servers (${st.loaded.servers.len()})")
+    v.row("bar", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        v.button_styled("check", if st.checking { "Checking…" } else { "Ping / check all" }, k.primary, desktop.Act.Panel { act: .McpCheckAll })
+        v.button_styled("reload", "Reload config", k.ghost, desktop.Act.Panel { act: .McpReload })
+        spacer(mut v, "sp")
+        v.text("auto", if st.loaded.auto_enable_codemode { "autoEnableCodemode: on" } else { "autoEnableCodemode: off" }, k.faint)
+    }
+    if !st.notice.is_empty() { v.text("notice", st.notice.clone(), k.muted) }
+    if !st.tool_changes.is_empty() {
+        v.col("changes", ui.Box { style: t.card, pad: ui.Insets.xy(10.0, 6.0) }) { mut v =>
+            v.text("t", "Tool list updated on: ${std.text.join(st.tool_changes, ", ")}", t.warn)
+        }
+    }
+    if !st.loaded.errors.is_empty() {
+        v.col("errors", ui.Box { style: t.error_card, gap: 3.0, pad: ui.Insets.xy(10.0, 8.0) }) { mut v =>
+            v.text("h", "mcp.json errors (${st.loaded.errors.len()})", k.danger)
+            for i in 0..st.loaded.errors.len() {
+                v.col_ix(i, ui.Box {}) { mut v => v.text("e", st.loaded.errors[i].clone(), k.code_faint) }
+            }
+        }
+    }
+    if !st.oauth_server.is_empty() {
+        v.col("oauth", ui.Box { style: k.raised, gap: 6.0, pad: ui.Insets.xy(12.0, 10.0) }) { mut v =>
+            v.row("head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                v.text("t", "Sign in to MCP server \"${st.oauth_server}\"", k.strong)
+                spacer(mut v, "sp")
+                v.button_styled("cancel", "Cancel", k.quiet, desktop.Act.Panel { act: .McpSignInCancel })
+            }
+            if st.oauth_busy { v.text("busy", "Contacting authorization server…", k.accent) }
+            if !st.oauth_error.is_empty() { v.text("err", st.oauth_error.clone(), k.danger) }
+            if !st.oauth_start.url.is_empty() {
+                v.text("url", st.oauth_start.url.clone(), k.code)
+                v.row("links", ui.Box { gap: 6.0 }) { mut v =>
+                    v.button_styled("open", "Open in browser", k.primary, desktop.Act.Panel { act: .SigninOpenUrl { url: st.oauth_start.url.clone() } })
+                    v.button_styled("copy", "Copy link", k.ghost, desktop.Act.CopyText { text: st.oauth_start.url.clone() })
+                }
+                v.text("lbl", "Paste the redirect URL you landed on:", k.muted)
+                v.row("paste", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                    v.col("f", ui.Box {}) { mut v =>
+                        input(mut v, k, "in", "http://127.0.0.1:4111/callback?code=…&state=…", st.oauth_paste, |move text| -> desktop.Act { desktop.Act.Panel { act: .McpSignInPaste { text } } })
+                        v.on_key(.Enter, ui.Mods {}, desktop.Act.Panel { act: .McpSignInFinish })
+                    }
+                    v.button_styled("finish", "Complete", k.primary, desktop.Act.Panel { act: .McpSignInFinish })
+                }
+            }
+        }
+    }
+    if st.loaded.servers.is_empty() {
+        v.text("none", "No MCP servers configured. Add one with: bloodpie mcp add <name> ...", k.faint)
+        return
+    }
+    v.col("list", ui.Box { gap: 6.0 }) { mut v =>
+        for i in 0..st.loaded.servers.len() {
+            let s = st.loaded.servers[i].clone()
+            let (checked, ok, msg) = status_for(st.statuses, s.name.clone())
+            let is_oauth = bloodpie.mcp.uses_oauth(s)
+            let has_token = st.signed_in.contains(s.name.clone())
+            let transport = if !s.url.is_empty() { "HTTP" } else { "stdio" }
+            let target = if !s.url.is_empty() { s.url.clone() } else { "${s.command} ${std.text.join(s.args, " ")}" }
+            v.col_ix(i, ui.Box { style: k.card, gap: 6.0, pad: ui.Insets.xy(12.0, 9.0) }) { mut v =>
+                v.row("top", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                    v.col("name", ui.Box { w: .Hug }) { mut v => v.text("t", s.name.clone(), k.strong) }
+                    v.col("scope", ui.Box { style: t.pill, w: .Hug, pad: ui.Insets.xy(5.0, 1.0) }) { mut v => v.text("t", if s.scope.is_empty() { "global" } else { s.scope.clone() }, k.faint) }
+                    v.col("kind", ui.Box { style: t.pill, w: .Hug, pad: ui.Insets.xy(5.0, 1.0) }) { mut v => v.text("t", transport, k.faint) }
+                    v.col("exp", ui.Box { style: t.pill, w: .Hug, pad: ui.Insets.xy(5.0, 1.0) }) { mut v => v.text("t", s.exposure.clone(), k.accent) }
+                    if is_oauth {
+                        v.col("auth", ui.Box { style: t.pill, w: .Hug, pad: ui.Insets.xy(5.0, 1.0) }) { mut v =>
+                            v.text("t", if has_token { "signed in" } else { "oauth" }, if has_token { k.ran } else { t.warn })
+                        }
+                    }
+                    spacer(mut v, "sp")
+                    let status_text = if s.disabled { "disabled" } else if checked { msg } else { "not checked" }
+                    v.text("st", status_text, if s.disabled { k.faint } else if checked && ok { k.ran } else if checked { k.danger } else { k.faint })
+                }
+                if !s.description.is_empty() { v.text("desc", s.description.clone(), k.muted) }
+                v.text("target", bloodpie.tui.fit(target, 90), k.code_faint)
+                v.row("btns", ui.Box { gap: 6.0 }) { mut v =>
+                    v.button_styled("en", if s.disabled { "Enable" } else { "Disable" }, k.ghost, desktop.Act.Panel { act: .McpToggleEnabled { name: s.name.clone() } })
+                    v.button_styled("exp_btn", "Exposure: ${s.exposure}", k.ghost, desktop.Act.Panel { act: .McpCycleExposure { name: s.name.clone() } })
+                    if !s.disabled {
+                        v.button_styled("ping", "Ping / reconnect", k.ghost, desktop.Act.Panel { act: .McpPing { name: s.name.clone() } })
+                    }
+                    if is_oauth {
+                        v.button_styled("login", if has_token { "Re-authenticate" } else { "Sign in" }, k.primary, desktop.Act.Panel { act: .McpSignIn { name: s.name.clone() } })
+                        if has_token {
+                            v.button_styled("logout", "Sign out", k.quiet, desktop.Act.Panel { act: .McpLogout { name: s.name.clone() } })
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "patch_mcp_field preserves unknown fields and updates only target key" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/agent")?
+        std.sys.write_text("/agent/mcp.json", "{\"autoEnableCodemode\":false,\"extra\":123,\"mcpServers\":{\"srv\":{\"url\":\"https://example.com/mcp\",\"timeout\":45,\"enabled\":true,\"unknown\":{\"a\":1}}}}")?
+        assert desktop.patch_mcp_field("/agent/mcp.json", "srv", "enabled", "false").is_empty()
+        let loaded = bloodpie.mcp.load_config_in("/agent", "/work", false)
+        assert !loaded.auto_enable_codemode && loaded.errors.is_empty()
+        assert loaded.servers.len() == 1 && loaded.servers[0].disabled && loaded.servers[0].timeout_s == 45
+        let raw = std.sys.Fs.read_text("/agent/mcp.json")?
+        assert raw.contains("\"extra\": 123") && raw.contains("\"unknown\"")
+    }
+}

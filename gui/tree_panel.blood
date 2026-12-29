@@ -1,0 +1,886 @@
+/// Full `/tree` visual branch navigator and `/resume` session manager screens.
+namespace desktop
+
+priv fn tree_filter_names() -> Vec<(str, str)> {
+    [
+        ("default", "Default"),
+        ("no-tools", "No tools"),
+        ("user-only", "User only"),
+        ("labeled-only", "Labeled"),
+        ("all", "All"),
+    ]
+}
+
+priv fn tree_filter_label(mode: str) -> str {
+    for kv in tree_filter_names() {
+        if kv.0 == mode { return kv.1.clone() }
+    }
+    "Default"
+}
+
+/// Opens `/tree` (or `/fork` when `fork_mode` is true) on the open session.
+pub fn open_tree_panel(mut app: desktop.App, fork_mode: bool) needs { std.sys.Fs, std.sys.Env } {
+    app.page = .Tree
+    app.dialog = .Closed
+    app.chat.to_end = false
+    let tr = desktop.TreeState {
+        leaf: app.core.leaf.clone(),
+        filter: if fork_mode { "user-only" } else if app.cfg.tree_filter_mode.is_empty() { "default" } else { app.cfg.tree_filter_mode.clone() },
+        fork_mode,
+    }
+    let loaded = bloodpie.tuiapp.records_on_disk(app.core.session_file, app.core.revision, app.core.unsaved)
+    match move loaded {
+        .Some(entries) => {
+            tr.entries = entries
+            desktop.rebuild_tree_rows(mut tr)
+            if fork_mode && !tr.rows.is_empty() {
+                tr.selected = tr.rows.len() - 1
+            } else {
+                for i in 0..tr.rows.len() {
+                    if tr.rows[i].current { tr.selected = i; break }
+                }
+            }
+        },
+        .None => {
+            tr.notice = if app.core.unsaved {
+                "This session could not be saved, so its tree cannot be shown. Use Clone to preserve it."
+            } else {
+                "No saved session history yet. Send a message first."
+            }
+        },
+    }
+    app.panels.tree = tr
+}
+
+priv fn apply_tree_filters(raw: Vec<bloodpie.session.TreeRow>, search: str, folded: Vec<str>) -> Vec<bloodpie.session.TreeRow> {
+    let q = search.trim().lower()
+    let out: Vec<bloodpie.session.TreeRow> = []
+    let hide_under_indent: u64 = std.u64.MAX
+    for row in raw {
+        if hide_under_indent != std.u64.MAX {
+            if row.indent > hide_under_indent { continue }
+            hide_under_indent = std.u64.MAX
+        }
+        if !q.is_empty() {
+            let match_hit = row.text.lower().contains(q.clone()) || row.label.lower().contains(q.clone()) || row.id.lower().contains(q.clone()) || row.role.lower().contains(q.clone()) || row.kind.lower().contains(q.clone())
+            if !match_hit { continue }
+        }
+        out.push(row.clone())
+        if folded.contains(row.id.clone()) && row.forks > 0 {
+            hide_under_indent = row.indent
+        }
+    }
+    out
+}
+
+pub fn rebuild_tree_rows(mut tr: desktop.TreeState) {
+    let raw = bloodpie.session.tree_rows_shown(tr.entries, tr.leaf, tr.filter)
+    tr.rows = apply_tree_filters(raw, tr.search, tr.folded)
+    if tr.rows.is_empty() { tr.selected = 0 }
+    else if tr.selected >= tr.rows.len() { tr.selected = tr.rows.len() - 1 }
+}
+
+pub fn set_tree_filter(mut tr: desktop.TreeState, mode: str) {
+    tr.filter = mode.clone()
+    desktop.rebuild_tree_rows(mut tr)
+}
+
+pub fn cycle_tree_filter(mut tr: desktop.TreeState, forward: bool) {
+    let modes = tree_filter_names()
+    let at: u64 = 0
+    for i in 0..modes.len() {
+        if modes[i].0 == tr.filter { at = i }
+    }
+    let next = if forward { (at + 1) % modes.len() } else { (at + modes.len() - 1) % modes.len() }
+    desktop.set_tree_filter(mut tr, modes[next].0.clone())
+}
+
+pub fn move_tree_selection(mut tr: desktop.TreeState, by: i64) {
+    let n = tr.rows.len()
+    if n == 0 { tr.selected = 0; return }
+    let step = if by < 0 { (0 - by).to_u64() % n } else { by.to_u64() % n }
+    tr.selected = if by < 0 { (tr.selected + n - step) % n } else { (tr.selected + step) % n }
+}
+
+pub fn toggle_tree_fold(mut tr: desktop.TreeState, id: str) {
+    let kept: Vec<str> = []
+    let had = false
+    for f in tr.folded {
+        if f == id { had = true } else { kept.push(f.clone()) }
+    }
+    if !had { kept.push(id.clone()) }
+    tr.folded = kept
+    desktop.rebuild_tree_rows(mut tr)
+}
+
+pub fn tree_fold_key(mut tr: desktop.TreeState, right: bool) {
+    if tr.selected >= tr.rows.len() { return }
+    let row = tr.rows[tr.selected].clone()
+    if right {
+        if tr.folded.contains(row.id.clone()) { desktop.toggle_tree_fold(mut tr, row.id) }
+        else { desktop.move_tree_selection(mut tr, 1) }
+    } else {
+        if row.forks > 0 && !tr.folded.contains(row.id.clone()) { desktop.toggle_tree_fold(mut tr, row.id) }
+        else if !row.parent.is_empty() {
+            for i in 0..tr.rows.len() {
+                if tr.rows[i].id == row.parent { tr.selected = i; return }
+            }
+        }
+    }
+}
+
+pub fn tree_jump(mut app: desktop.App, id: str, mut cmds: ui.Cmds<desktop.Act>, ui_box: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, bloodpie.ai.Deltas, std.sys.Clock, std.tasks.Tasks } {
+    if app.core.busy {
+        app.panels.tree.notice = "Wait for the active reply to finish before switching branches."
+        return
+    }
+    let entries = app.panels.tree.entries.clone()
+    if entries.is_empty() { return }
+    let plan = bloodpie.cli.plan_navigation(entries.clone(), app.core.leaf.clone(), id.clone())
+    if !plan.found {
+        app.panels.tree.notice = "That entry is no longer in the session."
+        return
+    }
+    if plan.same {
+        app.panels.tree.notice = "Already at this point."
+        return
+    }
+    let abandoned = bloodpie.cli.abandoned_messages(plan.abandoned.clone())
+    if !abandoned.is_empty() && !app.cfg.branch_skip_prompt {
+        app.panels.tree.summary_target = id.clone()
+        app.panels.tree.summary_abandoned = abandoned.len()
+        app.panels.tree.summary_prompt = ""
+        app.panels.tree.notice = ""
+        return
+    }
+    if bloodpie.agent.before_tree(app.core.exts, ".", ui_box, id, plan.old_leaf, plan.shared, plan.abandoned, false).cancelled {
+        app.panels.tree.notice = "Navigation cancelled by extension."
+        return
+    }
+    bloodpie.tuiapp.apply_entries(mut app.core, entries, 0, plan.new_leaf.clone())
+    if !plan.editor_text.is_empty() {
+        app.composer = desktop.Buffer.of(plan.editor_text.clone())
+        desktop.push_input(mut app)
+    }
+    app.core.lines.push("(navigated; new prompts branch from here)")
+    bloodpie.agent.tree_changed(app.core.exts, ".", ui_box, id, if plan.new_leaf == bloodpie.session.root_leaf() { "" } else { plan.new_leaf.clone() }, plan.old_leaf)
+    app.page = .Chat
+    cmds.focus(desktop.composer_id())
+}
+
+pub fn tree_summary_confirm(
+    mut app: desktop.App,
+    summarize: bool,
+    with_custom: bool,
+    mut cmds: ui.Cmds<desktop.Act>,
+    panel_sink: std.sync.Sink<desktop.PanelJob>,
+    panel_cancel: std.sync.Shared<std.sync.Mutex<std.tasks.CancelSource>>,
+    ui_box: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, bloodpie.ai.Deltas, std.sys.Clock, std.tasks.Tasks } {
+    let target = app.panels.tree.summary_target.clone()
+    let custom = if with_custom { app.panels.tree.summary_prompt.trim().clone() } else { "" }
+    if target.is_empty() { return }
+    if !summarize {
+        app.panels.tree.summary_target = ""
+        app.panels.tree.summary_abandoned = 0
+        app.panels.tree.summary_prompt = ""
+        let entries = app.panels.tree.entries.clone()
+        let plan = bloodpie.cli.plan_navigation(entries.clone(), app.core.leaf.clone(), target.clone())
+        if !plan.found || plan.same { return }
+        if bloodpie.agent.before_tree(app.core.exts, ".", ui_box, target, plan.old_leaf, plan.shared, plan.abandoned, false).cancelled {
+            app.panels.tree.notice = "Navigation cancelled by extension."
+            return
+        }
+        bloodpie.tuiapp.apply_entries(mut app.core, entries, 0, plan.new_leaf.clone())
+        if !plan.editor_text.is_empty() {
+            app.composer = desktop.Buffer.of(plan.editor_text.clone())
+            desktop.push_input(mut app)
+        }
+        app.core.lines.push("(navigated; new prompts branch from here)")
+        bloodpie.agent.tree_changed(app.core.exts, ".", ui_box, target, if plan.new_leaf == bloodpie.session.root_leaf() { "" } else { plan.new_leaf.clone() }, plan.old_leaf)
+        app.page = .Chat
+        cmds.focus(desktop.composer_id())
+        return
+    }
+    let seq = desktop.next_panel_seq(mut app.panels)
+    app.panels.tree.seq = seq
+    app.panels.tree.summary_busy = true
+    app.panels.tree.notice = "Summarizing abandoned branch…"
+    std.sync.Shared.with_mutex<std.tasks.CancelSource, ()>(panel_cancel, { mut src => src.cancel() })
+    let cancel = bloodpie.tuiapp.reset_cancel(panel_cancel)
+    let job = desktop.PanelJob.BranchSummary {
+        model: app.core.model.clone(),
+        entries: app.panels.tree.entries.clone(),
+        leaf: app.core.leaf.clone(),
+        target,
+        custom_prompt: custom,
+        reserve: app.cfg.branch_reserve_tokens,
+        thinking: app.core.thinking,
+        session_file: app.core.session_file.clone(),
+        session_name: app.core.session_name.clone(),
+        revision: app.core.revision.clone(),
+        home: app.core.home.clone(),
+        agent_root: app.core.agent_root.clone(),
+        trusted: app.core.trusted,
+        user_agent: app.cfg.client_user_agent.clone(),
+        attribution: app.cfg.client_attribution,
+        seq,
+        cancel,
+    }
+    if !desktop.post_panel_job(panel_sink, move job) {
+        app.panels.tree.summary_busy = false
+        app.panels.tree.notice = "Could not start branch summary worker."
+    }
+}
+
+pub fn on_branch_done(mut app: desktop.App, seq: u64, entries: Vec<bloodpie.session.Entry>, revision: str, leaf: str, editor_text: str, summary: str, mut cmds: ui.Cmds<desktop.Act>) {
+    if app.panels.tree.seq != seq { return }
+    app.panels.tree.summary_busy = false
+    app.panels.tree.summary_target = ""
+    app.panels.tree.summary_abandoned = 0
+    app.panels.tree.summary_prompt = ""
+    bloodpie.tuiapp.apply_entries(mut app.core, entries, 0, leaf)
+    app.core.revision = revision.clone()
+    if !editor_text.is_empty() {
+        app.composer = desktop.Buffer.of(editor_text)
+        desktop.push_input(mut app)
+    }
+    app.core.lines.push(if summary.is_empty() { "(navigated; new prompts branch from here)" } else { "(navigated with branch summary attached)" })
+    app.page = .Chat
+    cmds.focus(desktop.composer_id())
+}
+
+pub fn on_branch_failed(mut app: desktop.App, seq: u64, message: str) {
+    if app.panels.tree.seq != seq { return }
+    app.panels.tree.summary_busy = false
+    app.panels.tree.notice = message.clone()
+}
+
+pub fn tree_save_label(mut app: desktop.App) needs { std.sys.Fs, std.sys.Clock } {
+    let target = app.panels.tree.label_target.clone()
+    let text = app.panels.tree.label_text.trim().clone()
+    app.panels.tree.label_target = ""
+    app.panels.tree.label_text = ""
+    if target.is_empty() { return }
+    if app.core.busy {
+        app.panels.tree.notice = "Wait for the active reply to finish before saving a label."
+        return
+    }
+    let entries = app.panels.tree.entries.clone()
+    let had = entries.len()
+    let new_id = bloodpie.session.fresh_id(entries, bloodpie.cli.now_ms())
+    let .Some(entry) = bloodpie.session.label_entry(entries, app.core.leaf, new_id, target, text) else {
+        app.panels.tree.notice = "Could not create label for that entry."
+        return
+    }
+    entries.push(move entry)
+    if bloodpie.tuiapp.extend_session(app.core.session_file.clone(), mut entries, had, app.core.session_name.clone(), mut app.core.revision, app.core.leaf.clone()) {
+        app.core.leaf = ""
+        app.panels.tree.leaf = ""
+        app.panels.tree.entries = entries
+        desktop.rebuild_tree_rows(mut app.panels.tree)
+        app.panels.tree.notice = if text.is_empty() { "Label cleared." } else { "Saved label \"$text\"." }
+    } else {
+        app.panels.tree.notice = "Could not write label to session file."
+    }
+}
+
+pub fn tree_fork(mut app: desktop.App, id: str, mut cmds: ui.Cmds<desktop.Act>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    if app.core.busy {
+        app.panels.tree.notice = "Wait for the active reply to finish before forking."
+        return
+    }
+    let entries = app.panels.tree.entries.clone()
+    let stamp = bloodpie.cli.now_ms()
+    let next_id = bloodpie.cli.fresh_session_id() catch { std.os.Errno { .. } => "s-fork" }
+    let here = bloodpie.config.work_dir()
+    let header = bloodpie.session.Entry.Header { id: next_id.clone(), cwd: here.clone(), timestamp: stamp, parent: app.core.session_file.clone() }
+    let made = bloodpie.cli.fork_entries(entries, id, header, stamp)
+    if !made.error.is_empty() {
+        app.panels.tree.notice = made.error.clone()
+        return
+    }
+    let next_file = bloodpie.session.new_session_file(app.core.session_root.clone(), here, next_id, stamp)
+    let written = ""
+    if bloodpie.session.has_conversation(made.entries.clone()) {
+        if (try bloodpie.session.commit(next_file.clone(), made.entries.clone(), mut written)) is .Err(_) {
+            app.panels.tree.notice = "Fork failed; you are still in the original session."
+            return
+        }
+    }
+    bloodpie.tuiapp.apply_entries(mut app.core, made.entries.clone(), 0)
+    app.core.session_file = next_file
+    app.core.revision = written
+    if !made.text.is_empty() {
+        app.composer = desktop.Buffer.of(made.text.clone())
+        desktop.push_input(mut app)
+    }
+    app.core.lines.push("(forked into a new session; message restored to editor)")
+    desktop.refresh_sessions(mut app)
+    app.page = .Chat
+    cmds.focus(desktop.composer_id())
+}
+
+pub fn tree_clone(mut app: desktop.App, mut cmds: ui.Cmds<desktop.Act>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    if app.core.busy {
+        app.panels.tree.notice = "Wait for the active reply to finish before cloning."
+        return
+    }
+    let entries = app.panels.tree.entries.clone()
+    let stamp = bloodpie.cli.now_ms()
+    let next_id = bloodpie.cli.fresh_session_id() catch { std.os.Errno { .. } => "s-clone" }
+    let here = bloodpie.config.work_dir()
+    let header = bloodpie.session.Entry.Header { id: next_id.clone(), cwd: here.clone(), timestamp: stamp, parent: app.core.session_file.clone() }
+    let made = bloodpie.cli.clone_entries(entries, app.core.leaf.clone(), header, stamp)
+    if !made.error.is_empty() {
+        app.panels.tree.notice = made.error.clone()
+        return
+    }
+    let next_file = bloodpie.session.new_session_file(app.core.session_root.clone(), here, next_id, stamp)
+    let written = ""
+    if (try bloodpie.session.commit(next_file.clone(), made.entries.clone(), mut written)) is .Err(_) {
+        app.panels.tree.notice = "Clone failed; you are still in the original session."
+        return
+    }
+    bloodpie.tuiapp.apply_entries(mut app.core, made.entries.clone(), 0)
+    app.core.session_file = next_file
+    app.core.revision = written
+    app.core.lines.push("(cloned into a new session)")
+    desktop.refresh_sessions(mut app)
+    app.page = .Chat
+    cmds.focus(desktop.composer_id())
+}
+
+pub fn tree_copy(mut app: desktop.App, id: str) {
+    for row in app.panels.tree.rows {
+        if row.id == id {
+            app.copy_out = row.text.clone()
+            app.panels.tree.notice = "Copied entry text."
+            return
+        }
+    }
+}
+
+priv fn tree_prefix(row: bloodpie.session.TreeRow) -> str {
+    let out = ""
+    if row.indent > 0 {
+        for _ in 0..row.indent - 1 { out.push("│  ") }
+        out.push(if row.active { "├─ " } else { "└─ " })
+    }
+    out
+}
+
+priv fn tree_row_text(entries: Vec<bloodpie.session.Entry>, row: bloodpie.session.TreeRow) -> str {
+    if row.kind == "message" {
+        for e in entries {
+            if e is .Message { id, text, .. } && id == row.id && !text.is_empty() {
+                return bloodpie.resources.display_text(text.clone()).replace("\n", " ").trim().clone()
+            }
+        }
+    }
+    bloodpie.resources.display_text(row.text.clone()).replace("\n", " ").trim().clone()
+}
+
+test "tree_row_text shortens long skill blocks from raw entries" {
+    let block = "<skill name=\"review\" location=\"/very/long/path/that/exceeds/sixty/chars/.bloodpie/agent/skills/review/SKILL.md\">\nCheck edge cases.\n</skill>\n\ncheck calc.py"
+    let entries: Vec<bloodpie.session.Entry> = [
+        bloodpie.session.Entry.Message { id: "u1", parent: "", role: "user", text: block },
+    ]
+    let row = bloodpie.session.TreeRow { index: 0, id: "u1", parent: "", kind: "message", role: "user", text: "<skill name=\"review\" location=\"/very/long/path..." }
+    assert tree_row_text(entries, row) == "[skill] review check calc.py"
+}
+
+priv fn tree_kind_tag(row: bloodpie.session.TreeRow) -> str {
+    if row.kind == "message" {
+        if row.role == "user" { "you" } else if row.role == "assistant" { "asst" } else if row.role == "toolResult" { "tool" } else { row.role.clone() }
+    } else if row.kind == "bashExecution" {
+        "shell"
+    } else if row.kind == "compaction" {
+        "compact"
+    } else if row.kind == "branch_summary" {
+        "summary"
+    } else {
+        row.kind.clone()
+    }
+}
+
+pub fn tree_page(app: desktop.App, mut v: ui.View<desktop.Act>, k: desktop.Look, t: desktop.Tones, width: f32) {
+    let gutter = gutter_of(width, k.pt(900.0))
+    let narrow = width < k.pt(680.0)
+    let tr = app.panels.tree.clone()
+    v.col("tree", ui.Box { h: .Fill }) { mut v =>
+        v.col("main", ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets.xy(gutter, 14.0) }) { mut v =>
+            v.row("head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                v.text("title", if tr.fork_mode { "Fork from a message" } else { "Session tree" }, k.heading)
+                v.col("count", ui.Box { style: t.pill, w: .Hug, pad: ui.Insets.xy(8.0, 2.0) }) { mut v =>
+                    v.text("t", "${tr.rows.len()} entries", k.faint)
+                }
+                spacer(mut v, "sp")
+                if !tr.fork_mode {
+                    v.button_styled("clone", "Clone branch", k.ghost, desktop.Act.Panel { act: .TreeClone })
+                    v.button_styled("ts", if tr.timestamps { "Hide times" } else { "Times" }, k.ghost, desktop.Act.Panel { act: .TreeToggleTimestamps })
+                }
+            }
+            if !tr.notice.is_empty() { v.text("notice", tr.notice.clone(), t.warn) }
+            // Filter bar + search.
+            v.row("filters", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+                let modes = tree_filter_names()
+                let show_count = if narrow { 3 } else { modes.len() }
+                for i in 0..show_count {
+                    let mid = modes[i].0.clone()
+                    v.col_ix(i, ui.Box { w: .Hug }) { mut v =>
+                        v.button_styled("f", modes[i].1.clone(), if tr.filter == mid { k.primary } else { k.ghost }, desktop.Act.Panel { act: .TreeFilter { mode: mid } })
+                    }
+                }
+                if narrow {
+                    v.button_styled("cyc", "↻ ${tree_filter_label(tr.filter)}", k.ghost, desktop.Act.Panel { act: .TreeCycleFilter { forward: true } })
+                }
+            }
+            input(mut v, k, "search", "Search tree (message, label, id, role)", tr.search, |move text| -> desktop.Act { desktop.Act.Panel { act: .TreeSearch { text } } })
+            // Optional inline label editor.
+            if !tr.label_target.is_empty() {
+                v.row("label_bar", ui.Box { style: k.raised, gap: 6.0, align: .Center, pad: ui.Insets.xy(10.0, 8.0) }) { mut v =>
+                    v.text("lbl", "Label for ${tr.label_target}:", k.muted)
+                    v.col("input", ui.Box {}) { mut v =>
+                        input(mut v, k, "f", "Label name (empty clears)", tr.label_text, |move text| -> desktop.Act { desktop.Act.Panel { act: .TreeLabelTyped { text } } })
+                        v.on_key(.Enter, ui.Mods {}, desktop.Act.Panel { act: .TreeSaveLabel })
+                    }
+                    v.button_styled("save", "Save", k.primary, desktop.Act.Panel { act: .TreeSaveLabel })
+                    v.button_styled("cancel", "Cancel", k.ghost, desktop.Act.Panel { act: .TreeCancelLabel })
+                }
+            }
+            // Optional 3-way branch summary prompt when leaving messages behind.
+            if !tr.summary_target.is_empty() {
+                v.col("summary_bar", ui.Box { style: k.raised, gap: 6.0, pad: ui.Insets.xy(12.0, 10.0) }) { mut v =>
+                    v.text("title", "Leaving ${tr.summary_abandoned} message(s) on this branch", k.strong)
+                    v.text("about", "Summarize them into a branch summary so the new branch keeps the context, or switch without one.", k.faint)
+                    input(mut v, k, "custom", "Optional custom instructions for the summary", tr.summary_prompt, |move text| -> desktop.Act { desktop.Act.Panel { act: .TreeSummaryPromptTyped { text } } })
+                    v.row("btns", ui.Box { gap: 6.0 }) { mut v =>
+                        v.button_styled("sum", if tr.summary_busy { "Summarizing…" } else { "Summarize" }, k.primary, desktop.Act.Panel { act: .TreeSummaryConfirm { summarize: true, with_custom: false } })
+                        v.button_styled("sum_c", "Summarize with prompt", k.ghost, desktop.Act.Panel { act: .TreeSummaryConfirm { summarize: true, with_custom: true } })
+                        v.button_styled("nosum", "No summary", k.ghost, desktop.Act.Panel { act: .TreeSummaryConfirm { summarize: false, with_custom: false } })
+                        v.button_styled("cancel", "Cancel", k.quiet, desktop.Act.Panel { act: .TreeSummaryCancel })
+                    }
+                }
+            }
+            // Visual tree list.
+            v.scroll("rows", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
+                if tr.rows.is_empty() {
+                    v.text("empty", "No entries match this filter.", k.faint)
+                } else {
+                    for i in 0..tr.rows.len() {
+                        let row = tr.rows[i].clone()
+                        let is_sel = i == tr.selected
+                        let is_folded = tr.folded.contains(row.id.clone())
+                        let vis_kids: u64 = 0
+                        for other in tr.rows { if other.parent == row.id { vis_kids += 1 } }
+                        let prefix = tree_prefix(row)
+                        let tag = tree_kind_tag(row)
+                        let marker = if row.current { "●" } else if row.active { "│" } else { " " }
+                        let body = tree_row_text(tr.entries, row)
+                        let max_chars: u64 = if narrow { 36 } else { 88 }
+                        let shown = bloodpie.tui.fit(desktop.drawable(body), max_chars)
+                        v.row_ix(i, ui.Box { style: if is_sel { k.item_on } else if row.active { k.card } else { k.item }, align: .Center, gap: 6.0, pad: ui.Insets.xy(8.0, 5.0) }) { mut v =>
+                            v.col("lead", ui.Box { w: .Hug }) { mut v =>
+                                v.text("m", "$marker $prefix", if row.current { k.accent } else if row.active { k.muted } else { k.code_faint })
+                            }
+                            if vis_kids > 1 || is_folded {
+                                v.button_styled("fold", if is_folded { "▸" } else { "▾" }, k.quiet, desktop.Act.Panel { act: .TreeToggleFold { id: row.id.clone() } })
+                            }
+                            v.col("kind", ui.Box { style: t.pill, w: .Hug, pad: ui.Insets.xy(5.0, 1.0) }) { mut v =>
+                                v.text("t", tag, if row.current { k.accent } else { k.faint })
+                            }
+                            v.col("txt", ui.Box {}) { mut v =>
+                                v.text("t", if shown.is_empty() { "(${row.kind})" } else { shown }, face(shown, if row.active { k.body } else { k.muted }, k.wide_muted))
+                                if !row.label.is_empty() || vis_kids > 1 || (tr.timestamps && row.timestamp > 0) {
+                                    let meta = ""
+                                    if !row.label.is_empty() { meta.push("[${row.label}] ") }
+                                    if vis_kids > 1 { meta.push("$vis_kids branches ") }
+                                    if tr.timestamps && row.timestamp > 0 { meta.push(bloodpie.session.age_detail(0, row.timestamp, app.now_ms)) }
+                                    if !meta.trim().is_empty() { v.text("meta", meta.trim(), k.faint) }
+                                }
+                            }
+                            if row.current {
+                                v.col("cur", ui.Box { w: .Hug }) { mut v => v.text("t", "current", k.accent) }
+                            }
+                        }
+                        v.on_click(desktop.Act.Panel { act: .TreeSelect { index: i } })
+                    }
+                }
+            }
+            // Action bar for selected row.
+            if tr.selected < tr.rows.len() {
+                let sel = tr.rows[tr.selected].clone()
+                v.row("actions", ui.Box { style: k.panel, align: .Center, gap: 6.0, pad: ui.Insets.xy(10.0, 8.0) }) { mut v =>
+                    if tr.fork_mode {
+                        v.button_styled("fork", "Fork here (Enter)", k.primary, desktop.Act.Panel { act: .TreeFork { id: sel.id.clone() } })
+                    } else {
+                        v.button_styled("jump", "Jump here (Enter)", k.primary, desktop.Act.Panel { act: .TreeJump { id: sel.id.clone() } })
+                        if sel.kind == "message" && sel.role == "user" {
+                            v.button_styled("fork", "Fork here", k.ghost, desktop.Act.Panel { act: .TreeFork { id: sel.id.clone() } })
+                        }
+                        v.button_styled("lbl", "Label (Shift+L)", k.ghost, desktop.Act.Panel { act: .TreeStartLabel { id: sel.id.clone() } })
+                    }
+                    v.button_styled("cp", "Copy", k.ghost, desktop.Act.Panel { act: .TreeCopy { id: sel.id.clone() } })
+                    spacer(mut v, "sp")
+                    if !narrow {
+                        v.text("hint", "Ctrl+D/T/U/L/A filters · Ctrl+←/→ fold · Shift+T times · Esc back", k.faint)
+                    }
+                }
+            }
+        }
+        v.key(.Escape, ui.Mods {}, desktop.Act.BackToChat)
+        v.key(.Up, ui.Mods {}, desktop.Act.Panel { act: .TreeMove { by: -1 } })
+        v.key(.Down, ui.Mods {}, desktop.Act.Panel { act: .TreeMove { by: 1 } })
+        v.key(.Left, ui.Mods { ctrl: true }, desktop.Act.Panel { act: .TreeFoldOrMove { right: false } })
+        v.key(.Right, ui.Mods { ctrl: true }, desktop.Act.Panel { act: .TreeFoldOrMove { right: true } })
+        v.key(.Char { ch: 'd' }, ui.Mods { ctrl: true }, desktop.Act.Panel { act: .TreeFilter { mode: "default" } })
+        v.key(.Char { ch: 't' }, ui.Mods { ctrl: true }, desktop.Act.Panel { act: .TreeFilter { mode: "no-tools" } })
+        v.key(.Char { ch: 'u' }, ui.Mods { ctrl: true }, desktop.Act.Panel { act: .TreeFilter { mode: "user-only" } })
+        v.key(.Char { ch: 'l' }, ui.Mods { ctrl: true }, desktop.Act.Panel { act: .TreeFilter { mode: "labeled-only" } })
+        v.key(.Char { ch: 'a' }, ui.Mods { ctrl: true }, desktop.Act.Panel { act: .TreeFilter { mode: "all" } })
+        v.key(.Char { ch: 'o' }, ui.Mods { ctrl: true }, desktop.Act.Panel { act: .TreeCycleFilter { forward: true } })
+        v.key(.Char { ch: 'O' }, ui.Mods { ctrl: true, shift: true }, desktop.Act.Panel { act: .TreeCycleFilter { forward: false } })
+        v.key(.Char { ch: 'T' }, ui.Mods { shift: true }, desktop.Act.Panel { act: .TreeToggleTimestamps })
+        if tr.selected < tr.rows.len() {
+            let sid = tr.rows[tr.selected].id.clone()
+            v.key(.Char { ch: 'L' }, ui.Mods { shift: true }, desktop.Act.Panel { act: .TreeStartLabel { id: sid.clone() } })
+            if tr.fork_mode {
+                v.key(.Enter, ui.Mods {}, desktop.Act.Panel { act: .TreeFork { id: sid } })
+            } else {
+                v.key(.Enter, ui.Mods {}, desktop.Act.Panel { act: .TreeJump { id: sid } })
+            }
+        }
+    }
+}
+
+// ---- /resume session manager -----------------------------------------------
+
+/// Splits a search query into plain/quoted terms, or a regex pattern (`re:...`).
+priv fn resume_match(row: desktop.ResumeRow, query: str) -> u64 {
+    let raw = query.trim().clone()
+    if raw.is_empty() { return 1 }
+    if raw.starts_with("re:") {
+        let pat = raw[3..raw.len()].clone()
+        if pat.is_empty() { return 1 }
+        let compiled = regex.Matcher.compile("(?i)$pat", regex.CompileOptions { budget: .Runtime }) catch {
+            regex.Refused { .. } => return 0,
+        }
+        let hay = "${row.title}\n${row.searchable}\n${row.cwd}\n${row.id}"
+        let bytes = std.bytes.of_str(hay)
+        return if regex.is_match_bytes(compiled, bytes.view_of()) { 100 } else { 0 }
+    }
+    let hay = "${row.title}\n${row.searchable}\n${row.cwd}\n${row.id}".lower()
+    // Parse quoted phrases and whitespace-separated terms.
+    let terms: Vec<str> = []
+    let i: u64 = 0
+    while i < raw.len() {
+        while i < raw.len() && raw.byte(i) == 32 { i += 1 }
+        if i >= raw.len() { break }
+        if raw.byte(i) == 34 {
+            i += 1
+            let start = i
+            while i < raw.len() && raw.byte(i) != 34 { i += 1 }
+            if i > start { terms.push(raw[start..i].lower()) }
+            if i < raw.len() { i += 1 }
+        } else {
+            let start = i
+            while i < raw.len() && raw.byte(i) != 32 { i += 1 }
+            if i > start { terms.push(raw[start..i].lower()) }
+        }
+    }
+    if terms.is_empty() { return 1 }
+    let score: u64 = 0
+    let title_low = row.title.lower()
+    for term in terms {
+        if title_low.contains(term.clone()) { score += 50 }
+        else if hay.contains(term.clone()) { score += 10 }
+        else { return 0 }
+    }
+    score
+}
+
+priv fn build_resume_row(path: str) -> Option<desktop.ResumeRow> needs { std.sys.Fs } {
+    let loaded: Option<Vec<bloodpie.session.Entry>> = try bloodpie.session.load_for_update(path, false)
+    let .Some(entries) = move loaded else { return .None }
+    let label = desktop.session_display_title(entries)
+    if label.is_empty() { return .None }
+    let id = bloodpie.session.session_id_of_file(path.clone())
+    let parent_file = ""
+    let custom_name = ""
+    let searchable = ""
+    for e in entries {
+        match e {
+            .Header { parent, .. } => { parent_file = parent.clone() },
+            .Custom { kind, data, .. } => if kind == "session_name" { custom_name = data.clone() },
+            .Message { text, .. } => {
+                if searchable.len() < 4000 {
+                    searchable.push(text.clone())
+                    searchable.push("\n")
+                }
+            },
+            _ => {},
+        }
+    }
+    .Some(desktop.ResumeRow {
+        path: path.clone(),
+        id,
+        parent_file,
+        title: label,
+        custom_name,
+        cwd: bloodpie.session.header_cwd(entries),
+        messages: bloodpie.session.message_count(entries),
+        used_ms: bloodpie.session.last_used(entries),
+        searchable,
+    })
+}
+
+pub fn open_resume_panel(mut app: desktop.App) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    app.page = .Resume
+    app.dialog = .Closed
+    app.chat.to_end = false
+    app.panels.resume.missing_path = ""
+    app.panels.resume.missing_cwd = ""
+    app.panels.resume.notice = ""
+    desktop.refresh_resume_panel(mut app)
+}
+
+pub fn refresh_resume_panel(mut app: desktop.App) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    app.now_ms = bloodpie.cli.now_ms()
+    let root = bloodpie.config.session_root(app.core.home)
+    let here = bloodpie.config.work_dir()
+    let files = if app.panels.resume.all_projects {
+        bloodpie.session.list_sessions(root)
+    } else {
+        let project = bloodpie.session.session_dir_name(here)
+        bloodpie.session.session_files_in("$root/$project")
+    }
+    let collected: Vec<desktop.ResumeRow> = []
+    let q = app.panels.resume.search.clone()
+    for f in files {
+        if collected.len() >= 200 { break }
+        let .Some(row) = build_resume_row(f) else { continue }
+        if app.panels.resume.named_only && row.custom_name.is_empty() { continue }
+        let score = resume_match(row, q)
+        if score == 0 { continue }
+        row.score = score
+        collected.push(move row)
+    }
+    if app.panels.resume.sort == "fuzzy" && !q.trim().is_empty() {
+        collected.sort_by_key({ r => std.u64.MAX - r.score })
+    } else if app.panels.resume.sort == "threaded" {
+        let ordered: Vec<desktop.ResumeRow> = []
+        let used: Vec<str> = []
+        // Roots first (newest first), then children indented under their parent_file.
+        collected.sort_by_key({ r => std.u64.MAX - r.used_ms })
+        for r in collected {
+            if !r.parent_file.is_empty() {
+                let has_parent = false
+                for p in collected { if p.path == r.parent_file { has_parent = true } }
+                if has_parent { continue }
+            }
+            if used.contains(r.path.clone()) { continue }
+            used.push(r.path.clone())
+            ordered.push(r.clone())
+            for child in collected {
+                if child.parent_file == r.path && !used.contains(child.path.clone()) {
+                    let c = child.clone()
+                    c.depth = 1
+                    used.push(c.path.clone())
+                    ordered.push(move c)
+                }
+            }
+        }
+        collected = ordered
+    } else {
+        collected.sort_by_key({ r => std.u64.MAX - r.used_ms })
+    }
+    app.panels.resume.rows = collected
+    app.panels.resume.loaded = true
+    if app.panels.resume.rows.is_empty() { app.panels.resume.selected = 0 }
+    else if app.panels.resume.selected >= app.panels.resume.rows.len() { app.panels.resume.selected = app.panels.resume.rows.len() - 1 }
+}
+
+pub fn cycle_resume_sort(mut app: desktop.App) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let cur = app.panels.resume.sort.clone()
+    app.panels.resume.sort = if cur == "recent" { "threaded" } else if cur == "threaded" { "fuzzy" } else { "recent" }
+    desktop.refresh_resume_panel(mut app)
+}
+
+pub fn move_resume_selection(mut rs: desktop.ResumeState, by: i64) {
+    let n = rs.rows.len()
+    if n == 0 { rs.selected = 0; return }
+    let step = if by < 0 { (0 - by).to_u64() % n } else { by.to_u64() % n }
+    rs.selected = if by < 0 { (rs.selected + n - step) % n } else { (rs.selected + step) % n }
+}
+
+pub fn resume_open_path(mut app: desktop.App, path: str, mut cmds: ui.Cmds<desktop.Act>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if app.core.busy {
+        app.panels.resume.notice = "Wait for the active reply to finish before switching sessions."
+        return
+    }
+    let raw = bloodpie.session.snapshot(path.clone(), false) catch { _ => "" }
+    let entries = bloodpie.session.decode_for_update(raw.clone(), path.clone()) catch { _ => [] }
+    if entries.is_empty() {
+        app.panels.resume.notice = "Cannot open damaged session; current history unchanged."
+        return
+    }
+    let cwd = bloodpie.session.header_cwd(entries.clone())
+    let here = bloodpie.config.work_dir()
+    let missing = !cwd.is_empty() && cwd != "." && cwd != here && !(std.sys.Fs.exists(cwd.clone()) catch { std.sys.IoError { .. } => false })
+    if missing {
+        app.panels.resume.missing_path = path.clone()
+        app.panels.resume.missing_cwd = cwd
+        return
+    }
+    bloodpie.tuiapp.apply_entries(mut app.core, entries, 0)
+    bloodpie.tuiapp.restore_selection(mut app.core, entries, false, false)
+    app.core.session_file = path.clone()
+    app.core.revision = raw
+    app.core.lines.push("(resumed ${app.core.history.len()} messages)")
+    desktop.refresh_sessions(mut app)
+    app.page = .Chat
+    cmds.focus(desktop.composer_id())
+}
+
+pub fn resume_missing_choice(mut app: desktop.App, action: u8, mut cmds: ui.Cmds<desktop.Act>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let path = app.panels.resume.missing_path.clone()
+    app.panels.resume.missing_path = ""
+    app.panels.resume.missing_cwd = ""
+    if action == 0 || path.is_empty() { return }
+    let raw = bloodpie.session.snapshot(path.clone(), false) catch { _ => "" }
+    let entries = bloodpie.session.decode_for_update(raw.clone(), path.clone()) catch { _ => [] }
+    if entries.is_empty() {
+        app.panels.resume.notice = "Cannot open damaged session."
+        return
+    }
+    if action == 1 {
+        // Continue here without altering original file header.
+        bloodpie.tuiapp.apply_entries(mut app.core, entries, 0)
+        bloodpie.tuiapp.restore_selection(mut app.core, entries, false, false)
+        app.core.session_file = path.clone()
+        app.core.revision = raw
+        app.core.lines.push("(resumed ${app.core.history.len()} messages in current folder)")
+    } else {
+        // Fork into a new session under the current folder.
+        let stamp = bloodpie.cli.now_ms()
+        let next_id = bloodpie.cli.fresh_session_id() catch { std.os.Errno { .. } => "s-fork" }
+        let here = bloodpie.config.work_dir()
+        let header = bloodpie.session.Entry.Header { id: next_id.clone(), cwd: here.clone(), timestamp: stamp, parent: path.clone() }
+        let next_entries = bloodpie.session.branched_entries(entries.clone(), "", header, stamp)
+        let next_file = bloodpie.session.new_session_file(app.core.session_root.clone(), here, next_id, stamp)
+        let written = ""
+        if (try bloodpie.session.commit(next_file.clone(), next_entries.clone(), mut written)) is .Err(_) {
+            app.panels.resume.notice = "Could not fork session into this folder."
+            return
+        }
+        bloodpie.tuiapp.apply_entries(mut app.core, next_entries, 0)
+        app.core.session_file = next_file
+        app.core.revision = written
+        app.core.lines.push("(forked session into current folder)")
+    }
+    desktop.refresh_sessions(mut app)
+    app.page = .Chat
+    cmds.focus(desktop.composer_id())
+}
+
+pub fn resume_page(app: desktop.App, mut v: ui.View<desktop.Act>, k: desktop.Look, t: desktop.Tones, width: f32) {
+    let gutter = gutter_of(width, k.pt(900.0))
+    let narrow = width < k.pt(680.0)
+    let rs = app.panels.resume.clone()
+    v.col("resume", ui.Box { h: .Fill }) { mut v =>
+        v.col("main", ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets.xy(gutter, 14.0) }) { mut v =>
+            v.row("head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                v.text("title", "Sessions", k.heading)
+                v.col("count", ui.Box { style: t.pill, w: .Hug, pad: ui.Insets.xy(8.0, 2.0) }) { mut v =>
+                    v.text("t", "${rs.rows.len()}", k.faint)
+                }
+                spacer(mut v, "sp")
+                v.button_styled("new", "New session", k.primary, desktop.Act.Run { command: "/new" })
+            }
+            if !rs.notice.is_empty() { v.text("notice", rs.notice.clone(), t.warn) }
+            if !rs.missing_path.is_empty() {
+                v.col("missing", ui.Box { style: k.raised, gap: 6.0, pad: ui.Insets.xy(12.0, 10.0) }) { mut v =>
+                    v.text("t", "Original folder no longer exists: ${rs.missing_cwd}", k.strong)
+                    v.text("about", "Open this session in the current folder, or fork a copy here.", k.faint)
+                    v.row("btns", ui.Box { gap: 6.0 }) { mut v =>
+                        v.button_styled("cont", "Continue here", k.primary, desktop.Act.Panel { act: .ResumeMissingChoice { action: 1 } })
+                        v.button_styled("fork", "Fork here", k.ghost, desktop.Act.Panel { act: .ResumeMissingChoice { action: 2 } })
+                        v.button_styled("cancel", "Cancel", k.quiet, desktop.Act.Panel { act: .ResumeMissingChoice { action: 0 } })
+                    }
+                }
+            }
+            v.row("bar", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+                v.button_styled("here", "This folder", if !rs.all_projects { k.primary } else { k.ghost }, desktop.Act.Panel { act: .ResumeScope { all_projects: false } })
+                v.button_styled("all", "All projects", if rs.all_projects { k.primary } else { k.ghost }, desktop.Act.Panel { act: .ResumeScope { all_projects: true } })
+                v.button_styled("named", "Named only", if rs.named_only { k.primary } else { k.ghost }, desktop.Act.Panel { act: .ResumeToggleNamed })
+                v.button_styled("sort", "Sort: ${rs.sort}", k.ghost, desktop.Act.Panel { act: .ResumeCycleSort })
+                if !narrow {
+                    v.button_styled("paths", if rs.show_paths { "Hide paths" } else { "Paths" }, k.ghost, desktop.Act.Panel { act: .ResumeTogglePaths })
+                }
+            }
+            input(mut v, k, "search", "Search titles & messages (\"phrase\" or re:pattern)", rs.search, |move text| -> desktop.Act { desktop.Act.Panel { act: .ResumeSearch { text } } })
+            v.scroll("list", ui.Box { h: .Fill, gap: 3.0 }) { mut v =>
+                if rs.rows.is_empty() {
+                    v.text("empty", if rs.search.is_empty() { "No saved sessions found in this view." } else { "No session matches \"${rs.search}\"." }, k.faint)
+                } else {
+                    for i in 0..rs.rows.len() {
+                        let row = rs.rows[i].clone()
+                        let open = row.path == app.core.session_file
+                        let is_sel = i == rs.selected
+                        let indent = if row.depth > 0 { 20.0 } else { 0.0 }
+                        v.row_ix(i, ui.Box { style: if is_sel { k.item_on } else { k.card }, align: .Center, gap: 8.0, pad: ui.Insets { left: 10.0 + indent, top: 6.0, right: 10.0, bottom: 6.0 } }) { mut v =>
+                            v.col("meta", ui.Box { gap: 2.0 }) { mut v =>
+                                v.row("trow", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                                    let prefix = if row.depth > 0 { "↳ " } else { "" }
+                                    let title = bloodpie.tui.fit(desktop.drawable("$prefix${row.title}"), if narrow { 36 } else { 72 })
+                                    v.col("lbl", ui.Box { w: .Hug }) { mut v => v.text("t", title, face(title, if open { k.accent } else { k.strong }, k.wide_strong)) }
+                                    if !row.custom_name.is_empty() {
+                                        v.col("named", ui.Box { style: t.pill, w: .Hug, pad: ui.Insets.xy(5.0, 1.0) }) { mut v => v.text("t", "named", k.accent) }
+                                    }
+                                    if open {
+                                        v.col("cur", ui.Box { style: t.pill, w: .Hug, pad: ui.Insets.xy(5.0, 1.0) }) { mut v => v.text("t", "open", k.ran) }
+                                    }
+                                }
+                                let info = bloodpie.session.age_detail(row.messages, row.used_ms, app.now_ms)
+                                let where_text = if rs.show_paths && !row.cwd.is_empty() { " · ${desktop.short_path(row.cwd, app.core.home, 44)}" } else { "" }
+                                let id_text = if !narrow && !row.id.is_empty() { " · ${bloodpie.tui.fit(row.id, 14)}" } else { "" }
+                                v.text("sub", "$info$where_text$id_text", k.faint)
+                            }
+                            v.button_styled("open", "Open", if is_sel { k.primary } else { k.ghost }, desktop.Act.Panel { act: .ResumeOpen { path: row.path.clone() } })
+                            v.button_styled("ren", "Rename", k.quiet, desktop.Act.AskRename { path: row.path.clone(), label: row.title.clone() })
+                            if !(app.core.busy && open) {
+                                v.button_styled("del", "Delete", k.quiet, desktop.Act.AskDelete { path: row.path.clone(), label: row.title.clone() })
+                            }
+                        }
+                    }
+                }
+            }
+            if !narrow {
+                v.text("hint", "Tab scope · Ctrl+S sort · Ctrl+N named · Ctrl+P paths · Ctrl+R rename · Ctrl+D delete · Esc back", k.faint)
+            }
+        }
+        v.key(.Escape, ui.Mods {}, desktop.Act.BackToChat)
+        v.key(.Tab, ui.Mods {}, desktop.Act.Panel { act: .ResumeScope { all_projects: !rs.all_projects } })
+        v.key(.Up, ui.Mods {}, desktop.Act.Panel { act: .ResumeMove { by: -1 } })
+        v.key(.Down, ui.Mods {}, desktop.Act.Panel { act: .ResumeMove { by: 1 } })
+        v.key(.Char { ch: 's' }, ui.Mods { ctrl: true }, desktop.Act.Panel { act: .ResumeCycleSort })
+        v.key(.Char { ch: 'n' }, ui.Mods { ctrl: true }, desktop.Act.Panel { act: .ResumeToggleNamed })
+        v.key(.Char { ch: 'p' }, ui.Mods { ctrl: true }, desktop.Act.Panel { act: .ResumeTogglePaths })
+        if rs.selected < rs.rows.len() {
+            let sel = rs.rows[rs.selected].clone()
+            v.key(.Enter, ui.Mods {}, desktop.Act.Panel { act: .ResumeOpen { path: sel.path.clone() } })
+            v.key(.Char { ch: 'r' }, ui.Mods { ctrl: true }, desktop.Act.AskRename { path: sel.path.clone(), label: sel.title.clone() })
+            v.key(.Char { ch: 'd' }, ui.Mods { ctrl: true }, desktop.Act.AskDelete { path: sel.path.clone(), label: sel.title.clone() })
+        }
+    }
+}
+
+test "resume search handles plain words, quoted phrases and regex" {
+    let row = desktop.ResumeRow { path: "/s/1.jsonl", id: "abc", title: "[skill] review calc.py", searchable: "fixing the division bug in calculator" }
+    assert desktop.resume_match(row, "") == 1
+    assert desktop.resume_match(row, "\"division bug\"") > 0
+    assert desktop.resume_match(row, "\"bug division\"") == 0
+    assert desktop.resume_match(row, "re:div.*bug") > 0
+    assert desktop.resume_match(row, "re:(broken") == 0
+}

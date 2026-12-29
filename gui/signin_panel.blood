@@ -1,0 +1,459 @@
+/// Sign-in / Accounts panel driving `bloodpie.signin` and
+/// `bloodpie.modelsfile.providers_in` / `provider_named`.
+namespace desktop
+
+/// Refreshes both `models.json` providers and stored/env credentials.
+pub fn refresh_signin_providers(mut app: desktop.App) needs { std.sys.Fs, std.sys.Env } {
+    app.panels.model_providers = bloodpie.modelsfile.providers_in(app.core.agent_root)
+    desktop.refresh_accounts(mut app)
+}
+
+/// All providers shown in Accounts: connected first, then common built-ins,
+/// then remaining built-ins and custom `models.json` providers.
+pub fn all_account_providers(app: desktop.App) -> Vec<str> {
+    let out = desktop.providers_in_order()
+    for p in app.panels.model_providers {
+        if !p.id.is_empty() && !out.contains(p.id.clone()) { out.push(p.id.clone()) }
+    }
+    out
+}
+
+/// Display name for a provider, preferring `models.json` `name` over defaults.
+pub fn account_title(app: desktop.App, id: str) -> str {
+    for p in app.panels.model_providers {
+        if p.id == id && !p.name.is_empty() { return p.name.clone() }
+    }
+    let from_signin = bloodpie.signin.provider_name(id)
+    if !from_signin.is_empty() && from_signin != id { return from_signin }
+    desktop.provider_title(id)
+}
+
+priv fn models_json_provider(app: desktop.App, id: str) -> Option<bloodpie.modelsfile.ProviderInfo> {
+    for p in app.panels.model_providers {
+        if p.id == id { return .Some(p.clone()) }
+    }
+    .None
+}
+
+priv fn provider_external_note(app: desktop.App, id: str) -> str {
+    let env_name = bloodpie.config.provider_env_key(id)
+    if app.env_ready.contains(id.clone()) && !env_name.is_empty() {
+        return "Configured outside via environment variable $env_name."
+    }
+    if models_json_provider(app, id) is .Some(info) {
+        if info.key_source == "models_json_key" { return "Configured outside via apiKey in models.json." }
+        if info.key_source == "models_json_command" { return "Configured outside via !command in models.json." }
+        if info.key_source == "environment" {
+            let state = if info.key_ready { "set" } else { "missing" }
+            return "Configured via models.json env (${info.key_label}: $state)."
+        }
+    }
+    ""
+}
+
+/// Opens the sign-in flow for `typed` (accepts ID or display name via `provider_named`).
+pub fn open_signin(mut app: desktop.App, typed: str) needs { std.sys.Fs, std.sys.Env } {
+    let resolved = bloodpie.modelsfile.provider_named(app.panels.model_providers, typed)
+    let id = if !resolved.is_empty() { resolved } else { typed.trim().clone() }
+    let st = desktop.SigninState {
+        active: true,
+        provider: id.clone(),
+        display_name: desktop.account_title(app, id.clone()),
+        gateway: bloodpie.signin.models_gateway(app.core.agent_root, id.clone()),
+        seq: desktop.next_panel_seq(mut app.panels),
+    }
+    // Check whether this provider supports account OAuth, API key fields, or both.
+    let oauth_methods = bloodpie.signin.methods(id.clone())
+    let has_oauth = bloodpie.signin.has_account_signin(id.clone()) || !st.gateway.is_empty() || !oauth_methods.is_empty()
+    let key_methods = bloodpie.signin.key_methods(id.clone())
+    if has_oauth && !key_methods.is_empty() {
+        let combined: Vec<bloodpie.signin.Method> = []
+        for m in oauth_methods { combined.push(m.clone()) }
+        if combined.is_empty() {
+            combined.push(bloodpie.signin.Method { id: "oauth", label: bloodpie.signin.login_label(id.clone()) })
+        }
+        for km in key_methods { combined.push(bloodpie.signin.Method { id: "key:${km.id}", label: km.label.clone() }) }
+        st.methods = combined
+        st.method_prompt = bloodpie.signin.method_prompt(id.clone())
+        st.step = "method"
+    } else if has_oauth && oauth_methods.len() > 1 {
+        st.kind = "oauth"
+        st.methods = oauth_methods
+        st.method_prompt = bloodpie.signin.method_prompt(id.clone())
+        st.step = "method"
+    } else if has_oauth {
+        st.kind = "oauth"
+        st.method = if oauth_methods.is_empty() { "" } else { oauth_methods[0].id.clone() }
+        st.questions = bloodpie.signin.questions(id.clone(), st.method.clone())
+        st.step = if st.questions.is_empty() { "ready" } else { "questions" }
+    } else if key_methods.len() > 1 {
+        st.kind = "apikey"
+        st.methods = key_methods
+        st.method_prompt = bloodpie.signin.key_method_prompt(id.clone())
+        st.step = "method"
+    } else {
+        st.kind = "apikey"
+        st.method = if key_methods.is_empty() { "" } else { key_methods[0].id.clone() }
+        st.method_note = bloodpie.signin.key_method_note(id.clone(), st.method.clone())
+        st.questions = bloodpie.signin.key_questions(id.clone(), st.method.clone())
+        if st.questions.is_empty() {
+            st.questions = [bloodpie.signin.Question { id: "apiKey", message: "API key for ${st.display_name}", placeholder: "Paste API key" }]
+        }
+        st.step = "questions"
+    }
+    app.panels.signin = st
+}
+
+pub fn choose_signin_method(mut app: desktop.App, id: str, panel_sink: std.sync.Sink<desktop.PanelJob>, panel_cancel: std.sync.Shared<std.sync.Mutex<std.tasks.CancelSource>>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, http.Client, std.sys.Stdio, std.tasks.Tasks, std.sys.Random, std.sys.Clock, std.sys.Net } {
+    let st = app.panels.signin.clone()
+    if !st.active { return }
+    if id.starts_with("key:") {
+        let km = id[4..id.len()].clone()
+        st.kind = "apikey"
+        st.method = km.clone()
+        st.method_note = bloodpie.signin.key_method_note(st.provider.clone(), km.clone())
+        st.questions = bloodpie.signin.key_questions(st.provider.clone(), km)
+        if st.questions.is_empty() {
+            st.questions = [bloodpie.signin.Question { id: "apiKey", message: "API key for ${st.display_name}", placeholder: "Paste API key" }]
+        }
+        st.answers = []
+        st.step = "questions"
+        app.panels.signin = st
+        return
+    }
+    st.method = id.clone()
+    st.answers = []
+    if st.kind == "apikey" {
+        st.method_note = bloodpie.signin.key_method_note(st.provider.clone(), id.clone())
+        st.questions = bloodpie.signin.key_questions(st.provider.clone(), id)
+        if st.questions.is_empty() {
+            st.questions = [bloodpie.signin.Question { id: "apiKey", message: "API key for ${st.display_name}", placeholder: "Paste API key" }]
+        }
+        st.step = "questions"
+        app.panels.signin = st
+        return
+    }
+    st.questions = bloodpie.signin.questions(st.provider.clone(), id)
+    if st.questions.is_empty() {
+        st.step = "ready"
+        app.panels.signin = st
+        desktop.start_signin_flow(mut app, panel_sink, panel_cancel)
+    } else {
+        st.step = "questions"
+        app.panels.signin = st
+    }
+}
+
+pub fn set_signin_answer(mut st: desktop.SigninState, id: str, text: str) {
+    for pair in mut st.answers {
+        if pair.0 == id { pair.1 = text.clone(); return }
+    }
+    st.answers.push((id.clone(), text.clone()))
+}
+
+pub fn signin_answer(st: desktop.SigninState, id: str) -> str {
+    for pair in st.answers {
+        if pair.0 == id { return pair.1.clone() }
+    }
+    ""
+}
+
+pub fn start_signin_flow(mut app: desktop.App, panel_sink: std.sync.Sink<desktop.PanelJob>, panel_cancel: std.sync.Shared<std.sync.Mutex<std.tasks.CancelSource>>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, http.Client, std.sys.Stdio, std.tasks.Tasks, std.sys.Random, std.sys.Clock, std.sys.Net } {
+    let st = app.panels.signin.clone()
+    if !st.active { return }
+    st.error = ""
+    if st.kind == "apikey" {
+        let answers = st.answers.clone()
+        // Treat empty apiKey submission as validation error.
+        let key_val = desktop.signin_answer(st, "apiKey").trim().clone()
+        if answers.is_empty() || (st.questions.len() == 1 && st.questions[0].id == "apiKey" && key_val.is_empty()) {
+            st.error = "Please enter an API key."
+            app.panels.signin = st
+            return
+        }
+        let saved: Result<(), bloodpie.signin.SigninError> = try bloodpie.signin.save_key(app.core.agent_root.clone(), st.provider.clone(), answers)
+        match move saved {
+            .Ok(_) => {
+                let prov = st.provider.clone()
+                let warn = if app.cfg.warn_anthropic_extra_usage { bloodpie.signin.after_signin_warning(prov.clone()) } else { "" }
+                st.step = "done"
+                st.status = "Saved credentials for ${st.display_name}."
+                st.warning = warn
+                app.panels.signin = st
+                desktop.after_signin_success(mut app, prov)
+            },
+            .Err(e) => {
+                st.error = e.message.clone()
+                app.panels.signin = st
+            },
+        }
+        return
+    }
+    // Start OAuth on the window thread (needs Env for gateway/host/client overrides),
+    // then run the blocking callback listener or device poll on panel_worker.
+    let seq = desktop.next_panel_seq(mut app.panels)
+    let started: Result<bloodpie.signin.Flow, bloodpie.signin.SigninError> = if !st.gateway.is_empty() {
+        try bloodpie.signin.start_gateway(app.core.agent_root.clone(), st.provider.clone(), st.gateway.clone(), st.method.clone())
+    } else {
+        try bloodpie.signin.start(app.core.agent_root.clone(), st.provider.clone(), st.method.clone(), st.answers.clone())
+    }
+    match move started {
+        .Err(e) => {
+            st.busy = false
+            st.error = e.message.clone()
+            st.step = "error"
+            app.panels.signin = st
+        },
+        .Ok(flow) => {
+            st.seq = seq
+            st.flow = flow.clone()
+            st.busy = !flow.device_code.is_empty()
+            st.step = if !flow.device_code.is_empty() { "device" } else { "browser" }
+            st.status = if !flow.progress.is_empty() { flow.progress.clone() } else if !flow.instructions.is_empty() { flow.instructions.clone() } else { "Finish signing in with your browser." }
+            app.panels.signin = st
+            if !flow.device_code.is_empty() || flow.listen_port > 0 {
+                std.sync.Shared.with_mutex<std.tasks.CancelSource, ()>(panel_cancel, { mut src => src.cancel() })
+                let cancel = bloodpie.tuiapp.reset_cancel(panel_cancel)
+                let job = desktop.PanelJob.SigninWait { flow, root: app.core.agent_root.clone(), seq, cancel }
+                if !desktop.post_panel_job(panel_sink, move job) {
+                    app.panels.signin.busy = false
+                    app.panels.signin.status = "Paste the redirect URL or code to finish."
+                }
+            }
+        },
+    }
+}
+
+pub fn finish_signin_flow(mut app: desktop.App) needs { std.sys.Env, std.sys.Fs, std.sys.Process, http.Client, std.sys.Stdio, std.sys.Clock } {
+    let st = app.panels.signin.clone()
+    if !st.active || st.paste_input.trim().is_empty() {
+        app.panels.signin.error = "Paste the redirect URL or authorization code first."
+        return
+    }
+    desktop.complete_signin_with(mut app, st.flow.clone(), st.paste_input.trim().clone())
+}
+
+pub fn on_signin_callback(mut app: desktop.App, seq: u64, raw: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, http.Client, std.sys.Stdio, std.sys.Clock } {
+    if !app.panels.signin.active || app.panels.signin.seq != seq { return }
+    let flow = app.panels.signin.flow.clone()
+    desktop.complete_signin_with(mut app, flow, raw)
+}
+
+priv fn complete_signin_with(mut app: desktop.App, flow: bloodpie.signin.Flow, raw: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, http.Client, std.sys.Stdio, std.sys.Clock } {
+    let done: Result<bloodpie.signin.Credential, bloodpie.signin.SigninError> = try bloodpie.signin.finish(app.core.agent_root.clone(), flow.clone(), raw)
+    match move done {
+        .Ok(_) => {
+            app.panels.signin.busy = false
+            app.panels.signin.step = "done"
+            app.panels.signin.error = ""
+            let warn = if app.cfg.warn_anthropic_extra_usage { bloodpie.signin.after_signin_warning(flow.provider.clone()) } else { "" }
+            app.panels.signin.warning = warn
+            app.panels.signin.status = "Signed in to ${app.panels.signin.display_name}."
+            desktop.after_signin_success(mut app, flow.provider.clone())
+        },
+        .Err(e) => {
+            app.panels.signin.busy = false
+            app.panels.signin.error = e.message.clone()
+            app.panels.signin.step = if !app.panels.signin.flow.device_code.is_empty() { "device" } else { "browser" }
+        },
+    }
+}
+
+pub fn cancel_signin(mut app: desktop.App, panel_cancel: std.sync.Shared<std.sync.Mutex<std.tasks.CancelSource>>) {
+    std.sync.Shared.with_mutex<std.tasks.CancelSource, ()>(panel_cancel, { mut src => src.cancel() })
+    app.panels.signin = desktop.SigninState {}
+}
+
+pub fn on_signin_done(mut app: desktop.App, seq: u64, provider: str, _cred: bloodpie.signin.Credential, warning: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, http.Client, std.sys.Stdio } {
+    if !app.panels.signin.active || app.panels.signin.seq != seq { return }
+    app.panels.signin.busy = false
+    app.panels.signin.step = "done"
+    app.panels.signin.error = ""
+    // Respect `settings.warn_anthropic_extra_usage` (skip warning when false).
+    app.panels.signin.warning = if app.cfg.warn_anthropic_extra_usage { warning.clone() } else { "" }
+    app.panels.signin.status = "Signed in to ${app.panels.signin.display_name}."
+    desktop.after_signin_success(mut app, provider)
+}
+
+pub fn on_signin_failed(mut app: desktop.App, seq: u64, message: str) {
+    if !app.panels.signin.active || app.panels.signin.seq != seq { return }
+    app.panels.signin.busy = false
+    app.panels.signin.error = message.clone()
+    if !app.panels.signin.flow.url.is_empty() {
+        app.panels.signin.step = if !app.panels.signin.flow.device_code.is_empty() { "device" } else { "browser" }
+    } else {
+        app.panels.signin.step = "error"
+    }
+}
+
+priv fn after_signin_success(mut app: desktop.App, provider: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, http.Client, std.sys.Stdio } {
+    desktop.refresh_signin_providers(mut app)
+    bloodpie.tuiapp.refresh_available(mut app.core)
+    desktop.reload_models(mut app)
+    // Auto-select a model from the newly connected provider when currently on faux.
+    if app.core.model.provider == "faux" {
+        for m in bloodpie.ai.sort_by_rank(bloodpie.tuiapp.visible_models(app.core)) {
+            if m.provider == provider {
+                app.core.model = m.clone()
+                break
+            }
+        }
+    }
+    desktop.refresh_models(mut app)
+}
+
+/// Active sign-in card rendered above the Accounts list or conversation dock.
+pub fn signin_card(app: desktop.App, mut v: ui.View<desktop.Act>, k: desktop.Look, t: desktop.Tones) {
+    let st = app.panels.signin.clone()
+    if !st.active { return }
+    let ext_note = provider_external_note(app, st.provider)
+    v.col("signin_state", ui.Box { style: k.raised, gap: 8.0, pad: ui.Insets.xy(14.0, 12.0) }) { mut v =>
+        v.row("head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            v.text("title", "Sign in: ${st.display_name}", k.strong)
+            if !st.gateway.is_empty() {
+                v.col("gw", ui.Box { style: t.pill, w: .Hug, pad: ui.Insets.xy(6.0, 1.0) }) { mut v => v.text("t", st.gateway.clone(), k.faint) }
+            }
+            spacer(mut v, "sp")
+            v.button_styled("close", if st.step == "done" { "Done" } else { "Cancel" }, k.quiet, desktop.Act.Panel { act: .SigninCancel })
+        }
+        if !ext_note.is_empty() { v.text("ext", ext_note, t.warn) }
+        if !st.method_note.is_empty() { v.text("mnote", st.method_note.clone(), k.faint) }
+        if !st.status.is_empty() { v.text("status", st.status.clone(), if st.step == "done" { k.ran } else { k.muted }) }
+        if !st.error.is_empty() { v.text("error", st.error.clone(), k.danger) }
+        if !st.warning.is_empty() {
+            v.col("warn_box", ui.Box { style: t.card, pad: ui.Insets.xy(10.0, 6.0) }) { mut v =>
+                v.text("w", st.warning.clone(), t.warn)
+            }
+        }
+        if st.step == "method" {
+            v.text("prompt", if st.method_prompt.is_empty() { "Choose a sign-in method:" } else { st.method_prompt.clone() }, k.muted)
+            v.col("methods", ui.Box { gap: 4.0 }) { mut v =>
+                for i in 0..st.methods.len() {
+                    let mid = st.methods[i].id.clone()
+                    let label = st.methods[i].label.clone()
+                    v.col_ix(i, ui.Box {}) { mut v =>
+                        v.button_styled("m", label, k.ghost, desktop.Act.Panel { act: .SigninMethod { id: mid } })
+                    }
+                }
+            }
+        } else if st.step == "questions" {
+            v.col("qs", ui.Box { gap: 6.0 }) { mut v =>
+                for i in 0..st.questions.len() {
+                    let q = st.questions[i].clone()
+                    let val = desktop.signin_answer(st, q.id.clone())
+                    v.col_ix(i, ui.Box { gap: 2.0 }) { mut v =>
+                        v.text("lbl", q.message.clone(), k.muted)
+                        input(mut v, k, "in", q.placeholder.clone(), val, |move text| -> desktop.Act { desktop.Act.Panel { act: .SigninAnswer { id: q.id.clone(), text } } })
+                    }
+                }
+            }
+            v.row("go", ui.Box { gap: 8.0 }) { mut v =>
+                v.button_styled("start", if st.kind == "apikey" { "Save" } else { "Continue" }, k.primary, desktop.Act.Panel { act: .SigninStartFlow })
+            }
+        } else if st.step == "ready" {
+            v.row("go", ui.Box { gap: 8.0 }) { mut v =>
+                v.button_styled("start", "Start sign-in", k.primary, desktop.Act.Panel { act: .SigninStartFlow })
+            }
+        } else if st.step == "device" || st.step == "browser" {
+            if !st.flow.user_code.is_empty() {
+                v.row("code_row", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    v.text("lbl", "Code:", k.muted)
+                    v.text("val", st.flow.user_code.clone(), k.title)
+                    v.button_styled("cp_code", "Copy code", k.ghost, desktop.Act.CopyText { text: st.flow.user_code.clone() })
+                }
+            }
+            if !st.flow.url.is_empty() {
+                v.text("url", st.flow.url.clone(), k.code)
+                v.row("links", ui.Box { gap: 8.0 }) { mut v =>
+                    v.button_styled("open", "Open in browser", k.primary, desktop.Act.Panel { act: .SigninOpenUrl { url: st.flow.url.clone() } })
+                    v.button_styled("cp_url", "Copy link", k.ghost, desktop.Act.CopyText { text: st.flow.url.clone() })
+                }
+            }
+            if !st.flow.paste_prompt.is_empty() || st.step == "browser" {
+                let prompt = if st.flow.paste_prompt.is_empty() { "Or paste the redirect URL or code:" } else { st.flow.paste_prompt.clone() }
+                v.text("p_lbl", prompt, k.muted)
+                v.row("paste", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                    v.col("f", ui.Box {}) { mut v =>
+                        input(mut v, k, "in", st.flow.paste_placeholder.clone(), st.paste_input, |move text| -> desktop.Act { desktop.Act.Panel { act: .SigninPasteTyped { text } } })
+                        v.on_key(.Enter, ui.Mods {}, desktop.Act.Panel { act: .SigninFinishFlow })
+                    }
+                    v.button_styled("finish", "Submit", k.primary, desktop.Act.Panel { act: .SigninFinishFlow })
+                }
+            }
+        }
+        v.key(.Escape, ui.Mods {}, desktop.Act.Panel { act: .SigninCancel })
+    }
+}
+
+/// Full Accounts tab showing built-in + `models.json` providers, display names,
+/// key source labels, connected state, and sign-in / disconnect controls.
+pub fn accounts_panel_view(app: desktop.App, mut v: ui.View<desktop.Act>, k: desktop.Look, t: desktop.Tones) {
+    section(mut v, k, "accounts", "Accounts")
+    v.row("top", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        v.col("note", ui.Box {}) { mut v => v.text("t", "Keys and account tokens are saved in auth.json, readable only by you.", k.faint) }
+        v.button_styled("refresh", "Refresh", k.ghost, desktop.Act.Panel { act: .SigninReloadProviders })
+    }
+    input(mut v, k, "filter", "Search providers (name or id)", app.provider_filter, |move text| -> desktop.Act { desktop.Act.ProviderFilter { text } })
+    let wanted = app.provider_filter.trim().lower()
+    let all = desktop.all_account_providers(app)
+    let first: Vec<str> = []
+    let rest: Vec<str> = []
+    for provider in all {
+        let title = desktop.account_title(app, provider)
+        if !wanted.is_empty() && !provider.lower().contains(wanted.clone()) && !title.lower().contains(wanted.clone()) { continue }
+        let mj_ready = match models_json_provider(app, provider) { .Some(info) => info.key_ready, .None => false }
+        if app.stored.contains(provider.clone()) || app.env_ready.contains(provider.clone()) || mj_ready { first.push(move provider.clone()) }
+        else { rest.push(move provider.clone()) }
+    }
+    for provider in rest { first.push(move provider.clone()) }
+    v.col("list", ui.Box { gap: 6.0 }) { mut v =>
+        for i in 0..first.len() {
+            let prov = first[i].clone()
+            let title = desktop.account_title(app, prov.clone())
+            let saved = app.stored.contains(prov.clone())
+            let from_env = app.env_ready.contains(prov.clone())
+            let mj = models_json_provider(app, prov.clone())
+            let mj_ready = match mj { .Some(info) => info.key_ready, .None => false }
+            let source_label = if saved { "Connected" }
+                else if from_env { "Env: ${bloodpie.config.provider_env_key(prov.clone())}" }
+                else if mj is .Some(info) && !info.key_source.is_empty() {
+                    if info.key_source == "models_json_key" { "models.json key" }
+                    else if info.key_source == "models_json_command" { "models.json !command" }
+                    else { "models.json env: ${info.key_label} (${if info.key_ready { "set" } else { "missing" }})" }
+                } else if prov == "amazon-bedrock" { "Uses AWS credentials" }
+                else { "Not connected" }
+            let has_oauth = bloodpie.signin.has_account_signin(prov.clone()) || (mj is .Some(info) && !info.oauth.is_empty())
+            v.row_ix(i, ui.Box { align: .Center, gap: 8.0, pad: ui.Insets.xy(10.0, 6.0), style: k.card }) { mut v =>
+                v.col("who", ui.Box { gap: 2.0 }) { mut v =>
+                    v.row("title_row", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                        v.col("name", ui.Box { w: .Hug }) { mut v => v.text("t", title, k.strong) }
+                        if prov != title { v.col("id", ui.Box { w: .Hug }) { mut v => v.text("t", prov.clone(), k.code_faint) } }
+                        if mj is .Some(_) { v.col("mj", ui.Box { style: t.pill, w: .Hug, pad: ui.Insets.xy(5.0, 1.0) }) { mut v => v.text("t", "models.json", k.faint) } }
+                    }
+                    v.text("state", source_label, if saved || from_env || mj_ready { k.ran } else { k.faint })
+                }
+                if prov != "amazon-bedrock" {
+                    let btn_label = if has_oauth { if saved { "Sign in again" } else { "Sign in" } } else { if saved { "Replace key" } else { "Add key" } }
+                    v.button_styled("connect", btn_label, k.ghost, desktop.Act.Panel { act: .SigninOpen { provider: prov.clone() } })
+                }
+                if saved { v.button_styled("remove", "Disconnect", k.ghost, desktop.Act.Disconnect { provider: prov }) }
+            }
+        }
+    }
+    if first.is_empty() { v.text("none", "No provider matches.", k.faint) }
+}
+
+test "open_signin resolves models.json display names and chooses method step" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("/h/.bloodpie/agent")?
+        std.sys.write_text("/h/.bloodpie/agent/models.json", "{\"providers\":{\"acme\":{\"name\":\"Acme AI\",\"baseUrl\":\"https://acme.test/v1\",\"api\":\"openai-completions\",\"apiKey\":\"k\",\"models\":[{\"id\":\"m1\"}]}}}")?
+        let app = desktop.App { core: bloodpie.tuiapp.State.new() }
+        app.core.home = "/h"
+        app.core.agent_root = "/h/.bloodpie/agent"
+        desktop.refresh_signin_providers(mut app)
+        desktop.open_signin(mut app, "Acme AI")
+        assert app.panels.signin.active && app.panels.signin.provider == "acme" && app.panels.signin.display_name == "Acme AI"
+        desktop.open_signin(mut app, "anthropic")
+        assert app.panels.signin.active && app.panels.signin.provider == "anthropic" && app.panels.signin.step == "method"
+    }
+}

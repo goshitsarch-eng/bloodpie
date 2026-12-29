@@ -73,6 +73,8 @@ pub enum Act {
     Reload,
     /// Everything the conversation adds; see `desktop.ChatAct`.
     Chat { act: desktop.ChatAct },
+    /// Everything the desktop panels add; see `desktop.PanelAct`.
+    Panel { act: desktop.PanelAct },
 }
 
 pub struct Session { pub path: str, pub label: str, pub messages: u64, pub used_ms: u64 }
@@ -134,6 +136,8 @@ pub struct App {
     pub ask_trust: bool = false,
     /// The conversation's own state: open blocks, scrolling, queue, completion.
     pub chat: desktop.Chat = desktop.Chat {},
+    /// The desktop panels' state: settings catalogue, models, tree, resume, sign-in, MCP, resources.
+    pub panels: desktop.Panels = desktop.Panels {},
 }
 
 priv const SESSION_LIMIT: u64 = 40
@@ -157,7 +161,7 @@ pub fn dialog_field_id(name: str) -> ui.Id {
 priv fn session_row(path: str) -> Option<desktop.Session> needs { std.sys.Fs } {
     let loaded: Option<Vec<bloodpie.session.Entry>> = try bloodpie.session.load_for_update(path, false)
     let .Some(entries) = move loaded else { return .None }
-    let label = bloodpie.session.list_label(entries)
+    let label = desktop.session_display_title(entries)
     if label.is_empty() { return .None }
     let used = bloodpie.session.last_used(entries)
     .Some(desktop.Session { path: "${path}", label: move label, messages: bloodpie.session.message_count(entries), used_ms: used })
@@ -237,7 +241,8 @@ priv fn open_window(mut app: desktop.App, directory: str) -> bool needs { std.sy
         return false
     }
     let command = std.sys.command("sh")
-    command.args = ["-c", "setsid \"$$0\" --project \"$$1\" >/dev/null 2>&1 </dev/null &", program, "${directory}"]
+    // Clear any inherited project-trust override so --approve never leaks to another folder.
+    command.args = ["-c", "env -u BLOODPIE_PROJECT_TRUST setsid \"$$0\" --project \"$$1\" >/dev/null 2>&1 </dev/null &", program, "${directory}"]
     let started: Option<std.sys.Output> = try std.sys.Process.run(command)
     if started is .None {
         app.notice = "Could not open $directory"
@@ -555,11 +560,30 @@ priv fn submit(mut app: desktop.App, mut cmds: ui.Cmds<desktop.Act>, work_sink: 
         return
     }
     let typed = app.composer.text.trim().clone()
-    if typed == "/open" || typed == "/settings" || typed == "/login" {
+    if typed == "/open" || typed == "/settings" || typed == "/login" || typed.starts_with("/login ") || typed == "/tree" || typed == "/fork" || typed == "/resume" || typed == "/mcp" || typed == "/scoped-models" || typed == "/changelog" || typed == "/config" || typed == "/thinking" {
         app.composer = desktop.Buffer {}
         desktop.push_input(mut app)
+        app.chat.to_end = false
         if typed == "/open" { desktop.show_projects(mut app) }
-        else { desktop.show_settings(mut app, if typed == "/login" { 2u64 } else { 0u64 }) }
+        else if typed == "/settings" { desktop.show_settings(mut app, 0) }
+        else if typed == "/login" { desktop.show_settings(mut app, 2) }
+        else if typed.starts_with("/login ") {
+            let who = typed[7..typed.len()].trim().clone()
+            desktop.show_settings(mut app, 2)
+            desktop.open_signin(mut app, who)
+        }
+        else if typed == "/tree" { desktop.open_tree_panel(mut app, false) }
+        else if typed == "/fork" { desktop.open_tree_panel(mut app, true) }
+        else if typed == "/resume" { desktop.open_resume_panel(mut app) }
+        else if typed == "/mcp" { desktop.show_settings(mut app, 3) }
+        else if typed == "/config" { desktop.show_settings(mut app, 4) }
+        else if typed == "/scoped-models" {
+            desktop.show_settings(mut app, 1)
+            app.panels.scoped_open = true
+            desktop.load_scoped_draft(mut app)
+        }
+        else if typed == "/changelog" { desktop.open_changelog(mut app) }
+        else if typed == "/thinking" { app.panels.thinking_open = true }
         return
     }
     core_key(mut app, mut cmds, .Enter, ui.Mods {}, work_sink, cancel_box, steer_box, ui_box)
@@ -574,7 +598,7 @@ priv fn core_key(mut app: desktop.App, mut cmds: ui.Cmds<desktop.Act>, key: ui.K
 }
 
 /// Gives the core a command as if typed and sent, keeping the draft.
-priv fn run_command(mut app: desktop.App, mut cmds: ui.Cmds<desktop.Act>, command: str, work_sink: std.sync.Sink<bloodpie.tuiapp.Work>, cancel_box: std.sync.Shared<std.sync.Mutex<std.tasks.CancelSource>>, steer_box: std.sync.Shared<std.sync.Mutex<Vec<str>>>, ui_box: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) needs { bloodpie.ai.Classifier, bloodpie.ai.ImageGen, bloodpie.ai.Transport, std.sys.Fs, std.sys.Process, http.Client, std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Env, bloodpie.ai.Deltas, std.sys.Stdio } {
+fn run_command(mut app: desktop.App, mut cmds: ui.Cmds<desktop.Act>, command: str, work_sink: std.sync.Sink<bloodpie.tuiapp.Work>, cancel_box: std.sync.Shared<std.sync.Mutex<std.tasks.CancelSource>>, steer_box: std.sync.Shared<std.sync.Mutex<Vec<str>>>, ui_box: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) needs { bloodpie.ai.Classifier, bloodpie.ai.ImageGen, bloodpie.ai.Transport, std.sys.Fs, std.sys.Process, http.Client, std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Env, bloodpie.ai.Deltas, std.sys.Stdio } {
     // An open list or key prompt would take the Enter below as its own.
     if desktop.picking(app) || !app.core.pending_login.is_empty() { core_key(mut app, mut cmds, .Escape, ui.Mods {}, work_sink, cancel_box, steer_box, ui_box) }
     let draft = app.composer.text.clone()
@@ -638,21 +662,37 @@ test "a long paste is a marker until the draft is sent" {
 }
 
 /// Performs one message, then brings the conversation's state up to date.
-pub fn apply(mut app: desktop.App, move act: desktop.Act, mut cmds: ui.Cmds<desktop.Act>, reader: std.os.Fd, mailbox: std.sync.Channel<bloodpie.tuiapp.Msg>, work_sink: std.sync.Sink<bloodpie.tuiapp.Work>, cancel_box: std.sync.Shared<std.sync.Mutex<std.tasks.CancelSource>>, steer_box: std.sync.Shared<std.sync.Mutex<Vec<str>>>, ui_box: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) needs { bloodpie.ai.Classifier, bloodpie.ai.ImageGen, bloodpie.ai.Transport, std.os.Libc, std.sys.Fs, std.sys.Process, http.Client, std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Env, bloodpie.ai.Deltas, std.sys.Stdio } {
+pub fn apply(mut app: desktop.App, move act: desktop.Act, mut cmds: ui.Cmds<desktop.Act>, reader: std.os.Fd, mailbox: std.sync.Channel<bloodpie.tuiapp.Msg>, work_sink: std.sync.Sink<bloodpie.tuiapp.Work>, cancel_box: std.sync.Shared<std.sync.Mutex<std.tasks.CancelSource>>, steer_box: std.sync.Shared<std.sync.Mutex<Vec<str>>>, ui_box: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>, side_sink: std.sync.Sink<bloodpie.tuiapp.ShellJob>, side_cancel: std.sync.Shared<std.sync.Mutex<std.tasks.CancelSource>>, panel_sink: std.sync.Sink<desktop.PanelJob>, panel_cancel: std.sync.Shared<std.sync.Mutex<std.tasks.CancelSource>>, panel_inbox: std.sync.Channel<desktop.PanelBg>, updates_box: std.sync.Shared<std.sync.Mutex<Vec<str>>>) needs { bloodpie.ai.Classifier, bloodpie.ai.ImageGen, bloodpie.ai.Transport, std.os.Libc, std.sys.Fs, std.sys.Process, http.Client, std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Env, bloodpie.ai.Deltas, std.sys.Stdio } {
     let before = app.composer.clone()
-    perform(mut app, move act, mut cmds, reader, mailbox, work_sink, cancel_box, steer_box, ui_box)
+    perform(mut app, move act, mut cmds, reader, mailbox, work_sink, cancel_box, steer_box, ui_box, panel_sink, panel_cancel, panel_inbox, updates_box)
+    if app.core.side_runner { let _posted = bloodpie.tuiapp.shell_post(mut app.core, side_sink, side_cancel) }
     desktop.after_act(mut app, before, steer_box)
 }
 
-priv fn perform(mut app: desktop.App, move act: desktop.Act, mut cmds: ui.Cmds<desktop.Act>, reader: std.os.Fd, mailbox: std.sync.Channel<bloodpie.tuiapp.Msg>, work_sink: std.sync.Sink<bloodpie.tuiapp.Work>, cancel_box: std.sync.Shared<std.sync.Mutex<std.tasks.CancelSource>>, steer_box: std.sync.Shared<std.sync.Mutex<Vec<str>>>, ui_box: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) needs { bloodpie.ai.Classifier, bloodpie.ai.ImageGen, bloodpie.ai.Transport, std.os.Libc, std.sys.Fs, std.sys.Process, http.Client, std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Env, bloodpie.ai.Deltas, std.sys.Stdio } {
+priv fn perform(mut app: desktop.App, move act: desktop.Act, mut cmds: ui.Cmds<desktop.Act>, reader: std.os.Fd, mailbox: std.sync.Channel<bloodpie.tuiapp.Msg>, work_sink: std.sync.Sink<bloodpie.tuiapp.Work>, cancel_box: std.sync.Shared<std.sync.Mutex<std.tasks.CancelSource>>, steer_box: std.sync.Shared<std.sync.Mutex<Vec<str>>>, ui_box: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>, panel_sink: std.sync.Sink<desktop.PanelJob>, panel_cancel: std.sync.Shared<std.sync.Mutex<std.tasks.CancelSource>>, panel_inbox: std.sync.Channel<desktop.PanelBg>, updates_box: std.sync.Shared<std.sync.Mutex<Vec<str>>>) needs { bloodpie.ai.Classifier, bloodpie.ai.ImageGen, bloodpie.ai.Transport, std.os.Libc, std.sys.Fs, std.sys.Process, http.Client, std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Env, bloodpie.ai.Deltas, std.sys.Stdio } {
     app.now_ms = bloodpie.cli.now_ms()
     let none = ui.Mods {}
     match move act {
         .Start => {
+            desktop.refresh_settings_catalogue(mut app)
+            desktop.refresh_signin_providers(mut app)
             desktop.refresh_project(mut app)
+            desktop.load_startup_notices(mut app, app.core.history.is_empty())
+            if app.panels.start_ext_pending && !app.core.exts.is_empty() {
+                app.panels.start_ext_pending = false
+                let _started = bloodpie.tuiapp.send_ext(app.core, work_sink, cancel_box, steer_box, ui_box, "start", "")
+            }
             cmds.focus(desktop.composer_id())
             if app.opening_page == "projects" { desktop.show_projects(mut app) }
             else if app.opening_page == "settings" { desktop.show_settings(mut app, app.tab) }
+            else if app.opening_page == "tree" { desktop.open_tree_panel(mut app, false) }
+            else if app.opening_page == "resume" { desktop.open_resume_panel(mut app) }
+            else if app.opening_page == "scoped" {
+                desktop.show_settings(mut app, 1)
+                app.panels.scoped_open = true
+                desktop.load_scoped_draft(mut app)
+            }
+            else if app.opening_page == "changelog" { desktop.open_changelog(mut app) }
             desktop.startup(mut app)
             if !app.opening_prompt.is_empty() {
                 app.composer = desktop.Buffer.of(app.opening_prompt)
@@ -680,10 +720,11 @@ priv fn perform(mut app: desktop.App, move act: desktop.Act, mut cmds: ui.Cmds<d
                 desktop.pull_input(mut app)
                 if action is .Quit { cmds.quit() }
             }
+            let _bg = desktop.drain_panel_bg(mut app, panel_inbox, updates_box, mut cmds)
             desktop.apply_pending_name(mut app)
             if finished { desktop.refresh_current_session(mut app) }
             if signing && !app.core.signing_in {
-                desktop.refresh_accounts(mut app)
+                desktop.refresh_signin_providers(mut app)
                 desktop.refresh_models(mut app)
             }
         },
@@ -895,21 +936,14 @@ priv fn perform(mut app: desktop.App, move act: desktop.Act, mut cmds: ui.Cmds<d
             cmds.focus(desktop.composer_id())
         },
         .SetTheme { light } => {
-            let cfg = bloodpie.config.load_settings(app.core.home)
-            cfg.theme = if light { "light" } else { "dark" }
-            app.light = light
-            app.core.theme_name = cfg.theme.clone()
-            desktop.store(mut app, cfg)
+            desktop.store_key(mut app, "theme", if light { "light" } else { "dark" })
         },
         .SetZoom { index } => {
             app.prefs.zoom = index
             desktop.save_prefs(app.core.agent_root, app.prefs)
         },
         .SetThinkingShown { on } => {
-            let cfg = bloodpie.config.load_settings(app.core.home)
-            cfg.hide_thinking_block = !on
-            app.core.hide_thinking = !on
-            desktop.store(mut app, cfg)
+            desktop.store_key(mut app, "hideThinkingBlock", if on { "false" } else { "true" })
         },
         .SetToolsExpanded { on } => {
             app.core.expand_tools = on
@@ -917,44 +951,27 @@ priv fn perform(mut app: desktop.App, move act: desktop.Act, mut cmds: ui.Cmds<d
             desktop.save_prefs(app.core.agent_root, app.prefs)
         },
         .SetCompaction { on } => {
-            let cfg = bloodpie.config.load_settings(app.core.home)
-            cfg.compaction_enabled = on
-            app.core.compact_on = on
-            desktop.store(mut app, cfg)
+            desktop.store_key(mut app, "compaction.enabled", if on { "true" } else { "false" })
         },
         .SetRetry { on } => {
-            let cfg = bloodpie.config.load_settings(app.core.home)
-            cfg.agent_retry_enabled = on
-            desktop.store(mut app, cfg)
+            desktop.store_key(mut app, "retry.enabled", if on { "true" } else { "false" })
         },
         .SetSteering { index } => {
-            let cfg = bloodpie.config.load_settings(app.core.home)
-            cfg.steering_mode = if index == 1 { "all" } else { "one-at-a-time" }
-            desktop.store(mut app, cfg)
+            desktop.store_key(mut app, "steeringMode", if index == 1 { "all" } else { "one-at-a-time" })
         },
         .SetFollowUp { index } => {
-            let cfg = bloodpie.config.load_settings(app.core.home)
-            cfg.follow_up_mode = if index == 1 { "all" } else { "one-at-a-time" }
-            desktop.store(mut app, cfg)
+            desktop.store_key(mut app, "followUpMode", if index == 1 { "all" } else { "one-at-a-time" })
         },
         .SetWarming { index } => {
-            let cfg = bloodpie.config.load_settings(app.core.home)
-            cfg.cache_warming = if index == 0 { "off" } else if index == 1 { "streaming" } else { "idle" }
-            desktop.store(mut app, cfg)
+            desktop.store_key(mut app, "cacheWarming", if index == 0 { "off" } else if index == 1 { "streaming" } else { "idle" })
         },
         .SetDefaultTrust { index } => {
-            let cfg = bloodpie.config.load_settings(app.core.home)
-            cfg.default_project_trust = if index == 1 { "always" } else if index == 2 { "never" } else { "ask" }
-            desktop.store(mut app, cfg)
+            desktop.store_key(mut app, "defaultProjectTrust", if index == 1 { "always" } else if index == 2 { "never" } else { "ask" })
         },
         .SetThinking { index } => {
             let levels = bloodpie.rpc.thinking_levels(app.core.model.clone())
             if index < levels.len() {
-                let level = levels[index].clone()
-                run_command(mut app, mut cmds, "/thinking $level", work_sink, cancel_box, steer_box, ui_box)
-                let cfg = bloodpie.config.load_settings(app.core.home)
-                cfg.default_thinking = level
-                desktop.store(mut app, cfg)
+                desktop.save_thinking_default(mut app, levels[index].clone())
             }
         },
         .ModelFilter { text } => {
@@ -962,38 +979,36 @@ priv fn perform(mut app: desktop.App, move act: desktop.Act, mut cmds: ui.Cmds<d
             desktop.refresh_models(mut app)
         },
         .SetModel { id } => {
-            run_command(mut app, mut cmds, "/model $id", work_sink, cancel_box, steer_box, ui_box)
-            if "${app.core.model.provider}/${app.core.model.id}" == id {
-                let cfg = bloodpie.config.load_settings(app.core.home)
-                cfg.default_provider = app.core.model.provider.clone()
-                cfg.default_model = app.core.model.id.clone()
-                desktop.store(mut app, cfg)
-            }
+            desktop.save_default_model(mut app, id)
         },
         .ProviderFilter { text } => app.provider_filter = text,
         .Connect { provider } => {
             app.provider_filter = ""
-            run_command(mut app, mut cmds, "/login $provider", work_sink, cancel_box, steer_box, ui_box)
-            cmds.focus(desktop.secret_id())
+            desktop.open_signin(mut app, provider)
         },
         .Disconnect { provider } => {
             run_command(mut app, mut cmds, "/logout $provider", work_sink, cancel_box, steer_box, ui_box)
-            desktop.refresh_accounts(mut app)
+            desktop.refresh_signin_providers(mut app)
             desktop.refresh_models(mut app)
         },
         .Trust { on } => {
             run_command(mut app, mut cmds, if on { "/trust on" } else { "/trust off" }, work_sink, cancel_box, steer_box, ui_box)
             run_command(mut app, mut cmds, "/reload", work_sink, cancel_box, steer_box, ui_box)
+            app.panels.trust_dismissed = false
+            desktop.refresh_settings_catalogue(mut app)
             desktop.refresh_project(mut app)
             app.ask_trust = false
             if app.page is .Chat { cmds.focus(desktop.composer_id()) }
         },
         .Reload => {
             run_command(mut app, mut cmds, "/reload", work_sink, cancel_box, steer_box, ui_box)
+            desktop.refresh_settings_catalogue(mut app)
+            desktop.refresh_signin_providers(mut app)
             desktop.refresh_project(mut app)
             desktop.startup(mut app)
             app.notice = "Reloaded."
         },
         .Chat { act } => desktop.chat_act(mut app, move act, mut cmds, work_sink, cancel_box, steer_box, ui_box),
+        .Panel { act } => desktop.panel_act(mut app, move act, mut cmds, panel_sink, panel_cancel, work_sink, cancel_box, steer_box, ui_box),
     }
 }
