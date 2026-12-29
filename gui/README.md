@@ -78,7 +78,9 @@ ARM64 with `scripts/build-gui.py --target linux-arm64`):
   `/usr/local/include/webgpu/`, `libwgpu_native.so` in `/usr/local/lib`, then
   `sudo ldconfig`. Blood rejects headers outside the package for a fetched
   dependency, so a directory under `/opt` does not work.
-- IBM Plex fonts (optional; the system font is used without them)
+- IBM Plex fonts for a source build (Debian and Ubuntu: `fonts-ibm-plex`). The
+  release packages carry their own copy in `fonts/` beside the program; without
+  either, the system font is used and some marks may not draw.
 
 ```sh
 printf '#!/bin/sh\nexec clang -DUI_LINUX_HAS_WGPU=1 "$@"\n' > wgpu-cc && chmod +x wgpu-cc

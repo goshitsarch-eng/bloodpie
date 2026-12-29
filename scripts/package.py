@@ -178,6 +178,8 @@ def sbom(upstream, blood, build, wgpu):
         components.append({"type": "library", "name": "wgpu-native", "version": wgpu,
                            "purl": f"pkg:github/gfx-rs/wgpu-native@v{wgpu}",
                            "licenses": [{"expression": "MIT OR Apache-2.0"}]})
+        # Shipped with the desktop app, which is what brings wgpu in too.
+        components.append({"type": "file", "name": "IBM Plex Sans and Mono", "licenses": [{"license": {"id": "OFL-1.1"}}]})
     return {"bomFormat": "CycloneDX", "specVersion": "1.5", "version": 1,
             "metadata": {"component": {"type": "application", "name": "bloodpie", "version": upstream,
                                        "purl": f"pkg:github/goshitsarch-eng/bloodpie@{build}"}},
@@ -235,6 +237,10 @@ def main():
         icon = ROOT / "gui/assets/bloodpie.svg"
         entry = ROOT / "gui/assets/bloodpie.desktop"
         own = [(desktop, "bloodpie-desktop", 0o755), (library, "libwgpu_native.so", 0o755)]
+        fonts = sorted((build_dir / "fonts").glob("*"))
+        if not any(f.suffix == ".ttf" for f in fonts):
+            sys.exit(f"{build_dir}: the desktop app needs its fonts in fonts/ beside it")
+        own += [(f, f"fonts/{f.name}", 0o644) for f in fonts]
         portable = own + [(ROOT / "catalog.json", "catalog.json", 0o644), (ROOT / "bloodpie-goal.py", "bloodpie-goal.py", 0o644),
                           (ROOT / "bloodpie_memory.py", "bloodpie_memory.py", 0o644), (icon, "bloodpie.svg", 0o644),
                           (entry, "bloodpie.desktop", 0o644), (ROOT / "gui/README.md", "README.md", 0o644),
@@ -252,7 +258,7 @@ def main():
         artifacts.append(deb(out, "bloodpie-desktop", upstream, build, arch, files, links,
                              ["bloodpie (= {deb})", f"libc6 (>= {glibc['desktop']})", "libwayland-client0", "libxkbcommon0",
                               "libxcb1", "libxcb-randr0", "libharfbuzz0b", "libfontconfig1", "libfreetype6", "libvulkan1"],
-                             ["fonts-ibm-plex", "mesa-vulkan-drivers"], summary))
+                             ["mesa-vulkan-drivers"], summary))
         artifacts.append(rpm(out, "bloodpie-desktop", upstream, build, arch, files, links,
                              ["bloodpie = {rpm}", f"glibc >= {glibc['desktop']}", "libwayland-client", "libxkbcommon", "libxcb",
                               "harfbuzz", "fontconfig", "freetype", "vulkan-loader"], summary))
