@@ -45,7 +45,7 @@ Still read from a project without trust, judged low risk: `AGENTS.md`/`CLAUDE.md
 | `bloodpie-tui` | 2.53 → 2.03 GiB | 12 → 9 s | 9.15 → 8.85 MB |
 | `bloodpie-chord` | 0.74 → 0.73 GiB | 4 → 4 s | 2.58 → 2.58 MB |
 
-Type check 14 s / 1.6 GiB. Unit tests: 114 at the baseline, 124 now, plus 15 for the desktop app. Session contracts, provider scenarios, 24 offline scenarios, model picker, login and a 1,003-turn terminal session all pass.
+Type check 14 s / 1.6 GiB. Unit tests: 114 at the baseline, 145 now, plus 16 for the desktop app. Session contracts, provider scenarios, 24 offline scenarios, model picker, login and a 1,003-turn terminal session all pass.
 
 `BLOOD_JOBS=1 BLOOD_THREADS=1 BLOOD_WORKERS=1` builds `bloodpie` with a 5.8 GiB peak, at more than twice the time. What is left is inherent size: 26k functions, with only `agent.run_tools` and `agent.run_hosted_traced` still compiled twice.
 
@@ -151,7 +151,7 @@ pkg/ui draws no title bar. GNOME's compositor (checked on Mutter 50.1, headless)
 
 1. Keep the words of a stopped reply too: the model is told it was stopped but not what it had said.
 2. Desktop on a real GPU and a physical desktop session (only software rendering on headless X11 and Wayland servers has run).
-3. Desktop memory: about 175 MB resident with software rendering, 219 MB after listing a 4 MB session.
+3. Desktop memory: about 200 MB resident idle with software rendering (measured by the interaction script at `ce4abf8`), 219 MB after listing a 4 MB session (measured earlier).
 
 ## Platform status
 
