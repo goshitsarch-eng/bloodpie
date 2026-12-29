@@ -14,6 +14,7 @@ MODES is a comma-separated list (use "plain" for none):
 Every message received is appended to RECORD_FILE as one JSON line.
 """
 import json
+import os
 import signal
 import sys
 import threading
@@ -114,6 +115,9 @@ def call_tool(rid, params):
         return {"content": [{"type": "text", "text": json.dumps(STATE["roots_reply"], sort_keys=True)}]}
     if name == "typed":
         return {"content": [], "structuredContent": {"n": 7}}
+    if name == "env":
+        seen = ["%s=%s" % (key, os.environ.get(key, "")) for key in ("AI_AGENT", "PI_CODING_AGENT", "EXTRA")]
+        return {"content": [{"type": "text", "text": " ".join(seen)}]}
     return {"content": [{"type": "text", "text": "unknown tool " + name}], "isError": True}
 
 
