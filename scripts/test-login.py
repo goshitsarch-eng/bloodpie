@@ -75,6 +75,9 @@ def run(binary, home, provider):
             capture.extend(os.read(master, 65536))
         assert KEY.encode() not in capture
 
+    # The empty composer's hint. The app draws its cursor over the first letter,
+    # so that letter arrives wrapped in colour codes of its own.
+    EMPTY_COMPOSER = b"essage or /command"
     try:
         expect(b"Enter sends")
         os.write(master, b"/login\r")
@@ -93,7 +96,7 @@ def run(binary, home, provider):
         os.write(master, b"\x1b[200~dummy with spaces\x1b[201~")
         expect(b"without spaces")
         os.write(master, b"\x03")
-        expect(b"Message or /command")
+        expect(EMPTY_COMPOSER)
         assert json.loads(auth.read_text()) == saved
         os.write(master, b"/login fixture\r")
         expect(b"Enter save")
@@ -103,8 +106,8 @@ def run(binary, home, provider):
         expect(b"FIRST-PART")
         finish.set()
         expect(b"LAST-PART")
-        if b"Message or /command" not in capture[capture.index(b"LAST-PART"):]:
-            expect(b"Message or /command")
+        if EMPTY_COMPOSER not in capture[capture.index(b"LAST-PART"):]:
+            expect(EMPTY_COMPOSER)
         # Use a fake browser and cancel at the local callback. No token exchange.
         with socket.socket() as check:
             check.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
