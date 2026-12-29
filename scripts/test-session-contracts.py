@@ -543,6 +543,44 @@ handlers = { probe = function(args) return "fixture-ran" end }
                 self.project_run(project, args, stdin)
                 self.assertTrue(marker.exists(), 'an approved project server did not start')
 
+    def session_files(self):
+        return set(self.home.rglob('*.jsonl'))
+
+    def test_rpc_turns_are_saved(self):
+        self.invoke('-p', 'first-turn')
+        original, = self.session_files()
+        self.rpc(dict(type='switch_session', sessionPath=str(original)), dict(type='prompt', message='second-turn'))
+        self.assertIn('second-turn', original.read_text(), 'a turn after switch_session was lost')
+        self.assertEqual(self.session_files(), {original})
+        # A conversation started over RPC gets one file, which --continue resumes.
+        self.rpc(dict(type='prompt', message='third-turn'), dict(type='prompt', message='fourth-turn'))
+        created, = self.session_files() - {original}
+        self.assertIn('third-turn', created.read_text())
+        self.assertIn('fourth-turn', created.read_text())
+        self.invoke('--continue', '-p', 'fifth-turn')
+        self.assertIn('fifth-turn', created.read_text())
+
+    def test_rpc_fork_leaves_the_original_session(self):
+        self.invoke('-p', 'kept-turn')
+        original, = self.session_files()
+        self.invoke('--continue', '-p', 'dropped-turn')
+        before = original.read_bytes()
+        switch = dict(type='switch_session', sessionPath=str(original))
+        listed = self.rpc(switch, dict(type='get_fork_messages'))[1]['data']['messages']
+        second = next(m['entryId'] for m in listed if m['text'] == 'dropped-turn')
+        self.rpc(switch, dict(type='fork', entryId=second), dict(type='prompt', message='forked-turn'))
+        self.assertEqual(original.read_bytes(), before, 'fork rewrote the original')
+        forked, = self.session_files() - {original}
+        text = forked.read_text()
+        self.assertIn('kept-turn', text)
+        self.assertIn('forked-turn', text)
+        self.assertNotIn('dropped-turn', text)
+
+    def test_rpc_no_session_writes_nothing(self):
+        self.rpc(dict(type='prompt', message='unsaved-turn'), dict(type='set_session_name', name='unsaved-name'),
+                 flags=('--no-session',))
+        self.assertEqual(self.session_files(), set())
+
     def capture_provider(self):
         """A local provider that records request bodies, and refuses them."""
         from http.server import BaseHTTPRequestHandler, HTTPServer
