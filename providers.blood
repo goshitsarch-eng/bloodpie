@@ -2039,7 +2039,7 @@ pub fn parse_buffered(model: bloodpie.ai.Model, body: Vec<u8>) -> bloodpie.ai.Me
 }
 
 /// Streaming accumulator for SSE deltas (pure; unit-tested with recorded events).
-pub struct SseAcc { problem: str = "", text: str = "", tool_id: str = "", tool_name: str = "", tool_args: str = "", done: bool = false, in_tokens: u64 = 0, out_tokens: u64 = 0, cache_read: u64 = 0, cache_write: u64 = 0, thinking_text: str = "", thinking_sig: str = "", status: str = "", calls: Vec<bloodpie.ai.Content> = [], cache_write_1h: u64 = 0, reasoning: u64 = 0, resp_model: str = "", resp_id: str = "", reasoning_items: Vec<str> = [], reasoning_texts: Vec<str> = [], custom_tool: bool = false }
+pub struct SseAcc { tool_index: u64 = 0, problem: str = "", text: str = "", tool_id: str = "", tool_name: str = "", tool_args: str = "", done: bool = false, in_tokens: u64 = 0, out_tokens: u64 = 0, cache_read: u64 = 0, cache_write: u64 = 0, thinking_text: str = "", thinking_sig: str = "", status: str = "", calls: Vec<bloodpie.ai.Content> = [], cache_write_1h: u64 = 0, reasoning: u64 = 0, resp_model: str = "", resp_id: str = "", reasoning_items: Vec<str> = [], reasoning_texts: Vec<str> = [], custom_tool: bool = false }
 
 /// Mistral 9-char tool-call id derivation (Pi deriveMistralToolCallId).
 pub fn mistral_tool_call_id(id: str) -> str {
@@ -2239,11 +2239,38 @@ fn mistral_usage(uc: std.json.Cursor) -> bloodpie.ai.Usage {
     out
 }
 
+/// The message of an in-stream `{"error": …}` value.
+priv fn stream_error(root: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    let .Some(err) = root.get_field("error")? else { return .None }
+    match err.kind()? {
+        .Null => .None,
+        .Str => .Some(err.as_str()?),
+        _ => {
+            let kind = err.opt_str("type")? ?? ""
+            let message = err.opt_str("message")? ?? "the provider reported an error"
+            .Some(if kind.is_empty() { message } else { "$message ($kind)" })
+        },
+    }
+}
+
+/// One reply may carry several tool calls: a new index or id starts the next.
+priv fn start_call(mut acc: SseAcc, index: Option<u64>, id: str) {
+    let other_index = if index is .Some(i) { i != acc.tool_index } else { false }
+    if other_index || (!id.is_empty() && !acc.tool_id.is_empty() && id != acc.tool_id) {
+        finish_stream_call(mut acc)
+        acc.tool_id = ""
+        acc.tool_args = ""
+    }
+    if index is .Some(i) { acc.tool_index = i }
+    if !id.is_empty() { acc.tool_id = id.clone() }
+}
+
 /// Mistral SSE chunk: choices[0].delta content string|chunks + tool_calls.
 pub fn sse_mistral_event(mut acc: SseAcc, data: str) -> str {
     if data == "[DONE]" { acc.done = true; return "" }
     try {
         let root = std.json.Cursor.new(std.bytes.of_str(data.clone()).view_of())
+        if stream_error(root.clone())? is .Some(message) { acc.problem = message; return "" }
         if acc.resp_id.is_empty() { acc.resp_id = root.opt_str("id")? ?? "" }
         if acc.resp_model.is_empty() { acc.resp_model = root.opt_str("model")? ?? "" }
         match root.get_field("usage")? {
@@ -2252,7 +2279,9 @@ pub fn sse_mistral_event(mut acc: SseAcc, data: str) -> str {
         }
         let choice = root.field("choices")?.index(0)?
         let fr = choice.opt_str("finish_reason")? ?? ""
+        if !fr.is_empty() { acc.done = true }
         if fr == "length" || fr == "model_length" { acc.status = "incomplete" }
+        if fr == "error" { acc.problem = "the model stopped with an error" }
         let delta = choice.field("delta")?
         let out = ""
         match delta.get_field("content")? {
@@ -2299,8 +2328,8 @@ pub fn sse_mistral_event(mut acc: SseAcc, data: str) -> str {
                     match w.next_elem()? {
                         .Some(tc) => {
                             let cid = tc.opt_str("id")? ?? ""
-                            if !cid.is_empty() && cid != "null" { acc.tool_id = cid.clone() }
-                            if acc.tool_id.is_empty() { acc.tool_id = mistral_tool_call_id("toolcall:$g") }
+                            start_call(mut acc, tc.opt_u64("index")?, if cid == "null" { "" } else { cid })
+                            if acc.tool_id.is_empty() { acc.tool_id = mistral_tool_call_id("toolcall:${acc.calls.len()}") }
                             match tc.get_field("function")? {
                                 .Some(f) => {
                                     let nm = f.opt_str("name")? ?? ""
@@ -2327,6 +2356,7 @@ pub fn sse_openai_event(mut acc: SseAcc, data: str) -> str {
     if data == "[DONE]" { acc.done = true; return "" }
     try {
         let root = std.json.Cursor.new(std.bytes.of_str(data.clone()).view_of())
+        if stream_error(root.clone())? is .Some(message) { acc.problem = message; return "" }
         if acc.resp_model.is_empty() { acc.resp_model = root.opt_str("model")? ?? "" }
         if acc.resp_id.is_empty() { acc.resp_id = root.opt_str("id")? ?? "" }
         if root.get_field("usage")? is .Some(uc) {
@@ -2339,7 +2369,11 @@ pub fn sse_openai_event(mut acc: SseAcc, data: str) -> str {
                 acc.reasoning = cd.opt_u64("reasoning_tokens")? ?? acc.reasoning
             }
         }
-        let delta = root.field("choices")?.index(0)?.field("delta")?
+        let choice = root.field("choices")?.index(0)?
+        let finish = choice.opt_str("finish_reason")? ?? ""
+        if !finish.is_empty() { acc.done = true }
+        if finish == "length" { acc.status = "incomplete" }
+        let delta = choice.field("delta")?
         // Reasoning deltas (DeepSeek reasoning_content, llama.cpp/OpenRouter
         // reasoning) accumulate as thinking, never as visible text.
         let rc = delta.opt_str("reasoning_content")? ?? ""
@@ -2348,15 +2382,17 @@ pub fn sse_openai_event(mut acc: SseAcc, data: str) -> str {
         let t = delta.opt_str("content")? ?? ""
         if !t.is_empty() { acc.text.push(t.clone()) }
         if delta.get_field("tool_calls")? is .Some(calls) {
-            let first_call = try calls.index(0)
-            if first_call is .Ok(call) {
-                let id = call.opt_str("id")? ?? ""
-                if !id.is_empty() { acc.tool_id = id }
+            loop (n: u64 = 0) {
+                if n > 64 { break }
+                let .Ok(call) = try calls.index(n) else { break }
+                start_call(mut acc, call.opt_u64("index")?, call.opt_str("id")? ?? "")
                 if call.get_field("function")? is .Some(f) {
-                    let n = f.opt_str("name")? ?? ""
-                    if !n.is_empty() { acc.tool_name.push(n) }
+                    let name = f.opt_str("name")? ?? ""
+                    // Some servers repeat the whole name, others send it in pieces.
+                    if !name.is_empty() && name != acc.tool_name { acc.tool_name.push(name) }
                     acc.tool_args.push(f.opt_str("arguments")? ?? "")
                 }
+                continue(n + 1)
             }
         }
         t
@@ -2511,17 +2547,31 @@ pub fn sse_google_event(mut acc: SseAcc, data: str) -> str {
             acc.in_tokens = if prompt_n >= cached { prompt_n - cached } else { 0 }
             acc.out_tokens = (um.opt_u64("candidatesTokenCount")? ?? 0) + (um.opt_u64("thoughtsTokenCount")? ?? 0)
         }
-        let parts = root.field("candidates")?.index(0)?.field("content")?.field("parts")?
+        if stream_error(root.clone())? is .Some(message) { acc.problem = message; return "" }
+        if acc.resp_id.is_empty() { acc.resp_id = root.opt_str("responseId")? ?? "" }
+        let candidate = root.field("candidates")?.index(0)?
+        // Read first: the last chunk may carry a reason and no content.
+        let finish = candidate.opt_str("finishReason")? ?? ""
+        if !finish.is_empty() {
+            acc.done = true
+            if finish == "MAX_TOKENS" { acc.status = "incomplete" }
+            else if finish != "STOP" { acc.problem = "the model stopped early: $finish" }
+        }
+        let parts = candidate.field("content")?.field("parts")?
         let out = ""
         loop (n: u64 = 0) {
             let item = try parts.index(n)
             match item {
                 .Ok(part) => {
                     let t = part.opt_str("text")? ?? ""
-                    if !t.is_empty() { acc.text.push(t.clone()); out.push(t) }
+                    let signature = part.opt_str("thoughtSignature")? ?? ""
+                    if part.opt_bool("thought")? ?? false {
+                        acc.thinking_text.push(t)
+                        if !signature.is_empty() { acc.thinking_sig = signature }
+                    } else if !t.is_empty() { acc.text.push(t.clone()); out.push(t) }
                     if part.get_field("functionCall")? is .Some(fc) {
-                        acc.tool_name = fc.opt_str("name")? ?? ""
-                        acc.tool_id = "$n"
+                        let id = if acc.resp_id.is_empty() { "call_${acc.calls.len()}" } else { "call_${acc.resp_id}_${acc.calls.len()}" }
+                        acc.calls.push(move bloodpie.ai.Content.ToolCall { id, name: fc.opt_str("name")? ?? "", arguments: raw_field(fc.clone(), "args")?, thought_sig: part.opt_str("thoughtSignature")? ?? "" })
                     }
                     continue(n + 1)
                 },
@@ -2541,6 +2591,7 @@ pub fn sse_interactions_event(mut acc: SseAcc, data: str) -> str {
     try {
         let root = std.json.Cursor.new(std.bytes.of_str(data.clone()).view_of())
         let kind = root.opt_str("event_type")? ?? ""
+        if stream_error(root.clone())? is .Some(message) { acc.problem = message; return "" }
         if kind == "interaction.completed" {
             acc.done = true
             if root.get_field("interaction")? is .Some(inter) {
@@ -2641,8 +2692,8 @@ pub fn parse_eventstream(bytes: Vec<u8>, mut acc: SseAcc) -> (Vec<str>, u64) {
     while at + 12 <= bytes.len() {
         let total = be_u32(bytes.clone(), at)
         if total < 16 || at + total > bytes.len() { break }
-        if crc32_ieee(bytes.slice(at, at + 8)) != be_u32(bytes.clone(), at + 8) { acc.done = true; break }
-        if crc32_ieee(bytes.slice(at, at + total - 4)) != be_u32(bytes.clone(), at + total - 4) { acc.done = true; break }
+        if crc32_ieee(bytes.slice(at, at + 8)) != be_u32(bytes.clone(), at + 8) { acc.problem = "corrupt event stream"; break }
+        if crc32_ieee(bytes.slice(at, at + total - 4)) != be_u32(bytes.clone(), at + total - 4) { acc.problem = "corrupt event stream"; break }
         let hlen = be_u32(bytes.clone(), at + 4)
         let ev_type = bedrock_event_type(bytes.slice(at + 12, at + 12 + hlen))
         let payload = std.text.from_utf8(bytes.slice(at + 12 + hlen, at + total - 4)) catch { std.Malformed { .. } => "" }
@@ -2672,8 +2723,12 @@ pub fn sse_bedrock_event(mut acc: SseAcc, ev_type: str, payload: str) -> str {
                 acc.tool_name = tu.opt_str("name")? ?? ""
             }
             ""
+        } else if ev_type == "contentBlockStop" {
+            finish_stream_call(mut acc)
+            ""
         } else if ev_type == "messageStop" {
             acc.done = true
+            if (root.opt_str("stopReason")? ?? "") == "max_tokens" { acc.status = "incomplete" }
             ""
         } else if ev_type == "metadata" {
             if root.get_field("usage")? is .Some(uc) {
@@ -2715,6 +2770,12 @@ pub fn sse_anthropic_event(mut acc: SseAcc, data: str) -> str {
             }
             ""
         } else if kind == "message_delta" {
+            if root.get_field("delta")? is .Some(change) {
+                let why = change.opt_str("stop_reason")? ?? ""
+                if !why.is_empty() { acc.done = true }
+                if why == "max_tokens" || why == "model_context_window_exceeded" { acc.status = "incomplete" }
+                if why == "refusal" { acc.problem = "the model declined to answer (stop reason: refusal)" }
+            }
             if root.get_field("usage")? is .Some(uc) {
                 let o = uc.opt_u64("output_tokens")? ?? 0
                 if o > acc.out_tokens { acc.out_tokens = o }
@@ -2769,6 +2830,43 @@ pub fn sse_finish(acc: SseAcc) -> bloodpie.ai.Message {
     }
     let has_call = !acc.calls.is_empty() || !acc.tool_name.is_empty()
     bloodpie.ai.Message { role: .Assistant, content, response_model: acc.resp_model.clone(), response_id: acc.resp_id.clone(), stop: if acc.status == "incomplete" { .Length } else if has_call { .ToolUse } else { .Stop }, usage: bloodpie.ai.Usage { input: acc.in_tokens, output: acc.out_tokens, cache_read: acc.cache_read, cache_write: acc.cache_write, total: acc.in_tokens + acc.out_tokens + acc.cache_read + acc.cache_write, cache_write_1h: acc.cache_write_1h, reasoning: acc.reasoning } }
+}
+
+/// What a body that was neither a stream nor a reply says went wrong, if it can.
+priv fn buffered_problem(body: Vec<u8>) -> str {
+    let i: u64 = 0
+    while i < body.len() && (body[i] == 32u8 || body[i] == 10u8 || body[i] == 13u8 || body[i] == 9u8) { i += 1 }
+    if i < body.len() && body[i] == 60u8 { return "the server sent a web page instead of a reply; check the base URL" }
+    try {
+        let root = std.json.Cursor.new(body.view_of())
+        stream_error(root)? ?? ""
+    } catch {
+        std.json.Bad { .. } => "",
+    }
+}
+
+test "tool calls stay apart and a cut stream is not a reply" {
+    let openai = SseAcc {}
+    let _a = sse_openai_event(mut openai, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"a\",\"function\":{\"name\":\"bash\",\"arguments\":\"{}\"}}]}}]}")
+    let _b = sse_openai_event(mut openai, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"b\",\"function\":{\"name\":\"bash\",\"arguments\":\"{}\"}}]}}]}")
+    assert !openai.done
+    let _c = sse_openai_event(mut openai, "{\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}")
+    assert openai.done
+    assert sse_finish(openai).content.len() == 2
+
+    let google = SseAcc {}
+    let _d = sse_google_event(mut google, "{\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"read\",\"args\":{\"path\":\"x\"}}}]},\"finishReason\":\"STOP\"}]}")
+    assert google.done
+    let calls = sse_finish(google).content
+    assert calls.len() == 1
+    match calls[0] {
+        .ToolCall { arguments, .. } => assert arguments.contains("\"path\""),
+        _ => assert false,
+    }
+
+    let cut = SseAcc {}
+    let _e = sse_anthropic_event(mut cut, "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"}}")
+    assert cut.done && sse_finish(cut).stop is .Length
 }
 
 fn http_stream(keys: Vec<(str, str)>, model: bloodpie.ai.Model, system: str, messages: Vec<bloodpie.ai.Message>, tools: Vec<bloodpie.ai.ToolDecl>, opts: bloodpie.ai.Options, retry_max: u64 = 2, retry_delay_ms: u64 = 500, timeout_ms: u64 = 3600000, idle_ms: u64 = 0, retention: str = "", root: str = "") -> bloodpie.ai.Message needs { std.sys.Fs, http.Client, std.sys.Clock, bloodpie.ai.Deltas, std.tasks.Tasks } fails { bloodpie.ai.ProviderError } {
@@ -2878,9 +2976,14 @@ fn http_stream(keys: Vec<(str, str)>, model: bloodpie.ai.Model, system: str, mes
                 if !text.is_empty() { bloodpie.ai.Deltas.delta(text) }
                 return m
             },
-            .Err(_) => {}
+            .Err(_) => {
+                let problem = buffered_problem(body)
+                if !problem.is_empty() { fail bloodpie.ai.ProviderError { message: problem } }
+            }
         }
     }
+    // A dropped connection must not pass for a short answer.
+    if !aborted && !acc.done { fail bloodpie.ai.ProviderError { message: "stream ended without a complete reply" } }
     let fin = bloodpie.ai.stamp_provenance(sse_finish(acc), model.clone())
     if aborted { fin.stop = .Aborted }
     fin
