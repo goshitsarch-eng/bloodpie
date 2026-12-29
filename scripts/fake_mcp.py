@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Minimal MCP stdio server fixture for bloodpie's MCP client test."""
-import sys, json
+import sys, json, time
 
 for line in sys.stdin:
     line = line.strip()
@@ -29,4 +29,7 @@ for line in sys.stdin:
     else:
         out = {}
     if rid is not None:
+        # Real servers take their time and send notifications first.
+        time.sleep(0.2)
+        print(json.dumps({"jsonrpc": "2.0", "method": "notifications/message", "params": {"data": "result"}}), flush=True)
         print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": out}), flush=True)

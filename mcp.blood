@@ -203,6 +203,7 @@ pub struct McpError { message: str }
 
 /// One connected MCP server (stdio JSON-RPC, newline-delimited).
 pub struct Client {
+    last_log: str = "",
     server: str,
     child: std.sys.IoChild,
     buf: std.bytes.Bytes,
@@ -215,6 +216,30 @@ pub struct Client {
 
 fn rpc_request(id: u64, method: str, params_json: str) -> str {
     "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params_json}\n"
+}
+
+/// Seconds to wait for a server to answer, and for one of its tools to finish.
+const REPLY_S: u64 = 30
+const TOOL_S: u64 = 300
+
+/// Reads what the server logged, keeping the last line: unread stderr would pile
+/// up for as long as the server runs.
+priv fn drain_stderr(mut c: Client, wait_ns: u64) needs { std.sys.Process } {
+    let chunk = std.bytes.Bytes.new()
+    // Nothing to read is reported as a timeout, which is the usual case.
+    let got: Option<u64> = try c.child.read_stderr_within(mut chunk, wait_ns)
+    if (got ?? 0) == 0 { return }
+    let text = chunk.to_str() catch { std.Malformed { .. } => "" }
+    for line in text.lines() {
+        let said = line.trim()
+        if !said.is_empty() { c.last_log = "${said}" }
+    }
+}
+
+/// Why a server that stopped talking says it did.
+priv fn last_words(mut c: Client) -> str needs { std.sys.Process } {
+    drain_stderr(mut c, 200_000_000)
+    if c.last_log.is_empty() { "" } else { ": ${c.last_log}" }
 }
 
 fn read_line(mut c: Client, timeout_s: u64) -> str needs { std.sys.Process } fails { McpError } {
@@ -230,31 +255,62 @@ fn read_line(mut c: Client, timeout_s: u64) -> str needs { std.sys.Process } fai
             if line.trim().is_empty() { continue(round) }
             break line
         }
-        if waited >= timeout_s * 20 { fail McpError { message: "mcp ${c.server}: timeout" } }
-        let n = c.child.read_stdout_within(mut c.buf, 50_000_000) catch { std.sys.IoError { .. } => fail McpError { message: "mcp ${c.server}: read failed" } }
-        if n == 0 { waited += 1 }
+        if std.tasks.scope_cancelled() { fail McpError { message: "mcp ${c.server}: cancelled" } }
+        if waited >= timeout_s * 20 { fail McpError { message: "mcp ${c.server}: no reply after ${timeout_s}s" } }
+        // 0 means the server closed its output; a timeout only that it is busy.
+        match try c.child.read_stdout_within(mut c.buf, 50_000_000) {
+            .Ok(n) => if n == 0 { fail McpError { message: "mcp ${c.server}: the server exited${last_words(mut c)}" } },
+            .Err(e) => if e.kind is .TimedOut { waited += 1 } else { fail McpError { message: "mcp ${c.server}: read failed (${e.kind.message()})" } },
+        }
+        drain_stderr(mut c, 0)
         continue(round + 1)
     }
 }
 
-fn call(mut c: Client, method: str, params_json: str) -> str needs { std.sys.Process } fails { McpError } {
+/// What to do with a line while waiting for the reply to request `id`: `.None`
+/// means it is that reply, otherwise the text to send back ("" for nothing).
+priv fn not_reply(line: str, id: u64) -> Option<str> {
+    let parsed: Option<Option<str>> = try {
+        let root = std.json.Cursor.new(std.bytes.of_str(line.clone()).view_of())
+        match root.get_field("method")? {
+            .None => if (root.opt_u64("id")? ?? 0) == id { .None } else { .Some("") },
+            .Some(method) => match root.get_field("id")? {
+                .None => .Some(""),
+                .Some(asked) => {
+                    let raw = std.bytes.to_str(asked.raw()?) catch { std.Malformed { .. } => "null" }
+                    let answer = if method.as_str()? == "ping" { "\"result\":{}" } else { "\"error\":{\"code\":-32601,\"message\":\"method not found\"}" }
+                    .Some("{\"jsonrpc\":\"2.0\",\"id\":$raw,$answer}\n")
+                },
+            },
+        }
+    }
+    parsed ?? .Some("")
+}
+
+fn call(mut c: Client, method: str, params_json: str, timeout_s: u64) -> str needs { std.sys.Process } fails { McpError } {
     let id = c.next_id
     c.next_id += 1
-    c.child.write_all(std.bytes.of_str(rpc_request(id, method, params_json)).view_of()) catch { std.sys.IoError { .. } => fail McpError { message: "mcp ${c.server}: write failed" } }
+    c.child.write_all(std.bytes.of_str(rpc_request(id, method, params_json)).view_of()) catch { std.sys.IoError { .. } => fail McpError { message: "mcp ${c.server}: the server exited${last_words(mut c)}" } }
     loop (guard: u64 = 0) {
-        if guard > 64 { fail McpError { message: "mcp ${c.server}: no response to $method" } }
-        let line = read_line(mut c, 30)?
-        // Skip notifications (no id) until our response arrives.
-        if line.contains("\"result\"") || line.contains("\"error\"") { break line }
+        if guard > 100_000 { fail McpError { message: "mcp ${c.server}: no response to $method" } }
+        let line = read_line(mut c, timeout_s)?
+        // Notifications, the server's own requests and late replies to abandoned
+        // calls are passed over.
+        match not_reply(line, id) {
+            .None => break line,
+            .Some(answer) => if !answer.is_empty() {
+                c.child.write_all(std.bytes.of_str(answer).view_of()) catch { std.sys.IoError { .. } => fail McpError { message: "mcp ${c.server}: write failed" } }
+            },
+        }
         continue(guard + 1)
     }
 }
 
 fn handshake(mut c: Client) needs { std.sys.Process } fails { McpError } {
     let init = "{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"bloodpie\",\"version\":\"0.1.0\"}}"
-    let _resp = call(mut c, "initialize", init)?
+    let _resp = call(mut c, "initialize", init, REPLY_S)?
     c.child.write_all(std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n").view_of()) catch { std.sys.IoError { .. } => fail McpError { message: "mcp ${c.server}: notify failed" } }
-    let list = call(mut c, "tools/list", "{}")?
+    let list = call(mut c, "tools/list", "{}", REPLY_S)?
     c.tools = parse_tools(c.server.clone(), list)
 }
 
@@ -326,7 +382,7 @@ fn schema_of(t: std.json.Cursor) -> str {
 /// Call a tool by its bare MCP name; returns concatenated text content.
 pub fn Client.call_tool(mut c: Client, bare_name: str, args_json: str) -> bloodpie.tools.Result needs { std.sys.Process } {
     try {
-        let resp = call(mut c, "tools/call", "{\"name\":\"$bare_name\",\"arguments\":$args_json}")?
+        let resp = call(mut c, "tools/call", "{\"name\":\"$bare_name\",\"arguments\":$args_json}", TOOL_S)?
         bloodpie.tools.Result { text: parse_call_result(resp.clone()), is_error: resp.contains("\"isError\":true") }
     } catch {
         McpError { message } => bloodpie.tools.Result { text: message, is_error: true },
@@ -354,7 +410,7 @@ pub fn parse_call_result(response_json: str) -> str {
 /// Generic request passthrough (resources/prompts/etc.); returns result text fields joined.
 pub fn Client.request(mut c: Client, method: str, params_json: str) -> bloodpie.tools.Result needs { std.sys.Process } {
     try {
-        let resp = call(mut c, method, params_json)?
+        let resp = call(mut c, method, params_json, REPLY_S)?
         bloodpie.tools.Result { text: resp, is_error: resp.contains("\"error\"") }
     } catch {
         McpError { message } => bloodpie.tools.Result { text: message, is_error: true },
@@ -642,7 +698,7 @@ pub fn connect_all_in(configs: Vec<ServerConfig>, root: str = "") -> Pool needs 
         } else {
             match try Client.connect(cfg.clone()) {
                 .Ok(client) => pool.stdio.push(move client),
-                .Err(e) => std.sys.Stdio.eprintln("bloodpie: mcp ${cfg.name}: ${e.message}"),
+                .Err(e) => std.sys.Stdio.eprintln("bloodpie: ${e.message}"),
             }
         }
     }
@@ -798,6 +854,14 @@ test "mcp naming" {
     assert rt[0].env.len() == 1 && rt[0].headers.len() == 1
 }
 
+test "only our own reply answers a request" {
+    assert not_reply("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}", 2) is .None
+    assert not_reply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}", 2) is .Some(_)
+    assert not_reply("Server listening", 2) is .Some(_)
+    let pong = not_reply("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}", 7) ?? ""
+    assert pong.contains("\"id\":7") && pong.contains("\"result\"")
+}
+
 test "mcp client vs fake server" {
     provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
         let cfg = ServerConfig { name: "fake", command: "python3", args: ["scripts/fake_mcp.py"] }
@@ -815,6 +879,11 @@ test "mcp client vs fake server" {
         let prompts = pool_request(mut pool, "fake", "prompts/list", "{}")
         assert prompts.text.contains("greet")
         Pool.close(move pool)
+        // A server that dies says why instead of appearing to time out.
+        match try Client.connect(ServerConfig { name: "gone", command: "python3", args: ["-c", "import sys; sys.exit('missing token')"] }) {
+            .Ok(other) => { Client.close(move other); assert false },
+            .Err(e) => assert e.message.contains("exited") && e.message.contains("missing token"),
+        }
     }
 }
 
