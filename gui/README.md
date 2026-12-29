@@ -22,6 +22,14 @@ The screenshots use the offline provider, which echoes the prompt.
 - `--screenshot` renders one frame to a PNG without opening a window, then exits.
 - `BLOODPIE_HTTP=0` runs offline, as for the terminal program.
 
+## Project trust
+
+A project's MCP servers, extensions, skills and prompt files are used only once
+you trust it, as in the terminal UI. The app uses the saved decision. Started
+from a terminal in a project with no decision, it asks there before the window
+opens. Started from a menu, it leaves the project untrusted; run `bloodpie` once
+in the project to decide.
+
 ## Keys
 
 | Key | Action |
