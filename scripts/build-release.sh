@@ -7,6 +7,8 @@ mkdir -p "$out"
 export BLOOD_CC=clang-19
 blood pkg fetch
 blood check
+python3 scripts/check-persistence-lint.py
+python3 scripts/test-package.py
 blood test
 blood build bloodpie.main -o "$out/bloodpie"
 blood build bloodpie.tuiapp.main -o "$out/bloodpie-tui"
