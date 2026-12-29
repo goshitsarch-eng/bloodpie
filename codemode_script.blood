@@ -37,6 +37,15 @@ const CHARS_PER_TOKEN: u64 = 4
 const SCRIPT_STEPS: u64 = 100_000_000
 const SCRIPT_MEMORY: u64 = 268_435_456
 
+/// Characters of JSON one stored value may have, and all stored keys and
+/// values together (Pi `MAX_STORE_VALUE_CHARS`, `MAX_STORE_TOTAL_CHARS`).
+const MAX_STORE_VALUE: u64 = 262144
+const MAX_STORE_TOTAL: u64 = 1048576
+const STORE_HINT: str = "store() is for small state such as IDs or summaries. Show images with image(), keep large data in variables, or write it to a file with a tool."
+
+/// The type of the session entries that hold what scripts stored (Pi `CODEMODE_STORE_ENTRY_TYPE`).
+const STORE_ENTRY: str = "codemode-store"
+
 const OPTIONS_FIELDS: str = "`max_output_tokens` and `timeout_ms`"
 const IMAGE_EXPECTS: str = "image expects a non-empty image URL string, an object with image_url, or an image block { type: \"image\", data, mimeType }"
 
@@ -45,6 +54,8 @@ const IMAGE_EXPECTS: str = "image expects a non-empty image URL string, an objec
 const SCRIPT_PRELUDE: str = r##"
 local host_tools, host_call, host_text, host_console, host_print, host_image, host_exit = __cm_tools, __cm_call, __cm_text, __cm_console, __cm_print, __cm_image, __cm_exit
 __cm_tools, __cm_call, __cm_text, __cm_console, __cm_print, __cm_image, __cm_exit = nil, nil, nil, nil, nil, nil, nil
+local host_batch, host_store, host_load, host_encode, host_decode = __cm_batch, __cm_store, __cm_load, __cm_encode, __cm_decode
+__cm_batch, __cm_store, __cm_load, __cm_encode, __cm_decode = nil, nil, nil, nil, nil
 
 local function comparable(name)
   return (string.gsub(string.lower(name), "[^a-z0-9]", ""))
@@ -181,6 +192,10 @@ function text(value) host_text(value) end
 function image(value) host_image(value) end
 function exit() host_exit() end
 function print(...) host_print(...) end
+function parallel(calls) return host_batch(calls) end
+function store(key, value) host_store(key, value) end
+function load(key) return host_load(key) end
+json = { encode = function(value) return host_encode(value) end, decode = function(text) return host_decode(text) end }
 console = {}
 for _, level in ipairs({ "log", "info", "warn", "error", "debug" }) do
   console[level] = function(...) host_console(...) end
@@ -190,7 +205,7 @@ models = { classifiers = models_classifiers, classify = models_classify, images 
 
 /// The host functions of a script run, each a global until the prelude takes it.
 priv fn script_fns() -> Vec<str> {
-    ["__cm_tools", "__cm_call", "__cm_text", "__cm_console", "__cm_print", "__cm_image", "__cm_exit", "store", "load", "models_classifiers", "models_classify", "models_images", "models_generate_images"]
+    ["__cm_tools", "__cm_call", "__cm_text", "__cm_console", "__cm_print", "__cm_image", "__cm_exit", "__cm_batch", "__cm_store", "__cm_load", "__cm_encode", "__cm_decode", "models_classifiers", "models_classify", "models_images", "models_generate_images"]
 }
 
 /// Makes `vm` the sandbox of a model-written script.
@@ -221,6 +236,33 @@ pub fn tool_identifier(name: str) -> str {
 priv fn find_tool(tools: Vec<bloodpie.ai.ToolDecl>, name: str) -> Option<bloodpie.ai.ToolDecl> {
     for t in tools { if t.name == name { return .Some(t.clone()) } }
     .None
+}
+
+/// A name as the names scripts write are compared: lowercase letters and
+/// digits. `Delete-File`, `delete_file` and `deleteFile` compare equal.
+priv fn comparable(name: str) -> str {
+    let out = ""
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte((b + 32) & 127)
+        } else if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
+            out.push_byte(b & 127)
+        }
+    }
+    out
+}
+
+/// The tool a name a script wrote means (Pi `findToolNamed`): the tool of
+/// that name, else the tool with that identifier, else the only tool that
+/// differs from it in case and punctuation alone.
+priv fn tool_named(tools: Vec<bloodpie.ai.ToolDecl>, name: str) -> Option<bloodpie.ai.ToolDecl> {
+    if find_tool(tools, name) is .Some(exact) { return .Some(exact) }
+    for t in tools { if tool_identifier(t.name) == name { return .Some(t.clone()) } }
+    let wanted = comparable(name)
+    let close: Vec<bloodpie.ai.ToolDecl> = []
+    for t in tools { if comparable(t.name) == wanted { close.push(move t.clone()) } }
+    if close.len() == 1 { close.get_cloned(0) } else { .None }
 }
 
 /// `text` as a JSON string.
@@ -424,7 +466,7 @@ priv fn run_calls(bridge: std.sync.Shared<std.sync.Mutex<ToolBridge>>, calls: Ve
     let sent: Vec<u64> = []
     let request = "["
     for call in calls {
-        let .Some(tool) = find_tool(catalog, call.0) else {
+        let .Some(tool) = tool_named(catalog, call.0) else {
             outcomes.push(move failed("Unknown tool \"${call.0}\""))
             continue
         }
@@ -596,8 +638,231 @@ priv fn show_image(bridge: std.sync.Shared<std.sync.Mutex<ToolBridge>>, v: lua.V
     }
 }
 
+/// `parallel(calls)`: runs several tool calls as one request, so the agent
+/// runs them together as it runs several calls of one model reply. Each call
+/// is `{ "tool", args }` (or `{ name = "tool", args = args }`). Returns one
+/// table per call, in order: `{ status = "fulfilled", value = v }` or
+/// `{ status = "rejected", reason = "why" }`, like Pi's `Promise.allSettled`.
+priv fn run_parallel(bridge: std.sync.Shared<std.sync.Mutex<ToolBridge>>, wanted: lua.Value) -> lua.Value needs { std.sys.Clock } fails { lua.Error } {
+    let expects = "parallel() expects a list of calls, each { \"tool_name\", args }"
+    let .Table(entries) = wanted else { fail lua.Error.host(expects) }
+    let calls: Vec<(str, lua.Value)> = []
+    if !entries.is_empty() {
+        let .Some(order) = list_order(entries) else { fail lua.Error.host(expects) }
+        for at in order {
+            let call = entries[at].value
+            if !(call is .Table(_)) { fail lua.Error.host(expects) }
+            let name = lua.Value.Nil
+            let args = lua.Value.Nil
+            if call is .Table(parts) {
+                for part in parts {
+                    if part.key == lua.Value.Num(1.0) || part.key == lua.Value.from_str("name") { name = part.value.clone() }
+                    if part.key == lua.Value.Num(2.0) || part.key == lua.Value.from_str("args") { args = part.value.clone() }
+                }
+            }
+            if !(name is .Str(_)) { fail lua.Error.host(expects) }
+            calls.push(move (show(name), args))
+        }
+    }
+    let settled: Vec<lua.Value> = []
+    for outcome in run_calls(bridge, calls)? {
+        if outcome.ok {
+            settled.push(move lua.Value.Table([field("status", move lua.Value.from_str("fulfilled")), field("value", move outcome.value.clone())]))
+        } else {
+            settled.push(move lua.Value.Table([field("status", move lua.Value.from_str("rejected")), field("reason", move lua.Value.from_str(outcome.error))]))
+        }
+    }
+    list(move settled)
+}
+
+/// One line of a session file as `(id, parent id, store data)`: the data of
+/// a `codemode-store` entry, empty for any other entry.
+priv fn session_record(line: str) -> (str, str, str) fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(line)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let id = cur.opt_str("id")? ?? ""
+    let parent = cur.opt_str("parentId")? ?? ""
+    if !line.contains(STORE_ENTRY) || (cur.opt_str("customType")? ?? "") != STORE_ENTRY { return (id, parent, "") }
+    let data = match cur.get_field("data")? {
+        .Some(found) => std.text.from_utf8_lossy(found.raw()?),
+        .None => "",
+    }
+    (id, parent, data)
+}
+
+priv fn store_set(mut map: Vec<(str, str)>, key: str, json: str) {
+    for i in 0..map.len() {
+        if map[i].0 == key {
+            map[i] = (key.clone(), json.clone())
+            return
+        }
+    }
+    map.push(move (key.clone(), json.clone()))
+}
+
+priv fn store_remove(mut map: Vec<(str, str)>, key: str) {
+    let kept: Vec<(str, str)> = []
+    for e in map { if e.0 != key { kept.push(move e.clone()) } }
+    map.clear()
+    for e in kept { map.push(move e.clone()) }
+}
+
+/// Applies the data of one `codemode-store` entry, `{"set":{…},"delete":[…]}`:
+/// the deletes, then the sets. Data of another shape changes nothing more.
+priv fn store_apply(mut map: Vec<(str, str)>, data: str) {
+    let bytes = std.bytes.of_str(data)
+    let _read: Result<(), std.json.Bad> = try {
+        let root = std.json.Cursor.new(bytes.view_of())
+        if root.get_field("delete")? is .Some(deleted) {
+            let keys = deleted
+            loop {
+                let .Some(key) = keys.next_elem()? else { break }
+                store_remove(mut map, key.as_str()?)
+            }
+        }
+        if root.get_field("set")? is .Some(set) {
+            let members = set
+            loop {
+                let .Some(member) = members.next_field()? else { break }
+                store_set(mut map, member.key_str()?, std.text.from_utf8_lossy(member.value.raw()?))
+            }
+        }
+    }
+}
+
+/// The store a script starts with (Pi `readCodemodeStore`), as key and JSON
+/// text: the `codemode-store` entries on the session's branch, oldest first,
+/// then what scripts of this process stored that the file does not hold. The
+/// branch is the one the file's last entry is on: the one a new entry joins.
+/// A write of this process that the file holds on another branch is left out.
+priv fn read_store(ui: std.sync.Shared<std.sync.Mutex<UiState>>, session_file: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let pending: Vec<str> = []
+    std.sync.Shared.with_mutex<UiState, ()>(ui, { mut st => for w in st.script_store { if w.0 == session_file { pending.push(move w.1.clone()) } } })
+    let text = if session_file.is_empty() {
+        ""
+    } else {
+        match try std.sys.Fs.read(session_file) {
+            .Ok(bytes) => std.text.from_utf8_lossy(bytes),
+            .Err(_) => "",
+        }
+    }
+    // Entries follow their parents in the file, so one pass backwards from the
+    // last entry along the parent links finds the branch. `saved` gets every
+    // store entry of the file, newest first, and whether it is on the branch.
+    let lines = text.lines()
+    let saved: Vec<(str, bool)> = []
+    let want = ""
+    let found_leaf = false
+    let at = lines.len()
+    while at > 0 {
+        at -= 1
+        let .Ok(record) = try session_record(lines[at]) else { continue }
+        if record.0.is_empty() { continue }
+        if !found_leaf {
+            found_leaf = true
+            want = record.0.clone()
+        }
+        let on_branch = record.0 == want
+        if on_branch { want = record.1.clone() }
+        if !record.2.is_empty() { saved.push(move (record.2.clone(), on_branch)) }
+    }
+    // Each write of this process is paired with its entry in the file, if the
+    // file holds it by now.
+    let paired: Vec<bool> = []
+    while paired.len() < saved.len() { paired.push(false) }
+    let applies: Vec<bool> = []
+    let from = saved.len()
+    for data in pending {
+        let hit = from
+        let j = from
+        while j > 0 {
+            j -= 1
+            if saved[j].0 == data {
+                hit = j
+                break
+            }
+        }
+        if hit < from {
+            from = hit
+            paired[hit] = true
+            applies.push(saved[hit].1)
+        } else {
+            applies.push(true)
+        }
+    }
+    let map: Vec<(str, str)> = []
+    let i = saved.len()
+    while i > 0 {
+        i -= 1
+        if saved[i].1 && !paired[i] { store_apply(mut map, saved[i].0) }
+    }
+    for k in 0..pending.len() { if applies[k] { store_apply(mut map, pending[k]) } }
+    map
+}
+
+/// Reads the session's store into `store` the first time a script uses it.
+priv fn open_store(bridge: std.sync.Shared<std.sync.Mutex<ToolBridge>>, store: std.sync.Shared<std.sync.Mutex<Vec<(str, str)>>>, ui: std.sync.Shared<std.sync.Mutex<UiState>>) needs { std.sys.Fs } {
+    let loaded = true
+    let file = ""
+    std.sync.Shared.with_mutex<ToolBridge, ()>(bridge, { mut b =>
+        loaded = b.store_loaded
+        b.store_loaded = true
+        file = b.session_file.clone()
+    })
+    if loaded { return }
+    let map = read_store(ui, file)
+    std.sync.Shared.with_mutex<Vec<(str, str)>, ()>(store, { mut v => for e in map { v.push(move e.clone()) } })
+}
+
+/// `store(key, value)`: keeps a JSON value for later scripts of the session;
+/// `nil` deletes the key. The write reaches the session only when the script
+/// succeeds.
+priv fn store_value(bridge: std.sync.Shared<std.sync.Mutex<ToolBridge>>, store: std.sync.Shared<std.sync.Mutex<Vec<(str, str)>>>, key_value: lua.Value, value: lua.Value) fails { lua.Error } {
+    if !(key_value is .Str(_)) { fail lua.Error.host("store() key must be a string") }
+    let key = show(key_value)
+    let json = ""
+    if !value.is_nil() {
+        let .Some(encoded) = json_of(value) else { fail lua.Error.host("store(${quoted(key)}) value is not JSON-serializable") }
+        let size = encoded.char_count()
+        if size > MAX_STORE_VALUE { fail lua.Error.host("store(${quoted(key)}) value has $size characters of JSON, more than the limit of $MAX_STORE_VALUE. $STORE_HINT") }
+        json = encoded
+    }
+    let full = false
+    std.sync.Shared.with_mutex<Vec<(str, str)>, ()>(store, { mut v =>
+        if value.is_nil() {
+            store_remove(mut v, key)
+        } else {
+            let total: u64 = key.char_count() + json.char_count()
+            for e in v { if e.0 != key { total += e.0.char_count() + e.1.char_count() } }
+            if total > MAX_STORE_TOTAL { full = true } else { store_set(mut v, key, json) }
+        }
+    })
+    if full { fail lua.Error.host("store is full: stored values would exceed $MAX_STORE_TOTAL characters of JSON. Delete keys with store(key, nil). $STORE_HINT") }
+    std.sync.Shared.with_mutex<ToolBridge, ()>(bridge, { mut b =>
+        for i in 0..b.store_writes.len() {
+            if b.store_writes[i].0 == key {
+                b.store_writes[i] = (key.clone(), json.clone(), value.is_nil())
+                return
+            }
+        }
+        b.store_writes.push(move (key.clone(), json.clone(), value.is_nil()))
+    })
+}
+
+/// The data of the session entry that records a script's writes to the
+/// store: `{"set":{key: value, …},"delete":[key, …]}`. Empty without writes.
+priv fn store_entry_data(writes: Vec<(str, str, bool)>) -> str {
+    if writes.is_empty() { return "" }
+    let set: Vec<str> = []
+    let deleted: Vec<str> = []
+    for w in writes {
+        if w.2 { deleted.push(move quoted(w.0)) } else { set.push(move "${quoted(w.0)}:${w.1}") }
+    }
+    "{\"set\":{${std.text.join(set, ",")}},\"delete\":[${std.text.join(deleted, ",")}]}"
+}
+
 /// A script's call into the host (`__cm_*`, see `SCRIPT_PRELUDE`).
-priv fn script_host(name: str, args: Vec<lua.Value>, bridge: std.sync.Shared<std.sync.Mutex<ToolBridge>>) -> Vec<lua.Value> needs { std.sys.Clock } fails { lua.Error } {
+priv fn script_host(name: str, args: Vec<lua.Value>, bridge: std.sync.Shared<std.sync.Mutex<ToolBridge>>, store: std.sync.Shared<std.sync.Mutex<Vec<(str, str)>>>, ui: std.sync.Shared<std.sync.Mutex<UiState>>) -> Vec<lua.Value> needs { std.sys.Clock, std.sys.Fs } fails { lua.Error } {
     stop_check(bridge)?
     match name {
         "__cm_tools" => [tools_value(bridge)],
@@ -625,6 +890,41 @@ priv fn script_host(name: str, args: Vec<lua.Value>, bridge: std.sync.Shared<std
             show_image(bridge, args.get_cloned(0) ?? lua.Value.Nil)?
             []
         },
+        "__cm_batch" => [run_parallel(bridge, args.get_cloned(0) ?? lua.Value.Nil)?],
+        "__cm_store" => {
+            open_store(bridge, store, ui)
+            store_value(bridge, store, args.get_cloned(0) ?? lua.Value.Nil, args.get_cloned(1) ?? lua.Value.Nil)?
+            []
+        },
+        "__cm_load" => {
+            let key = args.get_cloned(0) ?? lua.Value.Nil
+            if !(key is .Str(_)) { fail lua.Error.host("load() key must be a string") }
+            open_store(bridge, store, ui)
+            let wanted = show(key)
+            let json = ""
+            std.sync.Shared.with_mutex<Vec<(str, str)>, ()>(store, { mut v => for e in v { if e.0 == wanted { json = e.1.clone() } } })
+            if json.is_empty() { return [lua.Value.Nil] }
+            let bytes = std.bytes.of_str(json)
+            match try lua_of_json(std.json.Cursor.new(bytes.view_of())) {
+                .Ok(value) => [value],
+                .Err(_) => [lua.Value.Nil],
+            }
+        },
+        "__cm_encode" => {
+            let .Some(encoded) = json_of(args.get_cloned(0) ?? lua.Value.Nil) else { fail lua.Error.host("json.encode() value is not JSON-serializable") }
+            [lua.Value.from_str(encoded)]
+        },
+        "__cm_decode" => {
+            let source = args.get_cloned(0) ?? lua.Value.Nil
+            if !(source is .Str(_)) { fail lua.Error.host("json.decode() expects a string of JSON") }
+            let text = show(source)
+            if (try std.json.Value.parse(text)) is .Err(bad) { fail lua.Error.host("json.decode() could not read the text: ${bad.format()}") }
+            let bytes = std.bytes.of_str(text)
+            match try lua_of_json(std.json.Cursor.new(bytes.view_of())) {
+                .Ok(value) => [value],
+                .Err(bad) => fail lua.Error.host("json.decode() could not read the text: ${bad.format()}"),
+            }
+        },
         "__cm_exit" => {
             // Ends the script as a success: what it printed so far is its output.
             std.sync.Shared.with_mutex<ToolBridge, ()>(bridge, { mut b => b.stop = "exit" })
@@ -649,10 +949,14 @@ pub fn script_tools(offered: Vec<bloodpie.ai.ToolDecl>, searchable: Vec<bloodpie
     out
 }
 
-/// The bridge of one `codemode` call: `call_id` is the call's id and `tools`
-/// what its script may call (`script_tools`).
-pub fn script_bridge(call_id: str, code: str, cwd: str, home: str, tools: Vec<bloodpie.ai.ToolDecl>) -> ToolBridge {
-    ToolBridge { active: true, code: code.clone(), cwd: cwd.clone(), agent_root: home.clone(), call_id: call_id.clone(), catalog: tools.clone() }
+/// The bridge of one `codemode` call: `call_id` is the call's id, `tools`
+/// what its script may call (`script_tools`), and `session_env` the session's
+/// environment lines (`PI_SESSION_FILE=…`).
+pub fn script_bridge(call_id: str, code: str, cwd: str, home: str, tools: Vec<bloodpie.ai.ToolDecl>, session_env: Vec<str> = []) -> ToolBridge {
+    // The session file's entries hold what earlier scripts stored.
+    let session_file = ""
+    for line in session_env { if line.starts_with("PI_SESSION_FILE=") { session_file = line["PI_SESSION_FILE=".len()..line.len()].clone() } }
+    ToolBridge { active: true, code: code.clone(), cwd: cwd.clone(), agent_root: home.clone(), call_id: call_id.clone(), catalog: tools.clone(), session_file }
 }
 
 /// Tells the script the turn was aborted; true once it was. The script ends at
@@ -1150,7 +1454,8 @@ pub fn run_script(code: str, cwd: str, move ui: std.sync.Shared<std.sync.Mutex<U
     })
     let out = std.sync.Shared.new_mutex<Vec<str>>([])
     defer std.sync.Shared.release_mutex(move out)
-    let store = std.sync.Shared.new_mutex<Vec<(str, str)>>(load_store(cwd))
+    // The session's store is read when the script first uses it.
+    let store = std.sync.Shared.new_mutex<Vec<(str, str)>>([])
     defer std.sync.Shared.release_mutex(move store)
     let notes = std.sync.Shared.new_mutex<Vec<str>>([])
     defer std.sync.Shared.release_mutex(move notes)
@@ -1168,9 +1473,6 @@ pub fn run_script(code: str, cwd: str, move ui: std.sync.Shared<std.sync.Mutex<U
             .Err(e) => .Err(e),
         }
     }
-    let entries: Vec<(str, str)> = []
-    std.sync.Shared.with_mutex<Vec<(str, str)>, ()>(store, { mut v => for e in v { entries.push(move e.clone()) } })
-    save_store(cwd, entries)
     let items: Vec<(str, str)> = []
     let images: Vec<(str, str)> = []
     let calls: Vec<(str, str)> = []
@@ -1178,7 +1480,11 @@ pub fn run_script(code: str, cwd: str, move ui: std.sync.Shared<std.sync.Mutex<U
     let nested: Vec<str> = []
     let nested_done = true
     let stop = ""
+    let session_file = ""
+    let writes = ""
     std.sync.Shared.with_mutex<ToolBridge, ()>(bridge, { mut b =>
+        session_file = b.session_file.clone()
+        writes = store_entry_data(b.store_writes)
         items = b.items.clone()
         images = b.images_out.clone()
         calls = b.calls.clone()
@@ -1212,6 +1518,13 @@ pub fn run_script(code: str, cwd: str, move ui: std.sync.Shared<std.sync.Mutex<U
         },
     }
     let ok = problem.is_empty()
+    // What the script stored lasts only when it succeeded: an entry of the
+    // session records it, and later scripts of this turn see it at once.
+    let drafts = take_appended(appended)
+    if ok && !writes.is_empty() {
+        drafts.push(move "{\"type\":\"custom\",\"customType\":\"$STORE_ENTRY\",\"data\":$writes}")
+        std.sync.Shared.with_mutex<UiState, ()>(ui, { mut st => st.script_store.push(move (session_file.clone(), writes.clone())) })
+    }
     let pieces = format_output(items, images)
     if !ok { pieces.push(move text_piece("Script error:\n$problem\n\n${call_summary(calls)}")) }
     let cut = truncate_output(join_text(pieces), source.max_output_tokens)
@@ -1223,7 +1536,18 @@ pub fn run_script(code: str, cwd: str, move ui: std.sync.Shared<std.sync.Mutex<U
     let text = "${if ok { "Script completed" } else { "Script failed" }}\nWall time ${std.text.fmt_f64_fixed((std.sys.Clock.now() - started).to_f64() / 1000000000.0, 1)} seconds\nOutput:\n"
     for part in join_text(texts) { text.push(part.text) }
     let details = "{\"calls\":[${std.text.join(rows, ",")}]${if cut.1.is_empty() { "" } else { ",\"fullOutputPath\":${quoted(cut.1)}" }}}"
-    bloodpie.tools.Result { text, is_error: !ok, appended: take_appended(appended), nested_calls: nested, nested_complete: nested_done, details, usage: bridge_usage(bridge), images, truncated: !cut.1.is_empty(), full_output_path: cut.1.clone() }
+    bloodpie.tools.Result { text, is_error: !ok, appended: drafts, nested_calls: nested, nested_complete: nested_done, details, usage: bridge_usage(bridge), images, truncated: !cut.1.is_empty(), full_output_path: cut.1.clone() }
+}
+
+/// Runs `code` as a `codemode` call of the session saved in `session`, with
+/// the interface state `ui`, and returns the result and the session entries
+/// the call drafted.
+priv fn session_script(code: str, session: str, ui: std.sync.Shared<std.sync.Mutex<UiState>>) -> (bloodpie.ai.Message, Vec<str>) needs { bloodpie.ai.Classifier, bloodpie.ai.ImageGen, std.sys.Fs, std.sys.Process, http.Client, std.tasks.Tasks, bloodpie.ai.Deltas, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let call = bloodpie.ai.Message { role: .Assistant, content: [bloodpie.ai.Content.ToolCall { id: "c1", name: "codemode", arguments: "{\"code\":${quoted(code)}}" }] }
+    let pool = bloodpie.mcp.Pool.empty()
+    defer bloodpie.mcp.Pool.close(move pool)
+    let results = bloodpie.agent.run_tools(call, "/", mut pool, [], "sh", [], "", false, .Some(ui.share()), [], [], .None, true, 0, 0, 0, ["PI_SESSION_FILE=$session"], "")?
+    (results.0[0].clone(), results.1.clone())
 }
 
 /// Runs `code` as the model's `codemode` call runs: through the agent's tool runner.
@@ -1363,10 +1687,6 @@ test "a script without a session has no tools" {
         let bad = run_script("error('boom')", "/", ui_new(""))
         assert bad.is_error
         assert bad.text.contains("Script failed")
-        let put = run_script("store('k', 'persisted-7')", "/", ui_new(""))
-        assert !put.is_error
-        let got = run_script("text('loaded=' .. load('k'))", "/", ui_new(""))
-        assert got.text.contains("loaded=persisted-7")
     }
 }
 
@@ -1547,5 +1867,126 @@ test "image() takes a checked image into the result" {
             assert bad.is_error && bad.images.is_empty()
             assert bad.text.contains("Script error:\n${case.1}\n\nNo tool calls were made.")
         }
+    }
+}
+
+test "store() keeps JSON values in the session, on its branch" {
+    provide { bloodpie.ai.Faux, bloodpie.ai.NoDeltas, std.sys.MemFs, std.sys.Process.Test, std.sys.Dns.Memory, std.sys.Poll.Test, std.sys.TlsRoots.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), std.sys.SystemStdio, std.sys.SystemEnv, bloodpie.ai.FauxClassifier, bloodpie.ai.FauxImageGen } {
+        // A session whose last entry, 3, follows 1: entry 2 is another branch.
+        let head = "{\"type\":\"session\",\"version\":3,\"id\":\"h\",\"timestamp\":\"2026-01-01T00:00:00.000Z\",\"cwd\":\"/\"}\n"
+        let one = "{\"type\":\"custom\",\"id\":\"1\",\"parentId\":\"h\",\"timestamp\":\"2026-01-01T00:00:01.000Z\",\"customType\":\"codemode-store\",\"data\":{\"set\":{\"a\":1,\"gone\":\"x\",\"t\":{\"n\":[1,2]}},\"delete\":[]}}\n"
+        let two = "{\"type\":\"custom\",\"id\":\"2\",\"parentId\":\"1\",\"timestamp\":\"2026-01-01T00:00:02.000Z\",\"customType\":\"codemode-store\",\"data\":{\"set\":{\"side\":\"branch\"},\"delete\":[]}}\n"
+        let three = "{\"type\":\"custom\",\"id\":\"3\",\"parentId\":\"1\",\"timestamp\":\"2026-01-01T00:00:03.000Z\",\"customType\":\"codemode-store\",\"data\":{\"set\":{\"b\":\"two\"},\"delete\":[\"gone\"]}}\n"
+        std.sys.write_text("/s.jsonl", "$head$one$two$three")?
+        let ui = ui_new("")
+        defer std.sync.Shared.release_mutex(move ui)
+        let seen = session_script("return { load('a'), load('b'), load('t').n[2], tostring(load('gone')), tostring(load('side')) }", "/s.jsonl", ui)?
+        assert bloodpie.ai.message_text(seen.0).ends_with("Output:\n[1,\"two\",2,\"nil\",\"nil\"]")
+        assert seen.1.is_empty()
+        // What a script stores is one entry of the session, written when it succeeds.
+        let wrote = session_script("store('c', { deep = { 1, 2 } })\nstore('a', nil)\nstore('c', { deep = { 1, 2, 3 } })\nreturn load('c').deep[3]", "/s.jsonl", ui)?
+        assert !wrote.0.is_error && bloodpie.ai.message_text(wrote.0).ends_with("Output:\n3")
+        let draft = "{\"type\":\"custom\",\"customType\":\"codemode-store\",\"data\":{\"set\":{\"c\":{\"deep\":[1,2,3]}},\"delete\":[\"a\"]}}"
+        assert wrote.1.len() == 1 && wrote.1[0] == draft
+        // The next script sees it before the host has saved the session.
+        let next = session_script("return tostring(load('a')) .. json.encode(load('c'))", "/s.jsonl", ui)?
+        assert bloodpie.ai.message_text(next.0).ends_with("Output:\nnil{\"deep\":[1,2,3]}")
+        // A failed script stores nothing; one that leaves with exit() does.
+        let lost = session_script("store('z', 1)\nerror('stop')", "/s.jsonl", ui)?
+        assert lost.0.is_error && lost.1.is_empty()
+        let left = session_script("store('y', true)\nexit()", "/s.jsonl", ui)?
+        assert !left.0.is_error && left.1.len() == 1
+        assert left.1[0] == "{\"type\":\"custom\",\"customType\":\"codemode-store\",\"data\":{\"set\":{\"y\":true},\"delete\":[]}}"
+        let after = session_script("return { tostring(load('z')), load('y') }", "/s.jsonl", ui)?
+        assert bloodpie.ai.message_text(after.0).ends_with("Output:\n[\"nil\",true]")
+        // A new process knows what the file holds: nothing of the unsaved writes.
+        let fresh = ui_new("")
+        defer std.sync.Shared.release_mutex(move fresh)
+        let cold = session_script("return { load('a'), tostring(load('c')) }", "/s.jsonl", fresh)?
+        assert bloodpie.ai.message_text(cold.0).ends_with("Output:\n[1,\"nil\"]")
+        // The host saves the drafted entry; the file then answers for it, and
+        // the process that wrote it does not count it twice.
+        let .Some(entry) = bloodpie.session.entry_from_draft(draft) else { assert false; return }
+        let line = bloodpie.session.entry_to_pi_json(bloodpie.session.reid(move entry, "4", "3"))
+        std.sys.write_text("/s.jsonl", "$head$one$two$three$line\n")?
+        let saved = session_script("return { tostring(load('a')), load('c').deep[1], load('b') }", "/s.jsonl", fresh)?
+        assert bloodpie.ai.message_text(saved.0).ends_with("Output:\n[\"nil\",1,\"two\"]")
+        let same = session_script("return { tostring(load('a')), load('c').deep[1], load('y') }", "/s.jsonl", ui)?
+        assert bloodpie.ai.message_text(same.0).ends_with("Output:\n[\"nil\",1,true]")
+        // Back on the other branch, the write saved on this one is not seen.
+        std.sys.write_text("/s.jsonl", "$head$one$three$line\n$two")?
+        let other = session_script("return { load('a'), load('side'), tostring(load('c')), tostring(load('b')) }", "/s.jsonl", fresh)?
+        assert bloodpie.ai.message_text(other.0).ends_with("Output:\n[1,\"branch\",\"nil\",\"nil\"]")
+    }
+}
+
+test "store() and load() check keys, values and sizes" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Fixed, bloodpie.ai.NoDeltas, bloodpie.ai.FauxClassifier } {
+        let hint = "store() is for small state such as IDs or summaries. Show images with image(), keep large data in variables, or write it to a file with a tool."
+        let cases: Vec<(str, str)> = [
+            ("store(1, 'x')", "store() key must be a string"),
+            ("store(nil, 'x')", "store() key must be a string"),
+            ("load({})", "load() key must be a string"),
+            ("store('f', function() end)", "store(\"f\") value is not JSON-serializable"),
+            ("store('big', string.rep('x', 262143))", "store(\"big\") value has 262145 characters of JSON, more than the limit of 262144. $hint"),
+            ("local v = string.rep('x', 262141)\nfor i = 1, 4 do store('k' .. i, v) end", "store is full: stored values would exceed 1048576 characters of JSON. Delete keys with store(key, nil). $hint"),
+        ]
+        for case in cases {
+            let bad = run_script(case.0, "/", ui_new(""))
+            assert bad.is_error
+            assert bad.text.contains("Script error:\n${case.1}\n\nNo tool calls were made.")
+        }
+        // A value at the limit fits, a refused write changes nothing, and a
+        // deleted key makes room.
+        let fits = run_script("local v = string.rep('x', 262141)\nfor i = 1, 3 do store('k' .. i, v) end\nlocal ok, why = pcall(store, 'k4', v)\nstore('k1', nil)\nstore('k4', v)\nreturn { ok, #load('k4'), tostring(load('k1')), why }", "/", ui_new(""))
+        assert !fits.is_error
+        assert fits.text.contains("Output:\n[false,262141,\"nil\",\"store is full: ")
+        let edge = run_script("store('edge', string.rep('x', 262142))\nreturn #load('edge')", "/", ui_new(""))
+        assert !edge.is_error && edge.text.ends_with("Output:\n262142")
+        // Without a session a script starts with an empty store.
+        let ui = ui_new("")
+        defer std.sync.Shared.release_mutex(move ui)
+        let put = run_script("store('k', { n = 7 })", "/", ui.share())
+        assert !put.is_error && put.appended.len() == 1
+        let got = run_script("return load('k').n", "/", ui.share())
+        assert got.text.ends_with("Output:\n7")
+        let none = run_script("return tostring(load('k'))", "/", ui_new(""))
+        assert none.text.ends_with("Output:\nnil")
+    }
+}
+
+test "parallel() runs several tool calls as one batch" {
+    provide { bloodpie.ai.Faux, bloodpie.ai.NoDeltas, std.sys.MemFs, std.sys.Process.Test, std.sys.Dns.Memory, std.sys.Poll.Test, std.sys.TlsRoots.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), std.sys.SystemStdio, std.sys.SystemEnv, bloodpie.ai.FauxClassifier, bloodpie.ai.FauxImageGen } {
+        std.sys.write_text("/a.txt", "first")?
+        let reply = script_turn("local r = parallel({ { 'read', { path = '/a.txt' } }, { 'read', { path = '/missing.txt' } }, { name = 'write', args = { path = '/b.txt', content = 'made' } }, { 'nope', {} } })\ntext(#r .. ' ' .. r[1].status .. ':' .. r[1].value)\ntext(r[2].status .. ':' .. tostring(r[2].value) .. ':' .. tostring(r[2].reason ~= nil))\ntext(r[3].status)\ntext(r[4].status .. ':' .. r[4].reason)")?
+        let said = bloodpie.ai.message_text(reply)
+        assert !reply.is_error
+        assert said.contains("4 fulfilled:first")
+        assert said.contains("rejected:nil:true")
+        assert said.contains("rejected:Unknown tool \"nope\"")
+        assert std.sys.Fs.read_text("/b.txt")? == "made"
+        // One record per call that reached the agent, in order.
+        assert reply.nested_calls.contains("\"id\":\"c1/1\",\"name\":\"read\"")
+        assert reply.nested_calls.contains("\"id\":\"c1/2\",\"name\":\"read\"")
+        assert reply.nested_calls.contains("\"id\":\"c1/3\",\"name\":\"write\"")
+        assert !reply.nested_calls.contains("\"id\":\"c1/4\"")
+        let none = script_turn("return #parallel({})")?
+        assert bloodpie.ai.message_text(none).ends_with("Output:\n0")
+        let wrong = script_turn("return parallel('read')")?
+        assert wrong.is_error && bloodpie.ai.message_text(wrong).contains("parallel() expects a list of calls, each { \"tool_name\", args }")
+        let unnamed = script_turn("return parallel({ { { path = '/a.txt' } } })")?
+        assert unnamed.is_error && bloodpie.ai.message_text(unnamed).contains("parallel() expects a list of calls")
+    }
+}
+
+test "json.encode and json.decode cross between Lua values and JSON text" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Fixed, bloodpie.ai.NoDeltas, bloodpie.ai.FauxClassifier } {
+        let r = run_script("text(json.encode({ 1, 'two', true, { k = 1.5 } }))\nlocal v = json.decode('{\"k\":[1,{\"z\":null,\"w\":\"x\"}],\"s\":\"t\"}')\ntext(v.k[1] .. v.k[2].w .. v.s .. tostring(v.k[2].z))\nlocal ok, why = pcall(json.decode, 'nope')\ntext(tostring(ok) .. ' ' .. why)\nlocal ok2, why2 = pcall(json.encode, function() end)\ntext(tostring(ok2) .. ' ' .. why2)\ntext(tostring(pcall(json.decode, 5)))", "/", ui_new(""))
+        assert !r.is_error
+        assert r.text.contains("==> text 1/5 <==\n[1,\"two\",true,{\"k\":1.5}]\n")
+        assert r.text.contains("==> text 2/5 <==\n1xtnil\n")
+        assert r.text.contains("==> text 3/5 <==\nfalse json.decode() could not read the text: ")
+        assert r.text.contains("==> text 4/5 <==\nfalse json.encode() value is not JSON-serializable\n")
+        assert r.text.contains("==> text 5/5 <==\nfalse")
     }
 }
