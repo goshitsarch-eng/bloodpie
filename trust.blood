@@ -1,0 +1,382 @@
+/// Project trust store, prompt options, and decision flow (Pi
+/// `core/trust-manager.ts` and `core/project-trust.ts`).
+///
+/// The terminal and desktop front ends share these helpers for `/trust`, the
+/// start-up trust prompt, untrusted-project warnings, and `/reload` auto-save.
+namespace bloodpie.trust
+
+/// One update to `trust.json`; `.None` removes the entry for `path`.
+pub struct TrustUpdate {
+    path: str,
+    decision: Option<bool> = .None,
+}
+
+/// One choice in the interactive trust prompt or `/trust` selector.
+pub struct TrustOption {
+    label: str,
+    trusted: bool,
+    updates: Vec<TrustUpdate> = [],
+    saved_path: str = "",
+}
+
+/// Outcome of `resolve_decision`.
+pub struct TrustVerdict {
+    trusted: bool,
+    /// Path where the decision was inherited from (`""` when not from store).
+    inherited_from: str = "",
+    /// Error/warning messages collected along the way (store or extension).
+    notes: Vec<str> = [],
+}
+
+/// Canonical absolute path for trust-store keys (follows symlinks).
+pub fn canonical_dir(cwd: str) -> str needs { std.sys.Fs } {
+    let real: Option<str> = try std.sys.Fs.resolve(cwd.clone())
+    real ?? std.path.normalize(cwd)
+}
+
+/// Canonical parent folder of `cwd`, or `.None` at the filesystem root.
+pub fn parent_dir(cwd: str) -> Option<str> needs { std.sys.Fs } {
+    let cur = canonical_dir(cwd)
+    if cur.is_empty() || cur == "/" { return .None }
+    let trimmed = if cur.ends_with("/") { cur[0..cur.len() - 1].clone() } else { cur }
+    let slash = trimmed.rfind("/") ?? std.u64.MAX
+    if slash == std.u64.MAX { return .None }
+    if slash == 0 { .Some("/") } else { .Some(trimmed[0..slash].clone()) }
+}
+
+/// Pi's interactive trust prompt options (with optional session-only entries).
+priv fn options(cwd: str, include_session_only: bool = true) -> Vec<TrustOption> needs { std.sys.Fs } {
+    let cur = canonical_dir(cwd)
+    let out: Vec<TrustOption> = [
+        TrustOption {
+            label: "Trust",
+            trusted: true,
+            updates: [TrustUpdate { path: cur.clone(), decision: .Some(true) }],
+            saved_path: cur.clone(),
+        },
+    ]
+    if parent_dir(cur.clone()) is .Some(parent) {
+        out.push(move TrustOption {
+            label: "Trust parent folder ($parent)",
+            trusted: true,
+            updates: [
+                TrustUpdate { path: parent.clone(), decision: .Some(true) },
+                TrustUpdate { path: cur.clone(), decision: .None },
+            ],
+            saved_path: parent,
+        })
+    }
+    if include_session_only {
+        out.push(move TrustOption { label: "Trust (this session only)", trusted: true })
+    }
+    out.push(move TrustOption {
+        label: "Do not trust",
+        trusted: false,
+        updates: [TrustUpdate { path: cur.clone(), decision: .Some(false) }],
+        saved_path: cur,
+    })
+    if include_session_only {
+        out.push(move TrustOption { label: "Do not trust (this session only)", trusted: false })
+    }
+    out
+}
+
+/// Pi's interactive trust prompt wording.
+priv fn prompt_text(cwd: str) -> str {
+    "Trust project folder?\n$cwd\n\nThis allows bloodpie to load .bloodpie settings and resources, install missing project packages, and execute project extensions."
+}
+
+/// Warning shown in the interactive UI when a project is not trusted.
+pub fn untrusted_warning(cwd: str) -> str {
+    "Project $cwd is not trusted. Project settings, MCP servers, packages, and extensions are disabled. Run /trust to change this."
+}
+
+priv fn has_bom(text: str) -> bool {
+    text.len() >= 3 && text.byte(0) == 239 && text.byte(1) == 187 && text.byte(2) == 191
+}
+
+/// Reads and validates `<root>/trust.json` as a map of path -> bool (skipping
+/// `null` entries, failing on invalid JSON or wrong value types).
+pub fn read_store(root: str) -> Result<Vec<(str, bool)>, str> needs { std.sys.Fs } {
+    let path = "$root/trust.json"
+    if !(std.sys.Fs.exists(path.clone()) ?? false) { return .Ok([]) }
+    let raw = std.sys.Fs.read_text(path.clone()) catch {
+        std.sys.IoError { kind, .. } => return .Err("Failed to read trust store $path: ${std.sys.IoKind.message(kind)}"),
+        std.Malformed { .. } => return .Err("Failed to read trust store $path: not valid UTF-8"),
+    }
+    let body = if has_bom(raw) { raw[3..raw.len()].clone() } else { raw }
+    if body.trim().is_empty() { return .Ok([]) }
+    let parsed = std.json.Value.parse(body) catch {
+        bad => return .Err("Failed to read trust store $path: ${bad.format()}"),
+    }
+    let .Object { keys, values } = parsed else {
+        return .Err("Invalid trust store $path: expected an object")
+    }
+    let out: Vec<(str, bool)> = []
+    let i: u64 = 0
+    while i < std.buf.len(keys) {
+        let key = keys.get(i).clone()
+        let val = values.get(i).clone()
+        match val {
+            .Bool(b) => out.push(move (key, b)),
+            .Null => {},
+            _ => return .Err("Invalid trust store $path: value for ${std.json.encode(key)} must be true, false, or null"),
+        }
+        i += 1
+    }
+    .Ok(out)
+}
+
+priv fn sort_pairs(mut pairs: Vec<(str, bool)>) {
+    let n = pairs.len()
+    let i: u64 = 0
+    while i < n {
+        let j = i + 1
+        while j < n {
+            if std.text.cmp(pairs[i].0, pairs[j].0) is .Greater {
+                let tmp = pairs[i].clone()
+                pairs[i] = pairs[j].clone()
+                pairs[j] = tmp
+            }
+            j += 1
+        }
+        i += 1
+    }
+}
+
+priv fn write_store_unlocked(path: str, mut pairs: Vec<(str, bool)>) -> Result<(), str> needs { std.sys.Fs } {
+    sort_pairs(mut pairs)
+    let lines: Vec<str> = []
+    for kv in pairs {
+        lines.push(move "  ${std.json.encode(kv.0)}: ${if kv.1 { "true" } else { "false" }}")
+    }
+    let text = if lines.is_empty() { "{}\n" } else { "{\n${std.text.join(lines, ",\n")}\n}\n" }
+    match try std.sys.write_text(path.clone(), text) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err("Failed to write trust store $path: ${std.sys.IoKind.message(e.kind)}"),
+    }
+}
+
+/// Applies `updates` (replace or delete) to `<root>/trust.json` under the
+/// trust lock file, keeping keys sorted and canonical. Empty `updates` (e.g.
+/// cancel or session-only option) leaves the file untouched.
+pub fn apply_updates(root: str, updates: Vec<TrustUpdate>) -> Result<(), str> needs { std.sys.Fs } {
+    if updates.is_empty() { return .Ok(()) }
+    match try std.sys.Fs.make_dir_all(root.clone()) {
+        .Ok(_) => {},
+        .Err(e) => return .Err("Failed to create $root: ${std.sys.IoKind.message(e.kind)}"),
+    }
+    let lock_path = "$root/trust.json.lock"
+    let guard = std.sys.Fs.open(lock_path, .ReadWriteCreateNoFollow) catch {
+        e => return .Err("Failed to open trust lock $lock_path: ${std.sys.IoKind.message(e.kind)}"),
+    }
+    defer { let _ = try std.sys.Fs.close(move guard) }
+    std.sys.Fs.lock(guard, .Exclusive) catch {
+        e => return .Err("Failed to lock trust store: ${std.sys.IoKind.message(e.kind)}"),
+    }
+    let entries = match read_store(root.clone()) {
+        .Ok(list) => list,
+        .Err(msg) => return .Err(msg),
+    }
+    for u in updates {
+        let key = canonical_dir(u.path)
+        let kept: Vec<(str, bool)> = []
+        for kv in entries {
+            let ek = canonical_dir(kv.0.clone())
+            if ek != key { kept.push(move kv.clone()) }
+        }
+        if u.decision is .Some(b) { kept.push(move (key, b)) }
+        entries = kept
+    }
+    write_store_unlocked("$root/trust.json", mut entries)
+}
+
+/// Returns the closest saved trust entry `(matched_path, decision)` for `cwd`
+/// (or an ancestor), resolving symlinks.
+pub fn find_entry(root: str, cwd: str) -> Result<Option<(str, bool)>, str> needs { std.sys.Fs } {
+    let entries = match read_store(root) {
+        .Ok(list) => list,
+        .Err(msg) => return .Err(msg),
+    }
+    let cur = canonical_dir(cwd)
+    loop (guard: u64 = 0) {
+        if guard > 64 || cur.is_empty() { break }
+        for kv in entries {
+            if canonical_dir(kv.0.clone()) == cur {
+                return .Ok(.Some((kv.0.clone(), kv.1)))
+            }
+        }
+        match parent_dir(cur) {
+            .Some(p) => cur = p,
+            .None => break,
+        }
+        continue(guard + 1)
+    }
+    .Ok(.None)
+}
+
+/// Pi's exact trust decision order (`resolveProjectTrusted`):
+/// 1. `trust_override` (`--approve` / `--no-approve`)
+/// 2. No protected resources -> saved decision, else trusted
+/// 3. `ext_decision` (saving when `ext_remember` is true)
+/// 4. Saved decision in `trust.json` (closest ancestor)
+/// 5. `default_project_trust` (`always`/`trusted` or `never`/`untrusted`)
+/// 6. Interactive prompt choice (`prompt_choice`), saving its `updates`
+///    (cancel saves nothing and returns untrusted).
+priv fn resolve_decision(
+    root: str,
+    home: str,
+    cwd: str,
+    trust_override: Option<bool>,
+    default_project_trust: str,
+    ext_decision: Option<bool>,
+    ext_remember: bool,
+    ext_errors: Vec<str>,
+    prompt_choice: Option<TrustOption>,
+) -> TrustVerdict needs { std.sys.Fs } {
+    let notes: Vec<str> = []
+    if trust_override is .Some(v) {
+        return TrustVerdict { trusted: v, notes }
+    }
+    let cur = canonical_dir(cwd)
+    let saved_res = find_entry(root.clone(), cur.clone())
+    let saved: Option<(str, bool)> = match saved_res {
+        .Ok(opt) => opt,
+        .Err(err) => { notes.push(move err); .None },
+    }
+    if !bloodpie.config.has_protected_resources_in(cur.clone(), home) {
+        return match saved {
+            .Some(kv) => TrustVerdict { trusted: kv.1, inherited_from: kv.0, notes },
+            .None => TrustVerdict { trusted: true, notes },
+        }
+    }
+    for err in ext_errors { notes.push(move err.clone()) }
+    if ext_decision is .Some(v) {
+        if ext_remember {
+            if apply_updates(root, [TrustUpdate { path: cur.clone(), decision: .Some(v) }]) is .Err(e) { notes.push(move e) }
+        }
+        return TrustVerdict { trusted: v, notes }
+    }
+    if saved is .Some(kv) {
+        return TrustVerdict { trusted: kv.1, inherited_from: kv.0, notes }
+    }
+    match default_project_trust {
+        "always" | "trusted" => return TrustVerdict { trusted: true, notes },
+        "never" | "untrusted" => return TrustVerdict { trusted: false, notes },
+        _ => {},
+    }
+    match prompt_choice {
+        .Some(opt) => {
+            if apply_updates(root, opt.updates) is .Err(e) { notes.push(move e) }
+            TrustVerdict { trusted: opt.trusted, inherited_from: opt.saved_path.clone(), notes }
+        },
+        .None => TrustVerdict { trusted: false, notes },
+    }
+}
+
+/// Auto-saves trust on `/reload` when a session was implicitly trusted (no
+/// protected resources at startup) and protected resources now exist.
+priv fn auto_save_on_reload(root: str, home: str, cwd: str, currently_trusted: bool, trust_override: Option<bool>) -> Result<bool, str> needs { std.sys.Fs } {
+    if !currently_trusted || (trust_override is .Some(_)) { return .Ok(false) }
+    let cur = canonical_dir(cwd)
+    if !bloodpie.config.has_protected_resources_in(cur.clone(), home) { return .Ok(false) }
+    let found = find_entry(root.clone(), cur.clone())
+    match found {
+        .Ok(.Some(_)) => .Ok(false),
+        .Ok(.None) => {
+            let applied = apply_updates(root, [TrustUpdate { path: cur, decision: .Some(true) }])
+            match applied {
+                .Ok(_) => .Ok(true),
+                .Err(e) => .Err(e.clone()),
+            }
+        },
+        .Err(e) => .Err(e.clone()),
+    }
+}
+
+test "trust store validates, sorts, replaces, deletes and matches canonical parents" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/agent")?
+        std.sys.Fs.make_dir_all("/real/proj/sub")?
+        std.sys.Fs.symlink("/real/proj", "/link-proj")?
+        // Replace, delete, and sorted output.
+        assert apply_updates("/agent", [
+            TrustUpdate { path: "/z", decision: .Some(false) },
+            TrustUpdate { path: "/link-proj", decision: .Some(true) },
+        ]) is .Ok(_)
+        let raw = std.sys.Fs.read_text("/agent/trust.json")?
+        assert raw == "{\n  \"/real/proj\": true,\n  \"/z\": false\n}\n"
+        // Inherited lookup through symlink resolves to canonical parent key.
+        let hit = find_entry("/agent", "/link-proj/sub")
+        assert hit is .Ok(.Some(kv)) && kv.0 == "/real/proj" && kv.1
+        // Deleting a key removes it cleanly.
+        assert apply_updates("/agent", [TrustUpdate { path: "/z", decision: .None }]) is .Ok(_)
+        assert std.sys.Fs.read_text("/agent/trust.json")? == "{\n  \"/real/proj\": true\n}\n"
+        // Invalid value type is reported.
+        std.sys.write_text("/agent/trust.json", "{\"/x\": \"yes\"}")?
+        match read_store("/agent") {
+            .Err(msg) => assert msg.contains("must be true, false, or null"),
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "protected resources exclude ~/.agents/skills, count empty dirs, and include .pi/themes" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/u/.agents/skills")?
+        std.sys.Fs.make_dir_all("/home/u/plain")?
+        assert !bloodpie.config.has_protected_resources_in("/home/u/plain", "/home/u")
+        assert !bloodpie.config.has_protected_resources_in("/home/u", "/home/u")
+        // Empty .bloodpie/extensions still requires trust.
+        std.sys.Fs.make_dir_all("/home/u/empty-ext/.bloodpie/extensions")?
+        assert bloodpie.config.has_protected_resources_in("/home/u/empty-ext", "/home/u")
+        // .pi/themes requires trust.
+        std.sys.Fs.make_dir_all("/home/u/pi-th/.pi/themes")?
+        assert bloodpie.config.has_protected_resources_in("/home/u/pi-th", "/home/u")
+        // Project .agents/skills requires trust.
+        std.sys.Fs.make_dir_all("/home/u/work/.agents/skills")?
+        assert bloodpie.config.has_protected_resources_in("/home/u/work", "/home/u")
+    }
+}
+
+test "trust options, saved untrusted without resources, cancel saves nothing, and reload auto-save" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/agent")?
+        std.sys.Fs.make_dir_all("/work/app")?
+        let opts = options("/work/app", true)
+        assert opts.len() == 5
+        assert opts[0].label == "Trust"
+        assert opts[1].label == "Trust parent folder (/work)"
+        assert opts[2].label == "Trust (this session only)"
+        assert opts[3].label == "Do not trust"
+        assert opts[4].label == "Do not trust (this session only)"
+        // Cancel saves nothing and returns untrusted.
+        std.sys.Fs.make_dir_all("/work/app/.bloodpie/skills")?
+        let cancelled = resolve_decision("/agent", "/home/u", "/work/app", .None, "ask", .None, false, [], .None)
+        assert !cancelled.trusted && !(std.sys.Fs.exists("/agent/trust.json") ?? false)
+        // Session-only trust saves nothing.
+        let temp = resolve_decision("/agent", "/home/u", "/work/app", .None, "ask", .None, false, [], .Some(opts[2].clone()))
+        assert temp.trusted && !(std.sys.Fs.exists("/agent/trust.json") ?? false)
+        // Trust parent folder saves /work and clears /work/app.
+        let parent_pick = resolve_decision("/agent", "/home/u", "/work/app", .None, "ask", .None, false, [], .Some(opts[1].clone()))
+        assert parent_pick.trusted && parent_pick.inherited_from == "/work"
+        assert std.sys.Fs.read_text("/agent/trust.json")? == "{\n  \"/work\": true\n}\n"
+        // Applying Trust parent folder over an explicit child distrust clears the child entry.
+        assert apply_updates("/agent", [TrustUpdate { path: "/work/app", decision: .Some(false) }]) is .Ok(_)
+        assert find_entry("/agent", "/work/app") is .Ok(.Some(kv)) && kv.0 == "/work/app" && !kv.1
+        assert apply_updates("/agent", opts[1].updates) is .Ok(_)
+        assert find_entry("/agent", "/work/app") is .Ok(.Some(kv)) && kv.0 == "/work" && kv.1
+        assert std.sys.Fs.read_text("/agent/trust.json")? == "{\n  \"/work\": true\n}\n"
+        // Saved untrusted wins even when no protected resources exist.
+        std.sys.Fs.make_dir_all("/clean")?
+        assert apply_updates("/agent", [TrustUpdate { path: "/clean", decision: .Some(false) }]) is .Ok(_)
+        let clean_v = resolve_decision("/agent", "/home/u", "/clean", .None, "always", .None, false, [], .None)
+        assert !clean_v.trusted && clean_v.inherited_from == "/clean"
+        // Reload auto-save persists implicit trust when protected resources appear.
+        std.sys.Fs.make_dir_all("/fresh/.bloodpie/prompts")?
+        assert auto_save_on_reload("/agent", "/home/u", "/fresh", true, .None) is .Ok(true)
+        assert find_entry("/agent", "/fresh") is .Ok(.Some(kv)) && kv.1
+        assert auto_save_on_reload("/agent", "/home/u", "/fresh", true, .None) is .Ok(false)
+        assert prompt_text("/fresh").contains("Trust project folder?\n/fresh")
+    }
+}

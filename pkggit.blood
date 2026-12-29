@@ -1,0 +1,245 @@
+/// Git package URL parsing, validation, non-interactive command wrapping,
+/// and temp-cache hashing (Pi `utils/git.ts` and `package-manager.ts`).
+namespace bloodpie.packages
+
+/// Parsed git remote components.
+pub struct GitSpec {
+    url: str = "",
+    host: str = "",
+    path: str = "",
+    ref_name: str = "",
+}
+
+/// Hint appended when git/ssh fails because it cannot prompt for credentials.
+pub const GIT_CREDENTIALS_HINT: str = "git cannot ask for a password or passphrase while bloodpie runs. Set up a git credential helper or an ssh agent, or install the package once from the shell with `bloodpie install <source>`."
+
+/// Lowercase 8-character SHA-256 hex prefix (matches Pi `getTemporaryDir`).
+pub fn sha256_prefix_8(text: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(text).view_of())
+    let hex = "0123456789abcdef"
+    let out = ""
+    for i in 0..4 {
+        let b = digest[i].to_u64()
+        let hi = b / 16
+        let lo = b % 16
+        out.push(hex[hi..hi + 1].clone())
+        out.push(hex[lo..lo + 1].clone())
+    }
+    out
+}
+
+priv fn hex_val(b: u8) -> i32 {
+    if b >= 48 && b <= 57 { return b.to_i32() - 48 }
+    if b >= 65 && b <= 70 { return b.to_i32() - 55 }
+    if b >= 97 && b <= 102 { return b.to_i32() - 87 }
+    -1
+}
+
+/// Decodes `%XX` escapes; returns `.None` on a malformed escape.
+pub fn percent_decode(s: str) -> Option<str> {
+    let bytes: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '%' {
+            if i + 2 >= s.len() { return .None }
+            let hi = hex_val(s.byte(i + 1))
+            let lo = hex_val(s.byte(i + 2))
+            if hi < 0 || lo < 0 { return .None }
+            bytes.push((hi * 16 + lo).to_u8())
+            i += 3
+        } else {
+            bytes.push(b)
+            i += 1
+        }
+    }
+    try std.text.from_utf8(bytes)
+}
+
+/// True when a git host or repository path contains unsafe sequences
+/// (raw or percent-decoded), matching Pi `hasUnsafeGitInstallPart` plus `.`.
+pub fn has_unsafe_git_part(value: str, allow_slash: bool) -> bool {
+    let .Some(decoded) = percent_decode(value) else { return true }
+    let candidates: Vec<str> = [value.clone(), decoded]
+    for cand in candidates {
+        if cand.contains("\\") || cand.starts_with("/") { return true }
+        for i in 0..cand.len() {
+            if cand.byte(i) == 0 { return true }
+        }
+        if !allow_slash && cand.contains("/") { return true }
+        for seg in cand.split("/") {
+            if seg == ".." || seg == "." { return true }
+        }
+    }
+    false
+}
+
+/// True when `s` is a hosted git shorthand (`github:u/r`, `gitlab:u/r`, `bitbucket:u/r`).
+pub fn is_hosted_shorthand(s: str) -> bool {
+    s.starts_with("github:") || s.starts_with("gitlab:") || s.starts_with("bitbucket:")
+}
+
+/// True when `s` is an explicit git URL scheme.
+pub fn is_git_scheme_url(s: str) -> bool {
+    let low = std.text.ascii_lower_str(s)
+    low.starts_with("https://") || low.starts_with("http://") || low.starts_with("ssh://") || low.starts_with("git://")
+}
+
+priv fn strip_leading_slashes(s: str) -> str {
+    let i: u64 = 0
+    while i < s.len() && s.byte(i) == '/' { i += 1 }
+    s[i..s.len()].clone()
+}
+
+priv fn strip_trailing_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '/' { end -= 1 }
+    s[0..end].clone()
+}
+
+priv fn strip_dot_git(s: str) -> str {
+    let t = strip_trailing_slashes(s)
+    if t.ends_with(".git") { t[0..t.len() - 4].clone() } else { t }
+}
+
+/// Strips optional `user@` and `:port` from an authority to yield the host.
+priv fn hostname_of(authority: str) -> str {
+    let at = authority.rfind("@") ?? std.u64.MAX
+    let hostport = if at == std.u64.MAX { authority.clone() } else { authority[at + 1..authority.len()].clone() }
+    if hostport.starts_with("[") {
+        let close = hostport.find("]") ?? std.u64.MAX
+        if close != std.u64.MAX { return hostport[1..close].clone() }
+        return hostport
+    }
+    let colon = hostport.find(":") ?? hostport.len()
+    hostport[0..colon].clone()
+}
+
+/// Splits `#ref` or `@ref` off a repo path (not touching URL authority `@`).
+priv fn split_path_ref(path_part: str) -> (str, str) {
+    let hash = path_part.find("#") ?? std.u64.MAX
+    if hash != std.u64.MAX {
+        let repo = path_part[0..hash].clone()
+        let ref_name = path_part[hash + 1..path_part.len()].clone()
+        if !repo.is_empty() && !ref_name.is_empty() { return (repo, ref_name) }
+    }
+    let at = path_part.find("@") ?? std.u64.MAX
+    if at != std.u64.MAX {
+        let repo = path_part[0..at].clone()
+        let ref_name = path_part[at + 1..path_part.len()].clone()
+        if !repo.is_empty() && !ref_name.is_empty() { return (repo, ref_name) }
+    }
+    (path_part.clone(), "")
+}
+
+/// Splits a hosted shorthand (`github:owner/repo#ref` or `@ref`).
+priv fn parse_hosted(body: str) -> Option<GitSpec> {
+    let domain = ""
+    let rest = ""
+    if body.starts_with("github:") { domain = "github.com"; rest = body[7..body.len()].clone() }
+    else if body.starts_with("gitlab:") { domain = "gitlab.com"; rest = body[7..body.len()].clone() }
+    else if body.starts_with("bitbucket:") { domain = "bitbucket.org"; rest = body[10..body.len()].clone() }
+    else { return .None }
+    let split = split_path_ref(strip_leading_slashes(rest))
+    let repo_path = strip_dot_git(split.0)
+    .Some(GitSpec { url: "https://$domain/$repo_path", host: domain, path: repo_path, ref_name: split.1 })
+}
+
+/// Parses a git source string (with or without `git:` prefix) into its URL,
+/// normalized host, normalized path (leading `/` and trailing `.git` removed),
+/// and optional ref. Never drops unsafe input — `git_problem` validates it.
+pub fn parse_git_spec(source: str) -> GitSpec {
+    let trimmed = source.trim().clone()
+    let has_prefix = trimmed.starts_with("git:") && !is_git_scheme_url(trimmed)
+    let body = if has_prefix { trimmed[4..trimmed.len()].trim().clone() } else { trimmed }
+    // Hosted shorthands: github:user/repo[#ref], gitlab:..., bitbucket:...
+    if is_hosted_shorthand(body) {
+        let .Some(hs) = parse_hosted(body) else { return GitSpec { url: body } }
+        return hs
+    }
+    // SCP-style: git@host:user/repo[@ref|#ref]
+    if body.starts_with("git@") {
+        let colon = body.find(":") ?? std.u64.MAX
+        if colon != std.u64.MAX {
+            let host = body[4..colon].clone()
+            let split = split_path_ref(body[colon + 1..body.len()].clone())
+            let path = strip_dot_git(strip_leading_slashes(split.0.clone()))
+            return GitSpec { url: "git@$host:${split.0}", host, path, ref_name: split.1 }
+        }
+    }
+    // Explicit scheme URLs: https://, http://, ssh://, git://, file://
+    let low = std.text.ascii_lower_str(body)
+    if is_git_scheme_url(body) || low.starts_with("file://") {
+        let scheme_end = body.find("://") ?? 0
+        let scheme = body[0..scheme_end].clone()
+        let after = body[scheme_end + 3..body.len()].clone()
+        let slash = after.find("/") ?? after.len()
+        let authority = after[0..slash].clone()
+        let raw_path = if slash < after.len() { after[slash + 1..after.len()].clone() } else { "" }
+        if low.starts_with("file://") {
+            let split = split_path_ref(raw_path)
+            let p_clean = strip_dot_git(strip_leading_slashes(split.0.clone()))
+            return GitSpec { url: "$scheme://$authority/${split.0}", host: "", path: p_clean, ref_name: split.1 }
+        }
+        let split = split_path_ref(raw_path)
+        let host = std.text.ascii_lower_str(hostname_of(authority))
+        let path = strip_dot_git(strip_leading_slashes(split.0.clone()))
+        let url_path = if split.0.is_empty() { "" } else { "/${split.0}" }
+        return GitSpec { url: "$scheme://$authority$url_path", host, path, ref_name: split.1 }
+    }
+    // Local absolute git repository path (`git:/srv/git/repo[@ref]`).
+    if body.starts_with("/") {
+        let split = split_path_ref(body)
+        let path = strip_dot_git(strip_leading_slashes(split.0.clone()))
+        return GitSpec { url: split.0, host: "", path, ref_name: split.1 }
+    }
+    // Bare host/user/repo[@ref|#ref] (with `git:` prefix).
+    let slash = body.find("/") ?? std.u64.MAX
+    if slash == std.u64.MAX {
+        return GitSpec { url: "https://$body", host: body.clone(), path: "" }
+    }
+    let host = std.text.ascii_lower_str(body[0..slash].clone())
+    let split = split_path_ref(body[slash + 1..body.len()].clone())
+    let path = strip_dot_git(strip_leading_slashes(split.0.clone()))
+    GitSpec { url: "https://$host/${split.0}", host, path, ref_name: split.1 }
+}
+
+/// Authority part of a git URL (`user@host[:port]`); empty for local paths.
+pub fn git_authority_of(url: str) -> str {
+    if url.starts_with("/") { return "" }
+    let scheme_end = url.find("://") ?? std.u64.MAX
+    if scheme_end == std.u64.MAX {
+        let colon = url.find(":") ?? url.len()
+        return url[0..colon].clone()
+    }
+    let after = url[scheme_end + 3..url.len()].clone()
+    let slash = after.find("/") ?? after.len()
+    after[0..slash].clone()
+}
+
+/// True when `output` indicates git or ssh failed because it could not prompt
+/// for credentials (matches Pi `GIT_PROMPT_FAILURE`).
+pub fn is_git_prompt_failure(output: str) -> bool {
+    let low = std.text.ascii_lower_str(output)
+    low.contains("terminal prompts disabled") ||
+        low.contains("could not read username") ||
+        low.contains("could not read password") ||
+        low.contains("permission denied (publickey") ||
+        low.contains("host key verification failed") ||
+        low.contains("passphrase")
+}
+
+/// Appends Pi's credential helper hint to a git error message when appropriate.
+pub fn with_git_credentials_hint(message: str) -> str {
+    if is_git_prompt_failure(message) { "$message\n$GIT_CREDENTIALS_HINT" } else { message.clone() }
+}
+
+/// Wraps a git invocation via `env` so git and ssh never prompt interactively
+/// while preserving the caller's environment (and any existing `GIT_SSH_COMMAND`).
+pub fn git_noninteractive_cmd(args: Vec<str>, existing_ssh_cmd: str = "") -> (str, Vec<str>) {
+    let wrapped: Vec<str> = ["GIT_TERMINAL_PROMPT=0"]
+    if existing_ssh_cmd.is_empty() { wrapped.push("GIT_SSH_COMMAND=ssh -o BatchMode=yes") }
+    wrapped.push("git")
+    for a in args { wrapped.push(move a.clone()) }
+    ("env", wrapped)
+}
