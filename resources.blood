@@ -1,0 +1,1479 @@
+/// Skills and prompt templates: discovery, precedence, diagnostics and
+/// expansion (Pi skills.ts, prompt-templates.ts and the resource loader).
+namespace bloodpie.resources
+
+/// A problem met while loading. `kind` is "warning", "error" or "collision";
+/// a collision names the file that was kept and the one that was skipped.
+pub struct Diagnostic { kind: str, message: str, path: str, name: str = "", winner: str = "", loser: str = "" }
+
+/// A loaded skill. `scope` is "user", "project" or "temporary"; `source` is
+/// "auto", "local", "cli", "extension" or a package source such as "npm:x".
+pub struct SkillInfo { name: str, description: str, path: str, base_dir: str, hidden: bool = false, scope: str = "user", source: str = "auto" }
+
+/// A loaded prompt template; `name` is the command without its slash.
+pub struct TemplateInfo { name: str, description: str, body: str, argument_hint: str = "", path: str = "", scope: str = "user", source: str = "auto" }
+
+/// Everything one load found. `skill_commands` is the `enableSkillCommands`
+/// setting: it only decides whether `/skill:name` is offered in completion.
+pub struct Catalog { skills: Vec<SkillInfo> = [], templates: Vec<TemplateInfo> = [], skill_notes: Vec<Diagnostic> = [], template_notes: Vec<Diagnostic> = [], skill_commands: bool = true }
+
+/// What to load. `skill_paths` and `prompt_paths` are the `--skill` and
+/// `--prompt-template` values, which load even when discovery is off.
+pub struct Query {
+    home: str,
+    cwd: str,
+    trusted: bool = false,
+    no_skills: bool = false,
+    no_prompts: bool = false,
+    skill_paths: Vec<str> = [],
+    prompt_paths: Vec<str> = [],
+    extension_skills: Vec<str> = [],
+    extension_prompts: Vec<str> = [],
+}
+
+// ---- paths ---------------------------------------------------------------
+
+pub fn dir_of(path: str) -> str {
+    let at = path.rfind("/") ?? std.u64.MAX
+    if at == std.u64.MAX { return "." }
+    if at == 0 { return "/" }
+    path[0..at].clone()
+}
+
+pub fn base_of(path: str) -> str {
+    let at = path.rfind("/") ?? std.u64.MAX
+    if at == std.u64.MAX { path.clone() } else { path[at + 1..path.len()].clone() }
+}
+
+fn join_path(dir: str, name: str) -> str {
+    if dir.ends_with("/") { "$dir$name" } else { "$dir/$name" }
+}
+
+/// `path` as seen from `base`: the part below it, "" for the folder itself,
+/// the whole path when it lies elsewhere.
+fn rel_to(base: str, path: str) -> str {
+    if path == base { return "" }
+    let lead = if base.ends_with("/") { base.clone() } else { "$base/" }
+    if path.starts_with(lead) { path[lead.len()..path.len()].clone() } else { path.clone() }
+}
+
+/// An absolute, tidy form of a path the user or a settings file gave.
+pub fn abs_path(given: str, base: str, home: str) -> str {
+    let p = given.trim().clone()
+    let full = if p == "~" { home.clone() } else if p.starts_with("~/") { "$home/${p[2..p.len()]}" } else if p.starts_with("/") { p } else { join_path(base, p) }
+    std.path.normalize(full)
+}
+
+/// The working folder as an absolute path, whatever form the caller has.
+pub fn abs_cwd(cwd: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if cwd.starts_with("/") { return std.path.normalize(cwd) }
+    let here = bloodpie.config.work_dir()
+    if cwd.is_empty() || cwd == "." { return here }
+    std.path.normalize(join_path(here, cwd))
+}
+
+fn read_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    text
+}
+
+/// "file", "dir" or "" for what `path` names, following a link.
+fn kind_of(path: str) -> str needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    let .Some(found) = st else { return "" }
+    if found.kind is .File { return "file" }
+    if found.kind is .Dir { return "dir" }
+    if found.kind is .Symlink {
+        let real: Option<str> = try std.sys.Fs.resolve(path)
+        let .Some(target) = real else { return "" }
+        let behind: Option<std.sys.Stat> = try std.sys.Fs.stat(target)
+        let .Some(end) = behind else { return "" }
+        if end.kind is .File { return "file" }
+        if end.kind is .Dir { return "dir" }
+    }
+    ""
+}
+
+/// The file a path leads to once links are followed, for telling two names
+/// of one file apart.
+fn real_path(path: str) -> str needs { std.sys.Fs } {
+    let real: Option<str> = try std.sys.Fs.resolve(path)
+    real ?? path.clone()
+}
+
+// ---- frontmatter ---------------------------------------------------------
+
+/// One frontmatter entry. `kind` is "str", "bool", "num", "null" or "other"
+/// (a list or a nested mapping).
+pub struct Field { key: str, value: str, kind: str = "str" }
+
+/// A file split into its frontmatter and body. `problem` is set when the
+/// frontmatter cannot be read as YAML.
+pub struct Frontmatter { fields: Vec<Field> = [], body: str = "", problem: str = "" }
+
+fn is_digit(b: u8) -> bool { b >= 48 && b <= 57 }
+
+fn text_of(bytes: Vec<u8>) -> str {
+    std.text.from_utf8(bytes.clone()) catch { std.Malformed { .. } => std.text.from_utf8_lossy(bytes.view_of()) }
+}
+
+/// Drops a byte order mark and makes every line end a plain newline.
+pub fn normalize_text(content: str) -> str {
+    let b = std.bytes.of_str(content)
+    let cut = if b.len() >= 3 && b[0] == 239 && b[1] == 187 && b[2] == 191 { content[3..content.len()].clone() } else { content.clone() }
+    cut.replace("\r\n", "\n").replace("\r", "\n")
+}
+
+/// Splits a Markdown file at its `---` fences (Pi parseFrontmatter). Without
+/// a closed frontmatter block the whole text is the body.
+pub fn parse_frontmatter(content: str) -> Frontmatter {
+    let text = normalize_text(content)
+    if !text.starts_with("---") { return Frontmatter { body: text } }
+    let end = text.find_from("\n---", 3) ?? std.u64.MAX
+    if end == std.u64.MAX { return Frontmatter { body: text } }
+    let body = text[end + 4..text.len()].trim().clone()
+    let start: u64 = 4
+    while start < end && !text.is_char_boundary(start) { start += 1 }
+    if end <= start { return Frontmatter { body } }
+    let parsed = parse_yaml_map(text[start..end].clone())
+    Frontmatter { fields: parsed.0.clone(), body, problem: parsed.1.clone() }
+}
+
+/// A string entry's value; `.None` when it is missing or not a string.
+pub fn field_text(fields: Vec<Field>, key: str) -> Option<str> {
+    for f in fields { if f.key == key && f.kind == "str" { return .Some(f.value.clone()) } }
+    .None
+}
+
+/// True only for a real YAML `true`, not for the quoted word.
+pub fn field_true(fields: Vec<Field>, key: str) -> bool {
+    for f in fields { if f.key == key { return f.kind == "bool" && f.value == "true" } }
+    false
+}
+
+/// The byte index of the colon that ends a mapping key, or MAX.
+fn key_end(line: str) -> u64 {
+    let b = std.bytes.of_str(line)
+    let n = b.len()
+    if n == 0 { return std.u64.MAX }
+    if b[0] == 34 || b[0] == 39 {
+        let k: u64 = 1
+        while k < n && b[k] != b[0] { k += 1 }
+        k += 1
+        while k < n && (b[k] == 32 || b[k] == 9) { k += 1 }
+        return if k < n && b[k] == 58 { k } else { std.u64.MAX }
+    }
+    let k: u64 = 0
+    while k < n {
+        if b[k] == 58 && (k + 1 == n || b[k + 1] == 32 || b[k + 1] == 9) { return k }
+        k += 1
+    }
+    std.u64.MAX
+}
+
+fn strip_comment(value: str) -> str {
+    let hash = value.find(" #") ?? std.u64.MAX
+    if hash == std.u64.MAX { value.trim().clone() } else { value[0..hash].trim().clone() }
+}
+
+fn is_yaml_number(v: str) -> bool {
+    let low = v.ascii_lower_str()
+    if low == ".inf" || low == "-.inf" || low == "+.inf" || low == ".nan" { return true }
+    let b = std.bytes.of_str(v)
+    let n = b.len()
+    if n == 0 { return false }
+    if n > 2 && b[0] == 48 && (b[1] == 120 || b[1] == 111) {
+        let k: u64 = 2
+        while k < n {
+            let hex = is_digit(b[k]) || (b[k] >= 97 && b[k] <= 102) || (b[k] >= 65 && b[k] <= 70)
+            if !(if b[1] == 120 { hex } else { b[k] >= 48 && b[k] <= 55 }) { return false }
+            k += 1
+        }
+        return true
+    }
+    let i: u64 = if b[0] == 43 || b[0] == 45 { 1 } else { 0 }
+    let digits: u64 = 0
+    while i < n && is_digit(b[i]) { i += 1; digits += 1 }
+    if i < n && b[i] == 46 {
+        i += 1
+        while i < n && is_digit(b[i]) { i += 1; digits += 1 }
+    }
+    if digits == 0 { return false }
+    if i < n && (b[i] == 101 || b[i] == 69) {
+        i += 1
+        if i < n && (b[i] == 43 || b[i] == 45) { i += 1 }
+        let exp: u64 = 0
+        while i < n && is_digit(b[i]) { i += 1; exp += 1 }
+        if exp == 0 { return false }
+    }
+    i == n
+}
+
+/// A plain value with the type YAML gives it.
+fn plain_field(value: str) -> (str, str, str) {
+    if value == "true" || value == "True" || value == "TRUE" { return ("true", "bool", "") }
+    if value == "false" || value == "False" || value == "FALSE" { return ("false", "bool", "") }
+    if value == "null" || value == "Null" || value == "NULL" || value == "~" || value.is_empty() { return ("", "null", "") }
+    if is_yaml_number(value) { return (value.clone(), "num", "") }
+    (value.clone(), "str", "")
+}
+
+/// The text of a `|` or `>` block.
+fn block_scalar(block: Vec<str>, folded: bool, chomp: str) -> str {
+    let indent: u64 = 0
+    for l in block {
+        if !l.trim().is_empty() { indent = l.len() - l.trim_start().len(); break }
+    }
+    let rows: Vec<str> = []
+    for l in block {
+        rows.push(move if l.trim().is_empty() { "" } else if l.len() >= indent && l.is_char_boundary(indent) { l[indent..l.len()].clone() } else { l.trim_start().clone() })
+    }
+    let last = rows.len()
+    while last > 0 && (rows.get_cloned(last - 1) ?? "").is_empty() { last -= 1 }
+    let out = ""
+    let gaps: u64 = 0
+    let deep_before = false
+    let k: u64 = 0
+    while k < last {
+        let row = rows.get_cloned(k) ?? ""
+        k += 1
+        if row.is_empty() { gaps += 1; continue }
+        let deep = row.starts_with(" ") || row.starts_with("\t")
+        if !out.is_empty() {
+            if !folded { out.push("\n".repeat(gaps + 1)) }
+            else if gaps > 0 { out.push("\n".repeat(if deep || deep_before { gaps + 1 } else { gaps })) }
+            else if deep || deep_before { out.push("\n") }
+            else { out.push(" ") }
+        } else if gaps > 0 { out.push("\n".repeat(gaps)) }
+        out.push(row)
+        gaps = 0
+        deep_before = deep
+    }
+    if out.is_empty() || chomp == "-" { return out }
+    if chomp == "+" { out.push("\n".repeat(rows.len() - last + 1)); return out }
+    out.push("\n")
+    out
+}
+
+/// A quoted value, which may run over the following indented lines.
+fn quoted_scalar(rest: str, block: Vec<str>, at: u64) -> (str, str, str) {
+    let full = rest.clone()
+    for l in block {
+        let piece = l.trim()
+        if !piece.is_empty() { full.push(" "); full.push(piece) }
+    }
+    let b = std.bytes.of_str(full)
+    let quote = b[0]
+    let out: Vec<u8> = []
+    let i: u64 = 1
+    while i < b.len() {
+        let c = b[i]
+        if quote == 34 && c == 92 && i + 1 < b.len() {
+            let e = b[i + 1]
+            out.push(if e == 110 { 10 } else if e == 116 { 9 } else if e == 114 { 13 } else { e })
+            i += 2
+            continue
+        }
+        if quote == 39 && c == 39 && i + 1 < b.len() && b[i + 1] == 39 { out.push(39); i += 2; continue }
+        if c == quote {
+            let tail = full[i + 1..full.len()].trim()
+            if !tail.is_empty() && !tail.starts_with("#") { return ("", "", "frontmatter line $at: text follows the closing quote") }
+            return (text_of(out), "str", "")
+        }
+        out.push(c)
+        i += 1
+    }
+    ("", "", "frontmatter line $at: a quote is not closed")
+}
+
+/// The value of one key: (text, kind, problem).
+fn yaml_value(rest: str, block: Vec<str>, at: u64) -> (str, str, str) {
+    if rest.is_empty() || rest.starts_with("#") {
+        let kept: Vec<str> = []
+        for l in block { if !l.trim().is_empty() && !l.trim().starts_with("#") { kept.push(move l.trim().clone()) } }
+        if kept.is_empty() { return ("", "null", "") }
+        let head = kept.get_cloned(0) ?? ""
+        let hb = std.bytes.of_str(head)
+        if head.starts_with("- ") || head == "-" || hb[0] == 91 || hb[0] == 123 || hb[0] == 124 || hb[0] == 62 || hb[0] == 34 || hb[0] == 39 || key_end(head) != std.u64.MAX { return ("", "other", "") }
+        let joined = ""
+        for piece in kept {
+            if !joined.is_empty() { joined.push(" ") }
+            joined.push(strip_comment(piece))
+        }
+        return plain_field(joined)
+    }
+    let rb = std.bytes.of_str(rest)
+    let first = rb[0]
+    if first == 124 || first == 62 {
+        let chomp = ""
+        for h in std.bytes.of_str(strip_comment(rest[1..rest.len()].clone())) {
+            if h == 45 { chomp = "-" } else if h == 43 { chomp = "+" } else if !(h >= 49 && h <= 57) { return ("", "", "frontmatter line $at: a block value starts on the next line") }
+        }
+        return (block_scalar(block, first == 62, chomp), "str", "")
+    }
+    if first == 34 || first == 39 { return quoted_scalar(rest, block, at) }
+    if first == 91 || first == 123 {
+        let depth: i64 = 0
+        let all = rest.clone()
+        for l in block { all.push(l) }
+        for c in std.bytes.of_str(all) {
+            if c == 91 || c == 123 { depth += 1 }
+            if c == 93 || c == 125 { depth -= 1 }
+        }
+        return ("", "other", if depth == 0 { "" } else { "frontmatter line $at: a list or mapping is not closed" })
+    }
+    if first == 64 || first == 96 || first == 37 { return ("", "", "frontmatter line $at: a plain value cannot start with ${rest[0..1]}") }
+    if first == 38 || first == 42 || first == 33 { return ("", "other", "") }
+    let value = strip_comment(rest)
+    for l in block {
+        let piece = strip_comment(l.trim().clone())
+        if !piece.is_empty() { value.push(" "); value.push(piece) }
+    }
+    if value.contains(": ") || value.contains(":\t") || value.ends_with(":") { return ("", "", "frontmatter line $at: a plain value cannot contain \": \" (put the value in quotes)") }
+    plain_field(value)
+}
+
+fn yaml_problem(text: str) -> (Vec<Field>, str) {
+    let none: Vec<Field> = []
+    (none, text.clone())
+}
+
+fn unquoted(text: str) -> str {
+    let b = std.bytes.of_str(text)
+    let n = b.len()
+    if n >= 2 && b[0] == b[n - 1] && (b[0] == 34 || b[0] == 39) { text[1..n - 1].clone() } else { text.clone() }
+}
+
+/// Reads the top-level mapping of a frontmatter block: the YAML that skill
+/// and template files use (plain, quoted and block values; lists and nested
+/// mappings are recognised and kept as "other").
+fn parse_yaml_map(yaml: str) -> (Vec<Field>, str) {
+    let fields: Vec<Field> = []
+    let lines = yaml.split("\n")
+    let n = lines.len()
+    let i: u64 = 0
+    let bare = false
+    while i < n {
+        let line = lines.get_cloned(i) ?? ""
+        let at = i + 1
+        i += 1
+        let t = line.trim()
+        if t.is_empty() || t.starts_with("#") || t == "---" || t == "..." { continue }
+        if line.starts_with(" ") || line.starts_with("\t") {
+            if bare { continue }
+            return yaml_problem("frontmatter line $at: unexpected indentation")
+        }
+        let split = key_end(line)
+        if split == std.u64.MAX {
+            if !fields.is_empty() { return yaml_problem("frontmatter line $at: expected \"key: value\"") }
+            bare = true
+            continue
+        }
+        if bare { return yaml_problem("frontmatter line $at: expected \"key: value\"") }
+        let key = unquoted(line[0..split].trim().clone())
+        let twice = false
+        for f in fields { if f.key == key { twice = true } }
+        if twice { return yaml_problem("frontmatter line $at: the key \"$key\" is given twice") }
+        let rest = line[split + 1..line.len()].trim().clone()
+        let block: Vec<str> = []
+        while i < n {
+            let l = lines.get_cloned(i) ?? ""
+            let more = l.trim().is_empty() || l.starts_with(" ") || l.starts_with("\t") || ((rest.is_empty() || rest.starts_with("#")) && (l.starts_with("- ") || l == "-"))
+            if !more { break }
+            block.push(move l)
+            i += 1
+        }
+        let got = yaml_value(rest, block, at)
+        if !got.2.is_empty() { return yaml_problem(got.2) }
+        fields.push(move Field { key, value: got.0.clone(), kind: got.1.clone() })
+    }
+    (fields, "")
+}
+
+// ---- ignore files and globs ----------------------------------------------
+
+/// Shell-style match: `*` and `?` stop at "/", `**` crosses it, `[a-z]`
+/// matches one byte of a set.
+pub fn glob_match(pattern: str, text: str) -> bool {
+    glob_at(std.bytes.of_str(pattern), 0, std.bytes.of_str(text), 0)
+}
+
+fn glob_at(p: Vec<u8>, p_from: u64, t: Vec<u8>, t_from: u64) -> bool {
+    let pi = p_from
+    let ti = t_from
+    while pi < p.len() {
+        let c = p[pi]
+        if c == 42 {
+            if pi + 1 < p.len() && p[pi + 1] == 42 {
+                let next = pi + 2
+                if next < p.len() && p[next] == 47 && glob_at(p, next + 1, t, ti) { return true }
+                let k = ti
+                while k <= t.len() {
+                    if glob_at(p, next, t, k) { return true }
+                    k += 1
+                }
+                return false
+            }
+            let k = ti
+            while k <= t.len() {
+                if glob_at(p, pi + 1, t, k) { return true }
+                if k < t.len() && t[k] == 47 { return false }
+                k += 1
+            }
+            return false
+        }
+        if ti >= t.len() { return false }
+        if c == 63 {
+            if t[ti] == 47 { return false }
+            pi += 1
+            ti += 1
+            continue
+        }
+        if c == 91 {
+            let close = pi + 2
+            while close < p.len() && p[close] != 93 { close += 1 }
+            if close < p.len() {
+                let negate = p[pi + 1] == 33 || p[pi + 1] == 94
+                let k = if negate { pi + 2 } else { pi + 1 }
+                let hit = false
+                while k < close {
+                    if k + 2 < close && p[k + 1] == 45 {
+                        if t[ti] >= p[k] && t[ti] <= p[k + 2] { hit = true }
+                        k += 3
+                    } else {
+                        if t[ti] == p[k] { hit = true }
+                        k += 1
+                    }
+                }
+                if hit == negate || t[ti] == 47 { return false }
+                pi = close + 1
+                ti += 1
+                continue
+            }
+        }
+        let want = if c == 92 && pi + 1 < p.len() { pi += 1; p[pi] } else { c }
+        if t[ti] != want { return false }
+        pi += 1
+        ti += 1
+    }
+    ti == t.len()
+}
+
+/// One line of a `.gitignore`, `.ignore` or `.fdignore` file.
+struct IgnoreRule { pattern: str, negated: bool = false, dir_only: bool = false, anchored: bool = false }
+
+/// Adds the ignore files of `dir`, each pattern made relative to `root`.
+fn add_ignore_rules(mut rules: Vec<IgnoreRule>, dir: str, root: str) needs { std.sys.Fs } {
+    let prefix = if dir == root { "" } else { "${rel_to(root, dir)}/" }
+    let names: Vec<str> = [".gitignore", ".ignore", ".fdignore"]
+    for name in names {
+        let .Some(text) = read_opt(join_path(dir, name)) else { continue }
+        for raw in text.split("\n") {
+            let line = if raw.ends_with("\r") { raw[0..raw.len() - 1].clone() } else { raw.clone() }
+            let shown = line.trim()
+            if shown.is_empty() || shown.starts_with("#") { continue }
+            let pat = line.clone()
+            let negated = false
+            if pat.starts_with("!") { negated = true; pat = pat[1..pat.len()].clone() }
+            else if pat.starts_with("\\!") || pat.starts_with("\\#") { pat = pat[1..pat.len()].clone() }
+            if pat.starts_with("/") { pat = pat[1..pat.len()].clone() }
+            let full = "$prefix${pat.trim_end()}"
+            let dir_only = full.ends_with("/")
+            if dir_only { full = full[0..full.len() - 1].clone() }
+            if full.is_empty() { continue }
+            let anchored = full.contains("/")
+            rules.push(move IgnoreRule { pattern: full, negated, dir_only, anchored })
+        }
+    }
+}
+
+/// Whether the rules hide `rel`; the last rule that matches decides.
+fn ignored(rules: Vec<IgnoreRule>, rel: str, is_dir: bool) -> bool {
+    let hidden = false
+    for r in rules {
+        if r.dir_only && !is_dir { continue }
+        let hit = if r.anchored { glob_match(r.pattern, rel) } else { glob_match(r.pattern, base_of(rel)) }
+        if hit { hidden = !r.negated }
+    }
+    hidden
+}
+
+// ---- skills ----------------------------------------------------------------
+
+fn warning(message: str, path: str) -> Diagnostic { Diagnostic { kind: "warning", message: message.clone(), path: path.clone() } }
+
+/// What is wrong with a skill name (Pi validateName), as warning texts.
+pub fn name_problems(name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let count = name.char_count()
+    if count > 64 { out.push(move "name exceeds 64 characters ($count)") }
+    let ok = !name.is_empty()
+    for b in std.bytes.of_str(name) { if !((b >= 97 && b <= 122) || is_digit(b) || b == 45) { ok = false } }
+    if !ok { out.push(move "name contains invalid characters (must be lowercase a-z, 0-9, hyphens only)") }
+    if name.starts_with("-") || name.ends_with("-") { out.push(move "name must not start or end with a hyphen") }
+    if name.contains("--") { out.push(move "name must not contain consecutive hyphens") }
+    out
+}
+
+/// Reads one skill file. A file without a description is not a skill; a
+/// `SKILL.md` that cannot be used says why.
+pub fn load_skill_file(path: str, scope: str, source: str, mut notes: Vec<Diagnostic>) -> Option<SkillInfo> needs { std.sys.Fs } {
+    let declared = base_of(path) == "SKILL.md"
+    let .Some(raw) = read_opt(path) else {
+        notes.push(move warning("failed to read skill file", path))
+        return .None
+    }
+    let parsed = parse_frontmatter(raw)
+    if !parsed.problem.is_empty() {
+        if declared { notes.push(move warning(parsed.problem, path)) }
+        return .None
+    }
+    let description = field_text(parsed.fields, "description") ?? ""
+    let described = !description.trim().is_empty()
+    if !declared && !described { return .None }
+    let folder = dir_of(path)
+    if !described { notes.push(move warning("description is required", path)) }
+    else if description.char_count() > 1024 { notes.push(move warning("description exceeds 1024 characters (${description.char_count()})", path)) }
+    let given = field_text(parsed.fields, "name") ?? ""
+    let name = if given.is_empty() { base_of(folder) } else { given }
+    for problem in name_problems(name) { notes.push(move warning(problem, path)) }
+    if !described { return .None }
+    .Some(SkillInfo { name, description, path: path.clone(), base_dir: folder, hidden: field_true(parsed.fields, "disable-model-invocation"), scope: scope.clone(), source: source.clone() })
+}
+
+/// The skill files under `dir`. A folder with a `SKILL.md` is one skill and
+/// is not searched further. Loose `.md` files count at the top of a Pi skill
+/// folder, and only below the top of an `.agents/skills` folder.
+fn collect_skill_files(dir: str, root: str, agents_mode: bool, mut rules: Vec<IgnoreRule>, mut out: Vec<str>, depth: u64) needs { std.sys.Fs } {
+    if depth > 32 { return }
+    let listed: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+    let .Some(entries) = listed else { return }
+    add_ignore_rules(mut rules, dir, root)
+    for e in entries {
+        if e.name != "SKILL.md" { continue }
+        let full = join_path(dir, e.name)
+        if kind_of(full) == "file" && !ignored(rules, rel_to(root, full), false) {
+            out.push(move full)
+            return
+        }
+    }
+    for e in entries {
+        if e.name.starts_with(".") || e.name == "node_modules" { continue }
+        let full = join_path(dir, e.name)
+        let kind = kind_of(full)
+        let rel = rel_to(root, full)
+        if kind == "file" {
+            let placed = if agents_mode { dir != root } else { dir == root }
+            if placed && e.name.ends_with(".md") && !ignored(rules, rel, false) { out.push(move full) }
+            continue
+        }
+        if kind != "dir" || ignored(rules, rel, true) { continue }
+        collect_skill_files(full, root, agents_mode, mut rules, mut out, depth + 1)
+    }
+}
+
+/// The skill files a folder holds (see `collect_skill_files`).
+pub fn skill_files_in(dir: str, agents_mode: bool = false) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let rules: Vec<IgnoreRule> = []
+    collect_skill_files(dir, dir, agents_mode, mut rules, mut out, 0)
+    out
+}
+
+/// `.agents/skills` folders from `cwd` up to the repository root (or the file
+/// system root when there is no repository), nearest first.
+fn agents_skill_dirs(cwd: str) -> Vec<str> needs { std.sys.Fs } {
+    let top = ""
+    let probe = cwd.clone()
+    let steps: u64 = 0
+    while !probe.is_empty() && steps < 64 {
+        let present: Option<bool> = try std.sys.Fs.exists(join_path(probe, ".git"))
+        if present ?? false { top = probe.clone(); break }
+        if probe == "/" { break }
+        probe = bloodpie.coding.parent_dir(probe)
+        steps += 1
+    }
+    let out: Vec<str> = []
+    let dir = cwd.clone()
+    steps = 0
+    while !dir.is_empty() && steps < 64 {
+        out.push(move join_path(dir, ".agents/skills"))
+        if dir == "/" || dir == top { break }
+        dir = bloodpie.coding.parent_dir(dir)
+        steps += 1
+    }
+    out
+}
+
+/// A file or folder that may or may not load, with where it came from.
+struct Candidate { path: str, scope: str, source: str, enabled: bool = true }
+
+fn is_pattern(entry: str) -> bool {
+    entry.starts_with("!") || entry.starts_with("+") || entry.starts_with("-") || entry.contains("*") || entry.contains("?")
+}
+
+/// Pi matchesAnyPattern: a glob is tried on the path below `base`, the file
+/// name and the whole path, and for a `SKILL.md` on its folder as well.
+fn matches_any(path: str, patterns: Vec<str>, base: str, exact: bool) -> bool {
+    let skill = base_of(path) == "SKILL.md"
+    let folder = dir_of(path)
+    let forms: Vec<str> = [rel_to(base, path), path.clone()]
+    if !exact { forms.push(move base_of(path)) }
+    if skill {
+        forms.push(move rel_to(base, folder))
+        forms.push(move folder.clone())
+        if !exact { forms.push(move base_of(folder)) }
+    }
+    for raw in patterns {
+        let pattern = if exact && raw.starts_with("./") { raw[2..raw.len()].clone() } else { raw.clone() }
+        for form in forms {
+            if exact { if form == pattern { return true } }
+            else if glob_match(pattern, form) { return true }
+        }
+    }
+    false
+}
+
+fn marked(entries: Vec<str>, mark: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in entries { if e.starts_with(mark) { out.push(move e[1..e.len()].clone()) } }
+    out
+}
+
+/// Whether a discovered file stays on under a settings list's `!glob`,
+/// `+path` and `-path` entries (Pi isEnabledByOverrides).
+pub fn enabled_by_overrides(path: str, entries: Vec<str>, base: str) -> bool {
+    let on = !matches_any(path, marked(entries, "!"), base, false)
+    if matches_any(path, marked(entries, "+"), base, true) { on = true }
+    if matches_any(path, marked(entries, "-"), base, true) { on = false }
+    on
+}
+
+/// Which of `files` a settings list keeps (Pi applyPatterns): plain globs
+/// select, `!glob` removes, `+path` brings back, `-path` removes for good.
+fn kept_by_patterns(path: str, entries: Vec<str>, base: str) -> bool {
+    let includes: Vec<str> = []
+    for e in entries { if is_pattern(e) && !e.starts_with("!") && !e.starts_with("+") && !e.starts_with("-") { includes.push(move e.clone()) } }
+    let on = includes.is_empty() || matches_any(path, includes, base, false)
+    if on && matches_any(path, marked(entries, "!"), base, false) { on = false }
+    if matches_any(path, marked(entries, "+"), base, true) { on = true }
+    if matches_any(path, marked(entries, "-"), base, true) { on = false }
+    on
+}
+
+/// Markdown files under `dir` at any depth, for a prompt folder named in
+/// settings. Hidden entries, `node_modules` and ignored paths are skipped.
+fn collect_md_files(dir: str, root: str, mut rules: Vec<IgnoreRule>, mut out: Vec<str>, depth: u64) needs { std.sys.Fs } {
+    if depth > 32 { return }
+    let listed: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+    let .Some(entries) = listed else { return }
+    add_ignore_rules(mut rules, dir, root)
+    for e in entries {
+        if e.name.starts_with(".") || e.name == "node_modules" { continue }
+        let full = join_path(dir, e.name)
+        let kind = kind_of(full)
+        let rel = rel_to(root, full)
+        if kind == "dir" && !ignored(rules, rel, true) { collect_md_files(full, root, mut rules, mut out, depth + 1) }
+        if kind == "file" && e.name.ends_with(".md") && !ignored(rules, rel, false) { out.push(move full) }
+    }
+}
+
+/// The files a settings list names: plain entries are files or folders,
+/// every other entry switches some of those files on or off.
+fn settings_candidates(entries: Vec<str>, base: str, home: str, skills: bool, scope: str, mut out: Vec<Candidate>) needs { std.sys.Fs } {
+    let files: Vec<str> = []
+    for e in entries {
+        if is_pattern(e) || e.starts_with("builtin:") { continue }
+        let path = abs_path(e, base, home)
+        let kind = kind_of(path)
+        if kind == "file" { files.push(move path) }
+        else if kind == "dir" {
+            if skills { for f in skill_files_in(path) { files.push(move f.clone()) } }
+            else {
+                let rules: Vec<IgnoreRule> = []
+                collect_md_files(path, path, mut rules, mut files, 0)
+            }
+        }
+    }
+    for f in files { out.push(move Candidate { path: f.clone(), scope: scope.clone(), source: "local", enabled: kept_by_patterns(f, entries, base) }) }
+}
+
+fn auto_candidates(files: Vec<str>, entries: Vec<str>, base: str, scope: str, mut out: Vec<Candidate>) {
+    for f in files { out.push(move Candidate { path: f.clone(), scope: scope.clone(), source: "auto", enabled: enabled_by_overrides(f, entries, base) }) }
+}
+
+/// A short name for the package a folder was installed from.
+fn package_source(dir: str) -> str {
+    let npm = dir.find("/node_modules/") ?? std.u64.MAX
+    if npm != std.u64.MAX { return "npm:${dir[npm + 14..dir.len()]}" }
+    let git = dir.find("/git/") ?? std.u64.MAX
+    if git != std.u64.MAX { return "git:${dir[git + 5..dir.len()]}" }
+    "package:${base_of(dir)}"
+}
+
+/// The two project settings folders, Bloodpie's own first.
+fn project_dirs(cwd: str) -> Vec<str> { [join_path(cwd, ".bloodpie"), join_path(cwd, ".pi")] }
+
+/// Skill files in the order Pi ranks them: project settings, project
+/// folders, user settings, user folders, packages. Nothing from the project
+/// is read unless it is trusted.
+fn discovered_skills(q: Query, cwd: str, mut out: Vec<Candidate>) needs { std.sys.Fs, std.sys.Env } {
+    let agent = bloodpie.config.agent_root(q.home)
+    let user_entries = bloodpie.config.load_settings_in(agent).skills
+    if q.trusted {
+        let project_entries: Vec<str> = []
+        for dir in project_dirs(cwd) {
+            let entries = bloodpie.config.load_settings_in(dir).skills
+            settings_candidates(entries, dir, q.home, true, "project", mut out)
+            for e in entries { project_entries.push(move e.clone()) }
+        }
+        for dir in project_dirs(cwd) {
+            auto_candidates(skill_files_in(join_path(dir, "skills")), bloodpie.config.load_settings_in(dir).skills, dir, "project", mut out)
+        }
+        let user_agents = "${q.home}/.agents/skills"
+        for dir in agents_skill_dirs(cwd) {
+            if dir != user_agents { auto_candidates(skill_files_in(dir, true), project_entries, join_path(cwd, ".bloodpie"), "project", mut out) }
+        }
+    }
+    settings_candidates(user_entries, agent, q.home, true, "user", mut out)
+    auto_candidates(skill_files_in("$agent/skills"), user_entries, agent, "user", mut out)
+    auto_candidates(skill_files_in("${q.home}/.agents/skills", true), user_entries, agent, "user", mut out)
+    if "${q.home}/.pi/agent" != agent { auto_candidates(skill_files_in("${q.home}/.pi/agent/skills"), user_entries, agent, "user", mut out) }
+    for pkg in bloodpie.packages.all_resources(agent, cwd, q.trusted) {
+        let scope = if pkg.dir.starts_with("$cwd/") { "project" } else { "user" }
+        for given in pkg.skills {
+            if kind_of(given) == "dir" { for f in skill_files_in(given) { out.push(move Candidate { path: f.clone(), scope: scope.clone(), source: package_source(pkg.dir) }) } }
+            else { out.push(move Candidate { path: given.clone(), scope: scope.clone(), source: package_source(pkg.dir) }) }
+        }
+    }
+}
+
+/// Loads the files or folders named by `--skill` or by an extension. A path
+/// that is missing or is not Markdown is reported.
+fn named_skills(paths: Vec<str>, cwd: str, home: str, source: str, mut out: Vec<Candidate>, mut notes: Vec<Diagnostic>) needs { std.sys.Fs } {
+    for given in paths {
+        let path = abs_path(given, cwd, home)
+        let kind = kind_of(path)
+        if kind == "dir" { for f in skill_files_in(path) { out.push(move Candidate { path: f.clone(), scope: "temporary", source: source.clone() }) } }
+        else if kind == "file" && path.ends_with(".md") { out.push(move Candidate { path: path.clone(), scope: "temporary", source: source.clone() }) }
+        else if kind == "file" { notes.push(move warning("skill path is not a markdown file", path)) }
+        else { notes.push(move warning("skill path does not exist", path)) }
+    }
+}
+
+/// Every skill that loads for `q`, first name wins, with the warnings and
+/// name collisions met on the way (Pi loadSkills).
+pub fn load_skills(q: Query) -> (Vec<SkillInfo>, Vec<Diagnostic>) needs { std.sys.Fs, std.sys.Env } {
+    let cwd = abs_cwd(q.cwd)
+    let found: Vec<Candidate> = []
+    let notes: Vec<Diagnostic> = []
+    if !q.no_skills { discovered_skills(q, cwd, mut found) }
+    named_skills(q.skill_paths, cwd, q.home, "cli", mut found, mut notes)
+    named_skills(q.extension_skills, cwd, q.home, "extension", mut found, mut notes)
+    let skills: Vec<SkillInfo> = []
+    let seen: Vec<str> = []
+    let tried: Vec<str> = []
+    let clashes: Vec<Diagnostic> = []
+    for c in found {
+        if !c.enabled || tried.contains(c.path.clone()) { continue }
+        tried.push(move c.path.clone())
+        let .Some(skill) = load_skill_file(c.path, c.scope, c.source, mut notes) else { continue }
+        let real = real_path(skill.path)
+        if seen.contains(real.clone()) { continue }
+        let winner = ""
+        for kept in skills { if kept.name == skill.name { winner = kept.path.clone() } }
+        if winner.is_empty() {
+            seen.push(move real)
+            skills.push(move skill)
+        } else {
+            clashes.push(move Diagnostic { kind: "collision", message: "name \"${skill.name}\" collision", path: skill.path.clone(), name: skill.name.clone(), winner, loser: skill.path.clone() })
+        }
+    }
+    for clash in clashes { notes.push(move clash.clone()) }
+    (skills, notes)
+}
+
+// ---- prompt templates ------------------------------------------------------
+
+/// A template from its file text (Pi loadTemplateFromFile): the description
+/// is the frontmatter's, or else the first line of the body cut to 60
+/// characters. The second value is set when the frontmatter cannot be read.
+pub fn parse_template(text: str, name: str) -> (TemplateInfo, str) {
+    let parsed = parse_frontmatter(text)
+    let description = field_text(parsed.fields, "description") ?? ""
+    if description.is_empty() {
+        for line in parsed.body.split("\n") {
+            if line.trim().is_empty() { continue }
+            let lb = std.bytes.of_str(line)
+            let cut = lb.len()
+            let count: u64 = 0
+            let k: u64 = 0
+            while k < lb.len() {
+                if lb[k] < 128 || lb[k] >= 192 {
+                    if count == 60 { cut = k; break }
+                    count += 1
+                }
+                k += 1
+            }
+            description = if cut < line.len() { "${line[0..cut]}..." } else { line.clone() }
+            break
+        }
+    }
+    (TemplateInfo { name: name.clone(), description, body: parsed.body.clone(), argument_hint: field_text(parsed.fields, "argument-hint") ?? "" }, parsed.problem.clone())
+}
+
+fn template_name(path: str) -> str {
+    let file = base_of(path)
+    if file.ends_with(".md") { file[0..file.len() - 3].clone() } else { file }
+}
+
+/// Markdown files directly inside a prompt folder. Discovery leaves out
+/// hidden and ignored entries; a folder named on the command line does not.
+fn prompt_files_in(dir: str, discovery: bool) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let listed: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+    let .Some(entries) = listed else { return out }
+    let rules: Vec<IgnoreRule> = []
+    if discovery { add_ignore_rules(mut rules, dir, dir) }
+    for e in entries {
+        if discovery && (e.name.starts_with(".") || e.name == "node_modules" || ignored(rules, e.name, false)) { continue }
+        let full = join_path(dir, e.name)
+        if e.name.ends_with(".md") && kind_of(full) == "file" { out.push(move full) }
+    }
+    out
+}
+
+fn discovered_templates(q: Query, cwd: str, mut out: Vec<Candidate>) needs { std.sys.Fs, std.sys.Env } {
+    let agent = bloodpie.config.agent_root(q.home)
+    let user_entries = bloodpie.config.load_settings_in(agent).prompts
+    if q.trusted {
+        for dir in project_dirs(cwd) { settings_candidates(bloodpie.config.load_settings_in(dir).prompts, dir, q.home, false, "project", mut out) }
+        for dir in project_dirs(cwd) { auto_candidates(prompt_files_in(join_path(dir, "prompts"), true), bloodpie.config.load_settings_in(dir).prompts, dir, "project", mut out) }
+    }
+    settings_candidates(user_entries, agent, q.home, false, "user", mut out)
+    auto_candidates(prompt_files_in("$agent/prompts", true), user_entries, agent, "user", mut out)
+    if "${q.home}/.pi/agent" != agent { auto_candidates(prompt_files_in("${q.home}/.pi/agent/prompts", true), user_entries, agent, "user", mut out) }
+    for pkg in bloodpie.packages.all_resources(agent, cwd, q.trusted) {
+        let scope = if pkg.dir.starts_with("$cwd/") { "project" } else { "user" }
+        for given in pkg.prompts {
+            if kind_of(given) == "dir" { for f in prompt_files_in(given, true) { out.push(move Candidate { path: f.clone(), scope: scope.clone(), source: package_source(pkg.dir) }) } }
+            else { out.push(move Candidate { path: given.clone(), scope: scope.clone(), source: package_source(pkg.dir) }) }
+        }
+    }
+}
+
+fn named_templates(paths: Vec<str>, cwd: str, home: str, source: str, mut out: Vec<Candidate>, mut notes: Vec<Diagnostic>) needs { std.sys.Fs } {
+    for given in paths {
+        let path = abs_path(given, cwd, home)
+        let kind = kind_of(path)
+        if kind == "dir" { for f in prompt_files_in(path, false) { out.push(move Candidate { path: f.clone(), scope: "temporary", source: source.clone() }) } }
+        else if kind == "file" && path.ends_with(".md") { out.push(move Candidate { path: path.clone(), scope: "temporary", source: source.clone() }) }
+        else if kind.is_empty() { notes.push(move Diagnostic { kind: "error", message: "Prompt template path does not exist", path: path.clone() }) }
+    }
+}
+
+/// Every prompt template that loads for `q`, first name wins (Pi
+/// loadPromptTemplates and dedupePrompts).
+pub fn load_templates(q: Query) -> (Vec<TemplateInfo>, Vec<Diagnostic>) needs { std.sys.Fs, std.sys.Env } {
+    let cwd = abs_cwd(q.cwd)
+    let found: Vec<Candidate> = []
+    let notes: Vec<Diagnostic> = []
+    if !q.no_prompts { discovered_templates(q, cwd, mut found) }
+    named_templates(q.prompt_paths, cwd, q.home, "cli", mut found, mut notes)
+    named_templates(q.extension_prompts, cwd, q.home, "extension", mut found, mut notes)
+    let templates: Vec<TemplateInfo> = []
+    let tried: Vec<str> = []
+    let clashes: Vec<Diagnostic> = []
+    for c in found {
+        if !c.enabled || tried.contains(c.path.clone()) { continue }
+        tried.push(move c.path.clone())
+        let .Some(text) = read_opt(c.path) else {
+            notes.push(move warning("failed to read prompt template file", c.path))
+            continue
+        }
+        let parsed = parse_template(text, template_name(c.path))
+        if !parsed.1.is_empty() { notes.push(move warning(parsed.1, c.path)); continue }
+        let template = parsed.0.clone()
+        template.path = c.path.clone()
+        template.scope = c.scope.clone()
+        template.source = c.source.clone()
+        let winner = ""
+        let taken = false
+        for kept in templates { if kept.name == template.name { winner = kept.path.clone(); taken = true } }
+        if taken { clashes.push(move Diagnostic { kind: "collision", message: "name \"/${template.name}\" collision", path: template.path.clone(), name: "/${template.name}", winner, loser: template.path.clone() }) }
+        else { templates.push(move template) }
+    }
+    for clash in clashes { notes.push(move clash.clone()) }
+    (templates, notes)
+}
+
+/// Skills, templates and their diagnostics in one load.
+pub fn load_catalog(q: Query) -> Catalog needs { std.sys.Fs, std.sys.Env } {
+    let skills = load_skills(q)
+    let templates = load_templates(q)
+    Catalog { skills: skills.0.clone(), templates: templates.0.clone(), skill_notes: skills.1.clone(), template_notes: templates.1.clone(), skill_commands: bloodpie.config.load_settings(q.home).enable_skill_commands }
+}
+
+// ---- expansion -------------------------------------------------------------
+
+fn is_space(b: u8) -> bool { b == 32 || (b >= 9 && b <= 13) }
+
+fn push_text(mut out: Vec<u8>, text: str) { for b in std.bytes.of_str(text) { out.push(b) } }
+
+fn arg_number(args: Vec<str>, digits: str) -> str {
+    let number = std.num.parse_u64(digits) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+    if number == 0 { "" } else { args.get_cloned(number - 1) ?? "" }
+}
+
+/// Handles `${…}` at byte `at` of `content`. Returns how many bytes the
+/// placeholder takes, 0 when the text there is not one.
+fn braced_arg(content: str, b: Vec<u8>, at: u64, args: Vec<str>, all: str, mut out: Vec<u8>) -> u64 {
+    let n = b.len()
+    let k = at + 2
+    let whole = false
+    if k + 9 <= n && content.matches_at(k, "ARGUMENTS") { whole = true; k += 9 }
+    else if k < n && b[k] == 64 { whole = true; k += 1 }
+    else { while k < n && is_digit(b[k]) { k += 1 } }
+    if k == at + 2 || k >= n { return 0 }
+    let target = content[at + 2..k].clone()
+    if k + 2 <= n && content.matches_at(k, ":-") {
+        let close = k + 2
+        while close < n && b[close] != 125 { close += 1 }
+        if close >= n { return 0 }
+        let value = if whole { all.clone() } else { arg_number(args, target) }
+        push_text(mut out, if value.is_empty() { content[k + 2..close].clone() } else { value })
+        return close + 1 - at
+    }
+    if target != "@" || b[k] != 58 { return 0 }
+    let from = k + 1
+    let mid = from
+    while mid < n && is_digit(b[mid]) { mid += 1 }
+    if mid == from || mid >= n { return 0 }
+    let start = std.num.parse_u64(content[from..mid].clone()) catch { std.Malformed { .. } => std.u64.MAX, std.Overflow { .. } => std.u64.MAX }
+    let first = if start == 0 { 0 } else { start - 1 }
+    let end = mid
+    let limit = args.len()
+    if b[mid] == 58 {
+        end = mid + 1
+        while end < n && is_digit(b[end]) { end += 1 }
+        if end == mid + 1 || end >= n { return 0 }
+        let length = std.num.parse_u64(content[mid + 1..end].clone()) catch { std.Malformed { .. } => std.u64.MAX, std.Overflow { .. } => std.u64.MAX }
+        limit = if first >= args.len() { 0 } else if length >= args.len() - first { args.len() } else { first + length }
+    }
+    if b[end] != 125 { return 0 }
+    let picked: Vec<str> = []
+    let i = first
+    while i < limit {
+        picked.push(move args.get_cloned(i) ?? "")
+        i += 1
+    }
+    push_text(mut out, std.text.join(picked, " "))
+    end + 1 - at
+}
+
+/// Fills a template's placeholders (Pi substituteArgs): `$1`, `$@`,
+/// `$ARGUMENTS`, `${1:-default}`, `${@:-default}`, `${@:2}` and `${@:2:3}`.
+/// Inserted text is not looked at again, and any other `$` stays as it is.
+pub fn substitute_args(content: str, args: Vec<str>) -> str {
+    let all = std.text.join(args.clone(), " ")
+    let b = std.bytes.of_str(content)
+    let n = b.len()
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < n {
+        if b[i] != 36 || i + 1 >= n { out.push(b[i]); i += 1; continue }
+        if b[i + 1] == 123 {
+            let used = braced_arg(content, b, i, args, all, mut out)
+            if used == 0 { out.push(36); i += 1 } else { i += used }
+            continue
+        }
+        if i + 10 <= n && content.matches_at(i + 1, "ARGUMENTS") { push_text(mut out, all); i += 10; continue }
+        if b[i + 1] == 64 { push_text(mut out, all); i += 2; continue }
+        if is_digit(b[i + 1]) {
+            let k = i + 1
+            while k < n && is_digit(b[k]) { k += 1 }
+            push_text(mut out, arg_number(args, content[i + 1..k].clone()))
+            i = k
+            continue
+        }
+        out.push(36)
+        i += 1
+    }
+    text_of(out)
+}
+
+/// Splits `/name rest` at the first white space: (name, rest). The name is
+/// "" when the text is not a command.
+pub fn command_parts(text: str) -> (str, str) {
+    if !text.starts_with("/") { return ("", "") }
+    let b = std.bytes.of_str(text)
+    let end: u64 = 1
+    while end < b.len() && !is_space(b[end]) { end += 1 }
+    let rest = end
+    while rest < b.len() && is_space(b[rest]) { rest += 1 }
+    (text[1..end].clone(), text[rest..text.len()].clone())
+}
+
+/// Expands `/template args` (Pi expandPromptTemplate). Text that names no
+/// template comes back unchanged.
+pub fn expand_template(text: str, templates: Vec<TemplateInfo>) -> str {
+    let parts = command_parts(text)
+    if parts.0.is_empty() { return text.clone() }
+    for t in templates {
+        if t.name == parts.0 { return substitute_args(t.body, bloodpie.coding.split_template_args(parts.1)) }
+    }
+    text.clone()
+}
+
+/// Expands `/skill:name args` into the skill block. The second value is an
+/// error text when the skill's file cannot be read; the text is then left as
+/// typed. An unknown name is left as typed without an error.
+pub fn expand_skill(text: str, skills: Vec<SkillInfo>) -> (str, str) needs { std.sys.Fs } {
+    if !text.starts_with("/skill:") { return (text.clone(), "") }
+    let space = text.find(" ") ?? text.len()
+    let name = text[7..space].clone()
+    let args = if space < text.len() { text[space + 1..text.len()].trim().clone() } else { "" }
+    for sk in skills {
+        if sk.name != name { continue }
+        let .Some(content) = read_opt(sk.path) else { return (text.clone(), "skill ${sk.name}: cannot read ${sk.path}") }
+        let parsed = parse_frontmatter(content)
+        if !parsed.problem.is_empty() { return (text.clone(), "skill ${sk.name}: ${parsed.problem}") }
+        let block = "<skill name=\"${sk.name}\" location=\"${sk.path}\">\nReferences are relative to ${sk.base_dir}.\n\n${parsed.body.trim()}\n</skill>"
+        return (if args.is_empty() { block } else { "$block\n\n$args" }, "")
+    }
+    (text.clone(), "")
+}
+
+/// What typed text becomes before it is sent: a skill command, then a
+/// prompt template (Pi's order). The second value is an expansion error.
+pub fn expand_input(text: str, cat: Catalog) -> (str, str) needs { std.sys.Fs } {
+    let skill = expand_skill(text, cat.skills)
+    (expand_template(skill.0, cat.templates), skill.1.clone())
+}
+
+/// True when `text` is a command that `expand_input` would change.
+pub fn names_resource(text: str, cat: Catalog) -> bool {
+    let parts = command_parts(text)
+    if parts.0.is_empty() { return false }
+    if text.starts_with("/skill:") {
+        let space = text.find(" ") ?? text.len()
+        for sk in cat.skills { if sk.name == text[7..space] { return true } }
+    }
+    for t in cat.templates { if t.name == parts.0 { return true } }
+    false
+}
+
+/// A skill invocation as it is stored in a user message.
+pub struct SkillBlock { name: str, location: str, content: str, user_message: str = "" }
+
+/// Recognises the block `expand_skill` writes (Pi parseSkillBlock), so a
+/// transcript can show the skill's name in place of its whole text.
+pub fn parse_skill_block(text: str) -> Option<SkillBlock> {
+    if !text.starts_with("<skill name=\"") { return .None }
+    let name_end = text.find_from("\"", 13) ?? std.u64.MAX
+    if name_end == std.u64.MAX || name_end == 13 || !text.matches_at(name_end, "\" location=\"") { return .None }
+    let loc_from = name_end + 12
+    let loc_end = text.find_from("\"", loc_from) ?? std.u64.MAX
+    if loc_end == std.u64.MAX || loc_end == loc_from || !text.matches_at(loc_end, "\">\n") { return .None }
+    let body_from = loc_end + 3
+    let from = body_from
+    while from <= text.len() {
+        let close = text.find_from("\n</skill>", from) ?? std.u64.MAX
+        if close == std.u64.MAX { break }
+        let tail = text[close + 9..text.len()].clone()
+        if tail.is_empty() || (tail.starts_with("\n\n") && tail.len() > 2) {
+            return .Some(SkillBlock { name: text[13..name_end].clone(), location: text[loc_from..loc_end].clone(), content: text[body_from..close].clone(), user_message: tail.trim().clone() })
+        }
+        from = close + 1
+    }
+    .None
+}
+
+/// How sent text reads in a transcript: a skill block shows as the skill's
+/// name, followed by what the user typed after the command.
+pub fn display_text(text: str) -> str {
+    let .Some(block) = parse_skill_block(text) else { return text.clone() }
+    if block.user_message.is_empty() { "[skill] ${block.name}" } else { "[skill] ${block.name}\n${block.user_message}" }
+}
+
+// ---- completion and listings -----------------------------------------------
+
+/// The scope letter Pi shows before a command's description, with the
+/// package after it: "[u]", "[p]", "[t]", "[u:npm:name]".
+pub fn source_tag(scope: str, source: str) -> str {
+    let letter = if scope == "project" { "p" } else if scope == "temporary" { "t" } else { "u" }
+    if source.starts_with("npm:") || source.starts_with("git:") || source.starts_with("package:") { "[$letter:$source]" } else { "[$letter]" }
+}
+
+/// Slash-command completions for templates and skills: (the command, what
+/// the list shows beside it). A template shows its argument hint before its
+/// description; skills are offered only when skill commands are enabled.
+pub fn completions(cat: Catalog) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for t in cat.templates {
+        let about = "${source_tag(t.scope, t.source)} ${t.description}"
+        out.push(move ("/${t.name}", if t.argument_hint.is_empty() { about } else { "${t.argument_hint} — $about" }))
+    }
+    if cat.skill_commands {
+        for sk in cat.skills { out.push(move ("/skill:${sk.name}", "${source_tag(sk.scope, sk.source)} ${sk.description.trim()}")) }
+    }
+    out
+}
+
+fn short_path(path: str, home: str) -> str {
+    if !home.is_empty() && path.starts_with("$home/") { "~${path[home.len()..path.len()]}" } else { path.clone() }
+}
+
+/// The lines Pi prints for a list of diagnostics: collisions grouped by
+/// name with the kept and the skipped file, then every other problem.
+pub fn diagnostic_lines(notes: Vec<Diagnostic>, home: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let named: Vec<str> = []
+    for d in notes {
+        if d.kind != "collision" || named.contains(d.name.clone()) { continue }
+        named.push(move d.name.clone())
+        out.push(move "  \"${d.name}\" collision:")
+        out.push(move "    ✓ ${short_path(d.winner, home)}")
+        for other in notes {
+            if other.kind == "collision" && other.name == d.name { out.push(move "    ✗ ${short_path(other.loser, home)} (skipped)") }
+        }
+    }
+    for d in notes {
+        if d.kind == "collision" { continue }
+        if d.path.is_empty() { out.push(move "  ${d.message}"); continue }
+        out.push(move "  ${short_path(d.path, home)}")
+        out.push(move "    ${d.message}")
+    }
+    out
+}
+
+/// What was loaded, for a start-up or `/reload` listing: a `[Skills]` and a
+/// `[Prompts]` section grouped by scope, then the problems of each kind.
+pub fn listing_lines(cat: Catalog, home: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let scopes: Vec<str> = ["user", "project", "temporary"]
+    if !cat.skills.is_empty() {
+        out.push(move "[Skills]")
+        for scope in scopes {
+            let rows: Vec<str> = []
+            for sk in cat.skills { if sk.scope == scope { rows.push(move "    ${short_path(sk.path, home)}") } }
+            if rows.is_empty() { continue }
+            out.push(move if scope == "temporary" { "  path" } else { "  $scope" })
+            for row in rows { out.push(move row.clone()) }
+        }
+    }
+    if !cat.templates.is_empty() {
+        out.push(move "[Prompts]")
+        for scope in scopes {
+            let rows: Vec<str> = []
+            for t in cat.templates { if t.scope == scope { rows.push(move "    /${t.name}") } }
+            if rows.is_empty() { continue }
+            out.push(move if scope == "temporary" { "  path" } else { "  $scope" })
+            for row in rows { out.push(move row.clone()) }
+        }
+    }
+    for line in diagnostic_sections(cat, home) { out.push(move line.clone()) }
+    out
+}
+
+/// The `[Skill warnings]` and `[Prompt conflicts]` sections, each only when
+/// there is something to report. Pi shows them at start-up and after
+/// `/reload`.
+pub fn diagnostic_sections(cat: Catalog, home: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if !cat.skill_notes.is_empty() {
+        out.push(move "[Skill warnings]")
+        for line in diagnostic_lines(cat.skill_notes, home) { out.push(move line.clone()) }
+    }
+    if !cat.template_notes.is_empty() {
+        out.push(move "[Prompt conflicts]")
+        for line in diagnostic_lines(cat.template_notes, home) { out.push(move line.clone()) }
+    }
+    out
+}
+
+fn command_row(name: str, description: str, kind: str, path: str, scope: str, source: str) -> str {
+    let origin = if source.starts_with("npm:") || source.starts_with("git:") || source.starts_with("package:") { "package" } else { "top-level" }
+    "{\"name\":\"${bloodpie.rpc.esc(name)}\",\"description\":\"${bloodpie.rpc.esc(description)}\",\"source\":\"$kind\",\"sourceInfo\":{\"path\":\"${bloodpie.rpc.esc(path)}\",\"source\":\"${bloodpie.rpc.esc(source)}\",\"scope\":\"$scope\",\"origin\":\"$origin\"}}"
+}
+
+/// The prompt templates and skills as rows of the RPC `get_commands` answer
+/// (JSON objects), templates first. Every skill is listed: the skill
+/// commands setting only concerns the editor's completion.
+pub fn command_rows(cat: Catalog) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in cat.templates { out.push(move command_row(t.name, t.description, "prompt", t.path, t.scope, t.source)) }
+    for sk in cat.skills { out.push(move command_row("skill:${sk.name}", sk.description, "skill", sk.path, sk.scope, sk.source)) }
+    out
+}
+
+// ---- tests -----------------------------------------------------------------
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir_of(path))?
+    std.sys.write_text(path, text)?
+}
+
+priv fn skill_named(skills: Vec<SkillInfo>, name: str) -> SkillInfo {
+    for sk in skills { if sk.name == name { return sk.clone() } }
+    SkillInfo { name: "", description: "", path: "", base_dir: "" }
+}
+
+priv fn noted(notes: Vec<Diagnostic>, path: str, message: str) -> bool {
+    for d in notes { if d.path == path && d.message == message { return true } }
+    false
+}
+
+test "frontmatter values keep the type YAML gives them" {
+    let fm = parse_frontmatter("\u{feff}---\r\nname: demo\r\n# a comment\r\ndescription: \"Quoted: with colon\"\r\nhint: 'it''s'\r\nflag: true\r\nword: \"true\"\r\ncount: 12\r\nempty:\r\nlist:\r\n  - a\r\n  - b\r\ninline: [a, b]\r\n---\r\n\r\nBody text\r\n")
+    assert fm.problem.is_empty()
+    assert fm.body == "Body text"
+    assert (field_text(fm.fields, "name") ?? "") == "demo"
+    assert (field_text(fm.fields, "description") ?? "") == "Quoted: with colon"
+    assert (field_text(fm.fields, "hint") ?? "") == "it's"
+    assert field_true(fm.fields, "flag") && !field_true(fm.fields, "word") && !field_true(fm.fields, "missing")
+    assert field_text(fm.fields, "count") is .None && field_text(fm.fields, "empty") is .None
+    assert field_text(fm.fields, "list") is .None && field_text(fm.fields, "inline") is .None
+    let blocks = parse_frontmatter("---\nfolded: >-\n  one\n  two\n\n  three\nliteral: |\n  a\n   b\nplain: first\n  second\n---\nrest")
+    assert blocks.problem.is_empty()
+    assert (field_text(blocks.fields, "folded") ?? "") == "one two\nthree"
+    assert (field_text(blocks.fields, "literal") ?? "") == "a\n b\n"
+    assert (field_text(blocks.fields, "plain") ?? "") == "first second"
+    // Without a closed block the whole text is the body.
+    assert parse_frontmatter("---\nname: x\nno end").body == "---\nname: x\nno end"
+    assert parse_frontmatter("plain text\n").body == "plain text\n"
+    assert parse_frontmatter("---\na: b\n---\n\n  text  \n").body == "text"
+}
+
+test "frontmatter that YAML rejects is reported" {
+    assert parse_frontmatter("---\ndescription: use it for: this\n---\n").problem.contains("line 1")
+    assert parse_frontmatter("---\nname: a\nname: b\n---\n").problem.contains("given twice")
+    assert parse_frontmatter("---\nname: \"open\n---\n").problem.contains("not closed")
+    assert parse_frontmatter("---\nname: a\njust words\n---\n").problem.contains("line 2")
+    // An indented line continues the value above it, so this is "a odd: b".
+    assert parse_frontmatter("---\nname: a\n  odd: b\n---\n").problem.contains("line 1")
+    assert parse_frontmatter("---\nname: a\n  and more\n---\n").problem.is_empty()
+    assert parse_frontmatter("---\n  name: a\n---\n").problem.contains("indentation")
+    assert parse_frontmatter("---\nname: [a, b\n---\n").problem.contains("not closed")
+}
+
+test "globs and ignore rules" {
+    assert glob_match("*.md", "a.md") && !glob_match("*.md", "d/a.md") && glob_match("**/*.md", "d/e/a.md") && glob_match("**/a.md", "a.md")
+    assert glob_match("skills/*", "skills/x") && !glob_match("skills/*", "skills/x/y") && glob_match("sk?ll", "skill") && !glob_match("sk?ll", "sk/ll")
+    assert glob_match("[a-c]x", "bx") && !glob_match("[!a-c]x", "bx") && glob_match("a\\*b", "a*b") && !glob_match("a\\*b", "aXb")
+    provide { std.sys.MemFs } {
+        put("/r/.gitignore", "# note\nbuild/\n*.tmp.md\n!keep.tmp.md\n/top.md\n")?
+        put("/r/sub/.ignore", "inner\n")?
+        let rules: Vec<IgnoreRule> = []
+        add_ignore_rules(mut rules, "/r", "/r")
+        add_ignore_rules(mut rules, "/r/sub", "/r")
+        assert ignored(rules, "build", true) && !ignored(rules, "build", false)
+        assert ignored(rules, "x.tmp.md", false) && ignored(rules, "sub/y.tmp.md", false) && !ignored(rules, "keep.tmp.md", false)
+        assert ignored(rules, "top.md", false) && ignored(rules, "sub/inner", true) && !ignored(rules, "other/inner", true)
+    }
+}
+
+test "skill discovery follows Pi's rules" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        let user = "/h/.bloodpie/agent/skills"
+        put("$user/alpha/SKILL.md", "---\ndescription: User alpha\n---\nbody")?
+        put("$user/alpha/nested/SKILL.md", "---\nname: nested\ndescription: Below a skill\n---\n")?
+        put("$user/loose.md", "---\nname: loose\ndescription: A loose file\ndisable-model-invocation: true\n---\n")?
+        put("$user/nodesc.md", "just notes")?
+        put("$user/group/deep/SKILL.md", "---\nname: Bad_Name-\ndescription: Deep one\n---\n")?
+        put("$user/group/note.md", "---\ndescription: Not at the top\n---\n")?
+        put("$user/.hidden/SKILL.md", "---\ndescription: hidden\n---\n")?
+        put("$user/node_modules/x/SKILL.md", "---\ndescription: dependency\n---\n")?
+        put("$user/.gitignore", "ignored/\n")?
+        put("$user/ignored/SKILL.md", "---\ndescription: ignored\n---\n")?
+        put("$user/broken/SKILL.md", "---\nname: broken\n---\nno description")?
+        put("$user/badyaml/SKILL.md", "---\ndescription: for: this\n---\n")?
+        put("/h/.agents/skills/rootfile.md", "---\ndescription: At the top of an agents folder\n---\n")?
+        put("/h/.agents/skills/tool/helper.md", "---\ndescription: Below the top\n---\n")?
+        put("/w/p/.bloodpie/skills/alpha/SKILL.md", "---\ndescription: Project alpha\n---\n")?
+        put("/w/p/.pi/skills/pi-style/SKILL.md", "---\ndescription: From .pi\n---\n")?
+        put("/w/p/.agents/skills/pro/SKILL.md", "---\ndescription: Project agents\n---\n")?
+        put("/w/.agents/skills/up/SKILL.md", "---\ndescription: One folder up\n---\n")?
+        put("/w/.git/HEAD", "ref")?
+        put("/.agents/skills/beyond/SKILL.md", "---\ndescription: Above the repository\n---\n")?
+
+        let open = load_skills(Query { home: "/h", cwd: "/w/p" })
+        let names: Vec<str> = []
+        for sk in open.0 { names.push(move sk.name.clone()) }
+        names.sort()
+        assert std.text.join(names, ",") == "Bad_Name-,alpha,loose,tool"
+        assert skill_named(open.0, "alpha").description == "User alpha" && skill_named(open.0, "alpha").scope == "user"
+        assert skill_named(open.0, "alpha").base_dir == "$user/alpha"
+        assert skill_named(open.0, "loose").hidden && !skill_named(open.0, "alpha").hidden
+        assert skill_named(open.0, "tool").path == "/h/.agents/skills/tool/helper.md"
+        assert noted(open.1, "$user/broken/SKILL.md", "description is required")
+        assert noted(open.1, "$user/group/deep/SKILL.md", "name contains invalid characters (must be lowercase a-z, 0-9, hyphens only)")
+        assert noted(open.1, "$user/group/deep/SKILL.md", "name must not start or end with a hyphen")
+        let yaml_note = false
+        for d in open.1 { if d.path == "$user/badyaml/SKILL.md" && d.kind == "warning" { yaml_note = true } }
+        assert yaml_note
+        for d in open.1 { assert d.path != "$user/nodesc.md" && d.path != "$user/group/note.md" }
+
+        // A trusted project comes first; its skill keeps the name.
+        let trusted = load_skills(Query { home: "/h", cwd: "/w/p", trusted: true })
+        assert skill_named(trusted.0, "alpha").description == "Project alpha" && skill_named(trusted.0, "alpha").scope == "project"
+        assert skill_named(trusted.0, "pi-style").scope == "project" && skill_named(trusted.0, "pro").scope == "project"
+        assert skill_named(trusted.0, "up").path == "/w/.agents/skills/up/SKILL.md"
+        assert skill_named(trusted.0, "beyond").name.is_empty()
+        let clash = false
+        for d in trusted.1 {
+            if d.kind == "collision" && d.message == "name \"alpha\" collision" && d.winner == "/w/p/.bloodpie/skills/alpha/SKILL.md" && d.loser == "$user/alpha/SKILL.md" { clash = true }
+        }
+        assert clash
+
+        // --no-skills still loads the paths given with --skill.
+        put("/x/extra/SKILL.md", "---\ndescription: Named on the command line\n---\n")?
+        put("/x/notes.txt", "text")?
+        let only = load_skills(Query { home: "/h", cwd: "/w/p", trusted: true, no_skills: true, skill_paths: ["/x/extra", "/x/missing", "/x/notes.txt"] })
+        assert only.0.len() == 1 && skill_named(only.0, "extra").scope == "temporary" && skill_named(only.0, "extra").source == "cli"
+        assert noted(only.1, "/x/missing", "skill path does not exist") && noted(only.1, "/x/notes.txt", "skill path is not a markdown file")
+    }
+}
+
+test "settings lists add and switch off skills" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        let agent = "/h/.bloodpie/agent"
+        put("$agent/skills/alpha/SKILL.md", "---\ndescription: a\n---\n")?
+        put("$agent/skills/beta/SKILL.md", "---\ndescription: b\n---\n")?
+        put("$agent/skills/gamma/SKILL.md", "---\ndescription: c\n---\n")?
+        put("$agent/extra/one/SKILL.md", "---\ndescription: one\n---\n")?
+        put("/h/shared/two.md", "---\nname: two\ndescription: two\n---\n")?
+        put("$agent/settings.json", "{\"skills\": [\"extra\", \"~/shared/two.md\", \"!skills/alpha\", \"!gam*\", \"+skills/gamma\", \"-skills/beta\"]}")?
+        let got = load_skills(Query { home: "/h", cwd: "/w" })
+        let names: Vec<str> = []
+        for sk in got.0 { names.push(move sk.name.clone()) }
+        names.sort()
+        assert std.text.join(names, ",") == "gamma,one,two"
+        assert skill_named(got.0, "one").source == "local" && skill_named(got.0, "gamma").source == "auto"
+        // A SKILL.md is also matched by its folder: its name, its path below the base and its full path.
+        assert !enabled_by_overrides("/a/skills/x/SKILL.md", ["!x"], "/a") && !enabled_by_overrides("/a/skills/x/SKILL.md", ["!skills/x"], "/a") && enabled_by_overrides("/a/skills/x/SKILL.md", ["!y", "!skills"], "/a")
+        assert !enabled_by_overrides("/a/prompts/draft.md", ["!*.md"], "/a") && enabled_by_overrides("/a/prompts/draft.md", ["!*.md", "+prompts/draft.md"], "/a")
+    }
+}
+
+test "prompt templates are found, ranked and described" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        let agent = "/h/.bloodpie/agent"
+        put("$agent/prompts/review.md", "---\ndescription: User review\nargument-hint: \"<file> [focus]\"\n---\nReview $$1")?
+        put("$agent/prompts/.hidden.md", "hidden")?
+        put("$agent/prompts/sub/deep.md", "too deep")?
+        put("$agent/prompts/long.md", "\n\nThis first line of the body is a good deal longer than sixty characters in all\nsecond")?
+        put("$agent/prompts/bad.md", "---\ndescription: for: this\n---\nbody")?
+        put("/w/.bloodpie/prompts/review.md", "---\ndescription: Project review\n---\nProject $$@")?
+        put("/w/.pi/prompts/pi.md", "From a .pi folder")?
+        put("/x/one.md", "One $$1")?
+        put("/x/dir/two.md", "Two")?
+
+        let open = load_templates(Query { home: "/h", cwd: "/w" })
+        assert open.0.len() == 2
+        let review = open.0.get_cloned(1) ?? TemplateInfo { name: "", description: "", body: "" }
+        let long = open.0.get_cloned(0) ?? TemplateInfo { name: "", description: "", body: "" }
+        if review.name != "review" { let swap = review.clone(); review = long.clone(); long = swap }
+        assert review.name == "review" && review.description == "User review" && review.argument_hint == "<file> [focus]" && review.body == "Review $$1"
+        assert review.path == "$agent/prompts/review.md" && review.scope == "user"
+        assert long.description == "This first line of the body is a good deal longer than sixty..."
+        assert noted(open.1, "$agent/prompts/bad.md", "frontmatter line 1: a plain value cannot contain \": \" (put the value in quotes)")
+
+        let trusted = load_templates(Query { home: "/h", cwd: "/w", trusted: true })
+        let project: Vec<str> = []
+        for t in trusted.0 { if t.scope == "project" { project.push(move "${t.name}=${t.description}") } }
+        project.sort()
+        assert std.text.join(project, ",") == "pi=From a .pi folder,review=Project review"
+        let clash = false
+        for d in trusted.1 { if d.kind == "collision" && d.message == "name \"/review\" collision" && d.winner == "/w/.bloodpie/prompts/review.md" && d.loser == "$agent/prompts/review.md" { clash = true } }
+        assert clash
+
+        // --no-prompt-templates still loads the paths given on the command line.
+        let only = load_templates(Query { home: "/h", cwd: "/w", trusted: true, no_prompts: true, prompt_paths: ["/x/one.md", "/x/dir", "/x/gone.md"] })
+        assert only.0.len() == 2 && (only.0.get_cloned(0) ?? review.clone()).name == "one" && (only.0.get_cloned(1) ?? review.clone()).name == "two"
+        assert only.1.len() == 1 && noted(only.1, "/x/gone.md", "Prompt template path does not exist")
+    }
+}
+
+test "arguments fill a template as in Pi" {
+    let args: Vec<str> = ["a", "b", "c"]
+    assert substitute_args("$$1-$$2-$$3-$$4", args) == "a-b-c-"
+    assert substitute_args("$$@ | $$ARGUMENTS", args) == "a b c | a b c"
+    assert substitute_args("$${1:-x} $${9:-x} $${@:-none} $${ARGUMENTS:-none}", args) == "a x a b c a b c"
+    assert substitute_args("$${@:-none}", []) == "none"
+    assert substitute_args("$${@:2} | $${@:2:1} | $${@:0} | $${@:9}|", args) == "b c | b | a b c | |"
+    // Only Pi's placeholders are filled: names and unfinished forms stay.
+    assert substitute_args("$$file $${file} $${1} $${@:x} $$ $${1:-open", ["file=main.rs"]) == "$$file $${file} $${1} $${@:x} $$ $${1:-open"
+    // Inserted text is not expanded again.
+    assert substitute_args("$$1", ["$$2", "second"]) == "$$2"
+    assert substitute_args("$$10$$1", ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"]) == "ja"
+    let parts = command_parts("/fix\tthe  bug\nnow")
+    assert parts.0 == "fix" && parts.1 == "the  bug\nnow"
+    assert command_parts("plain").0.is_empty() && command_parts("/").0.is_empty()
+    let templates: Vec<TemplateInfo> = [TemplateInfo { name: "fix", description: "", body: "Fix $$1 in $${2:-all files}: $$@" }]
+    assert expand_template("/fix \"the bug\" src", templates) == "Fix the bug in src: the bug src"
+    assert expand_template("/fix\nbug", templates) == "Fix bug in all files: bug"
+    assert expand_template("/fixes bug", templates) == "/fixes bug" && expand_template("fix bug", templates) == "fix bug"
+}
+
+test "a skill command becomes the skill block" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        put("/s/pdf/SKILL.md", "---\nname: pdf\ndescription: PDF work\n---\n\nUse the scripts.\n")?
+        let skills: Vec<SkillInfo> = [
+            SkillInfo { name: "pdf", description: "PDF work", path: "/s/pdf/SKILL.md", base_dir: "/s/pdf" },
+            SkillInfo { name: "gone", description: "Deleted", path: "/s/gone/SKILL.md", base_dir: "/s/gone" },
+        ]
+        let block = "<skill name=\"pdf\" location=\"/s/pdf/SKILL.md\">\nReferences are relative to /s/pdf.\n\nUse the scripts.\n</skill>"
+        assert expand_skill("/skill:pdf", skills).0 == block
+        assert expand_skill("/skill:pdf  merge a.pdf ", skills).0 == "$block\n\nmerge a.pdf"
+        assert expand_skill("/skill:other x", skills).0 == "/skill:other x" && expand_skill("/skill:other x", skills).1.is_empty()
+        let failed = expand_skill("/skill:gone", skills)
+        assert failed.0 == "/skill:gone" && failed.1 == "skill gone: cannot read /s/gone/SKILL.md"
+        let cat = Catalog { skills, templates: [TemplateInfo { name: "t", description: "", body: "T $$1" }] }
+        assert expand_input("/t x", cat).0 == "T x" && expand_input("/skill:pdf", cat).0 == block && expand_input("/model", cat).0 == "/model"
+        assert names_resource("/t x", cat) && names_resource("/skill:pdf go", cat) && !names_resource("/skill:none", cat) && !names_resource("/model", cat) && !names_resource("t", cat)
+        let parsed = parse_skill_block("$block\n\nmerge a.pdf") ?? SkillBlock { name: "", location: "", content: "" }
+        assert parsed.name == "pdf" && parsed.location == "/s/pdf/SKILL.md" && parsed.content == "References are relative to /s/pdf.\n\nUse the scripts." && parsed.user_message == "merge a.pdf"
+        assert (parse_skill_block(block) ?? parsed.clone()).user_message.is_empty()
+        assert display_text(block) == "[skill] pdf" && display_text("$block\n\nmerge a.pdf") == "[skill] pdf\nmerge a.pdf" && display_text("plain") == "plain"
+        assert parse_skill_block("<skill name=\"x\">\nbody\n</skill>") is .None && parse_skill_block("hello") is .None && parse_skill_block("$block\ntrailing") is .None
+    }
+}
+
+test "completion entries and listings" {
+    let cat = Catalog {
+        skills: [SkillInfo { name: "pdf", description: "PDF work\n", path: "/h/.bloodpie/agent/skills/pdf/SKILL.md", base_dir: "/h/.bloodpie/agent/skills/pdf" }, SkillInfo { name: "ship", description: "Ship it", path: "/w/.bloodpie/skills/ship/SKILL.md", base_dir: "/w/.bloodpie/skills/ship", scope: "project" }],
+        templates: [TemplateInfo { name: "review", description: "Review a file", body: "", argument_hint: "<file>", scope: "project" }, TemplateInfo { name: "pkg", description: "From a package", body: "", source: "npm:tools" }, TemplateInfo { name: "tmp", description: "Named", body: "", scope: "temporary", source: "cli" }],
+        skill_notes: [Diagnostic { kind: "collision", message: "name \"pdf\" collision", path: "/h/b/SKILL.md", name: "pdf", winner: "/h/a/SKILL.md", loser: "/h/b/SKILL.md" }, Diagnostic { kind: "warning", message: "description is required", path: "/h/c/SKILL.md" }],
+    }
+    let listed = completions(cat)
+    assert listed.len() == 5
+    assert (listed.get_cloned(0) ?? ("", "")).0 == "/review" && (listed.get_cloned(0) ?? ("", "")).1 == "<file> — [p] Review a file"
+    assert (listed.get_cloned(1) ?? ("", "")).1 == "[u:npm:tools] From a package" && (listed.get_cloned(2) ?? ("", "")).1 == "[t] Named"
+    assert (listed.get_cloned(3) ?? ("", "")).0 == "/skill:pdf" && (listed.get_cloned(3) ?? ("", "")).1 == "[u] PDF work"
+    assert diagnostic_sections(Catalog {}, "/h").is_empty() && diagnostic_sections(cat, "/h").len() == 6
+    let quiet = cat.clone()
+    quiet.skill_commands = false
+    assert completions(quiet).len() == 3
+    let rows = command_rows(quiet)
+    assert rows.len() == 5
+    assert (rows.get_cloned(1) ?? "") == "{\"name\":\"pkg\",\"description\":\"From a package\",\"source\":\"prompt\",\"sourceInfo\":{\"path\":\"\",\"source\":\"npm:tools\",\"scope\":\"user\",\"origin\":\"package\"}}"
+    assert (rows.get_cloned(4) ?? "") == "{\"name\":\"skill:ship\",\"description\":\"Ship it\",\"source\":\"skill\",\"sourceInfo\":{\"path\":\"/w/.bloodpie/skills/ship/SKILL.md\",\"source\":\"auto\",\"scope\":\"project\",\"origin\":\"top-level\"}}"
+    let lines = std.text.join(listing_lines(cat, "/h"), "\n")
+    assert lines == "[Skills]\n  user\n    ~/.bloodpie/agent/skills/pdf/SKILL.md\n  project\n    /w/.bloodpie/skills/ship/SKILL.md\n[Prompts]\n  user\n    /pkg\n  project\n    /review\n  path\n    /tmp\n[Skill warnings]\n  \"pdf\" collision:\n    ✓ ~/a/SKILL.md\n    ✗ ~/b/SKILL.md (skipped)\n  ~/c/SKILL.md\n    description is required"
+}
+
+test "a linked skill folder is followed and one file loads once" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        put("/real/shared/SKILL.md", "---\ndescription: Shared skill\n---\n")?
+        std.sys.Fs.make_dir_all("/h/.bloodpie/agent/skills")?
+        std.sys.Fs.make_dir_all("/h/.agents/skills")?
+        std.sys.Fs.symlink("/real/shared", "/h/.bloodpie/agent/skills/linked")?
+        std.sys.Fs.symlink("/real/shared", "/h/.agents/skills/again")?
+        std.sys.Fs.symlink("/nowhere", "/h/.bloodpie/agent/skills/broken")?
+        let got = load_skills(Query { home: "/h", cwd: "/w" })
+        // The name is the folder the link is seen as; the second link to the same file adds nothing.
+        assert got.0.len() == 1 && skill_named(got.0, "linked").path == "/h/.bloodpie/agent/skills/linked/SKILL.md"
+        for d in got.1 { assert d.kind != "collision" }
+    }
+}

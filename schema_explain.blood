@@ -1,0 +1,512 @@
+/// Errors of a failed value (Pi `packages/schema` `explain.ts`): a walk over
+/// the schema that reports each failing keyword at the value it failed on. It
+/// runs only for values that failed the check. Messages and paths are
+/// upstream's: the model reads them to repair its tool call.
+namespace bloodpie.schema
+
+priv fn add_issue(mut out: Vec<Issue>, path: str, keyword: str, message: str) {
+    out.push(Issue { path: path.clone(), keyword: keyword.clone(), message: message.clone() })
+}
+
+/// `path` extended by one key, as a JSON Pointer.
+priv fn pointer_to(path: str, key: str) -> str {
+    if !key.contains("~") && !key.contains("/") { return "$path/$key" }
+    let escaped = key.replace("~", "~0").replace("/", "~1")
+    "$path/$escaped"
+}
+
+/// Enum errors name the allowed values; a long list is cut, so the message
+/// stays readable.
+priv const LISTED_VALUES: u64 = 20
+
+/// The items of a list as JSON, at most LISTED_VALUES of them, then how many
+/// more there are.
+priv fn list_values(c: Ctx, list: u64) -> str {
+    let n = len_of(c, list)
+    let shown = if n < LISTED_VALUES { n } else { LISTED_VALUES }
+    let out = "["
+    for i in 0..shown {
+        if i > 0 { out.push(",") }
+        push_json(c, item(c, list, i), mut out, true, false, 0)
+    }
+    if n > LISTED_VALUES { out.push(", ... and ${n - LISTED_VALUES} more") }
+    out.push("]")
+    out
+}
+
+/// The names of a `type` keyword joined by " or ".
+priv fn type_list(c: Ctx, t: u64) -> str {
+    let nd = c.nodes[t]
+    if nd.kind == K_STR { return own(c.strs[nd.a]) }
+    if nd.kind != K_ARR { return to_json(c, t, true) }
+    let out = ""
+    for i in 0..nd.b {
+        if i > 0 { out.push(" or ") }
+        let e = c.nodes[c.kids[nd.a + i]]
+        if e.kind == K_STR { out.push(c.strs[e.a]) } else { push_json(c, c.kids[nd.a + i], mut out, true, false, 0) }
+    }
+    out
+}
+
+priv fn type_name(c: Ctx, v: u64) -> str {
+    let nd = c.nodes[v]
+    if nd.kind == K_NULL { "null" }
+    else if nd.kind == K_ARR { "array" }
+    else if nd.kind == K_BIG { "bigint" }
+    else if nd.kind == K_NUM { if is_int(nd.num) { "integer" } else if nd.num.is_finite() { "number" } else { js_num(nd.num) } }
+    else if nd.kind == K_STR { "string" }
+    else if nd.kind == K_TRUE || nd.kind == K_FALSE { "boolean" }
+    else if nd.kind == K_OBJ { "object" }
+    else { "undefined" }
+}
+
+priv fn contains_message(least: f64, most: f64) -> str {
+    let lo = js_num(least)
+    let hi = js_num(most)
+    if most.is_nan() {
+        let noun = if least == 1.0 { "item" } else { "items" }
+        return "expected at least $lo matching $noun"
+    }
+    if least == 0.0 {
+        let noun = if most == 1.0 { "item" } else { "items" }
+        return "expected at most $hi matching $noun"
+    }
+    "expected between $lo and $hi matching items"
+}
+
+priv fn walk_string(mut c: Ctx, node: u64, v: u64, path: str, mut out: Vec<Issue>) {
+    let si = c.nodes[v].a
+    let n = c.strs[si].char_count().to_f64()
+    let lo = kw_num(c, node, KW_MINLEN, 0)
+    if n < lo { add_issue(mut out, path, "minLength", "expected at least ${js_num(lo)} characters") }
+    let hi = kw_num(c, node, KW_MAXLEN, 0)
+    if n > hi { add_issue(mut out, path, "maxLength", "expected at most ${js_num(hi)} characters") }
+    let p = kw_of(c, node, KW_PATTERN, 0, K_STR)
+    if p != NONE {
+        let ps = c.nodes[p].a
+        if !pattern_ok(mut c, ps, si) { add_issue(mut out, path, "pattern", "expected to match ${c.strs[ps]}") }
+    }
+    let f = format_of(c, node, 0)
+    if f != NONE && !format_ok(c.strs[f], c.strs[si]) { add_issue(mut out, path, "format", "expected format ${c.strs[f]}") }
+}
+
+// Numbers and bigints alike.
+priv fn walk_number(c: Ctx, node: u64, v: u64, path: str, mut out: Vec<Issue>) {
+    let nd = c.nodes[v]
+    let x = nd.num
+    let lo = kw_num(c, node, KW_MIN, 0)
+    if x < lo { add_issue(mut out, path, "minimum", "expected >= ${js_num(lo)}") }
+    let hi = kw_num(c, node, KW_MAX, 0)
+    if x > hi { add_issue(mut out, path, "maximum", "expected <= ${js_num(hi)}") }
+    let xlo = kw_num(c, node, KW_XMIN, 0)
+    if x <= xlo { add_issue(mut out, path, "exclusiveMinimum", "expected > ${js_num(xlo)}") }
+    let xhi = kw_num(c, node, KW_XMAX, 0)
+    if x >= xhi { add_issue(mut out, path, "exclusiveMaximum", "expected < ${js_num(xhi)}") }
+    let m = kw_num(c, node, KW_MULT, 0)
+    if !m.is_nan() {
+        let ok = if nd.kind == K_BIG { big_multiple(c.strs[nd.a], m) } else { is_multiple(x, m) }
+        if !ok { add_issue(mut out, path, "multipleOf", "expected a multiple of ${js_num(m)}") }
+    }
+}
+
+/// One entry of `dependentRequired`, `dependencies` or `dependentSchemas`
+/// for the present key `ks`: a list names required keys, anything else is a
+/// schema for the object.
+priv fn walk_dependency(mut c: Ctx, ks: u64, d: u64, b: u64, v: u64, path: str, mut out: Vec<Issue>) {
+    if get_si(c, v, ks) == NONE { return }
+    if c.nodes[d].kind != K_ARR {
+        walk(mut c, d, b, v, path, mut out)
+        return
+    }
+    for j in 0..len_of(c, d) {
+        let r = item(c, d, j)
+        if c.nodes[r].kind == K_STR && get_si(c, v, c.nodes[r].a) == NONE {
+            add_issue(mut out, pointer_to(path, c.strs[c.nodes[r].a]), "dependentRequired", "required when ${c.strs[ks]} is present")
+        }
+    }
+}
+
+priv fn walk_object(mut c: Ctx, node: u64, b: u64, v: u64, path: str, mut out: Vec<Issue>) {
+    let props = kw_of(c, node, KW_PROPS, 0, K_OBJ)
+    let req = kw_of(c, node, KW_REQUIRED, 0, K_ARR)
+    if req != NONE {
+        for i in 0..len_of(c, req) {
+            let r = item(c, req, i)
+            if c.nodes[r].kind == K_STR {
+                let ks = c.nodes[r].a
+                let x = get_si(c, v, ks)
+                let gone = x == NONE
+                if !gone && c.nodes[x].kind == K_UNDEF {
+                    // Present and set to undefined: missing unless its schema takes undefined.
+                    let s = if props == NONE { NONE } else { get_si(c, props, ks) }
+                    let undef = c.undef_node
+                    gone = s == NONE || !check(mut c, s, b, undef)
+                }
+                if gone { add_issue(mut out, pointer_to(path, c.strs[ks]), "required", "missing") }
+            }
+        }
+    }
+    if props != NONE {
+        for i in 0..len_of(c, props) {
+            let ks = mkey(c, props, i)
+            let x = get_si(c, v, ks)
+            if x != NONE && c.nodes[x].kind != K_UNDEF {
+                let s = mval(c, props, i)
+                let at = pointer_to(path, c.strs[ks])
+                walk(mut c, s, b, x, at, mut out)
+            }
+        }
+    }
+    let pats = kw_of(c, node, KW_PATPROPS, 0, K_OBJ)
+    let add = kw(c, node, KW_ADDPROPS)
+    let pn = kw(c, node, KW_PROPNAMES)
+    let n = len_of(c, v)
+    if pats != NONE || add != NONE || pn != NONE {
+        for i in 0..n {
+            let ks = mkey(c, v, i)
+            let x = mval(c, v, i)
+            let at = pointer_to(path, c.strs[ks])
+            let matched = props != NONE && get_si(c, props, ks) != NONE
+            if pats != NONE {
+                for j in 0..len_of(c, pats) {
+                    let pk = mkey(c, pats, j)
+                    if pattern_ok(mut c, pk, ks) {
+                        matched = true
+                        let s = mval(c, pats, j)
+                        walk(mut c, s, b, x, at, mut out)
+                    }
+                }
+            }
+            if !matched && add != NONE {
+                if c.nodes[add].kind == K_FALSE { add_issue(mut out, at, "additionalProperties", "unknown field") }
+                else { walk(mut c, add, b, x, at, mut out) }
+            }
+            if pn != NONE {
+                let name = add_node(mut c, K_STR, ks, 0, 0.0)
+                if !check(mut c, pn, b, name) { add_issue(mut out, at, "propertyNames", "invalid property name") }
+            }
+        }
+    }
+    let count = n.to_f64()
+    let lo = kw_num(c, node, KW_MINPROPS, 0)
+    if count < lo { add_issue(mut out, path, "minProperties", "expected at least ${js_num(lo)} properties") }
+    let hi = kw_num(c, node, KW_MAXPROPS, 0)
+    if count > hi { add_issue(mut out, path, "maxProperties", "expected at most ${js_num(hi)} properties") }
+    // `dependencies` entries replace `dependentRequired` entries of the same key.
+    let dr = if c.draft7 { NONE } else { kw_of(c, node, KW_DEPREQ, 0, K_OBJ) }
+    let deps = kw_of(c, node, KW_DEPS, 0, K_OBJ)
+    if dr != NONE {
+        for i in 0..len_of(c, dr) {
+            let ks = mkey(c, dr, i)
+            let d = mval(c, dr, i)
+            let over = if deps == NONE { NONE } else { get_si(c, deps, ks) }
+            walk_dependency(mut c, ks, if over == NONE { d } else { over }, b, v, path, mut out)
+        }
+    }
+    if deps != NONE {
+        for i in 0..len_of(c, deps) {
+            let ks = mkey(c, deps, i)
+            let d = mval(c, deps, i)
+            if dr == NONE || get_si(c, dr, ks) == NONE { walk_dependency(mut c, ks, d, b, v, path, mut out) }
+        }
+    }
+    let ds = if c.draft7 { NONE } else { kw_of(c, node, KW_DEPSCH, 0, K_OBJ) }
+    if ds != NONE {
+        for i in 0..len_of(c, ds) {
+            let s = mval(c, ds, i)
+            if get_si(c, v, mkey(c, ds, i)) != NONE { walk(mut c, s, b, v, path, mut out) }
+        }
+    }
+}
+
+priv fn walk_array(mut c: Ctx, node: u64, b: u64, v: u64, path: str, mut out: Vec<Issue>) {
+    let schemas = item_schemas(c, node, 0)
+    let prefix = schemas.0
+    let rest = schemas.1
+    let n = len_of(c, v)
+    let pn = if prefix == NONE { 0 } else { len_of(c, prefix) }
+    if pn > 0 || rest != NONE {
+        for i in 0..n {
+            let s = if i < pn { item(c, prefix, i) } else { rest }
+            if s != NONE {
+                let x = item(c, v, i)
+                let at = "$path/$i"
+                walk(mut c, s, b, x, at, mut out)
+            }
+        }
+    }
+    let count = n.to_f64()
+    let lo = kw_num(c, node, KW_MINITEMS, 0)
+    if count < lo { add_issue(mut out, path, "minItems", "expected at least ${js_num(lo)} items") }
+    let hi = kw_num(c, node, KW_MAXITEMS, 0)
+    if count > hi { add_issue(mut out, path, "maxItems", "expected at most ${js_num(hi)} items") }
+    if is_kind(c, kw(c, node, KW_UNIQUE), K_TRUE) && !unique(c, v) { add_issue(mut out, path, "uniqueItems", "expected unique items") }
+    let cs = kw(c, node, KW_CONTAINS)
+    if cs != NONE {
+        let lo_c = if c.draft7 { nan() } else { kw_num(c, node, KW_MINCONTAINS, 0) }
+        let most = if c.draft7 { nan() } else { kw_num(c, node, KW_MAXCONTAINS, 0) }
+        let least = if lo_c.is_nan() { 1.0 } else { lo_c }
+        let hits: f64 = 0.0
+        for i in 0..n {
+            let x = item(c, v, i)
+            if check(mut c, cs, b, x) { hits += 1.0 }
+        }
+        if hits < least || hits > most { add_issue(mut out, path, "contains", contains_message(least, most)) }
+    }
+}
+
+/// The schema a union branch stands for: itself, or the target of its `$ref`.
+priv fn through_ref(mut c: Ctx, s: u64, b: u64) -> u64 {
+    if c.nodes[s].kind != K_OBJ { return s }
+    let r = kw_of(c, s, KW_REF, 0, K_STR)
+    if r == NONE { return s }
+    let sb = base_for(mut c, s, b)
+    let t = resolve(mut c, r, sb)
+    t.node
+}
+
+/// How many of the keys of `v` the branch `s` (through a `$ref`) declares in
+/// `properties`.
+priv fn declared_keys(mut c: Ctx, s: u64, b: u64, v: u64) -> u64 {
+    let node = through_ref(mut c, s, b)
+    if node == NONE { return 0 }
+    let props = kw_of(c, node, KW_PROPS, 0, K_OBJ)
+    if props == NONE { return 0 }
+    let count: u64 = 0
+    for i in 0..len_of(c, v) {
+        if get_si(c, props, mkey(c, v, i)) != NONE { count += 1 }
+    }
+    count
+}
+
+/// The const of the property `key` of a branch (already through its `$ref`):
+/// a primitive, else NONE.
+priv fn branch_const(c: Ctx, s: u64, key: u64) -> u64 {
+    if s == NONE || c.nodes[s].kind != K_OBJ { return NONE }
+    let props = kw_of(c, s, KW_PROPS, 0, K_OBJ)
+    if props == NONE { return NONE }
+    let tag = get_si(c, props, key)
+    if !is_kind(c, tag, K_OBJ) { return NONE }
+    let k = kw(c, tag, KW_CONST)
+    if k == NONE || c.nodes[k].kind == K_ARR || c.nodes[k].kind == K_OBJ { NONE } else { k }
+}
+
+/// The key whose const tags every branch with a distinct primitive, with the
+/// tags in `tags`; NONE when there is none.
+priv fn explain_tag(mut c: Ctx, branches: u64, b: u64, mut tags: Vec<u64>) -> u64 {
+    let n = len_of(c, branches)
+    if n == 0 { return NONE }
+    let resolved: Vec<u64> = []
+    for i in 0..n {
+        let branch = item(c, branches, i)
+        let s = through_ref(mut c, branch, b)
+        resolved.push(s)
+    }
+    if resolved[0] == NONE { return NONE }
+    let first = kw_of(c, resolved[0], KW_PROPS, 0, K_OBJ)
+    if first == NONE { return NONE }
+    for j in 0..len_of(c, first) {
+        let key = mkey(c, first, j)
+        tags.clear()
+        let ok = true
+        for i in 0..n {
+            let tag = branch_const(c, resolved[i], key)
+            if tag == NONE { ok = false }
+            for k in 0..tags.len() {
+                if tag != NONE && prim_eq(c, tags[k], tag) { ok = false }
+            }
+            if !ok { break }
+            tags.push(tag)
+        }
+        if ok { return key }
+    }
+    NONE
+}
+
+priv fn append_issues(mut out: Vec<Issue>, more: Vec<Issue>) {
+    for e in more { add_issue(mut out, e.path, e.keyword, e.message) }
+}
+
+priv fn walk_union(mut c: Ctx, branches: u64, b: u64, v: u64, path: str, mut out: Vec<Issue>, exactly_one: bool) {
+    let n = len_of(c, branches)
+    let matches: u64 = 0
+    for i in 0..n {
+        let s = item(c, branches, i)
+        if check(mut c, s, b, v) { matches += 1 }
+    }
+    if matches == 1 || (!exactly_one && matches > 0) { return }
+    let keyword = if exactly_one { "oneOf" } else { "anyOf" }
+    if matches > 1 {
+        add_issue(mut out, path, keyword, "matches more than one alternative")
+        return
+    }
+    // A tagged union reports the branch its tag selects.
+    let tags: Vec<u64> = []
+    let key = explain_tag(mut c, branches, b, mut tags)
+    if key != NONE && c.nodes[v].kind == K_OBJ {
+        let tag = get_si(c, v, key)
+        let chosen = NONE
+        for i in 0..n {
+            if chosen == NONE && tag != NONE && prim_eq(c, tags[i], tag) { chosen = i }
+        }
+        if chosen == NONE {
+            let allowed = "["
+            for i in 0..n {
+                if i == LISTED_VALUES { break }
+                if i > 0 { allowed.push(",") }
+                push_json(c, tags[i], mut allowed, true, false, 0)
+            }
+            if n > LISTED_VALUES { allowed.push(", ... and ${n - LISTED_VALUES} more") }
+            allowed.push("]")
+            add_issue(mut out, pointer_to(path, c.strs[key]), keyword, "expected one of $allowed")
+        } else {
+            let s = item(c, branches, chosen)
+            walk(mut c, s, b, v, path, mut out)
+        }
+        return
+    }
+    // An object is blamed on the branch that declares most of its properties
+    // (the one it was most likely meant for), then on the branch whose first
+    // error is deepest.
+    let best: Vec<Issue> = []
+    let best_declared: u64 = 0
+    for i in 0..n {
+        let s = item(c, branches, i)
+        let errors: Vec<Issue> = []
+        walk(mut c, s, b, v, path, mut errors)
+        if !errors.is_empty() {
+            let declared = if c.nodes[v].kind == K_OBJ { declared_keys(mut c, s, b, v) } else { 0 }
+            let better = best.is_empty() || declared > best_declared || (declared == best_declared && errors[0].path.len() > best[0].path.len())
+            if better {
+                best = errors
+                best_declared = declared
+            }
+        }
+    }
+    if best.is_empty() { add_issue(mut out, path, keyword, "matches no alternative") } else { append_issues(mut out, best) }
+}
+
+priv fn walk_ref(mut c: Ctx, r: u64, base: u64, v: u64, path: str, mut out: Vec<Issue>) {
+    let t = resolve(mut c, r, base)
+    if t.node == NONE { return }
+    if t.missing {
+        add_issue(mut out, path, "$$ref", "unresolved reference ${c.strs[c.nodes[r].a]}")
+        return
+    }
+    let vk = c.nodes[v].kind
+    if c.nodes[t.node].kind != K_OBJ || !(vk == K_OBJ || vk == K_ARR) {
+        walk(mut c, t.node, t.base, v, path, mut out)
+        return
+    }
+    // The errors of `$ref` targets for object values: a recursive union
+    // explains each branch to pick the one to blame, and every branch would
+    // explain the same children again, exponentially in the depth.
+    let key = t.node * 4294967296 + v
+    let known = c.memo_ids.lookup(key) ?? NONE
+    if known != NONE && c.memo[known].path == path {
+        append_issues(mut out, c.memo[known].issues)
+        return
+    }
+    let errors: Vec<Issue> = []
+    walk(mut c, t.node, t.base, v, path, mut errors)
+    append_issues(mut out, errors)
+    let at = c.memo.len()
+    c.memo.push(MemoEntry { path: path.clone(), issues: errors })
+    c.memo_ids.insert(key, at)
+}
+
+priv fn walk_unevaluated(mut c: Ctx, node: u64, b: u64, v: u64, path: str, mut out: Vec<Issue>) {
+    let a = new_ann()
+    let _ok = ann_built(mut c, node, b, v, mut a, false)
+    let vk = c.nodes[v].kind
+    let up = kw(c, node, KW_UNEVALPROPS)
+    if vk == K_OBJ && up != NONE && !a.all_props {
+        for i in 0..len_of(c, v) {
+            if !marked(a, i) {
+                let at = pointer_to(path, c.strs[mkey(c, v, i)])
+                if c.nodes[up].kind == K_FALSE {
+                    add_issue(mut out, at, "unevaluatedProperties", "unknown field")
+                } else {
+                    let x = mval(c, v, i)
+                    walk(mut c, up, b, x, at, mut out)
+                }
+            }
+        }
+    }
+    let ui = kw(c, node, KW_UNEVALITEMS)
+    if vk == K_ARR && ui != NONE && !a.all_items {
+        let i = a.items
+        while i < len_of(c, v) {
+            if !marked(a, i) {
+                let at = "$path/$i"
+                if c.nodes[ui].kind == K_FALSE {
+                    add_issue(mut out, at, "unevaluatedItems", "unexpected item")
+                } else {
+                    let x = item(c, v, i)
+                    walk(mut c, ui, b, x, at, mut out)
+                }
+            }
+            i += 1
+        }
+    }
+}
+
+// For $dynamicRef schemas the checks here run outside the original dynamic
+// scope, so their errors are approximate (as upstream's).
+priv fn walk(mut c: Ctx, node: u64, base: u64, v: u64, path: str, mut out: Vec<Issue>) {
+    if !c.fault.is_empty() { return }
+    let nd = c.nodes[node]
+    if nd.kind == K_TRUE { return }
+    if nd.kind == K_FALSE {
+        add_issue(mut out, path, "false", "no value is allowed here")
+        return
+    }
+    if nd.kind != K_OBJ { return }
+    let b = base_for(mut c, node, base)
+    if check(mut c, node, b, v) || !c.fault.is_empty() { return }
+    let start = out.len()
+    let r = kw_of(c, node, KW_REF, 0, K_STR)
+    if c.draft7 && r != NONE {
+        walk_ref(mut c, r, b, v, path, mut out)
+        return
+    }
+    let t = kw(c, node, KW_TYPE)
+    if t != NONE && !type_ok(c, t, v) {
+        add_issue(mut out, path, "type", "expected ${type_list(c, t)}, got ${type_name(c, v)}")
+        return
+    }
+    let e = kw_of(c, node, KW_ENUM, 0, K_ARR)
+    if e != NONE && !in_enum(c, e, v) { add_issue(mut out, path, "enum", "expected one of ${list_values(c, e)}") }
+    let k = kw(c, node, KW_CONST)
+    if k != NONE && !deep_eq(c, k, v) { add_issue(mut out, path, "const", "expected ${to_json(c, k, true)}") }
+    let vk = c.nodes[v].kind
+    if vk == K_STR && !type_is(c, t, "bytes") { walk_string(mut c, node, v, path, mut out) }
+    if vk == K_NUM || vk == K_BIG { walk_number(c, node, v, path, mut out) }
+    if vk == K_OBJ { walk_object(mut c, node, b, v, path, mut out) }
+    if vk == K_ARR { walk_array(mut c, node, b, v, path, mut out) }
+    let all_of = kw_of(c, node, KW_ALLOF, 0, K_ARR)
+    if all_of != NONE {
+        for i in 0..len_of(c, all_of) {
+            let s = item(c, all_of, i)
+            walk(mut c, s, b, v, path, mut out)
+        }
+    }
+    let any_of = kw_of(c, node, KW_ANYOF, 0, K_ARR)
+    if any_of != NONE { walk_union(mut c, any_of, b, v, path, mut out, false) }
+    let one_of = kw_of(c, node, KW_ONEOF, 0, K_ARR)
+    if one_of != NONE { walk_union(mut c, one_of, b, v, path, mut out, true) }
+    let neg = kw(c, node, KW_NOT)
+    if neg != NONE {
+        if check(mut c, neg, b, v) { add_issue(mut out, path, "not", "must not match the schema in not") }
+    }
+    let cond = kw(c, node, KW_IF)
+    if cond != NONE {
+        let branch = if check(mut c, cond, b, v) { kw(c, node, KW_THEN) } else { kw(c, node, KW_ELSE) }
+        if branch != NONE { walk(mut c, branch, b, v, path, mut out) }
+    }
+    if r != NONE { walk_ref(mut c, r, b, v, path, mut out) }
+    if out.len() == start && (nd.mask & c.m_uneval) != 0 { walk_unevaluated(mut c, node, b, v, path, mut out) }
+    if out.len() == start && is_kind(c, kw(c, node, KW_DYNREF), K_STR) {
+        add_issue(mut out, path, "$$dynamicRef", "does not match the dynamically referenced schema")
+    }
+}

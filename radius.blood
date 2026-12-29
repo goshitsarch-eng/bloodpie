@@ -1,0 +1,451 @@
+/// Radius, Pi's gateway: the catalog the gateway publishes for the signed-in
+/// account and the model it recommends (Pi `providers/radius.ts` and
+/// `providers/radius-config.ts`). The wire formats (`pi-messages`,
+/// `pi-decision`, `pi-image`) are in `bloodpie.providers`; sign-in and token
+/// renewal are in `bloodpie.signin`.
+namespace bloodpie.radius
+
+pub struct RadiusError { message: str }
+
+/// Pi's own gateway. The Radius rows shipped in catalog.json belong to it.
+pub const DEFAULT_GATEWAY: str = "https://radius.pi.dev"
+
+/// What `GET <gateway>/v1/config` publishes.
+pub struct GatewayConfig {
+    base_url: str = "",
+    default_model: str = "",
+    models: Vec<bloodpie.ai.Model> = [],
+    classifiers: Vec<bloodpie.ai.Model> = [],
+    images: Vec<bloodpie.ai.Model> = [],
+}
+
+/// The gateway in use: `BLOODPIE_RADIUS_GATEWAY`, else `PI_RADIUS_GATEWAY`,
+/// else Pi's; normalized as Pi does.
+pub fn configured_gateway() -> str needs { std.sys.Env } {
+    bloodpie.signin.radius_gateway(std.sys.Env.var("BLOODPIE_RADIUS_GATEWAY") ?? std.sys.Env.var("PI_RADIUS_GATEWAY") ?? "")
+}
+
+/// `https://host[:port]` of a gateway given in any accepted spelling.
+pub fn origin(gateway: str) -> str {
+    bloodpie.signin.origin_of(bloodpie.signin.radius_gateway(gateway))
+}
+
+fn kind_name(c: std.json.Cursor, member: str) -> str {
+    let got: Option<str> = try {
+        match c.get_field(member.clone())? {
+            .Some(v) => match v.kind()? { .Null => "null", .Bool => "bool", .Number => "number", .Str => "string", .Array => "array", .Object => "object" },
+            .None => "",
+        }
+    }
+    got ?? ""
+}
+
+fn lists(c: std.json.Cursor, member: str, want: str) -> bool {
+    let got: Option<bool> = try {
+        let hit = false
+        if c.get_field(member.clone())? is .Some(values) {
+            let walk = values
+            loop (g: u64 = 0) {
+                if g > 16 { break }
+                match walk.next_elem()? {
+                    .Some(x) => { if x.kind()? is .Str { if x.as_str()? == want { hit = true } } },
+                    .None => break,
+                }
+                continue(g + 1)
+            }
+        }
+        hit
+    }
+    got ?? false
+}
+
+/// Pi `isRadiusGatewayClassifierModel`: the members every Radius model has.
+fn has_model_shape(item: std.json.Cursor) -> bool {
+    kind_name(item, "id") == "string" && kind_name(item, "name") == "string" && kind_name(item, "input") == "array" && kind_name(item, "cost") == "object"
+}
+
+/// One gateway entry as a model of `api` served from `base`. The members
+/// Pi's gateway schema names have the shape of a models.json model, so the
+/// same reader applies to them; anything else the gateway sends (headers,
+/// compat flags, an address of its own) is left out, so a gateway cannot
+/// change how requests are built or where they go.
+fn model_of(item: std.json.Cursor, api: bloodpie.ai.Api, base: str, provider: str) -> Option<bloodpie.ai.Model> {
+    let made: Option<bloodpie.ai.Model> = try {
+        let id = item.opt_str("id")? ?? ""
+        let kept: Vec<str> = []
+        for key in ["reasoning", "thinkingLevelMap", "input", "output", "cost", "contextWindow", "maxTokens"] {
+            if item.get_field(key)? is .Some(value) {
+                let raw = std.bytes.to_str(value.raw()?)?
+                kept.push(move "\"$key\":$raw")
+            }
+        }
+        let shaped = std.json.Value.parse("{${std.text.join(kept, ",")}}")?
+        let name = item.opt_str("name")? ?? id.clone()
+        bloodpie.modelsfile.apply_fields(bloodpie.ai.Model { id, name, provider: provider.clone(), api: api.clone(), base_url: base.clone() }, shaped)
+    }
+    match made {
+        .Some(m) => if m.id.is_empty() { .None } else { .Some(m) },
+        .None => .None,
+    }
+}
+
+fn each(config: std.json.Cursor, member: str, kind: str, base: str, provider: str) -> Vec<bloodpie.ai.Model> {
+    let out: Vec<bloodpie.ai.Model> = []
+    let _walked: Option<bool> = try {
+        if config.get_field(member.clone())? is .Some(values) {
+            let walk = values
+            loop (g: u64 = 0) {
+                if g > 4096 { break }
+                match walk.next_elem()? {
+                    .Some(item) => {
+                        // Entries of the wrong shape are left out, as Pi does.
+                        let shaped = has_model_shape(item)
+                        if kind == "chat" && shaped && kind_name(item, "contextWindow") == "number" && kind_name(item, "reasoning") == "bool" && kind_name(item, "maxTokens") == "number" {
+                            if model_of(item, .PiMessages, base, provider) is .Some(m) { out.push(move m) }
+                        } else if kind == "classifier" && shaped && kind_name(item, "contextWindow") == "number" {
+                            if model_of(item, .PiDecision, base, provider) is .Some(m) {
+                                m.max_tokens = 1
+                                m.reasoning = false
+                                out.push(move m)
+                            }
+                        } else if kind == "image" && shaped && lists(item, "output", "image") {
+                            if model_of(item, .PiImage, base, provider) is .Some(m) {
+                                m.max_tokens = 1
+                                m.reasoning = false
+                                m.output_text = lists(item, "output", "text")
+                                out.push(move m)
+                            }
+                        }
+                    },
+                    .None => break,
+                }
+                continue(g + 1)
+            }
+        }
+        true
+    }
+    out
+}
+
+/// Whether models may be served from `base` for this gateway: over https,
+/// or from the gateway's own origin (a gateway on plain http, such as one
+/// on this machine, may name itself). A config that points the account's
+/// token at an unencrypted address elsewhere is not accepted.
+fn base_allowed(base: str, gateway: str) -> bool {
+    base.starts_with("https://") || (!origin(gateway).is_empty() && bloodpie.signin.origin_of(base) == origin(gateway))
+}
+
+/// Pi `sanitizeRadiusGatewayConfig`: `.None` unless the text is an object
+/// with a `baseUrl` string and a `models` array. `provider` is the id the
+/// models are listed under: `radius`, or a models.json provider declared
+/// with `oauth: "radius"`.
+pub fn parse_config(text: str, gateway: str, provider: str = "radius") -> Option<GatewayConfig> {
+    let root = std.json.Cursor.new(std.bytes.of_str(text).view_of())
+    if kind_name(root, "baseUrl") != "string" || kind_name(root, "models") != "array" { return .None }
+    let base: Option<str> = try { root.opt_str("baseUrl")? ?? "" }
+    let base_url = base ?? ""
+    if !base_allowed(base_url.clone(), gateway) { return .None }
+    let chosen: Option<str> = try { if kind_name(root, "defaultModel") == "string" { root.opt_str("defaultModel")? ?? "" } else { "" } }
+    .Some(GatewayConfig {
+        base_url: base_url.clone(),
+        default_model: chosen ?? "",
+        models: each(root, "models", "chat", base_url.clone(), provider),
+        classifiers: each(root, "decision", "classifier", base_url.clone(), provider),
+        images: each(root, "images", "image", base_url, provider),
+    })
+}
+
+fn clip(body: str) -> str {
+    let t = body.trim().clone()
+    if t.len() <= 512 { return t }
+    let end: u64 = 512
+    while end > 0 && t.byte(end) >= 128 && t.byte(end) < 192 { end -= 1 }
+    "${t[0..end]}…"
+}
+
+/// `GET <gateway>/v1/config` (Pi `loadRadiusGatewayConfig`): the reply text.
+/// The key is sent to the gateway's own origin only, and never appears in
+/// an error text.
+pub fn fetch_config(gateway: str, key: str, limit_ms: u64 = 15000) -> str needs { http.Client } fails { RadiusError } {
+    let at = origin(gateway)
+    if at.is_empty() { fail RadiusError { message: "Could not load Radius config from $gateway: not a web address" } }
+    let plain = http.ClientRequest.get("$at/v1/config").with_header("Accept", "application/json") catch { _ => fail RadiusError { message: "Could not load Radius config from $gateway: invalid request" } }
+    let signed = if key.is_empty() { plain } else { plain.with_bearer(key.clone()) catch { _ => fail RadiusError { message: "Could not load Radius config from $gateway: the credential cannot be sent" } } }
+    let timed = signed.with_timeout(http.ClientTimeout { total_ms: limit_ms, idle_ms: limit_ms, headers_ms: limit_ms })
+    let resp = http.Client.execute(timed) catch { e => fail RadiusError { message: "Could not load Radius config from $gateway: ${http.ClientError.describe(e)}" } }
+    let text: Option<str> = try { std.bytes.to_str(resp.body.clone())? }
+    let body = text ?? ""
+    if resp.status < 200 || resp.status >= 300 {
+        let shown = if key.is_empty() { clip(body) } else { clip(body.replace(key.clone(), "[credential]")) }
+        fail RadiusError { message: "Could not load Radius config from $gateway: ${resp.status}: $shown" }
+    }
+    body
+}
+
+/// Where a provider's gateway catalog is kept. A models.json provider's id
+/// is free text, so only letters, digits, `.`, `_` and `-` of it reach the
+/// file name.
+pub fn cache_path(root: str, provider: str = "radius") -> str {
+    if provider == "radius" { return "$root/radius-models.json" }
+    let safe = ""
+    for i in 0..provider.len() {
+        let b = provider.byte(i)
+        let plain = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 46 || b == 95 || b == 45
+        safe.push(if plain { provider[i..i + 1].clone() } else { "_" })
+    }
+    "$root/radius-models-$safe.json"
+}
+
+/// The gateway catalog kept from the last refresh, when it came from this
+/// gateway (Pi keeps `source` with the stored models and drops a catalog of
+/// another origin). The second value is when it was fetched, in ms.
+pub fn cached(root: str, gateway: str, provider: str = "radius") -> Option<(GatewayConfig, u64)> needs { std.sys.Fs } {
+    let read: Option<str> = try { std.sys.Fs.read_text(cache_path(root, provider))? }
+    let text = read ?? ""
+    if text.is_empty() { return .None }
+    let parts: Option<(str, u64, str)> = try {
+        let doc = std.json.Cursor.new(std.bytes.of_str(text.clone()).view_of())
+        let raw = match doc.get_field("config")? { .Some(c) => std.bytes.to_str(c.raw()?)?, .None => "" }
+        (doc.opt_str("source")? ?? "", doc.opt_u64("checkedAt")? ?? 0, raw)
+    }
+    let got = match parts { .Some(p) => p, .None => return .None }
+    if got.0.is_empty() || got.0 != origin(gateway.clone()) { return .None }
+    match parse_config(got.2.clone(), gateway, provider) {
+        .Some(config) => .Some((config, got.1)),
+        .None => .None,
+    }
+}
+
+/// Fetch the gateway's catalog with the stored Radius credential and keep
+/// it for later starts (Pi `refreshModels`). `.None` when there is no
+/// credential: nothing is fetched then. A sign-in from another gateway is
+/// refused before anything is sent.
+pub fn refresh(root: str, gateway: str, env_key: str, limit_ms: u64 = 15000, provider: str = "radius") -> Option<GatewayConfig> needs { http.Client, std.sys.Fs, std.sys.Clock } fails { RadiusError } {
+    let key = env_key.clone()
+    let account = bloodpie.signin.renew_if_due(root.clone(), provider.clone()) catch {
+        bloodpie.signin.SigninError { message } => fail RadiusError { message: "Model refresh failed for $provider: $message" },
+    }
+    if account is .Some(cred) {
+        let problem = bloodpie.signin.radius_gateway_problem(cred.clone(), gateway.clone())
+        if !problem.is_empty() { fail RadiusError { message: "Model refresh failed for $provider: $problem" } }
+        key = cred.access.clone()
+    } else {
+        let stored = bloodpie.config.auth_key_in(root.clone(), provider.clone())
+        if !stored.is_empty() { key = stored }
+    }
+    if key.is_empty() { return .None }
+    let text = fetch_config(gateway.clone(), key, limit_ms)?
+    let config = match parse_config(text.clone(), gateway.clone(), provider.clone()) {
+        .Some(c) => c,
+        .None => fail RadiusError { message: "Invalid Radius config from $gateway" },
+    }
+    let now = (std.sys.Clock.wall().ns / 1000000).to_u64()
+    // Without the kept copy the lists would not show what was fetched: say so.
+    std.sys.write_text(cache_path(root, provider), "{\"source\":\"${bloodpie.rpc.esc(origin(gateway))}\",\"checkedAt\":$now,\"config\":${text.trim()}}") catch {
+        std.sys.IoError { .. } => fail RadiusError { message: "The Radius model catalog could not be saved to ${cache_path(root, provider)}" },
+    }
+    .Some(config)
+}
+
+/// At program start: refresh the catalog when there is a Radius credential
+/// and the kept catalog is missing, from another gateway, or over an hour
+/// old. Quiet: a failure leaves the kept catalog in use.
+pub fn refresh_if_stale(root: str, gateway: str, env_key: str, provider: str = "radius") needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let now = (std.sys.Clock.wall().ns / 1000000).to_u64()
+    if cached(root.clone(), gateway.clone(), provider.clone()) is .Some(kept) {
+        if kept.1 <= now && now - kept.1 < 3600000 { return }
+    }
+    let _done = try refresh(root, gateway, env_key, 5000, provider)
+}
+
+/// What to tell the user after a Radius sign-in about the catalog (Pi
+/// `refreshProviderCatalog`): "" when it was refreshed.
+pub fn refresh_note(root: str, gateway: str, provider: str = "radius") -> str needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    match try refresh(root, gateway, "", 15000, provider) {
+        .Ok(.Some(_)) => "",
+        .Ok(.None) => "The Radius model catalog could not be refreshed; bloodpie retries on next start.",
+        .Err(e) => if e.message.contains("timed out") || e.message.contains("timeout") { "The Radius model catalog refresh timed out; bloodpie refreshes it on next start." } else { "The Radius model catalog could not be refreshed: ${e.message}".clone() },
+    }
+}
+
+/// `rows` as this gateway serves them: the gateway's own list in place of
+/// the provider's rows once it has been fetched. Before that, Pi's own
+/// gateway serves the shipped Radius rows (under `provider`'s id), and any
+/// other gateway serves nothing: the shipped rows are Pi's gateway's.
+/// `kind` is "chat", "classifier" or "image". `provider` is `radius`, or a
+/// models.json provider declared with `oauth: "radius"`: that one becomes a
+/// Radius provider under its own id (Pi `configureRadiusProviders`), so
+/// rows the catalog ships under the same id are not kept beside it.
+pub fn view(rows: Vec<bloodpie.ai.Model>, root: str, gateway: str, kind: str, provider: str = "radius") -> Vec<bloodpie.ai.Model> needs { std.sys.Fs } {
+    let fetched = cached(root, gateway.clone(), provider.clone())
+    let pi_own = origin(gateway) == DEFAULT_GATEWAY
+    if fetched is .None && pi_own && provider == "radius" { return rows.clone() }
+    let own: Vec<bloodpie.ai.Model> = match fetched {
+        .Some(kept) => match kind { "classifier" => kept.0.classifiers.clone(), "image" => kept.0.images.clone(), _ => kept.0.models.clone() },
+        .None => if pi_own { renamed(rows, provider.clone()) } else { [] },
+    }
+    let out: Vec<bloodpie.ai.Model> = []
+    let placed = false
+    for m in rows {
+        if m.provider != provider { out.push(move m.clone()); continue }
+        if !placed { for o in own { out.push(move o.clone()) }; placed = true }
+    }
+    if !placed { for o in own { out.push(move o.clone()) } }
+    out
+}
+
+/// The shipped Radius rows under another provider's id.
+fn renamed(rows: Vec<bloodpie.ai.Model>, provider: str) -> Vec<bloodpie.ai.Model> {
+    let out: Vec<bloodpie.ai.Model> = []
+    for m in rows { if m.provider == "radius" { out.push(move under(m, provider)) } }
+    out
+}
+
+fn under(m: bloodpie.ai.Model, provider: str) -> bloodpie.ai.Model {
+    let next = m.clone()
+    next.provider = provider.clone()
+    next
+}
+
+/// The model the gateway recommends (Pi `getDefaultModelId`), "" when it
+/// names none or its catalog has not been fetched.
+pub fn default_model(root: str, gateway: str, provider: str = "radius") -> str needs { std.sys.Fs } {
+    match cached(root, gateway, provider) {
+        .Some(kept) => kept.0.default_model.clone(),
+        .None => "",
+    }
+}
+
+/// Whether a Radius request to `base_url` fits the gateway in use: a model
+/// row of Pi's gateway is not used with a sign-in to another one, so that
+/// gateway's token is never sent to Pi's. "" when it fits, else the refusal.
+pub fn address_problem(base_url: str, gateway: str) -> str {
+    let wanted = origin(gateway)
+    if wanted != DEFAULT_GATEWAY && bloodpie.signin.origin_of(base_url) == DEFAULT_GATEWAY {
+        return "This Radius model is served by $DEFAULT_GATEWAY, not $wanted, so nothing was sent. Choose a model from $wanted (run bloodpie auth login radius to fetch its list)."
+    }
+    ""
+}
+
+/// Whether the Radius sign-in of a models.json provider may be sent to
+/// `base_url`: only to its gateway, or to the address that gateway's own
+/// catalog names. "" when it may, else the refusal. Without this a row
+/// that models.json or the shipped catalog lists under the same id would
+/// take the gateway's token to another host.
+pub fn destination_problem(root: str, provider: str, gateway: str, base_url: str) -> str needs { std.sys.Fs } {
+    let to = bloodpie.signin.origin_of(base_url)
+    if !to.is_empty() {
+        if to == origin(gateway.clone()) { return "" }
+        if cached(root, gateway.clone(), provider.clone()) is .Some(kept) {
+            if to == bloodpie.signin.origin_of(kept.0.base_url.clone()) { return "" }
+        }
+    }
+    "This model of $provider is not served by its Radius gateway ${origin(gateway)}, so the sign-in was not sent. Choose a model from the gateway's list (bloodpie auth login $provider fetches it)."
+}
+
+// ------------------------------------------------------------------ tests
+
+priv fn config_fixture() -> str {
+    "{\"baseUrl\":\"https://gw.example.com/v1\",\"defaultModel\":\"big\",\"models\":[{\"id\":\"big\",\"name\":\"Big\",\"reasoning\":true,\"thinkingLevelMap\":{\"off\":null,\"high\":\"high\"},\"input\":[\"text\",\"image\"],\"cost\":{\"input\":3,\"output\":15,\"cacheRead\":0.3,\"cacheWrite\":0},\"contextWindow\":200000,\"maxTokens\":64000,\"baseUrl\":\"https://elsewhere.example/v1\"},{\"id\":\"half\",\"name\":\"No limits given\",\"input\":[\"text\"],\"cost\":{}},{\"name\":\"no id\"}],\"decision\":[{\"id\":\"judge\",\"name\":\"Judge\",\"input\":[\"text\"],\"cost\":{\"input\":0.04},\"contextWindow\":262144}],\"images\":[{\"id\":\"paint\",\"name\":\"Paint\",\"input\":[\"text\",\"image\"],\"output\":[\"image\",\"text\"],\"cost\":{\"input\":1.5,\"output\":30}},{\"id\":\"words\",\"name\":\"Words only\",\"input\":[\"text\"],\"output\":[\"text\"],\"cost\":{}}]}"
+}
+
+test "the Radius gateway config becomes models, and bad entries are left out" {
+    let config = parse_config(config_fixture(), "gw.example.com") ?? GatewayConfig {}
+    assert config.base_url == "https://gw.example.com/v1" && config.default_model == "big"
+    assert config.models.len() == 1 && config.classifiers.len() == 1 && config.images.len() == 1
+    let big = config.models[0].clone()
+    assert big.id == "big" && big.name == "Big" && big.provider == "radius" && big.api == .PiMessages && big.reasoning && big.input_images
+    // The entry's own address is ignored: every model is served from the config's.
+    assert big.base_url == "https://gw.example.com/v1"
+    assert big.context_window == 200000 && big.max_tokens == 64000 && big.cost.input_micro == 3000000 && big.cost.output_micro == 15000000 && big.cost.cache_read_micro == 300000
+    assert big.thinking_hidden.contains("off") && big.thinking_map_keys.contains("high")
+    let judge = config.classifiers[0].clone()
+    assert judge.id == "judge" && judge.api == .PiDecision && judge.context_window == 262144 && judge.cost.input_micro == 40000 && judge.base_url == "https://gw.example.com/v1"
+    let paint = config.images[0].clone()
+    assert paint.id == "paint" && paint.api == .PiImage && paint.input_images && paint.output_text && paint.cost.output_micro == 30000000
+    // Not a config, or one that sends the token to a plain-http address elsewhere.
+    assert parse_config("[]", "gw.example.com") is .None && parse_config("{\"models\":[]}", "gw.example.com") is .None && parse_config("{\"baseUrl\":\"https://x/v1\"}", "gw.example.com") is .None
+    assert parse_config("{\"baseUrl\":\"http://plain.example/v1\",\"models\":[]}", "gw.example.com") is .None
+    assert parse_config("{\"baseUrl\":\"http://127.0.0.1:8787/v1\",\"models\":[]}", "http://127.0.0.1:8787") is .Some(_)
+    assert origin("gw.example.com/") == "https://gw.example.com" && origin("") == DEFAULT_GATEWAY
+}
+
+test "the Radius catalog is fetched with the sign-in, kept, and shown in place of the shipped rows" {
+    let shipped: Vec<bloodpie.ai.Model> = [
+        bloodpie.ai.Model { provider: "openai", id: "gpt", name: "G", api: .OpenaiResponses, base_url: "https://api.openai.com/v1" },
+        bloodpie.ai.Model { provider: "radius", id: "kimi-k3", name: "K", api: .PiMessages, base_url: "https://radius.pi.dev/v1" },
+        bloodpie.ai.Model { provider: "radius", id: "auto", name: "A", api: .PiMessages, base_url: "https://radius.pi.dev/v1" },
+        bloodpie.ai.Model { provider: "xai", id: "grok", name: "X", api: .OpenaiCompletions, base_url: "https://api.x.ai/v1" },
+    ]
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/agent")?
+        // Nothing fetched: Pi's gateway shows the shipped rows, another gateway shows none of them.
+        assert view(shipped.clone(), "/agent", "", "chat").len() == 4 && default_model("/agent", "").is_empty()
+        let other = view(shipped.clone(), "/agent", "gw.example.com", "chat")
+        assert other.len() == 2 && other[0].provider == "openai" && other[1].provider == "xai"
+        // No credential: nothing is fetched.
+        assert refresh("/agent", "gw.example.com", "")? is .None && http.ClientStubCtrl.request_count() == 0
+        // A sign-in from another gateway is refused before anything is sent.
+        bloodpie.signin.save("/agent", "radius", bloodpie.signin.Credential { access: "rad-token", refresh: "rad-rt", expires: 9000000, fields: [("gateway", "https://radius.pi.dev")] })?
+        let refused = match try refresh("/agent", "gw.example.com", "") { .Ok(_) => "", .Err(e) => e.message.clone() }
+        assert refused == "Model refresh failed for radius: This Radius sign-in is from https://radius.pi.dev, not https://gw.example.com. Sign in to Radius again." && http.ClientStubCtrl.request_count() == 0
+        // The gateway's own sign-in: one GET to its origin with the token.
+        bloodpie.signin.save("/agent", "radius", bloodpie.signin.Credential { access: "rad-token", refresh: "rad-rt", expires: 9000000, fields: [("gateway", "https://gw.example.com")] })?
+        http.ClientStubCtrl.on_get("/v1/config", 200, config_fixture())
+        let got = refresh("/agent", "https://gw.example.com/some/path", "")? ?? GatewayConfig {}
+        assert got.models.len() == 1
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1 && sent[0].url == "https://gw.example.com/v1/config" && sent[0].headers.get("authorization") == .Some("Bearer rad-token") && sent[0].headers.get("accept") == .Some("application/json")
+        // Kept for the next start, in the place of the shipped rows, for this gateway only.
+        let seen = view(shipped.clone(), "/agent", "gw.example.com", "chat")
+        assert seen.len() == 3 && seen[0].provider == "openai" && seen[1].id == "big" && seen[1].base_url == "https://gw.example.com/v1" && seen[2].provider == "xai"
+        assert view(shipped.clone(), "/agent", "gw.example.com", "classifier").len() == 3 && view(shipped.clone(), "/agent", "gw.example.com", "image")[1].id == "paint"
+        assert default_model("/agent", "gw.example.com") == "big" && default_model("/agent", "").is_empty() && view(shipped.clone(), "/agent", "", "chat").len() == 4
+        // Fresh: no second request at the next start. A failure leaves the kept catalog in use.
+        refresh_if_stale("/agent", "gw.example.com", "")
+        assert http.ClientStubCtrl.request_count() == 1
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/v1/config", 503, "down for rad-token maintenance")
+        let down = match try refresh("/agent", "gw.example.com", "") { .Ok(_) => "", .Err(e) => e.message.clone() }
+        assert down == "Could not load Radius config from gw.example.com: 503: down for [credential] maintenance" && !down.contains("rad-token")
+        assert refresh_note("/agent", "gw.example.com").starts_with("The Radius model catalog could not be refreshed: Could not load Radius config")
+        assert view(shipped.clone(), "/agent", "gw.example.com", "chat")[1].id == "big"
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/v1/config", 200, "{\"models\":[]}")
+        assert match try refresh("/agent", "gw.example.com", "") { .Ok(_) => "", .Err(e) => e.message.clone() } == "Invalid Radius config from gw.example.com"
+    }
+    // A models.json provider declared with `oauth: "radius"` is a Radius provider under its own id.
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/agent")?
+        let listed: Vec<bloodpie.ai.Model> = [
+            bloodpie.ai.Model { provider: "anthropic", id: "claude", name: "C", api: .AnthropicMessages, base_url: "https://api.anthropic.com" },
+            bloodpie.ai.Model { provider: "radius", id: "kimi-k3", name: "K", api: .PiMessages, base_url: "https://radius.pi.dev/v1" },
+        ]
+        // Before any fetch: Pi's gateway serves the shipped Radius rows under that id, another gateway nothing.
+        let early = view(listed.clone(), "/agent", "", "chat", "team")
+        assert early.len() == 3 && early[2].provider == "team" && early[2].id == "kimi-k3" && early[1].provider == "radius"
+        assert view(listed.clone(), "/agent", "gw.example.com", "chat", "team").len() == 2
+        // An id the catalog ships is replaced: its rows would take the gateway's token to their own host.
+        let taken = view(listed.clone(), "/agent", "gw.example.com", "chat", "anthropic")
+        assert taken.len() == 1 && taken[0].provider == "radius"
+        // Fetched with the provider's own sign-in and kept in its own file.
+        bloodpie.signin.save("/agent", "team", bloodpie.signin.Credential { access: "team-token", refresh: "team-rt", expires: 9000000, fields: [("gateway", "https://gw.example.com")] })?
+        http.ClientStubCtrl.on_get("/v1/config", 200, config_fixture())
+        assert refresh("/agent", "gw.example.com", "", 15000, "team")? is .Some(_)
+        let asked = http.ClientStubCtrl.requests()
+        assert asked.len() == 1 && asked[0].url == "https://gw.example.com/v1/config" && asked[0].headers.get("authorization") == .Some("Bearer team-token")
+        assert cache_path("/agent", "team") == "/agent/radius-models-team.json" && cache_path("/agent", "a/../b c") == "/agent/radius-models-a_.._b_c.json" && cache_path("/agent") == "/agent/radius-models.json"
+        let mine = view(listed.clone(), "/agent", "gw.example.com", "chat", "team")
+        assert mine.len() == 3 && mine[2].provider == "team" && mine[2].id == "big" && mine[2].base_url == "https://gw.example.com/v1"
+        assert default_model("/agent", "gw.example.com", "team") == "big" && default_model("/agent", "gw.example.com").is_empty()
+        // Radius's own rows are untouched by it.
+        assert view(listed.clone(), "/agent", "", "chat").len() == 2
+        // The sign-in goes to the gateway or to the address its catalog names, and nowhere else.
+        assert destination_problem("/agent", "team", "gw.example.com", "https://gw.example.com/v1").is_empty()
+        assert destination_problem("/agent", "anthropic", "gw.example.com", "https://api.anthropic.com") == "This model of anthropic is not served by its Radius gateway https://gw.example.com, so the sign-in was not sent. Choose a model from the gateway's list (bloodpie auth login anthropic fetches it)."
+        assert !destination_problem("/agent", "team", "gw.example.com", "").is_empty()
+    }
+    // A model row of Pi's gateway is not used with a sign-in to another gateway.
+    assert address_problem("https://radius.pi.dev/v1", "").is_empty() && address_problem("https://gw.example.com/v1", "gw.example.com").is_empty() && address_problem("https://gw.example.com/v1", "").is_empty()
+    assert address_problem("https://radius.pi.dev/v1", "gw.example.com").starts_with("This Radius model is served by https://radius.pi.dev, not https://gw.example.com, so nothing was sent.")
+}
