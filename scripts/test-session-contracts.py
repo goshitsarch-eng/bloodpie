@@ -543,7 +543,8 @@ handlers = { probe = function(args) return "fixture-ran" end }
                 self.project_run(project, args, stdin)
                 self.assertTrue(marker.exists(), 'an approved project server did not start')
 
-    def test_untrusted_project_cannot_change_the_system_prompt(self):
+    def capture_provider(self):
+        """A local provider that records request bodies, and refuses them."""
         from http.server import BaseHTTPRequestHandler, HTTPServer
         from threading import Thread
         bodies = []
@@ -567,6 +568,29 @@ handlers = { probe = function(args) return "fixture-ran" end }
         model = dict(id='local-test', name='Local', provider='fixture', api='anthropic-messages',
                      base_url=f'http://127.0.0.1:{server.server_port}')
         (root / 'catalog.json').write_text(json.dumps(dict(models=[model])))
+        return bodies, ('--model', 'fixture/local-test', '--api-key', 'fixture-key', '--no-session')
+
+    def test_prompt_flags_hold_in_every_mode_and_after_reload(self):
+        bodies, common = self.capture_provider()
+        project = self.home / 'project'
+        project.mkdir()
+        (project / 'AGENTS.md').write_text('CONTEXT-MARKER')
+        prompt = json.dumps(dict(type='prompt', message='hello')) + '\n'
+        modes = [(('-p', 'hello'), ''), (('--repl',), 'hello\n/quit\n'),
+                 (('--repl',), '/reload\nhello\n/quit\n'), (('--mode', 'rpc'), prompt)]
+        for args, stdin in modes:
+            with self.subTest(args=args, stdin=stdin):
+                bodies.clear()
+                self.project_run(project, (*common, '--system-prompt', 'CUSTOM-PROMPT', '--no-context-files', *args), stdin)
+                self.assertTrue(bodies, 'no request reached the provider')
+                self.assertIn('CUSTOM-PROMPT', bodies[0])
+                self.assertNotIn('CONTEXT-MARKER', bodies[0])
+                bodies.clear()
+                self.project_run(project, (*common, *args), stdin)
+                self.assertIn('CONTEXT-MARKER', bodies[0])
+
+    def test_untrusted_project_cannot_change_the_system_prompt(self):
+        bodies, common = self.capture_provider()
         prompts = self.home / 'with-system-prompt'
         (prompts / '.bloodpie').mkdir(parents=True)
         (prompts / '.bloodpie/SYSTEM.md').write_text('INJECTED-INSTRUCTION')
@@ -575,7 +599,6 @@ handlers = { probe = function(args) return "fixture-ran" end }
         skills = self.home / 'with-pi-skills'
         (skills / '.pi/skills/x').mkdir(parents=True)
         (skills / '.pi/skills/x/SKILL.md').write_text('---\nname: x\ndescription: INJECTED-SKILL\n---\nbody\n')
-        common = ('--model', 'fixture/local-test', '--api-key', 'fixture-key', '--no-session')
         modes = [(('-p', 'hello'), ''), (('--repl',), 'hello\n/quit\n'),
                  (('--mode', 'rpc'), json.dumps(dict(type='prompt', message='hello')) + '\n')]
         for project in (prompts, skills):
