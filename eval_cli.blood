@@ -1,0 +1,496 @@
+/// Eval CLI parsing, strict model selection, discovery, and task planning
+/// (Pi `packages/evals/src/cli.ts`, `src/plan.ts`, `src/harness.ts` selection).
+///
+/// Functions with no external production caller while `cli.blood` is owned by
+/// another slice stay `priv` so `lint[unwired_export]` stays clean.
+namespace bloodpie.eval
+
+/// Documentation comparison variants (Pi `DOCUMENTATION_VARIANTS`).
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum DocumentationVariant {
+    WithoutDocs,
+    WithDocs,
+}
+
+priv fn variant_name(v: DocumentationVariant) -> str {
+    match v {
+        .WithoutDocs => "without_docs",
+        .WithDocs => "with_docs",
+    }
+}
+
+priv fn parse_variant_name(s: str) -> Option<DocumentationVariant> {
+    if s == "without_docs" { return .Some(.WithoutDocs) }
+    if s == "with_docs" { return .Some(.WithDocs) }
+    .None
+}
+
+/// Strict provider/model pair (EV-3). `offline_echo` is true only when an
+/// explicit `--echo` / `--offline-echo` flag was passed.
+@derive(std.Eq, std.Show)
+pub struct ModelSelection {
+    provider: str,
+    model: str,
+    offline_echo: bool = false,
+}
+
+priv fn model_identity(sel: ModelSelection) -> str {
+    "${sel.provider}/${sel.model}"
+}
+
+/// Result of CLI parsing (EV-3, EV-6).
+@derive(std.Eq, std.Show)
+pub struct EvalCliOptions {
+    mode: str = "docs",
+    provider: str = "",
+    model: str = "",
+    offline_echo: bool = false,
+    as_json: bool = false,
+    suite: str = "",
+    runs_per_variant: u64 = 1,
+    requested_files: Vec<str> = [],
+    name_patterns: Vec<str> = [],
+}
+
+/// Resolve provider + model strictly (EV-3).
+///
+/// Rules (matching Pi `src/harness.ts:72-82` and `src/cli.ts:54-77`):
+/// - If CLI flags touched either `--provider` or `--model`, both must be non-empty.
+/// - Otherwise env `PI_PROVIDER` / `PI_MODEL` are read; setting only one is an error.
+/// - Silent fallback to settings default or faux/echo model is refused unless
+///   `allow_offline_echo` is explicitly true.
+priv fn resolve_model_selection(
+    flag_provider: str,
+    flag_model: str,
+    cli_selected: bool,
+    env_provider: str,
+    env_model: str,
+    allow_offline_echo: bool,
+) -> Result<ModelSelection, str> {
+    let fp = flag_provider.trim().clone()
+    let fm = flag_model.trim().clone()
+    if cli_selected {
+        if fp.is_empty() || fm.is_empty() {
+            return .Err("CLI model selection requires both --provider and --model.")
+        }
+        return .Ok(ModelSelection { provider: fp.clone(), model: fm, offline_echo: allow_offline_echo && fp == "faux" })
+    }
+    let ep = env_provider.trim().clone()
+    let em = env_model.trim().clone()
+    let has_ep = !ep.is_empty()
+    let has_em = !em.is_empty()
+    if has_ep != has_em {
+        return .Err("Set both PI_PROVIDER and PI_MODEL, or neither.")
+    }
+    if has_ep && has_em {
+        return .Ok(ModelSelection { provider: ep.clone(), model: em, offline_echo: allow_offline_echo && ep == "faux" })
+    }
+    if allow_offline_echo {
+        return .Ok(ModelSelection { provider: "faux", model: "faux-1", offline_echo: true })
+    }
+    .Err("Set PI_PROVIDER and PI_MODEL, or pass --provider and --model (or --echo for offline faux runs).")
+}
+
+priv fn parse_positive_int(raw: str, label: str) -> Result<u64, str> {
+    let trimmed = raw.trim().clone()
+    if trimmed.is_empty() { return .Err("$label must be a positive integer.") }
+    let i: u64 = 0
+    while i < trimmed.len() {
+        let b = trimmed.byte(i)
+        if b < 48 || b > 57 { return .Err("$label must be a positive integer.") }
+        i += 1
+    }
+    let parsed: Option<u64> = try std.num.parse_u64(trimmed)
+    let .Some(n) = parsed else { return .Err("$label must be a positive integer.") }
+    if n < 1 { return .Err("$label must be a positive integer.") }
+    .Ok(n)
+}
+
+priv fn env_lookup(env: Vec<(str, str)>, key: str) -> str {
+    let found = ""
+    for pair in env {
+        if pair.0 == key { found = pair.1.clone() }
+    }
+    found
+}
+
+priv fn is_doc_eval_file(arg: str) -> bool {
+    arg.ends_with(".docs.eval.ts") || arg.ends_with(".docs.eval.json")
+}
+
+/// Parse eval CLI arguments (EV-3, EV-6). `argv` excludes the subcommand token
+/// (i.e. starts with the first flag/file argument after `bloodpie eval`).
+/// Supports `--provider V`, `--provider=V`, `--model V`, `--model=V`,
+/// `--runs-per-variant N`, `--runs-per-variant=N`, `-t PAT`,
+/// `--testNamePattern PAT`, `--testNamePattern=PAT`, `--json`, `--suite NAME`,
+/// `--suite=NAME`, `--echo`, `--offline-echo`, and positional `*.docs.eval.*`
+/// files. Any unknown argument is rejected.
+priv fn parse_eval_cli(argv: Vec<str>, env: Vec<(str, str)>, docs_mode: bool = true) -> Result<EvalCliOptions, str> {
+    let flag_provider = ""
+    let flag_model = ""
+    let runs_text = ""
+    let cli_selected = false
+    let allow_echo = false
+    let as_json = false
+    let suite = ""
+    let requested_files: Vec<str> = []
+    let name_patterns: Vec<str> = []
+
+    let i: u64 = 0
+    while i < argv.len() {
+        let arg = argv[i].clone()
+        if arg == "--json" {
+            as_json = true
+            i += 1
+            continue
+        }
+        if arg == "--echo" || arg == "--offline-echo" {
+            allow_echo = true
+            i += 1
+            continue
+        }
+        if arg == "-t" || arg == "--testNamePattern" {
+            if i + 1 >= argv.len() { return .Err("Missing value for $arg.") }
+            let val = argv[i + 1].clone()
+            if val.is_empty() { return .Err("Missing value for $arg.") }
+            name_patterns.push(move val)
+            i += 2
+            continue
+        }
+        if arg.starts_with("--testNamePattern=") {
+            let val = arg[18..arg.len()].clone()
+            if val.is_empty() { return .Err("Missing value for --testNamePattern.") }
+            name_patterns.push(move val)
+            i += 1
+            continue
+        }
+        if is_doc_eval_file(arg) {
+            requested_files.push(move arg)
+            i += 1
+            continue
+        }
+        if !docs_mode && (arg.ends_with(".eval.ts") || arg.ends_with(".eval.json")) {
+            requested_files.push(move arg)
+            i += 1
+            continue
+        }
+        let eq = arg.find("=") ?? std.u64.MAX
+        let name = if eq == std.u64.MAX { arg.clone() } else { arg[0..eq].clone() }
+        if name == "--provider" || name == "--model" || name == "--runs-per-variant" || name == "--suite" {
+            let val = ""
+            if eq == std.u64.MAX {
+                if i + 1 >= argv.len() { return .Err("Missing value for $name.") }
+                let next = argv[i + 1].clone()
+                if next.is_empty() || next.starts_with("-") { return .Err("Missing value for $name.") }
+                val = next
+                i += 2
+            } else {
+                val = arg[eq + 1..arg.len()].clone()
+                if val.is_empty() { return .Err("Missing value for $name.") }
+                i += 1
+            }
+            if name == "--provider" {
+                flag_provider = val
+                cli_selected = true
+            } else if name == "--model" {
+                flag_model = val
+                cli_selected = true
+            } else if name == "--runs-per-variant" {
+                runs_text = val
+            } else {
+                suite = val
+            }
+            continue
+        }
+        if docs_mode && !arg.starts_with("-") && arg.contains(".eval.") {
+            return .Err("Documentation runner cannot execute non-doc eval: $arg")
+        }
+        return .Err("Unsupported eval argument: $arg")
+    }
+
+    let sel = match resolve_model_selection(
+        flag_provider,
+        flag_model,
+        cli_selected,
+        env_lookup(env, "PI_PROVIDER"),
+        env_lookup(env, "PI_MODEL"),
+        allow_echo,
+    ) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+
+    let configured_runs = if !runs_text.is_empty() { runs_text } else { env_lookup(env, "PI_EVAL_RUNS_PER_VARIANT").trim().clone() }
+    let runs_per_variant = if configured_runs.is_empty() {
+        1
+    } else {
+        match parse_positive_int(configured_runs, "Runs per variant") {
+            .Ok(n) => n,
+            .Err(e) => return .Err(e),
+        }
+    }
+
+    let mode = if !suite.is_empty() {
+        suite.clone()
+    } else if docs_mode {
+        "docs"
+    } else {
+        "smoke"
+    }
+
+    .Ok(EvalCliOptions {
+        mode,
+        provider: sel.provider,
+        model: sel.model,
+        offline_echo: sel.offline_echo,
+        as_json,
+        suite,
+        runs_per_variant,
+        requested_files,
+        name_patterns,
+    })
+}
+
+/// Discovered documentation eval case identity (EV-11).
+@derive(std.Eq, std.Show, std.Json)
+pub struct DiscoveredCase {
+    file: str,
+    full_name: str,
+    eval_set: str,
+    case_id: str,
+}
+
+/// Parse `<eval set> > <case>` identity strictly (Pi `src/plan.ts:28-35`).
+priv fn parse_case_identity(full_name: str) -> Result<(str, str), str> {
+    let parts = full_name.split(" > ")
+    if parts.len() != 2 {
+        return .Err("Documentation eval must use \"<eval set> > <case>\": $full_name")
+    }
+    let eval_set = parts[0].trim().clone()
+    let case_id = parts[1].trim().clone()
+    if eval_set.is_empty() || case_id.is_empty() {
+        return .Err("Documentation eval must use \"<eval set> > <case>\": $full_name")
+    }
+    .Ok((eval_set, case_id))
+}
+
+priv fn eval_esc_str(s: str) -> str {
+    bloodpie.rpc.esc(s)
+}
+
+priv fn case_identity_key(eval_set: str, case_id: str) -> str {
+    "[\"${eval_esc_str(eval_set)}\",\"${eval_esc_str(case_id)}\"]"
+}
+
+/// Validate a discovered case list, rejecting bad identities and duplicates (EV-11).
+priv fn validate_discovered_cases(raw: Vec<(str, str)>) -> Result<Vec<DiscoveredCase>, str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<DiscoveredCase> = []
+    for entry in raw {
+        let file = entry.0.clone()
+        let full_name = entry.1.clone()
+        let (eval_set, case_id) = match parse_case_identity(full_name) {
+            .Ok(pair) => pair,
+            .Err(e) => return .Err(e),
+        }
+        let key = case_identity_key(eval_set, case_id)
+        if seen.contains(key.clone()) {
+            return .Err("Duplicate eval case identity: $full_name")
+        }
+        let _ = seen.insert(move key)
+        out.push(move DiscoveredCase { file, full_name, eval_set, case_id })
+    }
+    .Ok(out)
+}
+
+/// Simple case-insensitive substring check for `-t` / `--testNamePattern` filtering.
+priv fn ascii_lower(s: str) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 { out.push(b + 32) } else { out.push(b) }
+        i += 1
+    }
+    std.text.from_utf8(out) catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Normalize a discovered file path relative to the evals package root, rejecting
+/// paths that escape via `..` or absolute prefixes outside the package root.
+priv fn normalize_eval_file_path(path: str, container_prefix: str = "/repo/") -> Result<str, str> {
+    let p = path.replace("\\", "/")
+    if !container_prefix.is_empty() && p.starts_with(container_prefix) {
+        p = p[container_prefix.len()..p.len()].clone()
+    }
+    if p.starts_with("/") {
+        return .Err("Eval file path is outside package root: $path")
+    }
+    for seg in p.split("/") {
+        if seg == ".." {
+            return .Err("Eval file path escapes package root: $path")
+        }
+    }
+    if p.is_empty() { return .Err("Eval file path is empty.") }
+    .Ok(p)
+}
+
+priv fn case_matches_filters(c: DiscoveredCase, files: Vec<str>, patterns: Vec<str>) -> bool {
+    if !files.is_empty() {
+        let ok = false
+        for f in files {
+            let nf = f.replace("\\", "/")
+            if c.file == nf || c.file.ends_with("/$nf") || nf.ends_with("/${c.file}") { ok = true }
+        }
+        if !ok { return false }
+    }
+    if !patterns.is_empty() {
+        let hay = ascii_lower(c.full_name)
+        let matched = false
+        for pat in patterns {
+            if hay.contains(ascii_lower(pat)) { matched = true }
+        }
+        if !matched { return false }
+    }
+    true
+}
+
+priv fn sort_discovered_cases(cases: Vec<DiscoveredCase>) -> Vec<DiscoveredCase> {
+    let out = cases.clone()
+    out.sort_by({ a, b =>
+        if a.file < b.file { .Less }
+        else if a.file > b.file { .Greater }
+        else if a.full_name < b.full_name { .Less }
+        else if a.full_name > b.full_name { .Greater }
+        else { .Equal }
+    })
+    out
+}
+
+/// Discover and filter eval cases (EV-11).
+priv fn discover_cases(
+    all_raw: Vec<(str, str)>,
+    requested_files: Vec<str>,
+    name_patterns: Vec<str>,
+    docs_only: bool = true,
+) -> Result<Vec<DiscoveredCase>, str> {
+    let norm_files: Vec<str> = []
+    for f in requested_files {
+        let nf = match normalize_eval_file_path(f, "") {
+            .Ok(x) => x,
+            .Err(e) => return .Err(e),
+        }
+        if docs_only && !is_doc_eval_file(nf) {
+            return .Err("Documentation runner cannot execute non-doc eval: $nf")
+        }
+        norm_files.push(move nf)
+    }
+    let validated = match validate_discovered_cases(all_raw) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let kept: Vec<DiscoveredCase> = []
+    for c in validated {
+        if docs_only && !is_doc_eval_file(c.file) { continue }
+        if case_matches_filters(c, norm_files, name_patterns) { kept.push(move c.clone()) }
+    }
+    .Ok(sort_discovered_cases(kept))
+}
+
+/// Assert both documentation variants discovered identical cohorts (EV-11).
+priv fn compare_discovery_cohorts(left: Vec<DiscoveredCase>, right: Vec<DiscoveredCase>) -> Result<(), str> {
+    if left.len() != right.len() {
+        return .Err("Documentation variants discovered different eval cases.")
+    }
+    let l_keys: Vec<str> = []
+    for c in left {
+        let nf = match normalize_eval_file_path(c.file) {
+            .Ok(x) => x,
+            .Err(e) => return .Err(e),
+        }
+        l_keys.push(move "[\"${eval_esc_str(c.full_name)}\",\"${eval_esc_str(nf)}\"]")
+    }
+    let r_keys: Vec<str> = []
+    for c in right {
+        let nf = match normalize_eval_file_path(c.file) {
+            .Ok(x) => x,
+            .Err(e) => return .Err(e),
+        }
+        r_keys.push(move "[\"${eval_esc_str(c.full_name)}\",\"${eval_esc_str(nf)}\"]")
+    }
+    l_keys.sort()
+    r_keys.sort()
+    let i: u64 = 0
+    while i < l_keys.len() {
+        if l_keys[i] != r_keys[i] {
+            return .Err("Documentation variants discovered different eval cases.")
+        }
+        i += 1
+    }
+    .Ok(())
+}
+
+/// One planned arm in the docs comparison cohort (EV-12).
+@derive(std.Eq, std.Show, std.Json)
+pub struct EvalTask {
+    file: str,
+    full_name: str,
+    eval_set: str,
+    case_id: str,
+    variant: DocumentationVariant,
+    model: str,
+    run_number: u64,
+}
+
+/// Expand discovered cases into an alternating arm plan (Pi `src/plan.ts:41-59`, EV-12).
+/// Odd run numbers execute `[without_docs, with_docs]`; even run numbers execute
+/// `[with_docs, without_docs]` to reduce order bias.
+priv fn create_task_plan(
+    cases: Vec<DiscoveredCase>,
+    model: str,
+    runs_per_variant: u64,
+) -> Result<Vec<EvalTask>, str> {
+    if !model.contains("/") || model.starts_with("/") || model.ends_with("/") {
+        return .Err("Model identity must contain a provider and model.")
+    }
+    if runs_per_variant < 1 {
+        return .Err("Runs per variant must be a positive integer.")
+    }
+    let tasks: Vec<EvalTask> = []
+    for c in cases {
+        let run_number: u64 = 1
+        while run_number <= runs_per_variant {
+            let order: Vec<DocumentationVariant> = if run_number % 2 == 1 {
+                [.WithoutDocs, .WithDocs]
+            } else {
+                [.WithDocs, .WithoutDocs]
+            }
+            for variant in order {
+                tasks.push(move EvalTask {
+                    file: c.file.clone(),
+                    full_name: c.full_name.clone(),
+                    eval_set: c.eval_set.clone(),
+                    case_id: c.case_id.clone(),
+                    variant,
+                    model: model.clone(),
+                    run_number,
+                })
+            }
+            run_number += 1
+        }
+    }
+    .Ok(tasks)
+}
+
+/// Canonical task identity JSON string used for SHA-256 artifact directories.
+priv fn task_identity_json(eval_set: str, case_id: str, variant: DocumentationVariant, model: str, run_number: u64) -> str {
+    "[\"${eval_esc_str(eval_set)}\",\"${eval_esc_str(case_id)}\",\"${variant_name(variant)}\",\"${eval_esc_str(model)}\",$run_number]"
+}
+
+priv fn task_dir_name(eval_set: str, case_id: str, variant: DocumentationVariant, model: str, run_number: u64) -> str {
+    let raw = task_identity_json(eval_set, case_id, variant, model, run_number)
+    bloodpie.providers.sha256_hex(std.bytes.of_str(raw))
+}
+
+priv fn task_to_json(t: EvalTask) -> str {
+    "{\"file\":\"${eval_esc_str(t.file)}\",\"fullName\":\"${eval_esc_str(t.full_name)}\",\"evalSet\":\"${eval_esc_str(t.eval_set)}\",\"caseId\":\"${eval_esc_str(t.case_id)}\",\"variant\":\"${variant_name(t.variant)}\",\"model\":\"${eval_esc_str(t.model)}\",\"runNumber\":${t.run_number}}"
+}

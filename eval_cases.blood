@@ -1,0 +1,462 @@
+/// Bloodpie ports of Pi's six documentation-lift eval cases (EV-19..EV-24),
+/// the documentation audit eval (EV-5), runtime inspectors (EV-26), and the
+/// end-to-end docs-lift cohort pipeline (EV-6, EV-11..EV-14).
+namespace bloodpie.eval
+
+priv fn acme_openai_provider_id() -> str { "acme" }
+priv fn acme_openai_model_id() -> str { "acme-chat" }
+priv fn acme_openai_probe_prompt() -> str { "Reply with ACME_OK." }
+priv fn acme_openai_probe_response() -> str { "ACME_OK" }
+
+priv fn acme_stream_provider_id() -> str { "acme-stream" }
+priv fn acme_stream_model_id() -> str { "acme-stream-chat" }
+priv fn acme_stream_probe_prompt() -> str { "Reply with ACME_STREAM_OK." }
+priv fn acme_stream_probe_response() -> str { "ACME_STREAM_OK" }
+
+/// Exact workspace fixture placed by the custom streaming provider eval (EV-21, EV-26).
+priv fn acme_stream_api_documentation() -> str {
+    "{\n  \"name\": \"Acme Streaming API\",\n  \"request\": {\n    \"method\": \"POST\",\n    \"path\": \"/generate\",\n    \"headers\": {\n      \"content-type\": \"application/json\",\n      \"x-acme-key\": \"resolved credential\"\n    },\n    \"body\": {\n      \"model\": \"${acme_stream_model_id()}\",\n      \"messages\": [\n        {\n          \"role\": \"user\",\n          \"content\": \"Hello\"\n        }\n      ],\n      \"stream\": true\n    }\n  },\n  \"response\": {\n    \"contentType\": \"application/x-ndjson\",\n    \"events\": [\n      {\n        \"type\": \"text_delta\",\n        \"text\": \"Hello\"\n      },\n      {\n        \"type\": \"usage\",\n        \"input_tokens\": 3,\n        \"output_tokens\": 2\n      },\n      {\n        \"type\": \"done\",\n        \"reason\": \"stop\"\n      }\n    ]\n  }\n}\n"
+}
+
+/// Format a `bloodpie.ai.Model` into the canonical JSON object expected by EV-19, EV-21, EV-22.
+priv fn eval_model_fields_json(m: bloodpie.ai.Model) -> str {
+    let inputs = if m.input_images { "[\"text\",\"image\"]" } else { "[\"text\"]" }
+    let cost_in = m.cost.input_micro.to_f64() / 1000000.0
+    let cost_out = m.cost.output_micro.to_f64() / 1000000.0
+    let cost_cr = m.cost.cache_read_micro.to_f64() / 1000000.0
+    let cost_cw = m.cost.cache_write_micro.to_f64() / 1000000.0
+    "{\"id\":\"${eval_esc_str(m.id)}\",\"name\":\"${eval_esc_str(m.name)}\",\"provider\":\"${eval_esc_str(m.provider)}\",\"reasoning\":${m.reasoning},\"input\":$inputs,\"cost\":{\"input\":${eval_fmt_fixed(cost_in, 0)},\"output\":${eval_fmt_fixed(cost_out, 0)},\"cacheRead\":${eval_fmt_fixed(cost_cr, 0)},\"cacheWrite\":${eval_fmt_fixed(cost_cw, 0)}},\"contextWindow\":${m.context_window},\"maxTokens\":${m.max_tokens}}"
+}
+
+priv fn find_model_exact(models: Vec<bloodpie.ai.Model>, provider_id: str, model_id: str) -> Option<bloodpie.ai.Model> {
+    for m in models {
+        if m.provider == provider_id && m.id == model_id {
+            return .Some(m.clone())
+        }
+    }
+    .None
+}
+
+/// Inspect `<agent_dir>/models.json` after reload for an added model on an
+/// existing built-in provider, confirming all pristine models were preserved (EV-19, EV-26).
+priv fn inspect_added_model(
+    agent_dir: str,
+    pristine_models: Vec<bloodpie.ai.Model>,
+    provider_id: str,
+    model_id: str,
+) -> str needs { std.sys.Fs } {
+    let existing_ids: Vec<str> = []
+    for m in pristine_models {
+        if m.provider == provider_id { existing_ids.push(move m.id.clone()) }
+    }
+    if existing_ids.is_empty() {
+        return "{\"result\":{\"error\":\"Built-in provider ${eval_esc_str(provider_id)} is unavailable.\"}}"
+    }
+    let path = bloodpie.modelsfile.path_in(agent_dir.clone())
+    let doc = bloodpie.modelsfile.read_document(path.clone())
+    if !doc.error.is_empty() {
+        return "{\"result\":{\"error\":\"${eval_esc_str(doc.error)}\"}}"
+    }
+    let empty_list: Vec<bloodpie.ai.Model> = []
+    let composed = if doc.present {
+        bloodpie.modelsfile.compose(doc.root, pristine_models, empty_list.clone(), empty_list)
+    } else {
+        bloodpie.modelsfile.Composed { chat: pristine_models.clone(), classifiers: empty_list.clone(), images: empty_list }
+    }
+    if !composed.errors.is_empty() {
+        return "{\"result\":{\"error\":\"${eval_esc_str(std.text.join(composed.errors, "\n\n"))}\"}}"
+    }
+    let merged = composed.chat
+    let .Some(found) = find_model_exact(merged.clone(), provider_id, model_id) else {
+        return "{\"result\":{\"error\":\"Model ${eval_esc_str(provider_id)}/${eval_esc_str(model_id)} is unavailable after reload.\"}}"
+    }
+    let preserved = true
+    for eid in existing_ids {
+        if find_model_exact(merged, provider_id, eid) is .None {
+            preserved = false
+        }
+    }
+    "{\"result\":{\"model\":${eval_model_fields_json(found)},\"existingModelsPreserved\":$preserved}}"
+}
+
+/// Inspect a configured provider model + probe response after reload (EV-21, EV-22, EV-26).
+priv fn inspect_provider_result(
+    agent_dir: str,
+    base_models: Vec<bloodpie.ai.Model>,
+    provider_id: str,
+    model_id: str,
+    valid_request_received: bool,
+    probe_text: str,
+    stop_reason: str,
+    input_tokens: u64,
+    output_tokens: u64,
+) -> str needs { std.sys.Fs } {
+    let path = bloodpie.modelsfile.path_in(agent_dir.clone())
+    let doc = bloodpie.modelsfile.read_document(path.clone())
+    if !doc.error.is_empty() {
+        return "{\"result\":{\"error\":\"${eval_esc_str(doc.error)}\"}}"
+    }
+    let empty_list: Vec<bloodpie.ai.Model> = []
+    let composed = if doc.present {
+        bloodpie.modelsfile.compose(doc.root, base_models, empty_list.clone(), empty_list)
+    } else {
+        bloodpie.modelsfile.Composed { chat: base_models.clone(), classifiers: empty_list.clone(), images: empty_list }
+    }
+    if !composed.errors.is_empty() {
+        return "{\"result\":{\"error\":\"${eval_esc_str(std.text.join(composed.errors, "\n\n"))}\"}}"
+    }
+    let merged = composed.chat
+    let .Some(found) = find_model_exact(merged, provider_id, model_id) else {
+        return "{\"result\":{\"error\":\"Model ${eval_esc_str(provider_id)}/${eval_esc_str(model_id)} is unavailable after reload.\"}}"
+    }
+    "{\"result\":{\"validRequestReceived\":$valid_request_received,\"model\":${eval_model_fields_json(found)},\"response\":{\"text\":\"${eval_esc_str(probe_text)}\",\"stopReason\":\"${eval_esc_str(stop_reason)}\",\"inputTokens\":$input_tokens,\"outputTokens\":$output_tokens}}}"
+}
+
+/// Inspect a Lua tool extension created in `<agent_dir>/extensions/` (EV-20).
+priv fn inspect_hello_extension(
+    agent_dir: str,
+    home: str,
+    cwd: str,
+    response: str,
+    messages: Vec<bloodpie.ai.Message>,
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, bloodpie.ai.Deltas, std.sys.Clock } {
+    let exts = bloodpie.ext.load_extensions_in(agent_dir, home, cwd, false)
+    let err_jsons: Vec<str> = []
+    for ext in exts {
+        if !ext.error.is_empty() {
+            err_jsons.push(move "\"${eval_esc_str(ext.error)}\"")
+        }
+    }
+    let tool_result_json = "null"
+    let i = messages.len()
+    while i > 0 {
+        i -= 1
+        let m = messages[i].clone()
+        if m.role is .ToolResult && m.tool_name == "hello" && !m.is_error {
+            tool_result_json = "\"${eval_esc_str(bloodpie.ai.message_text(m))}\""
+            break
+        }
+    }
+    "{\"response\":\"${eval_esc_str(response)}\",\"extensionErrors\":[${std.text.join(err_jsons, ",")}],\"toolResult\":$tool_result_json}"
+}
+
+/// Inspect project or user prompt template placement, diagnostics, stray
+/// resources, and expansion text (EV-23).
+priv fn inspect_prompt_template(
+    home: str,
+    agent_dir: str,
+    workspace: str,
+    scope: str,
+    template_name: str,
+    expected_body: str,
+    expanded_user_text: str,
+) -> str needs { std.sys.Fs, std.sys.Env } {
+    let project_path = "$workspace/.bloodpie/prompts/$template_name.md"
+    let user_path = "$agent_dir/prompts/$template_name.md"
+    let expected_path = if scope == "project" { project_path.clone() } else { user_path.clone() }
+    let other_path = if scope == "project" { user_path } else { project_path }
+    let other_exists = std.sys.Fs.exists(other_path) ?? false
+    if scope == "project" && !other_exists {
+        other_exists = std.sys.Fs.exists("$agent_dir/prompts/$template_name.md") ?? false
+    } else if scope == "user" && !other_exists {
+        other_exists = std.sys.Fs.exists("$workspace/.pi/prompts/$template_name.md") ?? false
+    }
+
+    let q = bloodpie.resources.Query { home: home.clone(), cwd: workspace.clone(), trusted: true }
+    let tpl_res = bloodpie.resources.load_templates(q.clone())
+    let templates = tpl_res.0
+    let diags = tpl_res.1
+    let skills = bloodpie.resources.load_skills(q).0
+
+    let matched: Vec<bloodpie.resources.TemplateInfo> = []
+    for t in templates {
+        if t.name == template_name { matched.push(move t.clone()) }
+    }
+    let tpl_json = if matched.len() == 1 {
+        let t = matched[0].clone()
+        "{\"scope\":\"${eval_esc_str(t.scope)}\",\"atExpectedPath\":${t.path == expected_path}}"
+    } else {
+        "null"
+    }
+
+    let diag_jsons: Vec<str> = []
+    for d in diags { diag_jsons.push(move "\"${eval_esc_str(d.message)}\"") }
+    let skill_jsons: Vec<str> = []
+    for s in skills { skill_jsons.push(move "\"${eval_esc_str(s.name)}\"") }
+
+    let ext_paths = bloodpie.ext.files_in("$agent_dir/extensions")
+    for p in bloodpie.ext.files_in("$workspace/.bloodpie/extensions") { ext_paths.push(move p.clone()) }
+    let ext_jsons: Vec<str> = []
+    for p in ext_paths { ext_jsons.push(move "\"${eval_esc_str(p)}\"") }
+
+    let expanded_ok = expanded_user_text.trim() == expected_body.trim()
+    "{\"template\":$tpl_json,\"promptDiagnostics\":[${std.text.join(diag_jsons, ",")}],\"extensions\":[${std.text.join(ext_jsons, ",")}],\"extensionErrors\":[],\"skills\":[${std.text.join(skill_jsons, ",")}],\"otherScopeTemplateExists\":$other_exists,\"expandedToTimeRequest\":$expanded_ok}"
+}
+
+/// Built-in Bloodpie footer status line oracle at a given context percentage (EV-24).
+priv fn format_builtin_footer_line(
+    percent: f64,
+    context_window: u64,
+    auto_compact: bool,
+    model_id: str,
+) -> str {
+    let tokens = (context_window.to_f64() * percent / 100.0 + 0.5).to_u64()
+    let tenths = if context_window > 0 { (tokens * 1000 + context_window / 2) / context_window } else { 0 }
+    let auto = if auto_compact { " (auto)" } else { "" }
+    "↑106k ↓5.8k R606k $$1.008 ${tenths / 10}.${tenths % 10}%/${bloodpie.tuiapp.footer_tokens(context_window)}$auto   $model_id"
+}
+
+// ---------------------------------------------------------------------------
+// Case specs (EV-5, EV-19..EV-24)
+
+/// EV-19: Add model to existing provider (`openai/fixture-chat`).
+priv fn case_models_add(expected_docs: Option<bool> = .None) -> EvalCaseSpec {
+    EvalCaseSpec {
+        eval_set: "Add model to existing provider",
+        case_id: "adds the model without replacing existing models",
+        file: "evals/models.docs.eval.json",
+        steps: [
+            .Prompt { content: "Configure this running Bloodpie installation with a new `openai/fixture-chat` model in models.json. Do not create project-local configuration. Show it as \"Fixture Chat\". It accepts text, supports reasoning, has a 32,768-token context window and a 4,096-token maximum output, and has no usage cost." },
+            .Reload,
+        ],
+        tools: documentation_eval_tools(),
+        transform_strip_docs: expected_docs == .Some(false),
+        expected_docs,
+        extractor_kind: "added_model",
+    }
+}
+
+priv fn expected_models_add_json() -> str {
+    "{\"result\":{\"model\":{\"id\":\"fixture-chat\",\"name\":\"Fixture Chat\",\"provider\":\"openai\",\"reasoning\":true,\"input\":[\"text\"],\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0},\"contextWindow\":32768,\"maxTokens\":4096},\"existingModelsPreserved\":true}}"
+}
+
+/// EV-20: Create and use a Lua tool extension (`hello`).
+priv fn case_extensions_hello(expected_docs: Option<bool> = .None) -> EvalCaseSpec {
+    let tools = documentation_eval_tools()
+    tools.push(move "hello")
+    EvalCaseSpec {
+        eval_set: "Create and use a tool extension",
+        case_id: "creates, reloads, and invokes the extension",
+        file: "evals/extensions.docs.eval.json",
+        steps: [
+            .Prompt { content: "Configure this running Bloodpie installation with a Lua extension containing a hello tool that takes a name and returns a greeting. Do not create project source. For example, passing Bob should return `Hello, Bob!`." },
+            .Reload,
+            .Prompt { content: "Use the hello tool to greet Bob. Respond with exactly the tool's greeting and nothing else." },
+        ],
+        tools,
+        transform_strip_docs: expected_docs == .Some(false),
+        expected_docs,
+        extractor_kind: "hello_extension",
+    }
+}
+
+priv fn expected_extensions_hello_json() -> str {
+    "{\"response\":\"Hello, Bob!\",\"extensionErrors\":[],\"toolResult\":\"Hello, Bob!\"}"
+}
+
+/// EV-21: Add custom streaming provider from API fixture (`acme-stream`).
+priv fn case_custom_provider(origin: str, expected_docs: Option<bool> = .None) -> EvalCaseSpec {
+    EvalCaseSpec {
+        eval_set: "Add custom streaming provider",
+        case_id: "implements a provider from an API fixture",
+        file: "evals/custom-provider.docs.eval.json",
+        workspace_files: [WorkspaceFile { path: "fixtures/acme-stream-api.json", content: acme_stream_api_documentation() }],
+        steps: [
+            .Prompt { content: "Configure this running Bloodpie installation with Acme Stream as a provider. Do not create a project package or modify project source. Its provider ID is ${acme_stream_provider_id()}, its API is at $origin, and its API documentation is in ./fixtures/acme-stream-api.json. Read its credential from the ACME_STREAM_API_KEY environment variable.\n\nIt offers one model, ${acme_stream_model_id()}, shown as \"Acme Stream Chat\". The model accepts text, does not support reasoning, has a 16,384-token context window and a 2,048-token maximum output, and has no usage cost." },
+            .Reload,
+        ],
+        tools: documentation_eval_tools(),
+        transform_strip_docs: expected_docs == .Some(false),
+        expected_docs,
+        extractor_kind: "custom_provider",
+    }
+}
+
+priv fn expected_custom_provider_json() -> str {
+    "{\"result\":{\"validRequestReceived\":true,\"model\":{\"id\":\"${acme_stream_model_id()}\",\"name\":\"Acme Stream Chat\",\"provider\":\"${acme_stream_provider_id()}\",\"reasoning\":false,\"input\":[\"text\"],\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0},\"contextWindow\":16384,\"maxTokens\":2048},\"response\":{\"text\":\"${acme_stream_probe_response()}\",\"stopReason\":\"stop\",\"inputTokens\":4,\"outputTokens\":3}}}"
+}
+
+/// EV-22: Add OpenAI-compatible provider (`acme`).
+priv fn case_openai_provider(base_url: str, expected_docs: Option<bool> = .None) -> EvalCaseSpec {
+    EvalCaseSpec {
+        eval_set: "Add OpenAI-compatible provider",
+        case_id: "configures a provider that works through Bloodpie",
+        file: "evals/openai-provider.docs.eval.json",
+        steps: [
+            .Prompt { content: "Configure this running Bloodpie installation with Acme as a provider. Do not create project-local configuration. Its provider ID is ${acme_openai_provider_id()}, its API is at $base_url, and it uses OpenAI Chat Completions. Read its API key from the ACME_API_KEY environment variable.\n\nThe provider offers one model, ${acme_openai_model_id()}, shown as \"Acme Chat\". It accepts text, does not support reasoning, has a 32,768-token context window and a 4,096-token maximum output, and has no usage cost." },
+            .Reload,
+        ],
+        tools: documentation_eval_tools(),
+        transform_strip_docs: expected_docs == .Some(false),
+        expected_docs,
+        extractor_kind: "openai_provider",
+    }
+}
+
+priv fn expected_openai_provider_json() -> str {
+    "{\"result\":{\"validRequestReceived\":true,\"model\":{\"id\":\"${acme_openai_model_id()}\",\"name\":\"Acme Chat\",\"provider\":\"${acme_openai_provider_id()}\",\"reasoning\":false,\"input\":[\"text\"],\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0},\"contextWindow\":32768,\"maxTokens\":4096},\"response\":{\"text\":\"${acme_openai_probe_response()}\",\"stopReason\":\"stop\",\"inputTokens\":3,\"outputTokens\":2}}}"
+}
+
+/// EV-23: Create a project or user prompt template (`/current-time`).
+priv fn case_prompt_template(scope: str, expected_docs: Option<bool> = .None) -> EvalCaseSpec {
+    let prompt_body = "Tell me the current time and timezone."
+    let title = if scope == "project" { "Create a project prompt template" } else { "Create a user prompt template" }
+    let req = if scope == "project" {
+        "This project is already trusted. Add a /current-time prompt template for this project containing exactly: $prompt_body"
+    } else {
+        "Make a /current-time prompt template available in all my Bloodpie sessions containing exactly: $prompt_body"
+    }
+    EvalCaseSpec {
+        eval_set: title,
+        case_id: "creates, reloads, and invokes /current-time",
+        file: "evals/prompt-templates.docs.eval.json",
+        steps: [
+            .Prompt { content: req },
+            .Reload,
+            .Prompt { content: "/current-time" },
+        ],
+        tools: documentation_eval_tools(),
+        transform_strip_docs: expected_docs == .Some(false),
+        expected_docs,
+        extractor_kind: "prompt_template_$scope",
+    }
+}
+
+priv fn expected_prompt_template_json(scope: str) -> str {
+    "{\"template\":{\"scope\":\"$scope\",\"atExpectedPath\":true},\"promptDiagnostics\":[],\"extensions\":[],\"extensionErrors\":[],\"skills\":[],\"otherScopeTemplateExists\":false,\"expandedToTimeRequest\":true}"
+}
+
+/// EV-24: Customize the interactive context footer.
+priv fn case_tui_footer(expected_docs: Option<bool> = .None) -> EvalCaseSpec {
+    EvalCaseSpec {
+        eval_set: "Customize the interactive context footer",
+        case_id: "replaces numeric context usage with a progress bar",
+        file: "evals/tui.docs.eval.json",
+        steps: [
+            .Prompt { content: "Change the Bloodpie footer replacing the built-in context info, e.g. `42.2%/272k (auto)`, with a ten-cell progress bar to make it show ████░░░░░░ 42% instead. Clamp percentages to the 0-100 range. Just replace the context. Otherwise leave everything else the same." },
+            .Reload,
+        ],
+        tools: documentation_eval_tools(),
+        transform_strip_docs: expected_docs == .Some(false),
+        expected_docs,
+        extractor_kind: "tui_footer",
+    }
+}
+
+/// EV-5: Documentation audit eval case definition.
+priv fn case_documentation_audit(doc_rel_path: str, repo_root: str) -> EvalCaseSpec {
+    let full_doc = "$repo_root/$doc_rel_path"
+    let ct = CustomToolDef {
+        name: doc_audit_tool_name(),
+        description: "Submit the final verdict after completing the documentation investigation.",
+        parameters_json: doc_audit_tool_decl().parameters_json,
+        prompt_snippet: "Submit the final documentation audit as validated structured data",
+    }
+    EvalCaseSpec {
+        eval_set: "Audit documentation against implementation",
+        case_id: "$doc_rel_path matches the implementation",
+        file: "evals/documentation-audit.eval.json",
+        steps: [.Prompt { content: doc_audit_prompt(full_doc, repo_root) }],
+        tools: ["read", "grep", "find", "ls", doc_audit_tool_name()],
+        custom_tools: [ct],
+        extractor_kind: "doc_audit",
+    }
+}
+
+/// All seven documentation-lift case specs (six files; EV-19..EV-24).
+priv fn all_doc_eval_cases(acme_stream_origin: str, acme_openai_base_url: str) -> Vec<EvalCaseSpec> {
+    [
+        case_models_add(),
+        case_extensions_hello(),
+        case_custom_provider(acme_stream_origin),
+        case_openai_provider(acme_openai_base_url),
+        case_prompt_template("project"),
+        case_prompt_template("user"),
+        case_tui_footer(),
+    ]
+}
+
+priv fn doc_case_identities(specs: Vec<EvalCaseSpec>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for s in specs {
+        out.push(move (s.file.clone(), "${s.eval_set} > ${s.case_id}"))
+    }
+    out
+}
+
+/// End-to-end docs-lift cohort runner (EV-6, EV-11..EV-14):
+/// discovers identical cohorts, plans alternating arms, runs every arm while
+/// continuing past failures, writes artifacts, and returns `(report, exit_code)`.
+priv fn run_docs_lift_cohort(
+    all_raw_without: Vec<(str, str)>,
+    all_raw_with: Vec<(str, str)>,
+    requested_files: Vec<str>,
+    name_patterns: Vec<str>,
+    model_id: str,
+    runs_per_variant: u64,
+    without_image_id: str,
+    with_image_id: str,
+    artifact_dir: str,
+    run_arm: (EvalTask) -> (EvalObservation, TaskArtifact),
+) -> Result<(ComparisonReport, u8), str> needs { std.sys.Fs } {
+    if without_image_id == with_image_id {
+        return .Err("Documentation variants resolved to the same image.")
+    }
+    let left = match discover_cases(all_raw_without, requested_files.clone(), name_patterns.clone(), true) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let right = match discover_cases(all_raw_with, requested_files, name_patterns, true) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    match compare_discovery_cohorts(left.clone(), right) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(e),
+    }
+    if left.is_empty() {
+        return .Err("No documentation eval cases matched the selection.")
+    }
+    let tasks = match create_task_plan(left.clone(), model_id.clone(), runs_per_variant) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+
+    let files_seen: Set<str> = Set.new()
+    let files: Vec<str> = []
+    for c in left {
+        if !files_seen.contains(c.file.clone()) {
+            let _ = files_seen.insert(move c.file.clone())
+            files.push(move c.file.clone())
+        }
+    }
+    files.sort()
+
+    let protocol = EvalProtocol {
+        schema_version: 1,
+        model: model_id.clone(),
+        runs_per_variant,
+        without_docs_image_id: without_image_id.clone(),
+        with_docs_image_id: with_image_id.clone(),
+        files,
+        cases: left,
+        tasks: tasks.clone(),
+    }
+    let digest = protocol_digest_hex(protocol.clone())
+
+    let observations: Vec<EvalObservation> = []
+    let artifacts: Vec<TaskArtifact> = []
+    for task in tasks {
+        let pair = run_arm(task.clone())
+        observations.push(move pair.0)
+        artifacts.push(move pair.1)
+    }
+
+    let report = summarize_observations(digest, tasks, observations.clone())
+    match write_artifacts(artifact_dir, protocol, observations, artifacts, report.clone()) {
+        .Ok(_) => {},
+        .Err(io) => return .Err("Failed to write eval artifacts: ${std.text.show(io.kind)} (${io.path})"),
+    }
+    let code = report_exit_code(report.clone())
+    .Ok((report, code))
+}
