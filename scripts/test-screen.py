@@ -401,10 +401,13 @@ def case_fullscreen(binary, term="xterm", env=None, muxed=False):
         assert app.term.in_alt
         before = "\n".join(app.term.screen_lines())
         assert "question number 1" not in before, "the start of a long conversation is off screen"
-        # The wheel scrolls the transcript back.
-        for _ in range(12):
+        # The wheel scrolls the transcript back. With Pi's startup header and
+        # per-message spacing, stop once the first question enters view.
+        for _ in range(25):
             app.send(b"\x1b[<64;10;5M")
             app.pump(0.05)
+            if "question number 1" in "\n".join(app.term.screen_lines()):
+                break
         app.pump(0.5)
         show("fullscreen after the wheel turned back", app.term.screen_lines())
         assert "question number 1" in "\n".join(app.term.screen_lines()), "the wheel scrolls back"
@@ -501,10 +504,10 @@ def case_fullscreen_keys(binary):
         assert "┃" in screen(), "the scrollbar shows while the transcript moves"
         app.pump(1.4)
         assert "┃" not in screen(), "the scrollbar goes away after a second"
-        # Ctrl+Home goes to the start, Ctrl+End to the end.
+        # Ctrl+Home goes to the start (the startup header stays at the top, as in Pi), Ctrl+End to the end.
         app.send(b"\x1b[1;5H")
         app.pump(0.4)
-        assert "question number 1" in screen()
+        assert "◆ bloodpie" in screen() and "question number 7" not in screen()
         app.send(b"\x1b[1;5F")
         app.pump(0.4)
         assert "Jump to latest message" not in screen()
@@ -818,7 +821,7 @@ def case_bindings(binary):
         assert "question number 1" not in screen()
         app.send(b"\x14")
         app.pump(0.4)
-        assert "question number 1" in screen()
+        assert "◆ bloodpie" in screen() and "question number 7" not in screen()
         app.send(b"\x02")
         app.pump(0.4)
         assert "Jump to latest" not in screen()
