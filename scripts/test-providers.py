@@ -319,8 +319,25 @@ def main():
                            cwd=home, env=env, capture_output=True, text=True, timeout=90, stdin=subprocess.DEVNULL)
         if r.returncode != 0 or hits.get("openai:overflow") != 3:
             failures.append(f"overflow resume: exit {r.returncode}, {hits.get('openai:overflow')} requests, wanted 3")
+
+        # A server that stops sending must not hold the session: abort ends the turn.
+        rpc = subprocess.Popen([binary, "--no-session", "--model", "openai/mock", "--mode", "rpc"], cwd=home, env=env,
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        rpc.stdin.write(json.dumps({"id": "1", "type": "prompt", "message": "hang openai:hang"}) + "\n")
+        rpc.stdin.flush()
+        time.sleep(1.5)
+        began = time.monotonic()
+        try:
+            out, _ = rpc.communicate('{"id":"2","type":"abort"}\n{"id":"3","type":"get_state"}\n', timeout=60)
+        except subprocess.TimeoutExpired:
+            rpc.kill()
+            out, _ = rpc.communicate()
+        if time.monotonic() - began > 5 or '"id":"3"' not in out.replace(" ", ""):
+            failures.append(f"abort of a stalled request took {time.monotonic() - began:.1f}s")
+        elif hits.get("openai:hang") != 1:
+            failures.append(f"an aborted request was retried: {hits.get('openai:hang')} requests")
     server.shutdown()
-    total = sum(len(p) for p in PLANS.values()) + 2
+    total = sum(len(p) for p in PLANS.values()) + 3
     for failure in sorted(failures):
         print("FAIL", failure)
     print(f"{total - len(failures)}/{total} provider scenarios passed")
