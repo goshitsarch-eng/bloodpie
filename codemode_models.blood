@@ -1,0 +1,741 @@
+namespace bloodpie.codemode
+
+// The `models` functions of code mode scripts: the model catalog, decision
+// models (`models.classify`) and image models (`models.generateImages`). They
+// follow Pi's coding-agent/src/extensions/codemode/execute.ts
+// (`createModelGlobals`). Arguments and results are Lua tables. A mistake in
+// the arguments raises an error that names the expected shape; a provider's
+// error comes back as a result with `stopReason = "error"`. A script never
+// sees an API key or a request header: it names a model by provider and id,
+// and the agent looks the model up again before it calls the provider.
+
+const MODELS_DOC: str = "See \"Code mode\" in GUIDE.md."
+const CLASSIFIER_CONTEXT_SHAPE: str = r##"{ state = { ... }, images = { { type = "image", data = <base64>, mimeType = "..." } } (optional), questions = { <id> = { type = "choice", instructions = "...", criteria = { <label> = <meaning> } } | { type = "score", instructions = "...", criteria = { <lowest level>, ..., <highest level> } } | { type = "bool", instructions = "...", criteria = { ["true"] = <meaning>, ["false"] = <meaning> } } } }"##
+const IMAGES_CONTEXT_SHAPE: str = r##"{ input = { { type = "text", text = <prompt> }, ...optional { type = "image", data = <base64>, mimeType = "..." } references } }"##
+const IMAGES_OPTIONS_SHAPE: str = r##"{ aspectRatio = "...", size = "..." }, both optional"##
+/// Characters of a provider's error kept in a call's row.
+const MODEL_ERROR_CHARS: u64 = 500
+
+/// `an image`, `a classifier`.
+priv fn with_article(word: str) -> str {
+    let vowel = word.starts_with("a") || word.starts_with("e") || word.starts_with("i") || word.starts_with("o") || word.starts_with("u")
+    if vowel { "an $word" } else { "a $word" }
+}
+
+/// Whether a script's value is a table with named members: any table but a
+/// list with items. An empty table counts, since Lua cannot tell it from an
+/// empty list.
+priv fn is_record(v: lua.Value) -> bool {
+    if v is .Table(entries) { return entries.is_empty() || list_order(entries) is .None }
+    false
+}
+
+/// The items of a script's list, in order; nothing for any other value.
+priv fn list_items(v: lua.Value) -> Option<Vec<lua.Value>> {
+    if v is .Table(entries) {
+        if list_order(entries) is .Some(order) {
+            let items: Vec<lua.Value> = []
+            for at in order { items.push(move entries[at].value.clone()) }
+            return .Some(items)
+        }
+    }
+    .None
+}
+
+/// A script's value in an error message: `nil`, `a string`, `a list`, or its
+/// keys (`{ prompt }`).
+priv fn describe_value(v: lua.Value) -> str {
+    if v is .Nil { return "nil" }
+    if v is .Str(_) { return "a string" }
+    if v is .Num(_) { return "a number" }
+    if v is .Bool(_) { return "a boolean" }
+    if v is .Table(entries) {
+        if entries.is_empty() { return "{}" }
+        if list_order(entries) is .Some(_) { return "a list" }
+        let keys: Vec<str> = []
+        for entry in entries { if keys.len() < 6 { keys.push(move key_text(entry.key)) } }
+        return "{ ${std.text.join(keys, ", ")}${if entries.len() > 6 { ", ..." } else { "" }} }"
+    }
+    "a function"
+}
+
+/// A script's value as an error message quotes it.
+priv fn value_text(v: lua.Value) -> str {
+    if v is .Nil { "nil" } else { json_of(v) ?? describe_value(v) }
+}
+
+priv fn model_type(v: lua.Value) -> str fails { lua.Error } {
+    let kind = if v is .Str(_) { show(v) } else { "" }
+    if kind == "chat" || kind == "image" || kind == "classifier" { return kind }
+    fail lua.Error.host("Unknown model type ${value_text(v)}. Use \"chat\", \"image\", or \"classifier\".")
+}
+
+/// Every model of a type the catalog and the user's models.json know.
+priv fn models_of_type(kind: str, agent_root: str) -> Vec<bloodpie.ai.Model> needs { std.sys.Fs } {
+    if kind == "classifier" { return bloodpie.catalog.all_classifiers_at(agent_root) }
+    if kind == "image" { return bloodpie.catalog.all_images_at(agent_root) }
+    bloodpie.catalog.load_models_json(bloodpie.catalog.seed_chat_at(agent_root), "$agent_root/models.json")
+}
+
+/// A rate in millionths of a dollar as dollars.
+priv fn dollars(micro: u64) -> lua.Value {
+    lua.Value.Num(micro.to_f64() / 1000000.0)
+}
+
+/// A catalog entry as a script sees it (Pi `ModelInfo`). The API key and the
+/// request headers stay out: models.json can hold credentials in both.
+priv fn model_info(kind: str, m: bloodpie.ai.Model) -> lua.Value {
+    let input: Vec<lua.Value> = [lua.Value.from_str("text")]
+    if m.input_images { input.push(move lua.Value.from_str("image")) }
+    let entries: Vec<lua.Entry> = [
+        field("type", move lua.Value.from_str(kind)),
+        field("provider", move lua.Value.from_str(m.provider)),
+        field("id", move lua.Value.from_str(m.id)),
+        field("name", move lua.Value.from_str(m.name)),
+        field("api", move lua.Value.from_str(bloodpie.ai.api_name(m.api))),
+        field("input", move list(move input)),
+    ]
+    if !m.base_url.is_empty() { entries.push(move field("baseUrl", move lua.Value.from_str(m.base_url))) }
+    if kind != "image" { entries.push(move field("contextWindow", move lua.Value.Num(m.context_window.to_f64()))) }
+    if kind == "chat" {
+        entries.push(move field("maxTokens", move lua.Value.Num(m.max_tokens.to_f64())))
+        entries.push(move field("reasoning", move lua.Value.Bool(m.reasoning)))
+    }
+    if m.cost.input_micro + m.cost.output_micro + m.cost.cache_read_micro + m.cost.cache_write_micro > 0 {
+        // Dollars for a million tokens.
+        entries.push(move field("cost", move lua.Value.Table([
+            field("input", move dollars(m.cost.input_micro)),
+            field("output", move dollars(m.cost.output_micro)),
+            field("cacheRead", move dollars(m.cost.cache_read_micro)),
+            field("cacheWrite", move dollars(m.cost.cache_write_micro)),
+        ])))
+    }
+    lua.Value.Table(entries)
+}
+
+/// The providers known to have credentials: those with a stored login, and
+/// those the host named in `UiState.credentialed`. The tool runner is given
+/// no view of the environment, so a key that exists only in an environment
+/// variable is known here only when the host passed its provider along.
+priv fn credentialed_providers(agent_root: str, ui: std.sync.Shared<std.sync.Mutex<UiState>>) -> Vec<str> needs { std.sys.Fs } {
+    let names = bloodpie.config.stored_auth_providers_in(agent_root)
+    std.sync.Shared.with_mutex<UiState, ()>(ui, { mut st =>
+        for name in st.credentialed { if !names.contains(name) { names.push(move name.clone()) } }
+    })
+    names
+}
+
+/// The models of `kind`, optionally of one provider, as a script's list. With
+/// `credentialed` only those that can be used with these providers'
+/// credentials (Pi `getAvailableOfType`).
+priv fn model_rows(kind: str, provider: Option<str>, agent_root: str, credentialed: Option<Vec<str>>) -> lua.Value needs { std.sys.Fs } {
+    let rows: Vec<lua.Value> = []
+    for m in models_of_type(kind, agent_root) {
+        if provider is .Some(only) {
+            if m.provider != only { continue }
+        }
+        if credentialed is .Some(names) {
+            if !bloodpie.ai.model_is_available(m, names) { continue }
+        }
+        rows.push(move model_info(kind, m))
+    }
+    list(move rows)
+}
+
+/// `models.getModelsOfType`, `models.getAvailableOfType` and
+/// `models.getModelOfType`: `op` is "list", "available" or "get"; "enabled"
+/// asks whether scripts have `models` at all.
+priv fn models_host(bridge: std.sync.Shared<std.sync.Mutex<ToolBridge>>, ui: std.sync.Shared<std.sync.Mutex<UiState>>, args: Vec<lua.Value>) -> lua.Value needs { std.sys.Fs } fails { lua.Error } {
+    let op = show(args.get_cloned(0) ?? lua.Value.Nil)
+    let root = ""
+    let enabled = true
+    std.sync.Shared.with_mutex<ToolBridge, ()>(bridge, { mut b =>
+        root = b.agent_root.clone()
+        enabled = b.models
+    })
+    if op == "enabled" { return lua.Value.Bool(enabled) }
+    let kind_arg = args.get_cloned(1) ?? lua.Value.Nil
+    let provider_arg = args.get_cloned(2) ?? lua.Value.Nil
+    if op == "get" {
+        let id_arg = args.get_cloned(3) ?? lua.Value.Nil
+        if !(provider_arg is .Str(_)) || !(id_arg is .Str(_)) {
+            fail lua.Error.host("models.getModelOfType(type, provider, id) expects three strings, got (${describe_value(kind_arg)}, ${describe_value(provider_arg)}, ${describe_value(id_arg)}). The provider and the id are separate arguments, for example models.getModelOfType(\"classifier\", \"typesafe\", \"jev-latest\").")
+        }
+        let kind = model_type(kind_arg)?
+        let provider = show(provider_arg)
+        let id = show(id_arg)
+        for m in models_of_type(kind, root) { if m.provider == provider && m.id == id { return model_info(kind, m) } }
+        return lua.Value.Nil
+    }
+    let kind = model_type(kind_arg)?
+    if !(provider_arg is .Nil) && !(provider_arg is .Str(_)) { fail lua.Error.host("provider must be a string") }
+    let provider: Option<str> = if provider_arg is .Str(_) { .Some(show(provider_arg)) } else { .None }
+    let credentialed: Option<Vec<str>> = if op == "available" { .Some(credentialed_providers(root, ui)) } else { .None }
+    model_rows(kind, provider, root, credentialed)
+}
+
+/// The provider and id a script named for a model call, once they name a
+/// model of `kind`. Only the two names are taken from the script: a base URL
+/// or headers it supplies must never receive the credentials.
+priv fn named_model(name: str, kind: str, model: lua.Value, agent_root: str) -> (str, str) needs { std.sys.Fs } fails { lua.Error } {
+    let hint = "List the $kind models you can use with models.getAvailableOfType(\"$kind\")."
+    let provider_value = member_of(model, "provider")
+    let id_value = member_of(model, "id")
+    if !(provider_value is .Str(_)) || !(id_value is .Str(_)) {
+        let nil_hint = if model is .Nil { " models.getModelOfType() returns nil for an unknown provider or id." } else { "" }
+        fail lua.Error.host("$name() expects ${with_article(kind)} model as its first argument, got ${describe_value(model)}.$nil_hint $hint")
+    }
+    let provider = show(provider_value)
+    let id = show(id_value)
+    for m in models_of_type(kind, agent_root) { if m.provider == provider && m.id == id { return (provider, id) } }
+    // A llama.cpp server lists its decision models itself: the agent asks it.
+    if kind == "classifier" && provider == "llama.cpp" { return (provider, id) }
+    for other in ["chat", "image", "classifier"] {
+        if other == kind { continue }
+        for m in models_of_type(other, agent_root) {
+            if m.provider == provider && m.id == id { fail lua.Error.host("\"$provider/$id\" is ${with_article(other)} model, not ${with_article(kind)} model. $hint") }
+        }
+    }
+    fail lua.Error.host("Unknown $kind model \"$provider/$id\". $hint")
+}
+
+priv fn classify_problem(problem: str) -> lua.Error {
+    lua.Error.host("models.classify() $problem. Expected context: $CLASSIFIER_CONTEXT_SHAPE. $MODELS_DOC")
+}
+
+/// Whether `values` is a list with items that are all strings.
+priv fn strings_of(values: Vec<lua.Value>) -> Option<Vec<str>> {
+    if values.is_empty() { return .None }
+    let out: Vec<str> = []
+    for value in values {
+        if !(value is .Str(_)) { return .None }
+        out.push(move show(value))
+    }
+    .Some(out)
+}
+
+/// One question of a classifier context as the agent reads it, once checked.
+priv fn question_json(at: str, question: lua.Value) -> str fails { lua.Error } {
+    if !is_record(question) { fail classify_problem("$at must be a question table, got ${describe_value(question)}") }
+    let instructions = member_of(question, "instructions")
+    if !(instructions is .Str(_)) { fail classify_problem("$at.instructions must be a string") }
+    let kind = member_of(question, "type")
+    let criteria = member_of(question, "criteria")
+    let head = "\"instructions\":${quoted(show(instructions))}"
+    if kind == lua.Value.from_str("choice") {
+        let labels: Vec<str> = []
+        let good = false
+        if criteria is .Table(entries) {
+            good = is_record(criteria) && !entries.is_empty()
+            for entry in entries {
+                if !(entry.value is .Str(_)) || !(entry.key is .Str(_)) { good = false }
+                labels.push(move "${quoted(key_text(entry.key))}:${quoted(show(entry.value))}")
+            }
+        }
+        if !good { fail classify_problem("$at is a \"choice\" question, so criteria must map each label to its meaning") }
+        return "{\"type\":\"choice\",$head,\"criteria\":{${std.text.join(labels, ",")}}}"
+    }
+    if kind == lua.Value.from_str("score") {
+        let levels: Option<Vec<str>> = match list_items(criteria) {
+            .Some(items) => strings_of(items),
+            .None => .None,
+        }
+        let .Some(names) = levels else { fail classify_problem("$at is a \"score\" question, so criteria must list the levels as strings, lowest first") }
+        let parts: Vec<str> = []
+        for level in names { parts.push(move quoted(level)) }
+        return "{\"type\":\"score\",$head,\"levels\":[${std.text.join(parts, ",")}]}"
+    }
+    if kind == lua.Value.from_str("bool") {
+        // `{ ["true"] = ..., ["false"] = ... }`; the keys `true` and `false` themselves are taken too.
+        let yes = lua.Value.Nil
+        let no = lua.Value.Nil
+        if criteria is .Table(entries) {
+            for entry in entries {
+                if entry.key == lua.Value.from_str("true") || entry.key == lua.Value.Bool(true) { yes = entry.value.clone() }
+                if entry.key == lua.Value.from_str("false") || entry.key == lua.Value.Bool(false) { no = entry.value.clone() }
+            }
+        }
+        if !(yes is .Str(_)) || !(no is .Str(_)) { fail classify_problem("$at is a \"bool\" question, so criteria must be { [\"true\"] = string, [\"false\"] = string }") }
+        return "{\"type\":\"bool\",$head,\"criteria\":{\"true\":${quoted(show(yes))},\"false\":${quoted(show(no))}}}"
+    }
+    fail classify_problem("$at.type must be \"choice\", \"score\", or \"bool\", got ${value_text(kind)}")
+}
+
+/// The agent's request for one `models.classify()` call, once the context is
+/// checked: mistakes fail with the expected shape instead of a provider's
+/// error.
+priv fn classify_request(provider: str, id: str, context: lua.Value) -> str fails { lua.Error } {
+    if !is_record(context) { fail classify_problem("expects a context table as its second argument, got ${describe_value(context)}") }
+    let state = member_of(context, "state")
+    if !is_record(state) { fail classify_problem("context.state must be a table, got ${describe_value(state)}") }
+    let .Some(state_json) = json_of(state, "{\"type\":\"object\"}") else { fail classify_problem("context.state must hold only values JSON can hold") }
+    let images = member_of(context, "images")
+    let image_parts: Vec<str> = []
+    if !(images is .Nil) {
+        let .Some(blocks) = list_items(images) else { fail classify_problem("context.images must be a list, got ${describe_value(images)}") }
+        for i in 0..blocks.len() {
+            let data = member_of(blocks[i], "data")
+            let mime = member_of(blocks[i], "mimeType")
+            if member_of(blocks[i], "type") != lua.Value.from_str("image") || !(data is .Str(_)) || !(mime is .Str(_)) {
+                fail classify_problem("context.images[${i + 1}] must be an image block, got ${describe_value(blocks[i])}")
+            }
+            image_parts.push(move "{\"data\":${quoted(show(data))},\"mimeType\":${quoted(show(mime))}}")
+        }
+    }
+    let questions = member_of(context, "questions")
+    let question_parts: Vec<str> = []
+    if questions is .Table(entries) {
+        if is_record(questions) {
+            for entry in entries {
+                let question_id = key_text(entry.key)
+                let checked = question_json("context.questions.$question_id", entry.value)?
+                question_parts.push(move "${quoted(question_id)}:$checked")
+            }
+        }
+    }
+    if question_parts.is_empty() { fail classify_problem("context.questions must map question IDs to questions, got ${describe_value(questions)}") }
+    "{\"provider\":${quoted(provider)},\"model\":${quoted(id)},\"state\":$state_json,\"questions\":{${std.text.join(question_parts, ",")}},\"images\":[${std.text.join(image_parts, ",")}]}"
+}
+
+priv fn images_problem(problem: str, expected: str) -> lua.Error {
+    lua.Error.host("models.generateImages() $problem. $expected. $MODELS_DOC")
+}
+
+/// The agent's request for one `models.generateImages()` call, once the
+/// context and the options are checked. An option other than `aspectRatio`
+/// and `size` is refused, so a typo or a request field such as `apiKey`
+/// never passes silently.
+priv fn images_request(provider: str, id: str, context: lua.Value, options: lua.Value) -> str fails { lua.Error } {
+    let context_shape = "Expected context: $IMAGES_CONTEXT_SHAPE"
+    let options_shape = "Expected options: $IMAGES_OPTIONS_SHAPE"
+    if !is_record(context) { fail images_problem("expects a context table as its second argument, got ${describe_value(context)}", context_shape) }
+    let input = member_of(context, "input")
+    let blocks: Vec<lua.Value> = list_items(input) ?? []
+    if blocks.is_empty() { fail images_problem("context.input must be a non-empty list of blocks, got ${describe_value(input)}", context_shape) }
+    let parts: Vec<str> = []
+    for i in 0..blocks.len() {
+        let kind = member_of(blocks[i], "type")
+        let text = member_of(blocks[i], "text")
+        let data = member_of(blocks[i], "data")
+        let mime = member_of(blocks[i], "mimeType")
+        if kind == lua.Value.from_str("text") && text is .Str(_) {
+            parts.push(move "{\"type\":\"text\",\"text\":${quoted(show(text))}}")
+        } else if kind == lua.Value.from_str("image") && data is .Str(_) && mime is .Str(_) {
+            parts.push(move "{\"type\":\"image\",\"data\":${quoted(show(data))},\"mimeType\":${quoted(show(mime))}}")
+        } else {
+            fail images_problem("context.input[${i + 1}] must be a text or image block, got ${describe_value(blocks[i])}", context_shape)
+        }
+    }
+    let chosen: Vec<str> = []
+    if !(options is .Nil) {
+        if !is_record(options) { fail images_problem("expects an options table as its third argument, got ${describe_value(options)}", options_shape) }
+        if options is .Table(entries) {
+            for entry in entries {
+                let key = key_text(entry.key)
+                if key != "aspectRatio" && key != "size" { fail images_problem("does not accept options.$key", options_shape) }
+            }
+        }
+        for key in ["aspectRatio", "size"] {
+            let value = member_of(options, key)
+            if value is .Nil { continue }
+            let text = if value is .Str(_) { show(value).trim() } else { "" }
+            if text.is_empty() { fail images_problem("options.$key must be a non-empty string, got ${describe_value(value)}", options_shape) }
+            chosen.push(move "${quoted(key)}:${quoted(text)}")
+        }
+    }
+    "{\"provider\":${quoted(provider)},\"model\":${quoted(id)},\"input\":[${std.text.join(parts, ",")}],\"options\":{${std.text.join(chosen, ",")}}}"
+}
+
+/// What a model call told a script about tokens and cost, when the service
+/// reported any (Pi `ModelUsage`); nil otherwise.
+priv fn usage_value(usage: Option<std.json.Cursor>, cost_micro: u64) -> lua.Value {
+    let input: f64 = 0.0
+    let output: f64 = 0.0
+    let total: f64 = 0.0
+    if usage is .Some(cur) {
+        let _read: Result<(), std.json.Bad> = try {
+            input = cur.opt_f64("input")? ?? 0.0
+            output = cur.opt_f64("output")? ?? 0.0
+            total = cur.opt_f64("totalTokens")? ?? 0.0
+        }
+    }
+    if input + output + total == 0.0 && cost_micro == 0 { return lua.Value.Nil }
+    lua.Value.Table([
+        field("input", move lua.Value.Num(input)),
+        field("output", move lua.Value.Num(output)),
+        field("totalTokens", move lua.Value.Num(total)),
+        field("cost", move lua.Value.Table([field("total", move dollars(cost_micro))])),
+    ])
+}
+
+/// One answer of a decision model as a script's table (Pi `ClassifierAnswer`).
+priv fn answer_value(answer: std.json.Cursor) -> lua.Value fails { std.json.Bad } {
+    let kind = answer.opt_str("type")? ?? ""
+    let entries: Vec<lua.Entry> = [field("type", move lua.Value.from_str(kind))]
+    if kind == "choice" {
+        entries.push(move field("choice", move lua.Value.from_str(answer.opt_str("choice")? ?? "")))
+        let shares: Vec<lua.Entry> = []
+        if answer.get_field("probabilities")? is .Some(rows) {
+            let walk = rows
+            loop {
+                let .Some(row) = walk.next_elem()? else { break }
+                shares.push(move field(row.opt_str("value")? ?? "", move lua.Value.Num(row.opt_f64("probability")? ?? 0.0)))
+            }
+        }
+        entries.push(move field("probabilities", move lua.Value.Table(shares)))
+        entries.push(move field("confidence", move lua.Value.Num(answer.opt_f64("confidence")? ?? 0.0)))
+    } else if kind == "score" {
+        entries.push(move field("score", move lua.Value.Num(answer.opt_f64("score")? ?? 0.0)))
+        entries.push(move field("confidence", move lua.Value.Num(answer.opt_f64("confidence")? ?? 0.0)))
+    } else {
+        entries.push(move field("probability", move lua.Value.Num(answer.opt_f64("probability")? ?? 0.0)))
+    }
+    lua.Value.Table(entries)
+}
+
+/// What a model call gave: the script's table, and how the call ended.
+priv struct ModelOutcome {
+    value: lua.Value,
+    status: str = "ok",
+    error: str = "",
+    images: u64 = 0,
+}
+
+/// A model call's result that reports a provider's error instead of raising it.
+priv fn failed_call(provider: str, id: str, member: str, message: str) -> ModelOutcome {
+    ModelOutcome {
+        value: lua.Value.Table([
+            field("provider", move lua.Value.from_str(provider)),
+            field("model", move lua.Value.from_str(id)),
+            field(member, move lua.Value.Table([])),
+            field("stopReason", move lua.Value.from_str("error")),
+            field("errorMessage", move lua.Value.from_str(message)),
+        ]),
+        status: "error",
+        error: message.clone(),
+    }
+}
+
+/// The agent's answer to a classify request as a script's result (Pi
+/// `ClassifierResult`).
+priv fn classify_outcome(provider: str, id: str, answer: str, cost_micro: u64) -> ModelOutcome {
+    let bytes = std.bytes.of_str(answer)
+    let read: Result<ModelOutcome, std.json.Bad> = try {
+        let cur = std.json.Cursor.new(bytes.view_of())
+        if cur.get_field("error")? is .Some(problem) {
+            let message = problem.as_str()?
+            failed_call(provider, id, "answers", if message.starts_with("classify: ") { message[10..message.len()].clone() } else { message })
+        } else {
+            let answers: Vec<lua.Entry> = []
+            if cur.get_field("answers")? is .Some(rows) {
+                let walk = rows
+                loop {
+                    let .Some(row) = walk.next_field()? else { break }
+                    answers.push(move field(row.key_str()?, move answer_value(row.value)?))
+                }
+            }
+            let entries: Vec<lua.Entry> = [
+                field("provider", move lua.Value.from_str(provider)),
+                field("model", move lua.Value.from_str(id)),
+                field("answers", move lua.Value.Table(answers)),
+            ]
+            let usage = usage_value(cur.get_field("usage")?, cost_micro)
+            if !(usage is .Nil) { entries.push(move field("usage", move usage)) }
+            entries.push(move field("stopReason", move lua.Value.from_str("stop")))
+            ModelOutcome { value: lua.Value.Table(entries) }
+        }
+    }
+    match read {
+        .Ok(outcome) => outcome,
+        .Err(bad) => failed_call(provider, id, "answers", "The classifier's answer could not be read: ${bad.format()}"),
+    }
+}
+
+/// The agent's answer to an image request as a script's result (Pi
+/// `ImagesResult`).
+priv fn images_outcome(provider: str, id: str, answer: str, cost_micro: u64) -> ModelOutcome {
+    let bytes = std.bytes.of_str(answer)
+    let read: Result<ModelOutcome, std.json.Bad> = try {
+        let cur = std.json.Cursor.new(bytes.view_of())
+        let blocks: Vec<lua.Value> = []
+        let images: u64 = 0
+        if cur.get_field("output")? is .Some(rows) {
+            let walk = rows
+            loop {
+                let .Some(row) = walk.next_elem()? else { break }
+                if (row.opt_str("type")? ?? "") == "image" {
+                    images += 1
+                    blocks.push(move lua.Value.Table([
+                        field("type", move lua.Value.from_str("image")),
+                        field("data", move lua.Value.from_str(row.opt_str("data")? ?? "")),
+                        field("mimeType", move lua.Value.from_str(row.opt_str("mimeType")? ?? "image/png")),
+                    ]))
+                } else {
+                    blocks.push(move lua.Value.Table([
+                        field("type", move lua.Value.from_str("text")),
+                        field("text", move lua.Value.from_str(row.opt_str("text")? ?? "")),
+                    ]))
+                }
+            }
+        }
+        let stop = cur.opt_str("stopReason")? ?? "stop"
+        let message = cur.opt_str("errorMessage")? ?? ""
+        let entries: Vec<lua.Entry> = [
+            field("provider", move lua.Value.from_str(provider)),
+            field("model", move lua.Value.from_str(id)),
+            field("output", move list(move blocks)),
+        ]
+        let usage = usage_value(cur.get_field("usage")?, cost_micro)
+        if !(usage is .Nil) { entries.push(move field("usage", move usage)) }
+        entries.push(move field("stopReason", move lua.Value.from_str(stop)))
+        if !message.is_empty() { entries.push(move field("errorMessage", move lua.Value.from_str(message))) }
+        ModelOutcome { value: lua.Value.Table(entries), status: if stop == "stop" { "ok" } else if stop == "aborted" { "cancelled" } else { "error" }, error: message, images }
+    }
+    match read {
+        .Ok(outcome) => outcome,
+        .Err(bad) => failed_call(provider, id, "output", "The image model's answer could not be read: ${bad.format()}"),
+    }
+}
+
+/// What the script's model calls have cost so far, in millionths of a dollar.
+priv fn model_cost(bridge: std.sync.Shared<std.sync.Mutex<ToolBridge>>) -> u64 {
+    let cost: u64 = 0
+    std.sync.Shared.with_mutex<ToolBridge, ()>(bridge, { mut b => cost = b.usage_cost_in + b.usage_cost_out })
+    cost
+}
+
+/// Adds a model call to the rows of the script's result (`details.calls`):
+/// the model as `provider/id` in place of the arguments, how the call ended,
+/// how long it took and what it cost.
+priv fn record_model_call(bridge: std.sync.Shared<std.sync.Mutex<ToolBridge>>, name: str, model: str, status: str, started: i64, error: str, cost_micro: u64) needs { std.sys.Clock } {
+    let ended = std.sys.Clock.wall().ns
+    let ms = if ended > started { (ended - started) / 1000000 } else { 0 }
+    let short = if error.char_count() > MODEL_ERROR_CHARS { leading_chars(error, MODEL_ERROR_CHARS) } else { error.clone() }
+    let err_part = if short.is_empty() { "" } else { ",\"error\":${quoted(short)}" }
+    let cost_part = ""
+    if cost_micro > 0 {
+        cost_part = ",\"cost\":"
+        push_number(mut cost_part, cost_micro.to_f64() / 1000000.0)
+    }
+    std.sync.Shared.with_mutex<ToolBridge, ()>(bridge, { mut b =>
+        b.model_calls += 1
+        b.calls.push(move (name.clone(), status.clone()))
+        let row_id = "${b.call_id}/$name/${b.model_calls}"
+        b.call_rows.push(move "{\"id\":${quoted(row_id)},\"name\":${quoted(name)},\"args\":${quoted(model)},\"status\":\"$status\",\"durationMs\":$ms$err_part$cost_part}")
+    })
+}
+
+/// Runs one model call through the agent, which holds the credentials, and
+/// records it. A script without a session has no agent to ask.
+priv fn model_call(bridge: std.sync.Shared<std.sync.Mutex<ToolBridge>>, name: str, kind: str, args: Vec<lua.Value>) -> lua.Value needs { std.sys.Clock, std.sys.Fs } fails { lua.Error } {
+    let root = ""
+    let active = false
+    std.sync.Shared.with_mutex<ToolBridge, ()>(bridge, { mut b =>
+        root = b.agent_root.clone()
+        active = b.active
+    })
+    let model = args.get_cloned(0) ?? lua.Value.Nil
+    let context = args.get_cloned(1) ?? lua.Value.Nil
+    let named = named_model(name, kind, model, root)?
+    let request = if kind == "classifier" { classify_request(named.0, named.1, context)? } else { images_request(named.0, named.1, context, args.get_cloned(2) ?? lua.Value.Nil)? }
+    if !active { fail lua.Error.host("$name() needs a session: this script runs without one") }
+    let reference = "${named.0}/${named.1}"
+    let started = std.sys.Clock.wall().ns
+    let before = model_cost(bridge)
+    let answer = match try bridge_request(bridge, if kind == "classifier" { "__classify__" } else { "__generate_images__" }, request) {
+        .Ok(text) => text,
+        .Err(stopped) => {
+            // The turn was aborted or the script ran out of time while the provider worked.
+            record_model_call(bridge, name, reference, "cancelled", started, "", 0)
+            fail lua.Error { kind: stopped.kind, message: stopped.message.clone() }
+        },
+    }
+    let spent = model_cost(bridge)
+    let cost = if spent > before { spent - before } else { 0 }
+    let outcome = if kind == "classifier" { classify_outcome(named.0, named.1, answer, cost) } else { images_outcome(named.0, named.1, answer, cost) }
+    record_model_call(bridge, name, reference, outcome.status, started, outcome.error, cost)
+    if outcome.error.starts_with("unknown classifier model: ") {
+        fail lua.Error.host("Unknown $kind model \"$reference\". List the $kind models you can use with models.getAvailableOfType(\"$kind\").")
+    }
+    if outcome.images > 0 {
+        std.sync.Shared.with_mutex<ToolBridge, ()>(bridge, { mut b => b.generated_images += outcome.images })
+    }
+    outcome.value
+}
+
+/// The note that ends a script's output when it generated images and showed
+/// none of them; empty otherwise.
+priv fn unshown_images_note(generated: u64, pieces: Vec<Piece>) -> str {
+    if generated == 0 { return "" }
+    for piece in pieces { if piece.image { return "" } }
+    "Note: models.generateImages() returned $generated image${if generated == 1 { "" } else { "s" }} that the script did not show. Show each image block of result.output with image(block)."
+}
+
+// --- Tests ---
+
+/// A models.json with a decision model that takes images and an image model
+/// on a local server, a decision model of a provider without credentials,
+/// and a key and a header no script may see.
+const MODELS_FIXTURE: str = r##"{"providers":{"acme":{"baseUrl":"http://127.0.0.1:9/v1","apiKey":"sk-secret","headers":{"X-Secret":"shh"},"models":[{"id":"judge-1","name":"Judge One","type":"classifier","api":"typesafe-system-one","contextWindow":8000,"input":["text","image"]},{"id":"paint-1","name":"Painter","type":"image","api":"openrouter-images"}]},"nokey":{"baseUrl":"https://nokey.example/v1","models":[{"id":"judge-2","type":"classifier","api":"typesafe-system-one","contextWindow":8000}]}}}"##
+
+/// A script that prints, for each of the given calls, whether it raised and what.
+priv fn raising(setup: str, calls: Vec<str>) -> str {
+    let wrapped: Vec<str> = []
+    for call in calls { wrapped.push(move "function() return $call end") }
+    "$setup\nfor _, bad in ipairs({ ${std.text.join(wrapped, ", ")} }) do\n  local ok, why = pcall(bad)\n  text(tostring(ok) .. ' ' .. tostring(why))\nend"
+}
+
+test "scripts list the models of a type without their credentials" {
+    provide { bloodpie.ai.Faux, bloodpie.ai.NoDeltas, std.sys.MemFs, std.sys.Process.Test, std.sys.Dns.Memory, std.sys.Poll.Test, std.sys.TlsRoots.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), std.sys.SystemStdio, std.sys.SystemEnv, bloodpie.ai.FauxClassifier, bloodpie.ai.FauxImageGen } {
+        std.sys.write_text("/models.json", MODELS_FIXTURE)?
+        // The fixture is a models.json the loader accepts whole.
+        assert bloodpie.modelsfile.problems_in("") == ""
+        let reply = script_turn("local all = models.getModelsOfType('classifier')\ntext('all:' .. #all .. ' ' .. all[1].provider .. '/' .. all[1].id .. ' ' .. all[1].type .. ' ' .. all[1].name .. ' ' .. table.concat(all[1].input, '+'))\ntext(json.encode(all))\ntext('one:' .. #models.getModelsOfType('classifier', 'nokey') .. ' images:' .. #models.getModelsOfType('image') .. ' ' .. models.getModelsOfType('image')[1].id)\nlocal usable = models.getAvailableOfType('classifier')\ntext('usable:' .. #usable .. ' ' .. usable[1].id)\ntext('get:' .. models.getModelOfType('classifier', 'acme', 'judge-1').id .. ' ' .. tostring(models.getModelOfType('classifier', 'acme', 'nope')) .. ' ' .. tostring(models.GetModelOfType == models.getModelOfType))")?
+        let said = bloodpie.ai.message_text(reply)
+        assert !reply.is_error
+        let listed = ""
+        for line in said.lines() { if line.starts_with("all:") { listed = line.clone() } }
+        assert listed == "all:2 acme/judge-1 classifier Judge One text+image"
+        assert said.contains("\"provider\":\"nokey\",\"id\":\"judge-2\"")
+        // Neither the key nor the header of models.json reaches a script.
+        assert !said.contains("sk-secret") && !said.contains("shh") && !said.contains("apiKey") && !said.contains("headers")
+        assert said.contains("one:1 images:1 paint-1")
+        // Only the local server needs no credentials.
+        assert said.contains("usable:1 judge-1")
+        // A stored login, or a provider the host names, makes its models available too.
+        std.sys.write_text("/auth.json", "{\"nokey\":{\"type\":\"api_key\",\"key\":\"stored\"}}")?
+        let stored = bloodpie.ai.message_text(script_turn("return #models.getAvailableOfType('classifier') .. ' ' .. #models.getAvailableOfType('classifier', 'nokey')")?)
+        assert stored.ends_with("Output:\n2 1")
+        assert said.contains("get:judge-1 nil true")
+        let checks = raising("", ["models.getModelsOfType('video')", "models.getModelsOfType(nil)", "models.getModelsOfType('chat', 5)", "models.getModelOfType('classifier', 'acme/judge-1')", "models.list"])
+        let refused = bloodpie.ai.message_text(script_turn("$checks\nlocal ok, why = pcall(function() models.extra = 1 end)\ntext(tostring(ok) .. ' ' .. tostring(why))")?)
+        assert refused.contains("false Unknown model type \"video\". Use \"chat\", \"image\", or \"classifier\".")
+        assert refused.contains("false Unknown model type nil. Use \"chat\", \"image\", or \"classifier\".")
+        assert refused.contains("false provider must be a string")
+        assert refused.contains("false models.getModelOfType(type, provider, id) expects three strings, got (a string, a string, nil). The provider and the id are separate arguments, for example models.getModelOfType(\"classifier\", \"typesafe\", \"jev-latest\").")
+        assert refused.contains("false models.list does not exist. Available: getModelsOfType, getAvailableOfType, getModelOfType, classify, generateImages. Check for a member with \"list\" in models.")
+        assert refused.contains("false models cannot be changed")
+    }
+}
+
+test "models.classify answers typed questions and checks its arguments" {
+    provide { bloodpie.ai.Faux, bloodpie.ai.NoDeltas, std.sys.MemFs, std.sys.Process.Test, std.sys.Dns.Memory, std.sys.Poll.Test, std.sys.TlsRoots.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), std.sys.SystemStdio, std.sys.SystemEnv, bloodpie.ai.FauxClassifier, bloodpie.ai.FauxImageGen } {
+        std.sys.write_text("/models.json", MODELS_FIXTURE)?
+        let judge = "local judge = models.getModelOfType('classifier', 'acme', 'judge-1')"
+        let reply = script_turn("$judge\nlocal r = models.classify(judge, { state = { message = 'great' }, questions = {\n  mood = { type = 'choice', instructions = 'How does it feel?', criteria = { good = 'Happy', bad = 'Unhappy' } },\n  urgency = { type = 'score', instructions = 'How urgent?', criteria = { 'none', 'week', 'today' } },\n  broken = { type = 'bool', instructions = 'Is it broken?', criteria = { ['true'] = 'Broken', ['false'] = 'Fine' } },\n} })\ntext(r.stopReason .. ' ' .. r.provider .. '/' .. r.model .. ' usage:' .. tostring(r.usage) .. ' error:' .. tostring(r.errorMessage))\ntext('mood:' .. r.answers.mood.type .. ' ' .. r.answers.mood.choice .. ' ' .. r.answers.mood.probabilities.good .. ' ' .. r.answers.mood.probabilities.bad .. ' ' .. r.answers.mood.confidence)\ntext('urgency:' .. r.answers.urgency.type .. ' ' .. r.answers.urgency.score .. ' broken:' .. r.answers.broken.probability)\nlocal again = models.classify({ provider = 'acme', id = 'judge-1' }, { state = {}, questions = { q = { type = 'bool', instructions = 'x', criteria = { [true] = 'a', [false] = 'b' } } } })\ntext('again:' .. again.answers.q.probability)")?
+        let said = bloodpie.ai.message_text(reply)
+        assert !reply.is_error
+        assert said.contains("stop acme/judge-1 usage:nil error:nil")
+        assert said.contains("mood:choice good 1 0 1")
+        // The top of three levels: a score question's criteria are its levels.
+        assert said.contains("urgency:score 2 broken:0.5")
+        assert said.contains("again:0.5")
+        // A model call is a row of the result: the model in place of the arguments.
+        assert reply.details == "{\"calls\":[{\"id\":\"c1/models.classify/1\",\"name\":\"models.classify\",\"args\":\"acme/judge-1\",\"status\":\"ok\",\"durationMs\":0},{\"id\":\"c1/models.classify/2\",\"name\":\"models.classify\",\"args\":\"acme/judge-1\",\"status\":\"ok\",\"durationMs\":0}]}"
+        let bool_question = "q = { type = 'bool', instructions = 'x', criteria = { ['true'] = 'a', ['false'] = 'b' } }"
+        let refused = bloodpie.ai.message_text(script_turn(raising(judge, [
+            "models.classify(nil, {})",
+            "models.classify({ provider = 'acme', id = 'paint-1' }, {})",
+            "models.classify({ provider = 'acme', id = 'ghost' }, {})",
+            "models.classify(judge, 'text')",
+            "models.classify(judge, { questions = {} })",
+            "models.classify(judge, { state = {}, questions = {} })",
+            "models.classify(judge, { state = {}, questions = { q = { type = 'score', instructions = 'x', criteria = { a = 'b' } } } })",
+            "models.classify(judge, { state = {}, questions = { q = { type = 'choice', instructions = 'x', criteria = { 'a', 'b' } } } })",
+            "models.classify(judge, { state = {}, questions = { q = { type = 'bool', instructions = 'x', criteria = { yes = 'a' } } } })",
+            "models.classify(judge, { state = {}, questions = { q = { type = 'rank', instructions = 'x' } } })",
+            "models.classify(judge, { state = {}, questions = { q = { type = 'bool' } } })",
+            "models.classify(judge, { state = {}, images = { { type = 'image', data = 5 } }, questions = { $bool_question } })",
+            "models.classify(judge, { state = { 1, 2 }, questions = { $bool_question } })",
+        ]))?)
+        let hint = "List the classifier models you can use with models.getAvailableOfType(\"classifier\")."
+        assert refused.contains("false models.classify() expects a classifier model as its first argument, got nil. models.getModelOfType() returns nil for an unknown provider or id. $hint")
+        assert refused.contains("false \"acme/paint-1\" is an image model, not a classifier model. $hint")
+        assert refused.contains("false Unknown classifier model \"acme/ghost\". $hint")
+        assert refused.contains("false models.classify() expects a context table as its second argument, got a string. Expected context: { state = { ... }, images = ")
+        assert refused.contains("false models.classify() context.state must be a table, got nil. Expected context: ")
+        assert refused.contains("false models.classify() context.questions must map question IDs to questions, got {}. Expected context: ")
+        assert refused.contains("false models.classify() context.questions.q is a \"score\" question, so criteria must list the levels as strings, lowest first. Expected context: ")
+        assert refused.contains("false models.classify() context.questions.q is a \"choice\" question, so criteria must map each label to its meaning. Expected context: ")
+        assert refused.contains("false models.classify() context.questions.q is a \"bool\" question, so criteria must be { [\"true\"] = string, [\"false\"] = string }. Expected context: ")
+        assert refused.contains("false models.classify() context.questions.q.type must be \"choice\", \"score\", or \"bool\", got \"rank\". Expected context: ")
+        assert refused.contains("false models.classify() context.questions.q.instructions must be a string. Expected context: ")
+        assert refused.contains("false models.classify() context.images[1] must be an image block, got { type, data }. Expected context: ")
+        assert refused.contains("false models.classify() context.state must be a table, got a list. Expected context: ")
+        assert refused.contains("criteria = { [\"true\"] = <meaning>, [\"false\"] = <meaning> } } } }. See \"Code mode\" in GUIDE.md.")
+    }
+}
+
+test "models.generateImages returns blocks, checks its arguments and notes images left unshown" {
+    provide { bloodpie.ai.Faux, bloodpie.ai.NoDeltas, std.sys.MemFs, std.sys.Process.Test, std.sys.Dns.Memory, std.sys.Poll.Test, std.sys.TlsRoots.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), std.sys.SystemStdio, std.sys.SystemEnv, bloodpie.ai.FauxClassifier, bloodpie.ai.FauxImageGen } {
+        std.sys.write_text("/models.json", MODELS_FIXTURE)?
+        let painter = "local painter = models.getModelOfType('image', 'acme', 'paint-1')\nlocal prompt = { input = { { type = 'text', text = 'A red fox' } } }"
+        let reply = script_turn("$painter\nlocal r = models.generateImages(painter, prompt, { aspectRatio = '1:1' })\ntext(r.stopReason .. ' ' .. r.provider .. '/' .. r.model .. ' ' .. #r.output .. ' ' .. r.output[1].type .. ' ' .. r.output[1].mimeType .. ' ' .. tostring(#r.output[1].data > 20))")?
+        let said = bloodpie.ai.message_text(reply)
+        assert !reply.is_error
+        assert said.contains("stop acme/paint-1 1 image image/png true")
+        assert said.ends_with("Note: models.generateImages() returned 1 image that the script did not show. Show each image block of result.output with image(block).")
+        assert reply.details == "{\"calls\":[{\"id\":\"c1/models.generateImages/1\",\"name\":\"models.generateImages\",\"args\":\"acme/paint-1\",\"status\":\"ok\",\"durationMs\":0}]}"
+        // Shown with image(), the block is part of the result and there is nothing to note.
+        let shown = script_turn("$painter\nlocal r = models.generateImages(painter, prompt)\nfor _, block in ipairs(r.output) do image(block) end")?
+        let shown_text = bloodpie.ai.message_text(shown)
+        assert !shown.is_error && !shown_text.contains("Note: models.generateImages()")
+        assert shown_text.contains("Output:\n[Image saved to /tmp/pi-codemode-") && shown_text.contains(".png (image/png, ") && shown_text.ends_with("B)]")
+        let refused = bloodpie.ai.message_text(script_turn(raising(painter, [
+            "models.generateImages(painter, { prompt = 'x' })",
+            "models.generateImages(painter, { input = { { type = 'text' } } })",
+            "models.generateImages(painter, prompt, { apiKey = 'k' })",
+            "models.generateImages(painter, prompt, { size = ' ' })",
+            "models.generateImages(painter, prompt, 'big')",
+            "models.generateImages({ provider = 'acme', id = 'judge-1' }, prompt)",
+            "models.generateImages('acme/paint-1', prompt)",
+        ]))?)
+        assert refused.contains("false models.generateImages() context.input must be a non-empty list of blocks, got nil. Expected context: { input = { { type = \"text\", text = <prompt> }, ...optional { type = \"image\", data = <base64>, mimeType = \"...\" } references } }. See \"Code mode\" in GUIDE.md.")
+        assert refused.contains("false models.generateImages() context.input[1] must be a text or image block, got { type }. Expected context: ")
+        assert refused.contains("false models.generateImages() does not accept options.apiKey. Expected options: { aspectRatio = \"...\", size = \"...\" }, both optional. See \"Code mode\" in GUIDE.md.")
+        assert refused.contains("false models.generateImages() options.size must be a non-empty string, got a string. Expected options: ")
+        assert refused.contains("false models.generateImages() expects an options table as its third argument, got a string. Expected options: ")
+        assert refused.contains("false \"acme/judge-1\" is a classifier model, not an image model. List the image models you can use with models.getAvailableOfType(\"image\").")
+        assert refused.contains("false models.generateImages() expects an image model as its first argument, got a string. List the image models you can use with models.getAvailableOfType(\"image\").")
+    }
+}
+
+test "a provider's error is a result, and a model call needs a session" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Fixed, bloodpie.ai.NoDeltas, bloodpie.ai.FauxClassifier } {
+        std.sys.write_text("/models.json", MODELS_FIXTURE)?
+        // What the agent answers when the provider fails is reported, not raised.
+        let failed = classify_outcome("acme", "judge-1", "{\"error\":\"classify: quota exceeded\"}", 0)
+        assert failed.status == "error" && failed.error == "quota exceeded"
+        assert (json_of(failed.value) ?? "") == "{\"provider\":\"acme\",\"model\":\"judge-1\",\"answers\":{},\"stopReason\":\"error\",\"errorMessage\":\"quota exceeded\"}"
+        let answered = classify_outcome("acme", "judge-1", "{\"answers\":{\"q\":{\"type\":\"bool\",\"probability\":0.25},\"pick\":{\"type\":\"choice\",\"choice\":\"a\",\"confidence\":0.75,\"probabilities\":[{\"value\":\"a\",\"probability\":0.75},{\"value\":\"b\",\"probability\":0.25}]}},\"usage\":{\"input\":10,\"output\":2,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":12}}", 1500)
+        assert answered.status == "ok" && answered.error.is_empty()
+        assert (json_of(answered.value) ?? "") == "{\"provider\":\"acme\",\"model\":\"judge-1\",\"answers\":{\"q\":{\"type\":\"bool\",\"probability\":0.25},\"pick\":{\"type\":\"choice\",\"choice\":\"a\",\"probabilities\":{\"a\":0.75,\"b\":0.25},\"confidence\":0.75}},\"usage\":{\"input\":10,\"output\":2,\"totalTokens\":12,\"cost\":{\"total\":0.0015}},\"stopReason\":\"stop\"}"
+        let no_image = images_outcome("acme", "paint-1", "{\"provider\":\"acme\",\"model\":\"paint-1\",\"output\":[{\"type\":\"text\",\"text\":\"refused\"}],\"usage\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0},\"stopReason\":\"error\",\"errorMessage\":\"no quota\"}", 0)
+        assert no_image.status == "error" && no_image.error == "no quota" && no_image.images == 0
+        assert (json_of(no_image.value) ?? "") == "{\"provider\":\"acme\",\"model\":\"paint-1\",\"output\":[{\"type\":\"text\",\"text\":\"refused\"}],\"stopReason\":\"error\",\"errorMessage\":\"no quota\"}"
+        // The row of a failed call carries the error and, when known, the cost.
+        let bridge = std.sync.Shared.new_mutex(script_bridge("c7", "", "/", "", []))
+        defer std.sync.Shared.release_mutex(move bridge)
+        record_model_call(bridge, "models.classify", "acme/judge-1", "error", std.sys.Clock.wall().ns, "quota exceeded", 1500)
+        let rows: Vec<str> = []
+        std.sync.Shared.with_mutex<ToolBridge, ()>(bridge, { mut b => rows = b.call_rows.clone() })
+        assert rows.len() == 1 && rows[0] == "{\"id\":\"c7/models.classify/1\",\"name\":\"models.classify\",\"args\":\"acme/judge-1\",\"status\":\"error\",\"durationMs\":0,\"error\":\"quota exceeded\",\"cost\":0.0015}"
+        assert unshown_images_note(2, [text_piece("x")]) == "Note: models.generateImages() returned 2 images that the script did not show. Show each image block of result.output with image(block)."
+        assert unshown_images_note(2, [Piece { image: true, text: "", mime: "image/png" }]) == "" && unshown_images_note(0, []) == ""
+        // Without a session nobody holds the credentials: the catalog is still there.
+        let alone = run_script("text(#models.getModelsOfType('classifier'))\nreturn models.classify({ provider = 'acme', id = 'judge-1' }, { state = {}, questions = { q = { type = 'bool', instructions = 'x', criteria = { ['true'] = 'a', ['false'] = 'b' } } } })", "/", ui_new(""))
+        assert alone.is_error
+        assert alone.text.contains("Output:\n2\n") && alone.text.contains("models.classify() needs a session: this script runs without one")
+        // A provider the host names, such as one with a key in the environment, counts as having credentials.
+        let named = ui_new("")
+        std.sync.Shared.with_mutex<UiState, ()>(named, { mut st => st.credentialed.push("nokey") })
+        assert std.text.join(credentialed_providers("", named), " ") == "nokey"
+        let counted = run_script("return #models.getAvailableOfType('classifier') .. ' ' .. models.getAvailableOfType('classifier', 'nokey')[1].id", "/", move named)
+        assert !counted.is_error && counted.text.ends_with("Output:\n2 judge-2")
+        // A host can leave `models` out of scripts.
+        let bare = std.sync.Shared.new_mutex(script_bridge("c8", "", "/", "", [], [], [], false))
+        defer std.sync.Shared.release_mutex(move bare)
+        let without = run_script("return tostring(models)", "/", ui_new(""), .Some(bare.share()))
+        assert !without.is_error && without.text.ends_with("Output:\nnil")
+    }
+}

@@ -1,0 +1,403 @@
+/// The `read` tool (Pi `read.ts`): a file's text a page at a time, or an image.
+namespace bloodpie.tools
+
+priv fn byte_at(b: [u8], i: u64) -> u64 {
+    if i < b.len() { b[i].to_u64() } else { 0 }
+}
+
+priv fn be32(b: [u8], at: u64) -> u64 {
+    (byte_at(b, at) << 24) | (byte_at(b, at + 1) << 16) | (byte_at(b, at + 2) << 8) | byte_at(b, at + 3)
+}
+
+priv fn le32(b: [u8], at: u64) -> u64 {
+    byte_at(b, at) | (byte_at(b, at + 1) << 8) | (byte_at(b, at + 2) << 16) | (byte_at(b, at + 3) << 24)
+}
+
+priv fn le16(b: [u8], at: u64) -> u64 {
+    byte_at(b, at) | (byte_at(b, at + 1) << 8)
+}
+
+priv fn ascii_at(b: [u8], at: u64, text: str) -> bool {
+    if b.len() < at + text.len() { return false }
+    for i in 0..text.len() {
+        if b[at + i] != text.byte(i) { return false }
+    }
+    true
+}
+
+/// An animated PNG says so in an `acTL` chunk before its first `IDAT`.
+priv fn png_animated(b: [u8]) -> bool {
+    let at: u64 = 8
+    while at + 8 <= b.len() {
+        if ascii_at(b, at + 4, "acTL") { return true }
+        if ascii_at(b, at + 4, "IDAT") { return false }
+        let next = at + 12 + be32(b, at)
+        if next > b.len() { return false }
+        at = next
+    }
+    false
+}
+
+priv fn bmp_header(b: [u8]) -> bool {
+    if b.len() < 26 { return false }
+    let declared = le32(b, 2)
+    let pixels_at = le32(b, 10)
+    let dib = le32(b, 14)
+    if declared != 0 && declared < 26 { return false }
+    if pixels_at < 14 + dib { return false }
+    if declared != 0 && pixels_at >= declared { return false }
+    let planes: u64 = 0
+    let depth: u64 = 0
+    if dib == 12 {
+        planes = le16(b, 22)
+        depth = le16(b, 24)
+    } else if dib >= 40 && dib <= 124 {
+        if b.len() < 30 { return false }
+        planes = le16(b, 26)
+        depth = le16(b, 28)
+    } else {
+        return false
+    }
+    planes == 1 && (depth == 1 || depth == 4 || depth == 8 || depth == 16 || depth == 24 || depth == 32)
+}
+
+/// What kind of image a file's first bytes say it is, or "" (Pi `detectSupportedImageMimeType`).
+/// The name does not decide: `notes.png` holding text is text.
+pub fn sniff_image_mime(b: [u8]) -> str {
+    if b.len() >= 3 && b[0] == 255 && b[1] == 216 && b[2] == 255 {
+        return if byte_at(b, 3) == 247 { "" } else { "image/jpeg" }
+    }
+    if b.len() >= 8 && b[0] == 137 && ascii_at(b, 1, "PNG\r\n") && b[6] == 26 && b[7] == 10 {
+        let header = b.len() >= 16 && be32(b, 8) == 13 && ascii_at(b, 12, "IHDR")
+        return if header && !png_animated(b) { "image/png" } else { "" }
+    }
+    if ascii_at(b, 0, "GIF87a") || ascii_at(b, 0, "GIF89a") { return "image/gif" }
+    if ascii_at(b, 0, "RIFF") && ascii_at(b, 8, "WEBP") { return "image/webp" }
+    if ascii_at(b, 0, "BM") && bmp_header(b) { return "image/bmp" }
+    ""
+}
+
+/// The lines of a file that a read asked for, gathered a block at a time (Pi
+/// `selectLinesFromStream`): only lines that can be shown are kept, the rest are counted, so a
+/// huge file costs no memory.
+priv struct LineReader {
+    start_line: u64,
+    end_line: u64,
+    line: u64 = 0,
+    stored: Vec<str> = [],
+    stored_bytes: u64 = 0,
+    past_caps: bool = false,
+    selected_lines: u64 = 0,
+    selected_bytes: u64 = 0,
+    first_line_bytes: u64 = 0,
+    last_line_empty: bool = true,
+    cur: std.bytes.Bytes,
+    cur_bytes: u64 = 0,
+    cur_has_text: bool = false,
+}
+
+priv fn LineReader.append(mut r: LineReader, piece: [u8]) {
+    r.cur_has_text = true
+    r.selected_bytes += piece.len()
+    if r.past_caps { return }
+    // A line over the cap is never shown, only measured: keep just enough of it to know.
+    if r.cur.len() <= DEFAULT_MAX_BYTES {
+        let room = DEFAULT_MAX_BYTES + 1 - r.cur.len()
+        if piece.len() > room { r.cur.push_bytes(piece[0..room]) } else { r.cur.push_bytes(piece) }
+    }
+    r.cur_bytes += piece.len()
+}
+
+priv fn LineReader.close_line(mut r: LineReader) {
+    if !r.past_caps {
+        if r.selected_lines == 0 { r.first_line_bytes = r.cur_bytes }
+        // One line past the caps is kept, so the cut is decided as it would be for the whole text.
+        if r.stored.len() > DEFAULT_MAX_LINES || r.stored_bytes > DEFAULT_MAX_BYTES { r.past_caps = true }
+        let text = std.text.from_utf8_lossy(r.cur.view_of())
+        r.stored_bytes += text.len() + (if r.stored.is_empty() { 0 } else { 1 })
+        r.stored.push(move text)
+        r.cur.clear()
+    }
+    r.selected_lines += 1
+    r.last_line_empty = !r.cur_has_text
+    r.cur_bytes = 0
+    r.cur_has_text = false
+}
+
+priv fn LineReader.feed(mut r: LineReader, chunk: [u8]) {
+    let n = chunk.len()
+    let pos: u64 = 0
+    loop {
+        let selected = r.line >= r.start_line && r.line < r.end_line
+        let nl = std.bytes.find_byte(chunk, pos, n, '\n')
+        if selected && nl > pos { r.append(chunk[pos..nl]) }
+        if nl == n { break }
+        if selected {
+            r.close_line()
+            // The newline counts when the line after it is wanted too.
+            if r.line + 1 < r.end_line { r.selected_bytes += 1 }
+        }
+        r.line += 1
+        pos = nl + 1
+    }
+}
+
+priv fn LineReader.finish(mut r: LineReader) -> Truncation {
+    if r.line >= r.start_line && r.line < r.end_line { r.close_line() }
+    let cut = truncate_head(std.text.join(r.stored.clone(), "\n"))
+    cut.total_lines = if r.selected_bytes == 0 { 0 } else if r.last_line_empty { r.selected_lines - 1 } else { r.selected_lines }
+    cut.total_bytes = r.selected_bytes
+    cut
+}
+
+/// An image as the model gets it: converted and shrunk like Pi's `processImage`, with the
+/// notes Pi adds so the model can map what it sees back to the file.
+priv fn image_result(move bytes: Vec<u8>, sniffed: str, shown: str, ctx: Ctx) -> Result {
+    let mime = sniffed.clone()
+    let hints: Vec<str> = []
+    let data = bytes
+    if mime == "image/bmp" {
+        // No provider takes BMP inline: it travels as PNG.
+        let png: Option<Vec<u8>> = try { image.png_encode(image.decode(data.view_of(), image.Caps.default())?)? }
+        let .Some(converted) = png else {
+            return Result { text: "Read image file $shown [$sniffed]\n[Image omitted: could not be converted to a supported inline image format.]" }
+        }
+        data = converted
+        mime = "image/png"
+        hints.push("[Image converted from image/bmp to image/png.]")
+    }
+    if ctx.auto_resize {
+        let limits = image.Limits { max_width: (if ctx.img_max_w > 0 { ctx.img_max_w } else { 2000 }).to_u32(), max_height: (if ctx.img_max_h > 0 { ctx.img_max_h } else { 2000 }).to_u32(), max_base64_bytes: if ctx.img_max_bytes > 0 { ctx.img_max_bytes } else { 4718592 } }
+        let before = image.probe(data.view_of(), image.Caps.default())
+        match image.normalize(data.view_of(), limits) {
+            .Unchanged => {},
+            .Content { bytes: smaller, mime: new_mime } => {
+                let after = image.probe(smaller.view_of(), image.Caps.default())
+                if before is .Some(was) && after is .Some(now) && (was.w != now.w || was.h != now.h) && now.w > 0 {
+                    let scale = std.text.fmt_f64_fixed(was.w.to_f64() / now.w.to_f64(), 2)
+                    hints.push("[Image: original ${was.w}x${was.h}, displayed at ${now.w}x${now.h}. Multiply coordinates by $scale to map to original image.]")
+                }
+                data = smaller.clone()
+                mime = new_mime.clone()
+            },
+            _ => return Result { text: "Read image file $shown [$mime]\n[Image omitted: could not be resized below the inline image size limit.]" },
+        }
+    }
+    let note = "Read image file $shown [$mime]"
+    for h in hints { note.push("\n$h") }
+    let details = if ctx.no_image_model.is_empty() { "" } else { "{\"imageUnsupportedByModel\":${json_quote(ctx.no_image_model.clone())}}" }
+    Result { text: note, image_data: std.enc.base64_str(data.view_of(), .Standard), image_mime: mime, details }
+}
+
+/// The most bytes of one image that are ever held. An image is the one thing `read` takes
+/// whole, so it needs a bound, and Pi has none. 256 MiB is far above any picture a model can
+/// be sent: an uncompressed 9000 by 9000 bitmap is smaller, as is every camera file, and the
+/// providers take a few megabytes. A sparse or runaway file with an image's first bytes is
+/// what the bound is for.
+const IMAGE_MAX_BYTES: u64 = 268435456
+
+/// Reads the rest of an image whose first bytes are in `head`. A file larger than `max` is not
+/// read on, whatever `size` said of it: the answer is a note in the form of Pi's other notes
+/// for an image it could not send.
+priv fn read_image(fd: std.os.Fd, move head: std.bytes.Bytes, size: u64, max: u64, mime: str, shown: str, ctx: Ctx) -> Result needs { std.sys.Fs } {
+    let too_large = "Read image file $shown [$mime]\n[Image omitted: file is larger than ${format_size(max)}.]"
+    if size > max || head.len() > max { return Result { text: too_large } }
+    loop {
+        let got = std.sys.Fs.read_some(fd, mut head) catch { std.sys.IoError { kind, .. } => return fail_text(node_error(kind, "read", "")) }
+        if got == 0 { break }
+        // The size can be unknown, as for a pipe, or grow under the read.
+        if head.len() > max { return Result { text: too_large } }
+        if std.tasks.scope_cancelled() { return fail_text("Operation aborted") }
+    }
+    image_result(move std.bytes.Bytes.into_vec(move head), mime, shown, ctx)
+}
+
+/// Pi `read`: a text file from `offset` for `limit` lines, cut at 2000 lines or 50KB with a
+/// notice that says how to go on; an image as an attachment. A read that worked also carries
+/// Pi's value for programs (`toReadOutput`): the text, or the image with the text as its note.
+priv fn run_read(args: str, ctx: Ctx) -> Result needs { std.sys.Fs } {
+    let r = read_file(args, ctx)
+    if r.is_error { return r }
+    r.structured = if r.image_data.is_empty() {
+        json_quote(r.text.clone())
+    } else {
+        "{\"type\":\"image\",\"data\":${json_quote(r.image_data.clone())},\"mimeType\":${json_quote(r.image_mime.clone())},\"note\":${json_quote(r.text.clone())}}"
+    }
+    r
+}
+
+priv fn read_file(args: str, ctx: Ctx) -> Result needs { std.sys.Fs } {
+    let path = arg_str(args.clone(), "path")
+    let found = find_path(path, ctx)
+    if found.missing { return fail_text(node_error(.NotFound, "lstat", found.abs.clone())) }
+    let fd = std.sys.Fs.open(found.abs.clone(), .Read) catch {
+        std.sys.IoError { kind, .. } => return fail_text(if kind is .IsDir { node_error(kind, "read", "") } else { node_error(kind, "access", found.abs.clone()) }),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    // The first block says whether this is an image (Pi sniffs 4100 bytes).
+    let head = std.bytes.Bytes.new()
+    loop {
+        let got = std.sys.Fs.read_some(fd, mut head) catch { std.sys.IoError { kind, .. } => return fail_text(node_error(kind, "read", "")) }
+        if got == 0 || head.len() >= 4100 { break }
+    }
+    let mime = sniff_image_mime(head.view_of())
+    if !mime.is_empty() {
+        let size = std.sys.Fs.size(fd) catch { std.sys.IoError { .. } => 0 }
+        return read_image(fd, move head, size, IMAGE_MAX_BYTES, mime, found.shown.clone(), ctx)
+    }
+    let offset = arg_num(args.clone(), "offset")
+    let limit = arg_num(args, "limit")
+    let start_line: u64 = match offset { .Some(o) => if o >= 1.0 { o.to_u64() - 1 } else { 0 }, .None => 0 }
+    let end_line: u64 = match limit { .Some(l) => start_line + (if l > 0.0 { l.to_u64() } else { 0 }), .None => std.u64.MAX }
+    let reader = LineReader { start_line, end_line, cur: std.bytes.Bytes.new() }
+    reader.feed(head.view_of())
+    loop {
+        head.clear()
+        let got = std.sys.Fs.read_some(fd, mut head) catch { std.sys.IoError { kind, .. } => return fail_text(node_error(kind, "read", "")) }
+        if got == 0 { break }
+        if std.tasks.scope_cancelled() { return fail_text("Operation aborted") }
+        reader.feed(head.view_of())
+    }
+    let cut = reader.finish()
+    let total = reader.line + 1
+    if start_line >= total {
+        return fail_text("Offset ${match offset { .Some(o) => o.to_u64(), .None => 0 }} is beyond end of file ($total lines total)")
+    }
+    let first = start_line + 1
+    if cut.first_line_exceeds {
+        let text = "[Line $first is ${format_size(reader.first_line_bytes)}, exceeds ${format_size(DEFAULT_MAX_BYTES)} limit. Use bash: sed -n '${first}p' ${found.shown} | head -c $DEFAULT_MAX_BYTES]"
+        return Result { text, details: "{\"truncation\":${cut.json()}}", truncated: true }
+    }
+    if cut.truncated {
+        let last = first + cut.output_lines - 1
+        let size = if cut.by == "lines" { "" } else { " (${format_size(DEFAULT_MAX_BYTES)} limit)" }
+        let text = "${cut.content}\n\n[Showing lines $first-$last of $total$size. Use offset=${last + 1} to continue.]"
+        return Result { text, details: "{\"truncation\":${cut.json()}}", truncated: true }
+    }
+    if limit is .Some(_) {
+        let asked = end_line - start_line
+        let shown_lines = if start_line + asked < total { asked } else { total - start_line }
+        if start_line + shown_lines < total {
+            return Result { text: "${cut.content}\n\n[${total - (start_line + shown_lines)} more lines in file. Use offset=${start_line + shown_lines + 1} to continue.]" }
+        }
+    }
+    Result { text: cut.content.clone() }
+}
+
+test "read: Pi's notices say how to continue" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        let body = ""
+        for i in 1..2501 { body.push("line $i\n") }
+        std.sys.write_text("/big.txt", body)?
+        let page = execute("read", "{\"path\":\"/big.txt\"}", "/")?
+        assert page.text.starts_with("line 1\nline 2\n")
+        assert page.text.ends_with("line 2000\n\n[Showing lines 1-2000 of 2501. Use offset=2001 to continue.]")
+        assert page.details.contains("\"truncatedBy\":\"lines\"") && page.details.contains("\"totalLines\":2500")
+        let rest = execute("read", "{\"path\":\"/big.txt\",\"offset\":2001}", "/")?
+        assert rest.text.starts_with("line 2001\n") && rest.text.ends_with("line 2500\n") && rest.details.is_empty()
+        let some = execute("read", "{\"path\":\"/big.txt\",\"offset\":10,\"limit\":2}", "/")?
+        assert some.text == "line 10\nline 11\n\n[2490 more lines in file. Use offset=12 to continue.]"
+        assert some.structured == "\"line 10\\nline 11\\n\\n[2490 more lines in file. Use offset=12 to continue.]\""
+        let past = execute("read", "{\"path\":\"/big.txt\",\"offset\":9999}", "/")?
+        assert past.is_error && past.text == "Offset 9999 is beyond end of file (2501 lines total)"
+        let wide = std.text.repeat("a", 30000)
+        std.sys.write_text("/wide.txt", "$wide\n$wide\n$wide")?
+        let bytes = execute("read", "{\"path\":\"/wide.txt\"}", "/")?
+        assert bytes.text.ends_with("a\n\n[Showing lines 1-1 of 3 (50.0KB limit). Use offset=2 to continue.]")
+        std.sys.write_text("/long.txt", std.text.repeat("b", 60000))?
+        let long = execute("read", "{\"path\":\"/long.txt\"}", "/")?
+        assert long.text == "[Line 1 is 58.6KB, exceeds 50.0KB limit. Use bash: sed -n '1p' /long.txt | head -c 51200]"
+        std.sys.write_text("/empty.txt", "")?
+        assert execute("read", "{\"path\":\"/empty.txt\"}", "/")?.text.is_empty()
+    }
+}
+
+test "read: any size, any bytes, any spelling" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        // Larger than the old 4 MiB cap: still read, a page at a time.
+        let body = ""
+        for i in 0..90000 { body.push("${std.text.repeat("x", 60)} $i\n") }
+        assert body.len() > 5000000
+        std.sys.write_text("/huge.log", body)?
+        let page = execute("read", "{\"path\":\"/huge.log\",\"offset\":89999,\"limit\":1}", "/")?
+        assert page.text == "${std.text.repeat("x", 60)} 89998\n\n[2 more lines in file. Use offset=90000 to continue.]"
+        // Bytes that are not UTF-8 are shown as the replacement character, not refused.
+        std.sys.Fs.write("/latin.txt", [102, 255, 111])?
+        let lossy = execute("read", "{\"path\":\"/latin.txt\"}", "/")?
+        assert !lossy.is_error && lossy.text.starts_with("f") && lossy.text.ends_with("o") && lossy.text.len() == 5
+        // A model writes a plain apostrophe and plain spaces; the file has the typographic ones.
+        std.sys.write_text("/it${std.text.from_scalar(8217)}s.txt", "curly")?
+        assert execute("read", "{\"path\":\"/it's.txt\"}", "/")?.text == "curly"
+        std.sys.write_text("/Shot 9.41${std.text.from_scalar(8239)}AM.txt", "narrow")?
+        assert execute("read", "{\"path\":\"/Shot 9.41 AM.txt\"}", "/")?.text == "narrow"
+        std.sys.write_text("/a b.txt", "spaced")?
+        assert execute("read", "{\"path\":\"file:///a%20b.txt\"}", "/")?.text == "spaced"
+        let gone = execute("read", "{\"path\":\"/nope.txt\"}", "/")?
+        assert gone.is_error && gone.text == "ENOENT: no such file or directory, access '/nope.txt'"
+    }
+}
+
+test "read: an image is known by its bytes, converted and shrunk like Pi" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        let dot = image.Image { w: 2, h: 2, pixels: [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 9, 9, 9, 255] }
+        std.sys.Fs.write("/shot.dat", image.png_encode(dot.clone())?)?
+        let img = execute("read", "{\"path\":\"/shot.dat\"}", "/")?
+        assert img.text == "Read image file /shot.dat [image/png]"
+        assert img.image_mime == "image/png" && !img.image_data.is_empty()
+        // For programs (Pi `toReadOutput`): the image, with the text as its note.
+        assert img.structured == "{\"type\":\"image\",\"data\":\"${img.image_data}\",\"mimeType\":\"image/png\",\"note\":\"Read image file /shot.dat [image/png]\"}"
+        // A name does not make an image.
+        std.sys.Fs.write("/x.png", std.bytes.of_str("PNG"))?
+        let text = execute("read", "{\"path\":\"/x.png\"}", "/")?
+        assert text.text == "PNG" && text.image_mime.is_empty()
+        // For programs a text file is its text, and a failed read is nothing.
+        assert text.structured == "\"PNG\""
+        assert execute("read", "{\"path\":\"/none\"}", "/")?.structured.is_empty()
+        std.sys.Fs.write("/old.bmp", image.bmp_encode(dot)?)?
+        let bmp = execute("read", "{\"path\":\"/old.bmp\"}", "/")?
+        assert bmp.text == "Read image file /old.bmp [image/png]\n[Image converted from image/bmp to image/png.]"
+        assert bmp.image_mime == "image/png"
+        let px: Vec<u8> = []
+        for _ in 0..6000 {
+            px.push(10)
+            px.push(20)
+            px.push(30)
+            px.push(255)
+        }
+        std.sys.Fs.write("/wide.dat", image.png_encode(image.Image { w: 3000, h: 2, pixels: px })?)?
+        let wide = execute("read", "{\"path\":\"/wide.dat\"}", "/")?
+        assert wide.text.starts_with("Read image file /wide.dat [image/")
+        assert wide.text.ends_with("]\n[Image: original 3000x2, displayed at 2000x1. Multiply coordinates by 1.50 to map to original image.]")
+        assert sniff_image_mime(b"GIF89a") == "image/gif" && sniff_image_mime(b"RIFF\x00\x00\x00\x00WEBP") == "image/webp"
+        assert sniff_image_mime(b"\xff\xd8\xff\xe0") == "image/jpeg" && sniff_image_mime(b"\xff\xd8\xff\xf7").is_empty()
+    }
+}
+
+test "read: no more of an image is held than the bound allows" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        // The first bytes of a PNG, then nothing but zeros: what a sparse file of that name holds.
+        let png: Vec<u8> = [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82]
+        std.Vec.resize_u8(mut png, 20000, 0)
+        assert sniff_image_mime(png.view_of()) == "image/png"
+        std.sys.Fs.write("/vast.png", png)?
+        let ctx = Ctx { cwd: "/" }
+        let note = "Read image file vast.png [image/png]\n[Image omitted: file is larger than 4.9KB.]"
+        // The size says it is too large: nothing more is read.
+        let fd = std.sys.Fs.open("/vast.png", .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let known = read_image(fd, move std.bytes.Bytes.new(), 20000, 5000, "image/png", "vast.png", ctx)
+        assert !known.is_error && known.text == note && known.image_data.is_empty()
+        // The size is not known, as for a pipe: the read stops once the bound is passed.
+        let unknown = read_image(fd, move std.bytes.Bytes.new(), 0, 5000, "image/png", "vast.png", ctx)
+        assert unknown.text == note && unknown.image_data.is_empty()
+        assert std.sys.Fs.size(fd)? == 20000
+        // Under the bound the file is read whole and handed on as an image.
+        let dot = image.Image { w: 2, h: 2, pixels: [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 9, 9, 9, 255] }
+        std.sys.Fs.write("/dot.png", image.png_encode(dot)?)?
+        let small = std.sys.Fs.open("/dot.png", .Read)?
+        defer std.sys.Fs.close_quiet(move small)
+        let whole = read_image(small, move std.bytes.Bytes.new(), 0, 5000, "image/png", "dot.png", ctx)
+        assert whole.text == "Read image file dot.png [image/png]" && !whole.image_data.is_empty()
+        assert format_size(IMAGE_MAX_BYTES) == "256.0MB"
+    }
+}

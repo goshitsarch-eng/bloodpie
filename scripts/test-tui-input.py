@@ -296,13 +296,21 @@ class App:
         return "" if typed.startswith(("Message or /command", "Steer the reply")) else typed
 
     def close(self, key=b"\x04"):
-        try:
-            os.write(self.fd, key)
-            self.proc.wait(timeout=5)
-        except Exception:
+        os.write(self.fd, key)
+        deadline = time.monotonic() + 5
+        while self.proc.poll() is None and time.monotonic() < deadline:
+            if select.select([self.fd], [], [], 0.05)[0]:
+                try:
+                    data = os.read(self.fd, 65536)
+                except OSError:
+                    break
+                if not data:
+                    break
+                self.raw.extend(data)
+                self.screen.feed(data)
+        if self.proc.poll() is None:
             self.proc.kill()
-            self.proc.wait()
-        code = self.proc.returncode
+        code = self.proc.wait(timeout=5)
         self.pump(0.2)  # what the app wrote on its way out
         os.close(self.fd)
         return code
@@ -336,7 +344,7 @@ def queue(binary, home):
     app.wait("Enter sends")
     # A tool call keeps the agent busy long enough to type.
     app.send("tool:bash sleep 3; echo slept\r")
-    app.wait("interrupt")
+    app.wait("Escape interrupt")
     app.send("look at the tests\r")
     app.wait("Steering: look at the tests")
     app.send("then summarise")
@@ -355,7 +363,7 @@ def queue(binary, home):
 
     # Alt+Up brings the queue back to the editor.
     app.send("tool:bash sleep 4\r")
-    app.wait("interrupt")
+    app.wait("Escape interrupt")
     app.send("first queued\r")
     app.send("second queued")
     app.send(b"\x1b\r")
@@ -369,21 +377,22 @@ def queue(binary, home):
     app.wait("No queued messages to restore")
     app.send(b"\x03")  # clear the editor
     assert app.editor() == "", app.editor()
-    app.wait("interrupt", gone=True)
+    app.wait("Escape interrupt", gone=True)
 
     # Stopping what runs gives the queue back as well. (A `!command` stops at
     # once; a tool call inside a reply is only stopped when it ends.)
     app.send("!sleep 30\r")
-    app.wait("interrupt")
+    app.wait("Escape interrupt")
     app.send("kept for later\r")
     app.wait("Steering: kept for later")
     app.send(b"\x1b", settle=0.5)
-    app.wait("interrupt", gone=True)
+    app.wait("Escape interrupt", gone=True)
     assert app.editor() == "kept for later", app.editor()
     assert "Steering:" not in app.text()
     print(app.text())
     app.send(b"\x03")
-    assert app.close() == 0
+    code = app.close()
+    assert code == 0, code
 
 
 def bindings(binary, home):
@@ -398,7 +407,7 @@ def bindings(binary, home):
     app = App(binary, home)
     app.wait("Enter sends")
     screen = app.text()
-    assert "app.tools.expand is not a key or a list of keys" in screen, screen
+    assert "app.tools.expand is not a key or a list of keys" in " ".join(screen.split()), screen
     # The old action name was rewritten to today's id, as Pi does.
     assert '"app.model.select": "ctrl+k"' in agent_dir(home).joinpath("keybindings.json").read_text()
     app.send("/hotkeys\r")
@@ -436,7 +445,8 @@ def bindings(binary, home):
     app.send("/reload\r")
     screen = app.wait("Invalid keybindings file")
     print(screen)
-    assert app.close() == 0
+    code = app.close()
+    assert code == 0, code
 
 
 def editing(binary, home):
@@ -477,6 +487,12 @@ def editing(binary, home):
     app.send(b"\x1b[13;2u")
     app.send("four")
     assert app.editor().split("\n") == ["fix _the", "two", "three", "four"], app.editor()
+    # And the form `CSI 13 ; 2 ~`, which the driver reads as Shift+F3.
+    app.send(b"\x1b[13;2~")
+    app.send("five")
+    assert app.editor().split("\n") == ["fix _the", "two", "three", "four", "five"], app.editor()
+    app.send(b"\x7f" * 5)  # "five" and the line break
+    assert app.editor().split("\n") == ["fix _the", "two", "three", "four"], app.editor()
     # Up and Down move by row and keep the column.
     app.send(b"\x1b[A")
     app.send(b"\x1b[A")
@@ -488,7 +504,8 @@ def editing(binary, home):
     app.send(b"\x03")
     assert app.editor() == "", app.editor()
     print(app.text())
-    assert app.close() == 0
+    code = app.close()
+    assert code == 0, code
     # Ctrl+C twice within half a second leaves too.
     app = App(binary, home)
     app.wait("Enter sends")
@@ -519,14 +536,16 @@ def history(binary, home):
     app.send(b"\x1b[B")
     assert app.editor() == "draft", app.editor()
     app.send(b"\x03")
-    assert app.close() == 0
+    code = app.close()
+    assert code == 0, code
     app = App(binary, home, argv=[binary, "--continue"])
     app.wait("first question")
     app.send(b"\x1b[A")
     assert app.editor() == "second question", app.editor()
     print(app.text())
     app.send(b"\x03")
-    assert app.close() == 0
+    code = app.close()
+    assert code == 0, code
 
 
 FAKE_WL_PASTE = """#!/bin/sh
@@ -573,7 +592,8 @@ def paste(binary, home):
     if not any(shutil.which(tool) for tool in ("wl-paste", "xclip", "xsel")):
         app.send(b"\x16", settle=0.5)
         app.wait("Failed to paste from clipboard: no clipboard program found")
-    assert app.close() == 0
+    code = app.close()
+    assert code == 0, code
 
     fake = Path(home, "fakebin")
     fake.mkdir()
@@ -611,7 +631,8 @@ def paste(binary, home):
     assert app.editor() == "from the clipboard", app.editor()
     print(app.text())
     app.send(b"\x03")
-    assert app.close() == 0
+    code = app.close()
+    assert code == 0, code
 
 
 def mention(binary, home):
@@ -701,7 +722,8 @@ def mention(binary, home):
     assert app.editor() == "ls build/", app.editor()
     print(app.text())
     app.send(b"\x03")
-    assert app.close() == 0
+    code = app.close()
+    assert code == 0, code
 
 
 FAKE_EDITOR = """#!/bin/sh
@@ -774,7 +796,8 @@ def editor(binary, home):
     wait_saved(app, "edited by the editor")
     assert "edited by the editor\\nsecond line" in session_text(home), session_text(home)[-400:]
     print(app.text())
-    assert app.close() == 0
+    code = app.close()
+    assert code == 0, code
     # The terminal was asked for xterm's key reports, again after each return
     # from the editor, and told to stop at the end.
     raw = bytes(app.raw)
@@ -785,7 +808,8 @@ def editor(binary, home):
     app.send(b"\x07", settle=0.5)
     app.wait("edited by the editor")
     app.send(b"\x03")
-    assert app.close() == 0
+    code = app.close()
+    assert code == 0, code
 
 
 def suspend(binary, home):
@@ -814,13 +838,22 @@ def suspend(binary, home):
 
 def frame(binary, home):
     """The editor's frame: the real cursor at the caret, and rows out of view counted."""
-    app = App(binary, home)
-    app.wait("Enter sends")
-    app.send("hello there")
-
     def cursor_shown():
         marks = [s for s in app.screen.sent if s in (b"\x1b[?25h", b"\x1b[?25l")]
         return bool(marks) and marks[-1] == b"\x1b[?25h"
+
+    # The caret is a reversed cell and the terminal's own cursor is hidden,
+    # unless it is asked for (Pi `showHardwareCursor`, PI_HARDWARE_CURSOR=1).
+    app = App(binary, home)
+    app.wait("Enter sends")
+    app.send("hello there")
+    assert not cursor_shown(), app.screen.sent[-12:]
+    app.send(b"\x03")  # the exit key leaves only an empty editor
+    code = app.close()
+    assert code == 0, code
+    app = App(binary, home, env={"PI_HARDWARE_CURSOR": "1"})
+    app.wait("Enter sends")
+    app.send("hello there")
 
     def under_cursor(back=0):
         row = app.screen.grid[app.screen.row]
@@ -852,13 +885,108 @@ def frame(binary, home):
         app.send(b"\x1b[B", settle=0.05)
     assert "↓ 6 more" in app.text() and "↑" not in app.text(), app.text()
     app.send(b"\x03")
-    app.wait("more", gone=True)
+    app.wait("↓ ", gone=True)
+    assert "↑ " not in app.text(), app.text()
+    # The border is drawn again, in the shell colour, when a `!command`
+    # begins, and again in its own when the `!` goes; not for other letters.
+    time.sleep(0.6)  # the clear key twice within half a second would leave
+    app.send("a")
+    before = len(app.raw)
+    app.send("b")
+    assert "╭".encode() not in bytes(app.raw[before:]), bytes(app.raw[before:])
+    app.send(b"\x7f\x7f")
+    before = len(app.raw)
+    app.send("!")
+    assert "╭".encode() in bytes(app.raw[before:]), bytes(app.raw[before:])
+    shell_border = bytes(app.raw[before:])
+    before = len(app.raw)
+    app.send("l")
+    assert "╭".encode() not in bytes(app.raw[before:]), bytes(app.raw[before:])
+    before = len(app.raw)
+    app.send(b"\x7f\x7f")
+    plain_border = bytes(app.raw[before:])
+    assert "╭".encode() in plain_border, plain_border
+
+    def colour_before_corner(data):
+        at = data.index("╭".encode())
+        found = re.findall(rb"\x1b\[[0-9;]*m", data[:at])
+        return found[-1] if found else b""
+
+    assert colour_before_corner(shell_border) != colour_before_corner(plain_border), (shell_border, plain_border)
     print(app.text())
-    assert app.close() == 0
+    code = app.close()
+    assert code == 0, code
+
+
+def shell(binary, home):
+    """`!` commands: the end of each marked, one at a time, and at once beside a reply."""
+    app = App(binary, home)
+    app.wait("Enter sends")
+    # How a command ended is on its row.
+    app.send("!echo out-$((2+3)); exit 3\r")
+    app.wait("out-5")
+    app.wait("(exit 3)")
+    wait_saved(app, "out-5")
+    app.wait("Escape interrupt", gone=True)
+    # Output streams above the editor while the command is still running.
+    app.send("!echo live-first; sleep 1.5; echo live-part-$((1+1))\r")
+    live = app.wait("live-first")
+    assert "Running…" in live and "live-part-2" not in live, live
+    app.wait("live-part-2")
+    wait_saved(app, "live-part-2")
+    app.wait("Escape interrupt", gone=True)
+    # One at a time: a second command is refused and stays in the editor.
+    app.send("!sleep 30\r")
+    app.wait("Escape interrupt")
+    app.send("!echo second\r")
+    app.wait("A bash command is already running. Press Escape to cancel it first.")
+    assert app.editor() == "!echo second", app.editor()
+    for _ in range(12):
+        app.send(b"\x7f", settle=0.02)
+    assert app.editor() == "", app.editor()
+    # The interrupt key stops it, and the row and the record say so.
+    app.send(b"\x1b")
+    app.wait("(cancelled)")
+    app.wait("Escape interrupt", gone=True)
+    wait_saved(app, "sleep 30")
+    assert "cancelled" in session_text(home), session_text(home)[-600:]
+
+    # While a reply streams a command runs at once: its output shows above the
+    # editor before the turn is over.
+    app.send("tool:bash sleep 5; echo slow-$((40+2))\r")
+    app.wait("Escape interrupt")
+    app.send("!echo side-$((6*7))\r")
+    screen = app.wait("side-42")
+    assert "slow-42" not in screen, screen
+    assert app.editor() == "", app.editor()
+    assert "side-42" not in session_text(home), "not part of the conversation until the turn ends"
+    # A second one waits its turn only if the first still runs.
+    app.send("!sleep 30\r")
+    app.wait("Running…")
+    app.send("!echo third\r")
+    app.wait("already running")
+    for _ in range(11):
+        app.send(b"\x7f", settle=0.02)
+    # The turn ends: the first command joins the conversation after it.
+    wait_saved(app, "slow-42", timeout=30)
+    wait_saved(app, "side-42")
+    saved = session_text(home)
+    assert saved.index("slow-42") < saved.index("side-42"), "the command is recorded after the turn it ran beside"
+    # The one still running is stopped by the interrupt key, now that no reply is.
+    app.wait("Escape interrupt", gone=True)
+    screen = app.wait("to cancel)")
+    assert "Running… (Escape to cancel)" in screen, screen
+    app.send(b"\x1b")
+    app.wait("Running…", gone=True)
+    wait_saved(app, "sleep 30")
+    assert session_text(home).count("sleep 30") >= 2
+    print(app.text())
+    code = app.close()
+    assert code == 0, code
 
 
 SCENARIOS = {"queue": queue, "bindings": bindings, "editing": editing, "history": history, "paste": paste,
-             "mention": mention, "editor": editor, "suspend": suspend, "frame": frame}
+             "mention": mention, "editor": editor, "suspend": suspend, "frame": frame, "shell": shell}
 
 
 def main():

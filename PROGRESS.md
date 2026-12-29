@@ -5,7 +5,7 @@ Work happens on `claude/mission` and is fast-forwarded into `main` (which anothe
 ## How to work on this
 
 - **Never compile Blood on the owner's laptop.** A `bloodpie` build needed 20.5 GiB and was crashing it. Build on AWS.
-- Build machine: `bloodpie-dev`, r8i.xlarge (4 vCPU, 32 GiB), `us-west-2`, Ubuntu 26.04, Blood 0.0.25. Scripts live in `~/bloodpie-aws/` on the owner's machine: `box.sh start|run|sync|stop`, `provision.sh`, `gui-setup.sh`, `e2e.sh`, `cross-arm.sh`, `interact.sh` (drives the real window), `shots.sh`.
+- Build machine: `bloodpie-dev`, r8i.4xlarge (16 vCPU, 128 GiB) while the parity work runs in parallel, r8i.xlarge (4 vCPU, 32 GiB) otherwise, `us-west-2`, Ubuntu 26.04, Blood 0.0.25. Scripts live in `~/bloodpie-aws/` on the owner's machine: `box.sh start|run|sync|stop`, `provision.sh`, `gui-setup.sh`, `e2e.sh`, `cross-arm.sh`, `interact.sh` (drives the real window), `shots.sh`.
 - Release: `scripts/release-linux.sh` builds and packages in an Ubuntu 22.04 container; `scripts/test-packages.sh` installs the packages in clean distributions.
 - Tests that need a built binary: `scripts/test-session-contracts.py`, `scripts/test-providers.py`, `scripts/test-tui.py` (the TUI build).
 - Don't run a build on the machine while the end-to-end tests run there: the 25-turn terminal test fails under load.
@@ -171,6 +171,19 @@ pkg/ui draws no title bar. GNOME's compositor (checked on Mutter 50.1, headless)
 | CLI, `--continue` into a 4 MB session and run a turn | 30 ms, 40 MB |
 | Terminal UI, a turn in a 5,000-message, 3.9 MB session | 34–64 ms, peak 78 MB (rewriting the file took 24–54 ms but lost records) |
 
+## Pi feature parity
+
+Goal: every coding-agent feature of Pi in the command line, the terminal app and the desktop app. Not in scope: Chord as a product, Pi Roam, hosted (Durable) sessions.
+
+- Eight audits compared upstream Pi (v1.12.0, `d5c6ac0`) with this tree row by row: about 5,200 rows, each marked present, partial or absent. They are kept outside the repository; `PARITY.md` is corrected as each area lands.
+- The gaps are split into slices by file ownership. Each slice is built on its own branch, checked on the build machine (`blood check`, `blood test`, new lint findings, `scripts/check-persistence-lint.py`, the three builds) and merged into `claude/mission`, where the full suite runs before `main` moves.
+- Twenty slices in the first wave. State on 2026-12-29:
+  - **On `main` (thirteen slices; the full suite passed on `021e2ef`: 706 unit tests, 73 desktop tests, 40 provider scenarios, the session, eval, sign-in and terminal scripts, and the desktop window driven under Xvfb):** security hardening (chord host sign-in and admission, `bloodpie env` ssh quoting and host keys); models.json (agent directory only, Pi's order, messages and secret rules); skills, prompt templates and the system prompt (first part); the agent loop; command-line flags; the schema validator for tool arguments; compaction and branch summaries; the terminal screen (fullscreen mode, mouse, themes); the built-in tools, with bounded memory in `grep` and image reads; the MCP client (HTTP transport, OAuth sign-in, protocol versions); providers and sign-in (every provider has its own base address or refuses, Radius, GitHub Copilot, one sign-in state machine, token renewal, no private key on disk); the desktop conversation (queue, tool rows with diffs, Markdown, pictures, paste, `@` mentions, editor keys); settings (catalogue of 82 settings, saves that write one key, project settings only for a trusted project).
+  - **Not merged, each on its branch `wip/NAME` on GitHub:** the session tree (finished and checked, ready to merge); JSON and RPC events and the terminal transcript (finished, each owes a last merge or check); code mode, the Lua extension interface and a follow-up to skills (code written, final checks owed); subcommands and terminal input (unfinished).
+- **Second wave, not started:** wiring what the first wave built into both apps (pickers and panels for settings, models, sign-in, the session tree, MCP), events the apps need from the core (stream events do not reach the desktop window during a reply yet), provider runtime rules, request-builder options, packages, extension user interface, distribution (installer, macOS and Windows), then a re-audit against the inventories, corrections to `PARITY.md`, and a release.
+- **Not verified anywhere in this programme:** a live provider, a live MCP server, a real display or a real terminal emulator. Providers are checked against upstream's request shapes; the apps are driven in a pseudo-terminal and a headless renderer.
+- The coordinator keeps, outside the repository, a hand-over document, the implementers' brief, each slice's report and status note, and a list of open items from merged slices (interface wiring first).
+
 ## Next
 
 1. Desktop in a physical desktop session, with input. On an Apple M5 under Fedora the released ARM64 app ran in a headless Mutter. Its Vulkan driver reports conformance 0.0.0.0, so wgpu hides the GPU unless `WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER=1` is set (`gui/native/wgpu_env.c` makes wgpu-native read it). With it, a 2560x1600 start and first frame took 0.24 s of CPU against 1.34 s in software, and the picture matched to within one colour step. Deciding whether to allow such a GPU without being asked needs more machines.
@@ -193,7 +206,7 @@ Release: `scripts/release-linux.sh`, then `scripts/test-packages.sh dist/release
 
 Stopping a reply used to tell the model only `(aborted)`, so a follow-up such as "go on" had nothing to go on from. The words that had arrived are now kept in the conversation, ahead of the mark; a resumed session shows them, and `/copy` leaves the mark out.
 
-Last release: `68fa889`, x86-64 and ARM64 (2026-12-29). Unit tests 158 and desktop 19 passed in the release container, eight install checks passed for each architecture (ARM64 under QEMU), 21 checks passed driving the released desktop in a real window and 6 stopping a reply in the released terminal. At the earlier release `ce4abf8`, on ARM hardware the released command line passed 43 session and 40 provider scenarios and the terminal test, and the released desktop rendered a reply off-screen.
+Last release: `fd2041b`, x86-64 and ARM64 (2026-12-29): the full suite passed on that commit and the ARM64 packages were installed and run on an Apple M5 under Fedora; `scripts/test-packages.sh` was not run for it. The release before it: `68fa889`, x86-64 and ARM64 (2026-12-29). Unit tests 158 and desktop 19 passed in the release container, eight install checks passed for each architecture (ARM64 under QEMU), 21 checks passed driving the released desktop in a real window and 6 stopping a reply in the released terminal. At the earlier release `ce4abf8`, on ARM hardware the released command line passed 43 session and 40 provider scenarios and the terminal test, and the released desktop rendered a reply off-screen.
 
 ## Known limits from Blood 0.0.25 `ui` on Linux
 

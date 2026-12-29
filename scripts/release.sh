@@ -23,7 +23,7 @@ name="bloodpie-$version-rc-$(uname -s | tr '[:upper:]' '[:lower:]')-$(uname -m)"
 stage="$work/$name"
 mkdir "$stage"
 mv "$work/bloodpie" "$work/bloodpie-tui" "$work/bloodpie-chord" "$stage/"
-cp catalog.json bloodpie-goal.py bloodpie_memory.py README.md GUIDE.md PARITY.md RELEASE-AUDIT.md LICENSE "$stage/"
+cp catalog.json bloodpie-goal.py bloodpie_memory.py README.md GUIDE.md CHANGELOG.md PARITY.md RELEASE-AUDIT.md LICENSE "$stage/"
 cat >"$stage/INSTALL" <<'EOF'
 Bloodpie preview build
 Read RELEASE-AUDIT.md before connecting accounts. Use a compatible native
@@ -57,7 +57,7 @@ tar -czf "$work/$name.tar.gz" -C "$work" "$name"
     fi
     cd home
     tar -xzf "../$name.tar.gz"
-    env -i HOME="$PWD" PATH="$PATH" BLOODPIE_HTTP=0 "./$name/bloodpie" --offline -p "release smoke" | grep -F "release smoke"
+    env -i HOME="$PWD" PATH="$PATH" BLOODPIE_HTTP=0 "./$name/bloodpie" --echo -p "release smoke" | grep -F "release smoke"
 )
 mv "$work/$name.tar.gz" "$work/$name.tar.gz.sha256" dist/
 echo "dist/$name.tar.gz"

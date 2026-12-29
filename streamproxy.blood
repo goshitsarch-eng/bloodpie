@@ -1,0 +1,519 @@
+/// Stream proxy (Pi `streamProxy`, packages/agent/src/proxy.ts): the model call
+/// goes through a server that holds the provider keys. The request is posted to
+/// `<proxy url>/api/stream` with a bearer token; the answer is a stream of
+/// `data: {json}` lines from which the assistant message is rebuilt here.
+namespace bloodpie.streamproxy
+
+/// One content block of the reply being rebuilt. `kind` is "text", "thinking",
+/// "toolCall" or "" for a position nothing was started at. `text` holds the
+/// text, the thinking, or the tool call's arguments as JSON text.
+pub struct Block { kind: str = "", text: str = "", signature: str = "", id: str = "", name: str = "" }
+
+/// The reply as rebuilt so far from the proxy's events.
+pub struct Fold {
+    blocks: Vec<Block> = [],
+    /// Set by the closing event: "stop", "length", "toolUse", "aborted" or "error".
+    stop: str = "",
+    error_message: str = "",
+    usage: bloodpie.ai.Usage = bloodpie.ai.Usage {},
+    provider_level: str = "",
+    /// A `done` or `error` event arrived.
+    ended: bool = false,
+}
+
+priv fn block_at(fold: Fold, at: u64) -> Block {
+    if at < fold.blocks.len() { fold.blocks[at].clone() } else { Block {} }
+}
+
+priv fn put_block(mut fold: Fold, at: u64, block: Block) {
+    while fold.blocks.len() <= at { fold.blocks.push(move Block {}) }
+    fold.blocks[at] = block.clone()
+}
+
+/// The arguments of a tool call as the JSON they were sent in.
+priv fn raw_of(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    let bytes = c.raw()?
+    std.bytes.to_str(bytes) catch { std.Malformed { .. } => "{}" }
+}
+
+/// Applies one event of the proxy's stream (Pi `processProxyEvent`). Returns
+/// the text to show as it arrives: the delta of a text block, "" otherwise.
+/// Fails on an event that does not fit the block it names, as Pi does.
+pub fn fold_event(mut fold: Fold, data: str) -> str fails { bloodpie.ai.ProviderError } {
+    let step: Result<(str, str), std.json.Bad> = try fold_step(mut fold, data.clone())
+    match step {
+        .Ok(pair) => {
+            if !pair.1.is_empty() { fail bloodpie.ai.ProviderError { message: pair.1.clone() } }
+            pair.0.clone()
+        },
+        .Err(_) => fail bloodpie.ai.ProviderError { message: "Proxy sent an event that is not valid JSON" },
+    }
+}
+
+/// Returns (text to show, what is wrong with the event); one of them is "".
+priv fn fold_step(mut fold: Fold, data: str) -> (str, str) fails { std.json.Bad } {
+    let ev = std.json.Cursor.new(std.bytes.of_str(data.clone()).view_of())
+    let kind = ev.opt_str("type")? ?? ""
+    let at = ev.opt_u64("contentIndex")? ?? 0
+    match kind {
+        "text_start" => { put_block(mut fold, at, Block { kind: "text" }); ("", "") },
+        "text_delta" => {
+            let b = block_at(fold, at)
+            if b.kind != "text" { return ("", "Received text_delta for non-text content") }
+            let delta = ev.opt_str("delta")? ?? ""
+            b.text.push(delta.clone())
+            put_block(mut fold, at, b)
+            (delta, "")
+        },
+        "text_end" => {
+            let b = block_at(fold, at)
+            if b.kind != "text" { return ("", "Received text_end for non-text content") }
+            b.signature = ev.opt_str("contentSignature")? ?? ""
+            put_block(mut fold, at, b)
+            ("", "")
+        },
+        "thinking_start" => { put_block(mut fold, at, Block { kind: "thinking" }); ("", "") },
+        "thinking_delta" => {
+            let b = block_at(fold, at)
+            if b.kind != "thinking" { return ("", "Received thinking_delta for non-thinking content") }
+            b.text.push(ev.opt_str("delta")? ?? "")
+            put_block(mut fold, at, b)
+            ("", "")
+        },
+        "thinking_end" => {
+            let b = block_at(fold, at)
+            if b.kind != "thinking" { return ("", "Received thinking_end for non-thinking content") }
+            b.signature = ev.opt_str("contentSignature")? ?? ""
+            put_block(mut fold, at, b)
+            ("", "")
+        },
+        "toolcall_start" => {
+            put_block(mut fold, at, Block { kind: "toolCall", id: ev.opt_str("id")? ?? "", name: ev.opt_str("toolName")? ?? "" })
+            ("", "")
+        },
+        "toolcall_delta" => {
+            let b = block_at(fold, at)
+            if b.kind != "toolCall" { return ("", "Received toolcall_delta for non-toolCall content") }
+            b.text.push(ev.opt_str("delta")? ?? "")
+            put_block(mut fold, at, b)
+            ("", "")
+        },
+        "toolcall_end" => {
+            let b = block_at(fold, at)
+            // Pi passes over an end that names no tool call.
+            if b.kind != "toolCall" { return ("", "") }
+            if ev.get_field("toolCall")? is .Some(call) {
+                b.id = call.opt_str("id")? ?? b.id.clone()
+                b.name = call.opt_str("name")? ?? b.name.clone()
+                if call.get_field("arguments")? is .Some(args) { b.text = raw_of(args)? }
+                b.signature = call.opt_str("thoughtSignature")? ?? b.signature.clone()
+            }
+            put_block(mut fold, at, b)
+            ("", "")
+        },
+        "done" => {
+            fold.stop = ev.opt_str("reason")? ?? "stop"
+            if ev.get_field("usage")? is .Some(u) { fold.usage = bloodpie.providers.pi_usage_of(u) }
+            fold.provider_level = ev.opt_str("providerThinkingLevel")? ?? ""
+            fold.ended = true
+            ("", "")
+        },
+        "error" => {
+            fold.stop = ev.opt_str("reason")? ?? "error"
+            fold.error_message = ev.opt_str("errorMessage")? ?? ""
+            if ev.get_field("usage")? is .Some(u) { fold.usage = bloodpie.providers.pi_usage_of(u) }
+            fold.provider_level = ev.opt_str("providerThinkingLevel")? ?? ""
+            fold.ended = true
+            ("", "")
+        },
+        // "start" and anything this version does not know change nothing.
+        _ => ("", ""),
+    }
+}
+
+/// Applies one line of the proxy's answer (Pi `processLine`): only lines that
+/// begin with "data: " and hold something count.
+pub fn fold_line(mut fold: Fold, line: str) -> str fails { bloodpie.ai.ProviderError } {
+    if !line.starts_with("data: ") { return "" }
+    let data = line[6..line.len()].trim().clone()
+    if data.is_empty() { return "" }
+    fold_event(mut fold, data)?
+}
+
+/// The assistant message the events add up to.
+pub fn fold_message(fold: Fold, model: bloodpie.ai.Model) -> bloodpie.ai.Message {
+    let content: Vec<bloodpie.ai.Content> = []
+    for b in fold.blocks {
+        match b.kind {
+            "text" => content.push(move bloodpie.ai.Content.Text(b.text.clone())),
+            "thinking" => content.push(move bloodpie.ai.Content.Thinking { text: b.text.clone(), signature: b.signature.clone() }),
+            "toolCall" => content.push(move bloodpie.ai.Content.ToolCall { id: b.id.clone(), name: b.name.clone(), arguments: if b.text.trim().is_empty() { "{}" } else { b.text.clone() }, thought_sig: b.signature.clone() }),
+            _ => {}
+        }
+    }
+    let stop = match fold.stop {
+        "length" => bloodpie.ai.StopReason.Length,
+        "toolUse" => bloodpie.ai.StopReason.ToolUse,
+        "aborted" => bloodpie.ai.StopReason.Aborted,
+        "error" => bloodpie.ai.StopReason.Error,
+        _ => bloodpie.ai.StopReason.Stop,
+    }
+    let m = bloodpie.ai.Message { role: .Assistant, content, stop, error_message: fold.error_message.clone(), usage: fold.usage.clone() }
+    bloodpie.ai.stamp_provenance(move m, move model.clone())
+}
+
+/// The request body Pi's proxy server expects: the model, the transcript with
+/// the system prompt and tools on its first message, and the options that may
+/// travel (Pi `buildProxyRequestOptions`).
+pub fn request_json(model: bloodpie.ai.Model, system: str, messages: Vec<bloodpie.ai.Message>, tools: Vec<bloodpie.ai.ToolDecl>, opts: bloodpie.ai.Options, now_ms: u64) -> str {
+    let decls: Vec<str> = []
+    for t in tools {
+        let params = t.parameters_json.trim().clone()
+        let pj = if params.starts_with("{") { params } else { "{}" }
+        decls.push(move "{\"name\":\"${bloodpie.rpc.esc(t.name.clone())}\",\"description\":\"${bloodpie.rpc.esc(t.description.clone())}\",\"parameters\":$pj}".clone())
+    }
+    let added = if decls.is_empty() { "" } else { ",\"toolsAdded\":[${std.text.join(decls, ",")}]" }
+    let parts: Vec<str> = ["{\"role\":\"system\",\"content\":\"${bloodpie.rpc.esc(system.clone())}\"$added,\"timestamp\":$now_ms}".clone()]
+    for m in messages {
+        let ts = if m.timestamp > 0 { m.timestamp } else { now_ms }
+        if m.role is .System {
+            parts.push(move "{\"role\":\"system\",\"content\":\"${bloodpie.rpc.esc(bloodpie.ai.message_text(m.clone()))}\",\"timestamp\":$ts}".clone())
+        } else {
+            parts.push(move bloodpie.rpc.message_json(m.clone(), m.provider.clone(), m.response_model.clone(), ts))
+        }
+    }
+    let options: Vec<str> = []
+    if opts.temperature > 0.0 { options.push(move "\"temperature\":${opts.temperature}".clone()) }
+    if opts.max_tokens > 0 { options.push(move "\"maxTokens\":${opts.max_tokens}".clone()) }
+    let level = bloodpie.ai.effort_name(opts.thinking)
+    if !level.is_empty() { options.push(move "\"reasoning\":\"$level\"".clone()) }
+    if !opts.session_id.is_empty() { options.push(move "\"sessionId\":\"${bloodpie.rpc.esc(opts.session_id.clone())}\"".clone()) }
+    if opts.thinking_budgets is .Some(b) { options.push(move "\"thinkingBudgets\":{\"minimal\":${b.minimal},\"low\":${b.low},\"medium\":${b.medium},\"high\":${b.high}}".clone()) }
+    "{\"model\":${bloodpie.rpc.model_json(model.clone())},\"context\":{\"messages\":[${std.text.join(parts, ",")}]},\"options\":{${std.text.join(options, ",")}}}"
+}
+
+priv fn status_text(status: u16) -> str {
+    match status {
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        402 => "Payment Required",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        413 => "Payload Too Large",
+        422 => "Unprocessable Entity",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        _ => "",
+    }
+}
+
+/// Pi's text for a refused request: the `error` field of a JSON body when
+/// there is one, else the status.
+pub fn refusal_text(status: u16, body: str) -> str {
+    let named: Option<str> = try {
+        let cur = std.json.Cursor.new(std.bytes.of_str(body.clone()).view_of())
+        cur.opt_str("error")? ?? ""
+    }
+    let said = named ?? ""
+    if !said.is_empty() { return "Proxy error: $said" }
+    let phrase = status_text(status)
+    if phrase.is_empty() { "Proxy error: $status" } else { "Proxy error: $status $phrase" }
+}
+
+priv fn stopped(opts: bloodpie.ai.Options) -> bool needs { std.tasks.Tasks } {
+    opts.abort is .Some(tok) && tok.is_cancelled()
+}
+
+/// Sends one request through the proxy and rebuilds the reply. With `live`
+/// the text is handed to `Deltas` as it arrives.
+pub fn proxy_stream(proxy_url: str, auth_token: str, model: bloodpie.ai.Model, system: str, messages: Vec<bloodpie.ai.Message>, tools: Vec<bloodpie.ai.ToolDecl>, opts: bloodpie.ai.Options, live: bool) -> bloodpie.ai.Message needs { http.Client, bloodpie.ai.Deltas, std.sys.Clock, std.tasks.Tasks } fails { bloodpie.ai.ProviderError } {
+    let body = request_json(model, system, messages, tools, opts, bloodpie.cli.now_ms())
+    let plain = http.ClientRequest.post("$proxy_url/api/stream").with_json_body(body).with_timeout(http.ClientTimeout.streaming())
+    let req = match try plain.with_bearer(auth_token.clone()) {
+        .Ok(r) => r,
+        .Err(_) => fail bloodpie.ai.ProviderError { message: "Proxy error: the auth token cannot be sent as a header" },
+    }
+    let opened = http.Client.open(req) catch {
+        e => fail bloodpie.ai.ProviderError { message: http.ClientError.describe(e) },
+    }
+    let parts = opened.into_parts()
+    let status = parts.0
+    let handle = parts.2
+    if status < 200 || status >= 300 {
+        let refused: Vec<u8> = []
+        loop (n: u64 = 0) {
+            // A refusal that cannot be read to its end is reported with what did arrive.
+            let got: Option<http.ClientBodyChunk> = try http.Client.read_body(mut handle, 4096)
+            let .Some(chunk) = move got else { break }
+            for b in chunk.data { refused.push(move b) }
+            if chunk.done || n > 16 { break }
+            continue(n + 1)
+        }
+        http.BodyHandle.close_quiet(move handle)
+        fail bloodpie.ai.ProviderError { message: refusal_text(status, std.text.from_utf8_lossy(refused.view_of())) }
+    }
+    let fold = Fold {}
+    // Bytes of the line not yet closed by a newline.
+    let pending: Vec<u8> = []
+    let problem = ""
+    let aborted = false
+    loop {
+        if stopped(opts) { aborted = true; break }
+        let chunk = http.Client.read_body(mut handle, 8192) catch {
+            e => {
+                if stopped(opts) { aborted = true } else { problem = http.ClientError.describe(e) }
+                break
+            },
+        }
+        if stopped(opts) { aborted = true; break }
+        for b in chunk.data {
+            if b != 10 { pending.push(move b); continue }
+            let line = std.text.from_utf8_lossy(pending.view_of())
+            pending.clear()
+            match try fold_line(mut fold, line) {
+                .Ok(shown) => if live && !shown.is_empty() { bloodpie.ai.Deltas.delta(shown) },
+                .Err(e) => { problem = e.message.clone(); break },
+            }
+        }
+        if !problem.is_empty() || chunk.done { break }
+    }
+    http.BodyHandle.close_quiet(move handle)
+    // The last event may come without a closing newline.
+    if !aborted && problem.is_empty() && !pending.is_empty() {
+        match try fold_line(mut fold, std.text.from_utf8_lossy(pending.view_of())) {
+            .Ok(shown) => if live && !shown.is_empty() { bloodpie.ai.Deltas.delta(shown) },
+            .Err(e) => problem = e.message.clone(),
+        }
+    }
+    if aborted {
+        fold.stop = "aborted"
+        fold.error_message = "Request aborted by user"
+        return fold_message(fold, model)
+    }
+    if !problem.is_empty() { fail bloodpie.ai.ProviderError { message: problem } }
+    if !fold.ended { fail bloodpie.ai.ProviderError { message: "Connection closed by proxy server before the response completed" } }
+    if fold.stop == "error" { fail bloodpie.ai.ProviderError { message: if fold.error_message.is_empty() { "Proxy error: the provider failed" } else { fold.error_message.clone() } } }
+    fold_message(fold, model)
+}
+
+/// Model calls through a stream proxy (Pi `streamProxy`). `proxy_url` is the
+/// server, without `/api/stream`; `auth_token` is sent as a bearer token.
+pub layer StreamProxy(proxy_url: str, auth_token: str): bloodpie.ai.Transport needs { http.Client, bloodpie.ai.Deltas, std.sys.Clock, std.tasks.Tasks } {
+    fn complete(model: bloodpie.ai.Model, system: str, messages: Vec<bloodpie.ai.Message>, tools: Vec<bloodpie.ai.ToolDecl>, opts: bloodpie.ai.Options) -> bloodpie.ai.Message fails { bloodpie.ai.ProviderError } {
+        proxy_stream(proxy_url, auth_token, model, system, messages, tools, opts, false)?
+    }
+    fn stream(model: bloodpie.ai.Model, system: str, messages: Vec<bloodpie.ai.Message>, tools: Vec<bloodpie.ai.ToolDecl>, opts: bloodpie.ai.Options) -> bloodpie.ai.Message fails { bloodpie.ai.ProviderError } {
+        proxy_stream(proxy_url, auth_token, model, system, messages, tools, opts, true)?
+    }
+}
+
+/// The transport already in place, or the stream proxy when one is configured.
+/// Put it after the usual transport in a `provide` list; with an empty
+/// `proxy_url` every call goes to that transport untouched.
+pub layer Routed(proxy_url: str, auth_token: str): bloodpie.ai.Transport needs { bloodpie.ai.Transport, http.Client, bloodpie.ai.Deltas, std.sys.Clock, std.tasks.Tasks } {
+    fn complete(model: bloodpie.ai.Model, system: str, messages: Vec<bloodpie.ai.Message>, tools: Vec<bloodpie.ai.ToolDecl>, opts: bloodpie.ai.Options) -> bloodpie.ai.Message fails { bloodpie.ai.ProviderError } {
+        if proxy_url.is_empty() { return bloodpie.ai.Transport.complete(model, system, messages, tools, opts)? }
+        proxy_stream(proxy_url, auth_token, model, system, messages, tools, opts, false)?
+    }
+    fn stream(model: bloodpie.ai.Model, system: str, messages: Vec<bloodpie.ai.Message>, tools: Vec<bloodpie.ai.ToolDecl>, opts: bloodpie.ai.Options) -> bloodpie.ai.Message fails { bloodpie.ai.ProviderError } {
+        if proxy_url.is_empty() { return bloodpie.ai.Transport.stream(model, system, messages, tools, opts)? }
+        proxy_stream(proxy_url, auth_token, model, system, messages, tools, opts, true)?
+    }
+}
+
+/// The stream proxy to use, when one is configured: `BLOODPIE_STREAM_PROXY_URL`
+/// (or `PI_STREAM_PROXY_URL`) and its token in `BLOODPIE_STREAM_PROXY_TOKEN`
+/// (or `PI_STREAM_PROXY_TOKEN`). Returns (url, token); the url is "" when none is set.
+pub fn configured() -> (str, str) needs { std.sys.Env } {
+    let url = std.sys.Env.var("BLOODPIE_STREAM_PROXY_URL") ?? std.sys.Env.var("PI_STREAM_PROXY_URL") ?? ""
+    let token = std.sys.Env.var("BLOODPIE_STREAM_PROXY_TOKEN") ?? std.sys.Env.var("PI_STREAM_PROXY_TOKEN") ?? ""
+    (url.trim().clone(), token.trim().clone())
+}
+
+/// Test sink that keeps the text deltas in the order they arrive.
+priv layer Shown(said: std.sync.Shared<std.sync.Mutex<Vec<str>>>): bloodpie.ai.Deltas {
+    fn delta(text: str) {
+        std.sync.Shared.with_mutex<Vec<str>, ()>(said, { mut v => v.push(move text.clone()) })
+    }
+    fn event(kind: str, text: str) {}
+}
+
+priv fn script() -> str {
+    let lines: Vec<str> = [
+        "data: {\"type\":\"start\"}",
+        "data: {\"type\":\"thinking_start\",\"contentIndex\":0}",
+        "data: {\"type\":\"thinking_delta\",\"contentIndex\":0,\"delta\":\"Let me \"}",
+        "data: {\"type\":\"thinking_delta\",\"contentIndex\":0,\"delta\":\"look.\"}",
+        "data: {\"type\":\"thinking_end\",\"contentIndex\":0,\"contentSignature\":\"sig-1\"}",
+        "data: {\"type\":\"text_start\",\"contentIndex\":1}",
+        "data: {\"type\":\"text_delta\",\"contentIndex\":1,\"delta\":\"Reading \"}",
+        ": a comment line, passed over",
+        "",
+        "data: {\"type\":\"text_delta\",\"contentIndex\":1,\"delta\":\"the file\u{2026}\"}",
+        "data: {\"type\":\"text_end\",\"contentIndex\":1}",
+        "data: {\"type\":\"toolcall_start\",\"contentIndex\":2,\"id\":\"call-1\",\"toolName\":\"read\"}",
+        "data: {\"type\":\"toolcall_delta\",\"contentIndex\":2,\"delta\":\"{\\\"path\\\":\"}",
+        "data: {\"type\":\"toolcall_delta\",\"contentIndex\":2,\"delta\":\"\\\"/a.txt\\\"}\"}",
+        "data: {\"type\":\"toolcall_end\",\"contentIndex\":2,\"toolCall\":{\"type\":\"toolCall\",\"id\":\"call-1\",\"name\":\"read\",\"arguments\":{\"path\":\"/a.txt\"}}}",
+        "data: {\"type\":\"done\",\"reason\":\"toolUse\",\"usage\":{\"input\":12,\"output\":7,\"cacheRead\":3,\"cacheWrite\":0,\"totalTokens\":22,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}}}",
+    ]
+    std.text.join(lines, "\n")
+}
+
+test "a scripted proxy stream is rebuilt into the assistant message" {
+    let said = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move said)
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.tasks.PoolTasks, Shown(said), StreamProxy("https://genai.example.test", "token-for-tests") } {
+        // The answer arrives in small pieces that cut lines and characters apart.
+        http.ClientStubCtrl.set_chunk_size(7)
+        http.ClientStubCtrl.on_post("/api/stream", 200, script())
+        let model = bloodpie.ai.Model { id: "relay-1", name: "Relay", provider: "relay", api: .AnthropicMessages, reasoning: true }
+        let history: Vec<bloodpie.ai.Message> = [bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text("read the file")] }]
+        let tools: Vec<bloodpie.ai.ToolDecl> = [bloodpie.ai.ToolDecl { name: "read", description: "Read a file", parameters_json: "{\"type\":\"object\"}" }]
+        let reply = bloodpie.ai.Transport.stream(model, "Be brief.", history, tools, bloodpie.ai.Options { thinking: .High, session_id: "s-1", max_tokens: 900 })?
+        // The message is what the events add up to, in block order.
+        assert reply.content.len() == 3
+        assert reply.content[0] == bloodpie.ai.Content.Thinking { text: "Let me look.", signature: "sig-1" }
+        assert reply.content[1] == bloodpie.ai.Content.Text("Reading the file\u{2026}")
+        assert reply.content[2] == bloodpie.ai.Content.ToolCall { id: "call-1", name: "read", arguments: "{\"path\":\"/a.txt\"}" }
+        assert reply.stop == .ToolUse
+        assert reply.usage.input == 12 && reply.usage.output == 7 && reply.usage.cache_read == 3 && reply.usage.total == 22
+        assert reply.provider == "relay"
+        // Text was shown as it arrived; thinking and arguments were not.
+        let shown = std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(said, { mut v => v.clone() })
+        assert shown == ["Reading ", "the file\u{2026}"]
+        // One POST to <url>/api/stream with the bearer token and Pi's body.
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1
+        assert sent[0].url == "https://genai.example.test/api/stream"
+        assert sent[0].headers.get("authorization") == .Some("Bearer token-for-tests")
+        // A JSON body is what makes the client send `Content-Type: application/json`.
+        if sent[0].body is .Json { data: body } {
+            assert body.starts_with("{\"model\":{\"id\":\"relay-1\"")
+            assert body.contains("\"context\":{\"messages\":[{\"role\":\"system\",\"content\":\"Be brief.\",\"toolsAdded\":[{\"name\":\"read\",\"description\":\"Read a file\",\"parameters\":{\"type\":\"object\"}}],")
+            assert body.contains("{\"role\":\"user\",\"content\":\"read the file\",")
+            assert body.ends_with("\"options\":{\"maxTokens\":900,\"reasoning\":\"high\",\"sessionId\":\"s-1\"}}")
+            // The provider key never travels: the proxy holds it.
+            assert !body.contains("apiKey") && !body.contains("api_key")
+        } else { assert false }
+    }
+}
+
+test "the buffered form gives the same message and shows nothing" {
+    let said = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move said)
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.tasks.PoolTasks, Shown(said), StreamProxy("https://genai.example.test", "token-for-tests") } {
+        // No newline after the last event.
+        http.ClientStubCtrl.on_post("/api/stream", 200, "data: {\"type\":\"text_start\",\"contentIndex\":0}\r\ndata: {\"type\":\"text_delta\",\"contentIndex\":0,\"delta\":\"hello\"}\r\ndata: {\"type\":\"done\",\"reason\":\"stop\",\"usage\":{\"input\":1,\"output\":1,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":2}}")
+        let model = bloodpie.ai.Model { id: "relay-1", name: "Relay", provider: "relay", api: .AnthropicMessages }
+        let reply = bloodpie.ai.Transport.complete(model, "sys", [], [], bloodpie.ai.Options {})?
+        assert bloodpie.ai.message_text(reply) == "hello" && reply.stop == .Stop && reply.usage.total == 2
+        assert std.sync.Shared.with_mutex<Vec<str>, u64>(said, { mut v => v.len() }) == 0
+        if http.ClientStubCtrl.requests()[0].body is .Json { data: body } {
+            assert body.ends_with("\"options\":{}}")
+        } else { assert false }
+    }
+}
+
+priv fn failure_of(body: str, status: u16) -> str needs { http.Client, http.ClientStubCtrl, bloodpie.ai.Deltas, std.sys.Clock, bloodpie.ai.Transport } {
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.on_post("/api/stream", status, body)
+    let model = bloodpie.ai.Model { id: "relay-1", name: "Relay", provider: "relay", api: .AnthropicMessages }
+    match try bloodpie.ai.Transport.stream(model, "sys", [], [], bloodpie.ai.Options {}) {
+        .Ok(_) => "no failure",
+        .Err(e) => e.message.clone(),
+    }
+}
+
+test "proxy failures are reported in Pi's words" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.tasks.PoolTasks, bloodpie.ai.NoDeltas, StreamProxy("https://genai.example.test", "token-for-tests") } {
+        // The server refuses: its own `error` text when it gives one, else the status.
+        assert failure_of("{\"error\":\"quota used up\"}", 429) == "Proxy error: quota used up"
+        assert failure_of("<html>nope</html>", 401) == "Proxy error: 401 Unauthorized"
+        assert failure_of("", 599) == "Proxy error: 599"
+        // The stream ends without a closing event.
+        assert failure_of("data: {\"type\":\"text_start\",\"contentIndex\":0}\ndata: {\"type\":\"text_delta\",\"contentIndex\":0,\"delta\":\"half\"}\n", 200) == "Connection closed by proxy server before the response completed"
+        // The provider behind the proxy failed.
+        assert failure_of("data: {\"type\":\"error\",\"reason\":\"error\",\"errorMessage\":\"overloaded\",\"usage\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0}}\n", 200) == "overloaded"
+        // Events that do not fit the block they name.
+        assert failure_of("data: {\"type\":\"text_delta\",\"contentIndex\":0,\"delta\":\"x\"}\n", 200) == "Received text_delta for non-text content"
+        assert failure_of("data: {\"type\":\"thinking_start\",\"contentIndex\":0}\ndata: {\"type\":\"text_end\",\"contentIndex\":0}\n", 200) == "Received text_end for non-text content"
+        assert failure_of("data: {\"type\":\"text_start\",\"contentIndex\":0}\ndata: {\"type\":\"thinking_delta\",\"contentIndex\":0,\"delta\":\"x\"}\n", 200) == "Received thinking_delta for non-thinking content"
+        assert failure_of("data: {\"type\":\"text_start\",\"contentIndex\":0}\ndata: {\"type\":\"thinking_end\",\"contentIndex\":0}\n", 200) == "Received thinking_end for non-thinking content"
+        assert failure_of("data: {\"type\":\"text_start\",\"contentIndex\":0}\ndata: {\"type\":\"toolcall_delta\",\"contentIndex\":0,\"delta\":\"x\"}\n", 200) == "Received toolcall_delta for non-toolCall content"
+        assert failure_of("data: not json\n", 200) == "Proxy sent an event that is not valid JSON"
+    }
+}
+
+test "an aborted proxy request returns what had arrived, marked aborted" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.tasks.PoolTasks, bloodpie.ai.NoDeltas, StreamProxy("https://genai.example.test", "token-for-tests") } {
+        http.ClientStubCtrl.on_post("/api/stream", 200, script())
+        let source = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move source)
+        source.cancel()
+        let model = bloodpie.ai.Model { id: "relay-1", name: "Relay", provider: "relay", api: .AnthropicMessages }
+        let reply = bloodpie.ai.Transport.stream(model, "sys", [], [], bloodpie.ai.Options { abort: .Some(source.token()) })?
+        assert reply.stop == .Aborted && reply.error_message == "Request aborted by user"
+    }
+}
+
+test "a tool call end that names another block is passed over, and unknown events too" {
+    let fold = Fold {}
+    assert fold_line(mut fold, "data: {\"type\":\"text_start\",\"contentIndex\":0}")? == ""
+    assert fold_line(mut fold, "data: {\"type\":\"toolcall_end\",\"contentIndex\":0,\"toolCall\":{\"type\":\"toolCall\",\"id\":\"x\",\"name\":\"y\",\"arguments\":{}}}")? == ""
+    assert fold_line(mut fold, "data: {\"type\":\"something_new\",\"contentIndex\":0}")? == ""
+    assert fold_line(mut fold, "event: ping")? == ""
+    assert fold_line(mut fold, "data:   ")? == ""
+    assert fold_line(mut fold, "data: {\"type\":\"text_delta\",\"contentIndex\":0,\"delta\":\"kept\"}")? == "kept"
+    // A tool call whose arguments only arrived as deltas keeps them.
+    assert fold_line(mut fold, "data: {\"type\":\"toolcall_start\",\"contentIndex\":3,\"id\":\"c\",\"toolName\":\"ls\"}")? == ""
+    assert fold_line(mut fold, "data: {\"type\":\"toolcall_delta\",\"contentIndex\":3,\"delta\":\"{\\\"path\\\":\\\"/\\\"}\"}")? == ""
+    assert fold_line(mut fold, "data: {\"type\":\"done\",\"reason\":\"length\",\"usage\":{\"input\":1,\"output\":2,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":3}}")? == ""
+    let m = fold_message(fold, bloodpie.ai.Model { id: "relay-1", name: "Relay", provider: "relay", api: .AnthropicMessages })
+    // Positions nothing was started at leave no block behind.
+    assert m.content.len() == 2
+    assert m.content[0] == bloodpie.ai.Content.Text("kept")
+    assert m.content[1] == bloodpie.ai.Content.ToolCall { id: "c", name: "ls", arguments: "{\"path\":\"/\"}" }
+    assert m.stop == .Length
+}
+
+test "the proxy is configured from the environment" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("PI_STREAM_PROXY_URL", "https://pi.example.test"), ("PI_STREAM_PROXY_TOKEN", "t-pi")])?) } {
+        let found = configured()
+        assert found.0 == "https://pi.example.test" && found.1 == "t-pi"
+    }
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("PI_STREAM_PROXY_URL", "https://pi.example.test"), ("BLOODPIE_STREAM_PROXY_URL", " https://own.example.test "), ("BLOODPIE_STREAM_PROXY_TOKEN", "t-own")])?) } {
+        let found = configured()
+        assert found.0 == "https://own.example.test" && found.1 == "t-own"
+    }
+    provide { std.sys.Env.Empty } {
+        assert configured().0 == ""
+    }
+}
+
+test "the routed transport uses the proxy only when one is configured" {
+    let short = "data: {\"type\":\"text_start\",\"contentIndex\":0}\ndata: {\"type\":\"text_delta\",\"contentIndex\":0,\"delta\":\"through the proxy\"}\ndata: {\"type\":\"done\",\"reason\":\"stop\",\"usage\":{\"input\":1,\"output\":1,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":2}}\n"
+    let model = bloodpie.ai.Model { id: "faux-1", name: "Faux", provider: "faux", api: .PiMessages }
+    let history: Vec<bloodpie.ai.Message> = [bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text("hello")] }]
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.tasks.PoolTasks, bloodpie.ai.NoDeltas, bloodpie.ai.Faux, Routed("", "") } {
+        http.ClientStubCtrl.on_post("/api/stream", 200, short.clone())
+        let reply = bloodpie.ai.Transport.stream(model.clone(), "sys", history.clone(), [], bloodpie.ai.Options {})?
+        assert bloodpie.ai.message_text(reply) == "faux(faux-1): hello"
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.tasks.PoolTasks, bloodpie.ai.NoDeltas, bloodpie.ai.Faux, Routed("https://genai.example.test", "token-for-tests") } {
+        http.ClientStubCtrl.on_post("/api/stream", 200, short.clone())
+        let reply = bloodpie.ai.Transport.stream(model.clone(), "sys", history.clone(), [], bloodpie.ai.Options {})?
+        assert bloodpie.ai.message_text(reply) == "through the proxy"
+        assert http.ClientStubCtrl.request_count() == 1
+        let buffered = bloodpie.ai.Transport.complete(model, "sys", history, [], bloodpie.ai.Options {})?
+        assert bloodpie.ai.message_text(buffered) == "through the proxy"
+    }
+}

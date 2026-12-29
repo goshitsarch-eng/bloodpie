@@ -41,7 +41,12 @@ pub struct PkgResources {
 }
 
 pub fn is_source_form(s: str) -> bool {
-    s.starts_with("npm:") || s.starts_with("git:") || s.starts_with("https://") || s.starts_with("http://")
+    s.starts_with("npm:") || s.starts_with("git:") || is_git_url(s)
+}
+
+/// A git remote written as a URL (Pi also takes `ssh://` and `git://`).
+priv fn is_git_url(s: str) -> bool {
+    s.starts_with("https://") || s.starts_with("http://") || s.starts_with("ssh://") || s.starts_with("git://")
 }
 
 /// npm package name from a spec (`@scope/name@1.2` -> `@scope/name`).
@@ -80,7 +85,7 @@ pub fn parse_source(source: str, base_dir: str) -> PkgDecl {
         d.name = npm_name(d.spec.clone())
         return d
     }
-    let git_body = if source.starts_with("git:") { source[4..source.len()].clone() } else if source.starts_with("https://") || source.starts_with("http://") { source.clone() } else { "".clone() }
+    let git_body = if is_git_url(source) { source.clone() } else if source.starts_with("git:") { source[4..source.len()].clone() } else { "".clone() }
     if !git_body.is_empty() {
         d.kind = .Git
         // ref = trailing @ref after the host/path (last @ not part of scheme)
@@ -90,7 +95,7 @@ pub fn parse_source(source: str, base_dir: str) -> PkgDecl {
             let cand = git_body[at + 1..git_body.len()].clone()
             if !cand.contains("/") && !cand.contains(":") { d.git_ref = cand; url_part = git_body[0..at].clone() }
         }
-        d.git_url = if url_part.starts_with("http") || url_part.starts_with("file://") || url_part.starts_with("git@") || url_part.starts_with("/") { url_part } else { "https://$url_part" }
+        d.git_url = if is_git_url(url_part) || url_part.starts_with("file://") || url_part.starts_with("git@") || url_part.starts_with("/") { url_part } else { "https://$url_part" }
         d.name = d.git_url.clone()
         return d
     }
@@ -260,6 +265,98 @@ test "package sources and glob" {
     assert glob_match("a?c", "abc") && !glob_match("a?c", "a/c")
 }
 
+test "git remotes as URLs, and package folders that stay inside the agent folder" {
+    let s = parse_source("ssh://git@github.com/user/repo", "/cfg")
+    assert s.kind is .Git && s.git_url == "ssh://git@github.com/user/repo" && s.git_ref.is_empty()
+    assert install_dir("/a", s) == "/a/git/git_github.com/user/repo"
+    assert parse_source("git://host/repo@v2", "/cfg").git_ref == "v2"
+    assert parse_source("git:git@github.com:user/repo", "/cfg").git_url == "git@github.com:user/repo"
+    assert managed_dir("/a", parse_source("npm:@scope/tool", "/cfg"))
+    assert managed_dir("/a", parse_source("git:github.com/user/repo", "/cfg"))
+    assert !managed_dir("/a", parse_source("git:../..", "/cfg"))
+    assert !managed_dir("/a", parse_source("npm:../../x", "/cfg"))
+    assert !managed_dir("/a", parse_source("npm:", "/cfg"))
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        let refused = ensure("/a", parse_source("git:../..", "/cfg"), "update", false, "")
+        assert !refused.1 && refused.2 == "not a package source: git:../.. (the address has a . or .. segment)"
+    }
+}
+
+test "a git ref or address that git would read as an option is refused" {
+    assert source_problem(parse_source("git:github.com/user/repo@v1.2.0", "/cfg")).is_empty()
+    assert source_problem(parse_source("git:github.com/user/repo@0a1b2c3d", "/cfg")).is_empty()
+    assert source_problem(parse_source("https://github.com/user/repo", "/cfg")).is_empty()
+    assert source_problem(parse_source("git:git@github.com:user/repo", "/cfg")).is_empty()
+    assert source_problem(parse_source("git:/srv/git/repo", "/cfg")).is_empty()
+    let flag = parse_source("git:github.com/user/repo@--upload-pack=touch", "/cfg")
+    assert flag.git_ref == "--upload-pack=touch" && source_problem(flag) == "a ref cannot start with -"
+    assert source_problem(parse_source("git:github.com/user/repo@-f", "/cfg")) == "a ref cannot start with -"
+    assert source_problem(parse_source("git:github.com/user/repo@a..b", "/cfg")) == "the ref is not a branch, a tag or a commit"
+    assert source_problem(parse_source("git:github.com/user/repo@v1 x", "/cfg")) == "the ref is not a branch, a tag or a commit"
+    assert source_problem(parse_source("ssh://-oProxyCommand=x/user/repo", "/cfg")) == "a user or host name cannot start with -"
+    assert source_problem(parse_source("ssh://-oProxyCommand=x@host/user/repo", "/cfg")) == "a user or host name cannot start with -"
+    assert source_problem(parse_source("https://user@-host/repo", "/cfg")) == "a user or host name cannot start with -"
+    assert source_problem(parse_source("https:///user/repo", "/cfg")) == "the address has no host"
+    assert source_problem(parse_source("https://host/a repo", "/cfg")) == "the address has a space, a control character or a backslash"
+    // Neither git nor npm is run for a refused source: the folder is never made.
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        let refused = ensure("/a", flag, "install", false, "")
+        assert !refused.1 && refused.2 == "not a package source: git:github.com/user/repo@--upload-pack=touch (a ref cannot start with -)"
+        assert !(std.sys.Fs.exists("/a/git") ?? false)
+    }
+    // Options end before the address and the folder; a ref is followed by `--`, which makes it a revision.
+    assert std.text.join(git_clone_args("https://h/r", "/a/git/h/r"), " ") == "clone -- https://h/r /a/git/h/r"
+    assert std.text.join(git_checkout_args("/a/git/h/r", "v1"), " ") == "-C /a/git/h/r checkout --force v1 --"
+    assert std.text.join(git_reset_args("/a/git/h/r", "origin/HEAD"), " ") == "-C /a/git/h/r reset --hard origin/HEAD --"
+}
+
+test "a git address cannot name a folder outside the package folders" {
+    assert source_problem(parse_source("git:github.com/user/../../../x", "/cfg")) == "the address has a . or .. segment"
+    assert source_problem(parse_source("https://github.com/user/./repo", "/cfg")) == "the address has a . or .. segment"
+    assert source_problem(parse_source("git:git@host:../../x", "/cfg")) == "the address has a . or .. segment"
+    // A segment that would only step sideways into another package's clone is refused too.
+    assert !managed_dir("/a", parse_source("git:evil.example/x/../../github.com/user/repo", "/cfg"))
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        let installed = ensure("/a", parse_source("git:github.com/user/../../../x", "/cfg"), "install", false, "")
+        assert !installed.1 && installed.2.starts_with("not a package source: ")
+        // The cache of `-e` sources is held to the same rule.
+        let tried = ensure_ephemeral("/a", "git:../../../../x", "/cfg", false, "")
+        assert !tried.1 && tried.2 == "not a package source: git:../../../../x (the address has a . or .. segment)"
+        let npm_tried = ensure_ephemeral("/a", "npm:../../../x", "/cfg", false, "")
+        assert !npm_tried.1 && npm_tried.2 == "not a package source: npm:../../../x (the name is not an npm package name)"
+        assert !(std.sys.Fs.exists("/a/tmp") ?? false)
+        // A path on this computer keeps its own folder below the git folder.
+        assert managed_dir("/a", parse_source("git:/srv/git/repo", "/cfg"))
+        assert below("/a/git", install_dir("/a", parse_source("git:/srv/git/repo", "/cfg")))
+    }
+}
+
+test "an npm source is a package name with a version, a range or a tag" {
+    for good in ["npm:tool", "npm:@scope/tool", "npm:tool@1.2.3", "npm:@scope/tool@^1.2.0", "npm:tool@latest", "npm:tool@>=1.0.0 <2.0.0", "npm:Tool_x.y~z@1.x"] {
+        assert source_problem(parse_source(good, "/cfg")).is_empty()
+    }
+    for bad in ["npm:", "npm:--global", "npm:-g", "npm:.hidden", "npm:a/b", "npm:@scope", "npm:@scope/a/b", "npm:/etc/x", "npm:../x", "npm:@../x", "npm:a b"] {
+        assert source_problem(parse_source(bad, "/cfg")) == "the name is not an npm package name"
+    }
+    // An address or a path after the name would install something other than the named package.
+    for other in ["npm:tool@https://example.com/x.tgz", "npm:tool@file:../x", "npm:tool@github:user/repo", "npm:tool@npm:other@1.0.0"] {
+        assert source_problem(parse_source(other, "/cfg")) == "what follows the name is not a version, a range or a tag"
+    }
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        let refused = ensure("/a", parse_source("npm:--global", "/cfg"), "install", false, "")
+        assert !refused.1 && refused.2 == "not a package source: npm:--global (the name is not an npm package name)"
+        assert !(std.sys.Fs.exists("/a/npm") ?? false)
+    }
+    // Pi's install options: npm's own configuration decides whether install scripts run.
+    let args = npm_install_args("/a/npm", "tool@1.2.3")
+    assert std.text.join(args.clone(), " ") == "install tool@1.2.3 --prefix /a/npm --legacy-peer-deps --no-audit --no-fund"
+    for arg in args { assert !arg.contains("ignore-scripts") }
+    // A scoped `-e` package installs into the folder its files are then read from.
+    let scoped = parse_source("npm:@scope/tool", "/cfg")
+    assert npm_root_of(ephemeral_dir("/a", scoped), scoped.name.clone()) == "/a/tmp/extensions/npm/_scope/tool"
+    assert npm_root_of(ephemeral_dir("/a", parse_source("npm:tool", "/cfg")), "tool") == "/a/tmp/extensions/npm/tool"
+}
+
 /// Directory a declaration installs into (local: the path itself).
 pub fn install_dir(agent_root: str, d: PkgDecl) -> str {
     match d.kind {
@@ -269,8 +366,151 @@ pub fn install_dir(agent_root: str, d: PkgDecl) -> str {
     }
 }
 
+/// Whether `dir` is a folder below `root` once `.` and `..` are resolved.
+priv fn below(root: str, dir: str) -> bool {
+    let parent = normalize_path(root.clone())
+    let child = normalize_path(dir.clone())
+    child.starts_with("$parent/") && child.len() > parent.len() + 1
+}
+
+/// Whether the folder a declaration installs into is one of Bloodpie's own
+/// package folders, and the declaration is one git and npm may be given
+/// (`source_problem`). A local package is used where it is, so it always is.
+pub fn managed_dir(agent_root: str, d: PkgDecl) -> bool {
+    if d.kind is .Local { return true }
+    if !source_problem(d.clone()).is_empty() { return false }
+    below(if d.kind is .Npm { "$agent_root/npm/node_modules" } else { "$agent_root/git" }, install_dir(agent_root, d))
+}
+
+/// A byte of an npm package name: a letter, a digit, `.`, `_`, `-` or `~`.
+priv fn name_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '.' || b == '_' || b == '-' || b == '~'
+}
+
+/// One part of an npm package name (the scope or the name): name bytes only,
+/// not starting with `.` or `-`. This leaves no `..`, no `/` and no option.
+priv fn npm_name_part(s: str) -> bool {
+    if s.is_empty() || s.starts_with(".") || s.starts_with("-") { return false }
+    for i in 0..s.len() { if !name_byte(s.byte(i)) { return false } }
+    true
+}
+
+/// A byte of an npm version, range or tag (`1.2.3`, `^1.2`, `>=1 <2`, `latest`).
+priv fn version_byte(b: u8) -> bool {
+    name_byte(b) || b == '^' || b == '<' || b == '>' || b == '=' || b == '*' || b == '+' || b == '|' || b == ' '
+}
+
+/// Why npm cannot be given this declaration, or "" when it can.
+priv fn npm_problem(d: PkgDecl) -> str {
+    let scoped = d.name.starts_with("@")
+    let bare = if scoped { d.name[1..d.name.len()].clone() } else { d.name.clone() }
+    let parts = bare.split("/")
+    let wanted: u64 = if scoped { 2 } else { 1 }
+    if parts.len() != wanted { return "the name is not an npm package name" }
+    for part in parts { if !npm_name_part(part) { return "the name is not an npm package name" } }
+    if !d.spec.starts_with(d.name) { return "the name is not an npm package name" }
+    if d.spec.len() == d.name.len() { return "" }
+    // After the name come `@` and a version, a range or a tag. An address or
+    // a path there would install something other than the named package.
+    if d.spec.byte(d.name.len()) != '@' { return "the name is not an npm package name" }
+    let version_at = d.name.len() + 1
+    for i in version_at..d.spec.len() {
+        if !version_byte(d.spec.byte(i)) { return "what follows the name is not a version, a range or a tag" }
+    }
+    ""
+}
+
+/// The part of a git address that names the user and the host: what stands
+/// between `://` and the next `/`, or before the `:` of `git@host:path`.
+/// Empty for a path on this computer.
+priv fn git_authority(url: str) -> str {
+    if url.starts_with("/") { return "" }
+    let scheme_end = url.find("://") ?? std.u64.MAX
+    if scheme_end == std.u64.MAX {
+        let colon = url.find(":") ?? url.len()
+        return url[0..colon].clone()
+    }
+    let after = url[scheme_end + 3..url.len()].clone()
+    let slash = after.find("/") ?? after.len()
+    after[0..slash].clone()
+}
+
+/// Why git cannot be given this declaration, or "" when it can.
+priv fn git_problem(d: PkgDecl) -> str {
+    if !d.git_ref.is_empty() {
+        // git reads a word that starts with `-` as an option.
+        if d.git_ref.starts_with("-") { return "a ref cannot start with -" }
+        if d.git_ref.starts_with(".") || d.git_ref.contains("..") { return "the ref is not a branch, a tag or a commit" }
+        for i in 0..d.git_ref.len() {
+            let b = d.git_ref.byte(i)
+            if !(std.text.is_ascii_alnum(b) || b == '.' || b == '_' || b == '-' || b == '+' || b == '/') { return "the ref is not a branch, a tag or a commit" }
+        }
+    }
+    if d.git_url.is_empty() || d.git_url.starts_with("-") { return "the address is not a git remote" }
+    for i in 0..d.git_url.len() {
+        let b = d.git_url.byte(i)
+        if b <= 32 || b == 127 || b == 92 { return "the address has a space, a control character or a backslash" }
+    }
+    // ssh takes a user or host name that starts with `-` as an option.
+    let authority = git_authority(d.git_url.clone())
+    let at = authority.rfind("@") ?? std.u64.MAX
+    let host = if at == std.u64.MAX { authority.clone() } else { authority[at + 1..authority.len()].clone() }
+    if authority.starts_with("-") || host.starts_with("-") { return "a user or host name cannot start with -" }
+    if host.is_empty() && !d.git_url.starts_with("/") && !d.git_url.starts_with("file://") { return "the address has no host" }
+    // The address names the clone folder, which must stay in its own place.
+    let folder = sanitize_git_path(d.git_url.clone())
+    for segment in folder.split("/") {
+        if segment == ".." || segment == "." { return "the address has a . or .. segment" }
+    }
+    ""
+}
+
+/// Why a declaration cannot be installed, or "" when it can. The name and
+/// version of an npm package and the address and ref of a git remote become
+/// arguments of npm and git and parts of a folder name, so each must be what
+/// it claims to be: nothing that reads as an option, and nothing that leads
+/// out of the package folders. A local package is used where it is.
+pub fn source_problem(d: PkgDecl) -> str {
+    match d.kind {
+        .Local => "",
+        .Npm => npm_problem(d),
+        .Git => git_problem(d),
+    }
+}
+
+/// `git clone` of a remote into a folder. `--` ends the options, so neither
+/// the address nor the folder can be read as one.
+pub fn git_clone_args(url: str, dir: str) -> Vec<str> {
+    ["clone", "--", url.clone(), dir.clone()]
+}
+
+/// `git checkout` of a branch, tag or commit in a clone. git reads what
+/// follows `--` as paths, so the `--` comes after the ref and makes it a
+/// revision; `source_problem` has refused a ref that starts with `-`.
+pub fn git_checkout_args(dir: str, target: str) -> Vec<str> {
+    ["-C", dir.clone(), "checkout", "--force", target.clone(), "--"]
+}
+
+/// `git reset --hard` to a branch, tag or commit, with `--` after it as in
+/// `git_checkout_args`.
+pub fn git_reset_args(dir: str, target: str) -> Vec<str> {
+    ["-C", dir.clone(), "reset", "--hard", target.clone(), "--"]
+}
+
+/// `npm install` of one package into a folder, with Pi's options. Whether
+/// install scripts run is left to npm's own configuration, as Pi leaves it.
+pub fn npm_install_args(npm_root: str, spec: str) -> Vec<str> {
+    ["install", spec.clone(), "--prefix", npm_root.clone(), "--legacy-peer-deps", "--no-audit", "--no-fund"]
+}
+
+/// The folder npm installs into for a package folder `<root>/node_modules/<name>`.
+priv fn npm_root_of(dir: str, name: str) -> str {
+    let tail = "/node_modules/$name"
+    if dir.ends_with(tail) { dir[0..dir.len() - tail.len()].clone() } else { bloodpie.coding.parent_dir(bloodpie.coding.parent_dir(dir.clone())) }
+}
+
 pub fn sanitize_git_path(url: str) -> str {
-    let s0 = url.replace("https://", "").replace("http://", "")
+    let s0 = url.replace("https://", "").replace("http://", "").replace("ssh://", "").replace("git://", "")
     let s1 = if s0.ends_with(".git") { s0[0..s0.len() - 4].clone() } else { s0 }
     s1.replace(":", "/").replace("@", "_")
 }
@@ -300,8 +540,19 @@ fn run_ok(program: str, args: Vec<str>, cwd: str) -> (bool, str) needs { std.sys
 /// Ensure a declaration is installed. Modes: "install" (fetch when missing),
 /// "update" (reconcile refs/specs), "check" (-e freshness: pinned specs and
 /// checked-out commit hashes skip). Offline keeps any cached copy.
+/// `dir_override` is the cache folder of an `-e` source (`ephemeral_dir`).
+/// A declaration `source_problem` objects to, or whose folder is not below
+/// its package folder, is refused before git or npm is run.
 pub fn ensure(agent_root: str, d: PkgDecl, mode: str, offline: bool, npm_command: str, dir_override: str = "") -> (str, bool, str) needs { std.sys.Fs, std.sys.Process } {
     let dir = if dir_override.is_empty() { install_dir(agent_root.clone(), d.clone()) } else { dir_override.clone() }
+    if !(d.kind is .Local) {
+        // Nothing reaches git or npm that reads as an option, and a source
+        // such as `git:../..` cannot make them work outside the package folders.
+        let problem = source_problem(d.clone())
+        if !problem.is_empty() { return (dir, false, "not a package source: ${d.source} ($problem)") }
+        let place = if !dir_override.is_empty() { "$agent_root/tmp/extensions" } else if d.kind is .Npm { "$agent_root/npm/node_modules" } else { "$agent_root/git" }
+        if !below(place, dir.clone()) { return (dir, false, "not a package source: ${d.source}") }
+    }
     match d.kind {
         .Local => {
             if dir_exists(dir.clone()) { (dir, true, "") } else { (dir, false, "local package not found: ${d.local_path}") }
@@ -312,9 +563,9 @@ pub fn ensure(agent_root: str, d: PkgDecl, mode: str, offline: bool, npm_command
                 if offline { return (dir, false, "offline and not cached: ${d.source}") }
                 let parent = bloodpie.coding.parent_dir(dir.clone())
                 let _md = std.sys.Fs.make_dir_all(parent) catch { std.sys.IoError { .. } => return (dir, false, "could not create package directory") }
-                let r = run_ok("git", ["clone", d.git_url.clone(), dir.clone()], "")
+                let r = run_ok("git", git_clone_args(d.git_url.clone(), dir.clone()), "")
                 if !r.0 { return (dir, false, "git clone failed for ${d.source}: ${r.1}") }
-                if !d.git_ref.is_empty() { let c2 = run_ok("git", ["-C", dir.clone(), "checkout", "--force", d.git_ref.clone()], ""); if !c2.0 { return (dir, false, "git checkout ${d.git_ref} failed: ${c2.1}") } }
+                if !d.git_ref.is_empty() { let c2 = run_ok("git", git_checkout_args(dir.clone(), d.git_ref.clone()), ""); if !c2.0 { return (dir, false, "git checkout ${d.git_ref} failed: ${c2.1}") } }
                 return (dir, true, "")
             }
             if mode == "install" { return (dir, true, "") }
@@ -327,9 +578,9 @@ pub fn ensure(agent_root: str, d: PkgDecl, mode: str, offline: bool, npm_command
             let f = run_ok("git", ["-C", dir.clone(), "fetch", "--all", "--tags"], "")
             if !f.0 { return if mode == "check" { (dir, true, "") } else { (dir, false, "git fetch failed for ${d.source}: ${f.1}") } }
             let target = if d.git_ref.is_empty() { "origin/HEAD" } else { d.git_ref.clone() }
-            let rs = run_ok("git", ["-C", dir.clone(), "checkout", "--force", target.clone()], "")
+            let rs = run_ok("git", git_checkout_args(dir.clone(), target.clone()), "")
             if !rs.0 { return (dir, false, "git checkout $target failed: ${rs.1}") }
-            let rs2 = run_ok("git", ["-C", dir.clone(), "reset", "--hard", target], "")
+            let rs2 = run_ok("git", git_reset_args(dir.clone(), target), "")
             if !rs2.0 { return (dir, false, "git reset failed: ${rs2.1}") }
             (dir, true, "")
         },
@@ -338,11 +589,11 @@ pub fn ensure(agent_root: str, d: PkgDecl, mode: str, offline: bool, npm_command
             if has && mode == "install" { return (dir, true, "") }
             if has && mode == "check" && npm_exact_pin(d.spec.clone()) { return (dir, true, "") }
             if offline { return if has { (dir, true, "") } else { (dir, false, "offline and not cached: ${d.source}") } }
-            let npm_root = if dir_override.is_empty() { "$agent_root/npm" } else { bloodpie.coding.parent_dir(bloodpie.coding.parent_dir(dir.clone())) }
+            let npm_root = if dir_override.is_empty() { "$agent_root/npm" } else { npm_root_of(dir.clone(), d.name.clone()) }
             let _md = std.sys.Fs.make_dir_all(npm_root.clone()) catch { std.sys.IoError { .. } => return (dir, false, "could not create npm directory") }
             if read_text_or_empty("$npm_root/package.json").is_empty() { let _w = std.sys.write_text("$npm_root/package.json", "{\"name\":\"bloodpie-packages\",\"private\":true}") catch { std.sys.IoError { .. } => return (dir, false, "could not initialize package.json") } }
-            let prog = if npm_command.trim().is_empty() { "npm" } else { npm_command.trim().clone() }
-            let r = run_ok(prog.clone(), ["install", "--prefix", npm_root.clone(), d.spec.clone(), "--ignore-scripts=false", "--legacy-peer-deps"], "")
+            let npm = bloodpie.config.npm_command_line(npm_command.clone(), npm_install_args(npm_root.clone(), d.spec.clone()))
+            let r = run_ok(npm.0.clone(), npm.1.clone(), "")
             if !r.0 { return if has && mode == "check" { (dir, true, "") } else { (dir, false, "npm install failed for ${d.source}: ${r.1}") } }
             (dir, true, "")
         },
@@ -411,8 +662,9 @@ pub fn apply_filter(candidates: Vec<str>, present: bool, filters: Vec<str>) -> V
 }
 
 /// Discover one installed package's resources (manifest `pi` key wins over
-/// conventional directories); declaration filters narrow the result.
-pub fn resources_of(dir: str, d: PkgDecl) -> PkgResources needs { std.sys.Fs } {
+/// conventional directories); declaration filters narrow the result when
+/// `filtered` is true (pass false to inspect disabled candidates too).
+pub fn resources_of(dir: str, d: PkgDecl, filtered: bool = true) -> PkgResources needs { std.sys.Fs } {
     let res = PkgResources { dir: dir.clone() }
     let manifest = read_text_or_empty("$dir/package.json")
     let all: Vec<str> = []
@@ -494,13 +746,14 @@ pub fn resources_of(dir: str, d: PkgDecl) -> PkgResources needs { std.sys.Fs } {
     }
     // Skills are roots (dirs or .md files), not walked files: normalize
     // SKILL.md paths to their roots via the loader's own recursion.
-    let exts = apply_filter(cand[0].clone(), d.has_f_extensions, d.f_extensions.clone())
+    let exts = if filtered { apply_filter(cand[0].clone(), d.has_f_extensions, d.f_extensions.clone()) } else { cand[0].clone() }
     for f in exts { res.extensions.push(move "$dir/$f".clone()) }
-    let sk = apply_filter(normalize_skill_candidates(cand[1].clone(), dir.clone(), has_pi), d.has_f_skills, d.f_skills.clone())
+    let sk_raw = normalize_skill_candidates(cand[1].clone(), dir.clone(), has_pi)
+    let sk = if filtered { apply_filter(sk_raw, d.has_f_skills, d.f_skills.clone()) } else { sk_raw }
     for f in sk { res.skills.push(move "$dir/$f".clone()) }
-    let pr = apply_filter(cand[2].clone(), d.has_f_prompts, d.f_prompts.clone())
+    let pr = if filtered { apply_filter(cand[2].clone(), d.has_f_prompts, d.f_prompts.clone()) } else { cand[2].clone() }
     for f in pr { res.prompts.push(move "$dir/$f".clone()) }
-    let th = apply_filter(cand[3].clone(), d.has_f_themes, d.f_themes.clone())
+    let th = if filtered { apply_filter(cand[3].clone(), d.has_f_themes, d.f_themes.clone()) } else { cand[3].clone() }
     for f in th { res.themes.push(move "$dir/$f".clone()) }
     res
 }
@@ -511,7 +764,7 @@ fn normalize_skill_candidates(cand: Vec<str>, dir: str, has_pi: bool) -> Vec<str
     let out: Vec<str> = []
     for c in cand {
         if c.ends_with("/SKILL.md") {
-            let root = c[0..c.len() - 8].clone()
+            let root = c[0..c.len() - 9].clone()
             if !out.contains(root.clone()) { out.push(move root) }
         } else if c.ends_with(".md") {
             if !out.contains(c.clone()) { out.push(move c.clone()) }
@@ -522,7 +775,7 @@ fn normalize_skill_candidates(cand: Vec<str>, dir: str, has_pi: bool) -> Vec<str
             walk_files("$dir/$c", c.clone(), mut files, 0)
             let any_skill = { let f = false; f }
             for f in files {
-                if f.ends_with("/SKILL.md") { any_skill = true; let root = f[0..f.len() - 8].clone(); if !out.contains(root.clone()) { out.push(move root) } }
+                if f.ends_with("/SKILL.md") { any_skill = true; let root = f[0..f.len() - 9].clone(); if !out.contains(root.clone()) { out.push(move root) } }
                 else if f.ends_with(".md") && !f[c.len() + 1..f.len()].contains("/") { if !out.contains(f.clone()) { out.push(move f.clone()) } }
             }
             if !any_skill && out.is_empty() { }
@@ -663,35 +916,4 @@ pub fn ensure_ephemeral(agent_root: str, source: str, cwd: str, offline: bool, n
     let d = parse_source(source.clone(), cwd.clone())
     let dir = ephemeral_dir(agent_root.clone(), d.clone())
     ensure(agent_root, d, "check", offline, npm_command, dir)
-}
-
-/// Add/remove a source in a project settings.json (`.bloodpie/settings.json`).
-pub fn project_set_package(cwd: str, source: str, add: bool) -> bool needs { std.sys.Fs } {
-    let dir = "$cwd/.bloodpie"
-    let _md = std.sys.Fs.make_dir_all(dir.clone()) catch { std.sys.IoError { .. } => return false }
-    let path = "$dir/settings.json"
-    let raw0 = read_text_or_empty(path.clone())
-    let raw = if raw0.trim().is_empty() { "{}".clone() } else { raw0 }
-    let raws = bloodpie.config.packages_raw_of(raw.clone())
-    let kept: Vec<str> = []
-    let found = false
-    for e in raws {
-        if bloodpie.config.package_source_of(e.clone()) == source { found = true; if add { kept.push(move e.clone()) } } else { kept.push(move e.clone()) }
-    }
-    if add && !found { kept.push(move "\"${source.replace("\\", "\\\\").replace("\"", "\\\"")}\"".clone()) }
-    let arr = "[${std.text.join(kept, ",")}]"
-    let out = raw.clone()
-    let at = out.find("\"packages\"") ?? std.u64.MAX
-    if at != std.u64.MAX {
-        let rest = out[at..out.len()].clone()
-        let open_rel = rest.find("[") ?? std.u64.MAX
-        if open_rel != std.u64.MAX {
-            let span = bloodpie.config.json_array_span(out.clone(), at + open_rel)
-            if span.0 != std.u64.MAX { out = "${out[0..span.0]}$arr${out[span.1..out.len()]}" }
-        }
-    } else {
-        let trimmed = out.trim().clone()
-        out = if trimmed == "{}" { "{\"packages\": $arr}" } else { "${trimmed[0..trimmed.len() - 1]}, \"packages\": $arr}" }
-    }
-    match try std.sys.write_text(path.clone(), out) { .Ok(_) => true, .Err(_) => false }
 }

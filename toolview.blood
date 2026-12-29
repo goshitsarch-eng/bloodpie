@@ -1,7 +1,9 @@
 /// How a tool call reads on screen, shared by the terminal and desktop apps.
 ///
 /// A call is one transcript entry: "[tool] name  detail", then its state and
-/// output after unit separators, so both apps go on keeping plain strings.
+/// output after unit separators, then what else is known of it (arguments,
+/// timing, images, details, an edit's preview) after record separators, so
+/// both apps go on keeping plain strings.
 namespace bloodpie.toolview
 
 @derive(Copy)
@@ -13,18 +15,66 @@ pub enum Tone { Plain, Added, Removed, Hunk, Error, More }
 
 pub struct Line { text: str, tone: Tone }
 
-pub struct Call { name: str, detail: str, state: State, output: str }
+/// The colour a piece of a call is drawn in. Each stands for a Pi theme token:
+/// toolTitle, accent, warning, muted, dim, toolOutput, error, toolDiffAdded,
+/// toolDiffRemoved, toolDiffContext, customMessageLabel, customMessageText.
+@derive(Copy)
+pub enum Ink { Title, Accent, Warning, Muted, Dim, Output, Error, Added, Removed, Context, Label, Text }
 
-/// A finished call as the agent reports it.
-pub struct Ended { id: str, failed: bool, output: str }
+/// A run of a call's header in one colour.
+pub struct Seg { text: str, ink: Ink, bold: bool = false }
+
+/// One line under a call's header. `lang` asks for code colours, `marks` holds
+/// pairs of byte offsets to draw inverse (the words an edit changed), and
+/// `gap` is a blank line of the layout rather than of the output.
+pub struct Part { text: str, ink: Ink, lang: str = "", marks: Vec<u64> = [], gap: bool = false }
+
+pub struct Call {
+    name: str,
+    detail: str,
+    state: State,
+    output: str,
+    /// The arguments as the model wrote them; they may still be arriving.
+    args: str = "",
+    /// True while the arguments are still being written.
+    live: bool = false,
+    /// True for a call whose row says how long it ran, and for how long.
+    timed: bool = false,
+    ms: u64 = 0,
+    /// Each image a result carried, as "mime WxH" or just "mime".
+    images: Vec<str> = [],
+    /// The result's details as JSON, "" when it had none.
+    details: str = "",
+    /// What an edit will change, worked out before it runs, or why it cannot.
+    preview: str = "",
+    preview_failed: bool = false,
+    /// Where paths are shortened from and the key that expands a row; the
+    /// app fills these in, an entry does not keep them.
+    home: str = "",
+    cwd: str = "",
+    key: str = "ctrl+o",
+}
+
+/// A finished call as the agent reports it. `images` holds each image of the
+/// result as (mime type, base64 data).
+pub struct Ended { id: str, failed: bool, output: str, images: Vec<(str, str)> = [], details: str = "" }
 
 /// A call about to run as the agent reports it.
 pub struct Started { id: str, name: str, args: str }
 
-/// Changed lines shown before a diff is cut short.
-priv const DIFF_PREVIEW: u64 = 16
-/// Lines of command output or error shown before it is cut short.
-priv const PREVIEW: u64 = 6
+/// Lines a collapsed row shows, as Pi counts them: a command's last rows on
+/// screen, the start of a failed read or a written file, of search results,
+/// of a listing, and of any other tool's output.
+priv const SHELL_PREVIEW: u64 = 5
+priv const READ_PREVIEW: u64 = 10
+priv const WRITE_PREVIEW: u64 = 10
+priv const GREP_PREVIEW: u64 = 15
+priv const LIST_PREVIEW: u64 = 20
+priv const OTHER_PREVIEW: u64 = 10
+/// Unchanged lines an edit shows on each side of a change.
+priv const DIFF_CONTEXT: u64 = 4
+/// The letters of a tool's arguments its collapsed header has room for.
+priv const ARGS_SHOWN: u64 = 100
 /// Lines an entry keeps at each end of very long output.
 priv const KEEP: u64 = 200
 
@@ -61,7 +111,8 @@ pub fn git_branch(directory: str) -> str needs { std.sys.Fs } {
         if head is .Some(text) {
             let line = text.trim()
             if line.starts_with("ref: refs/heads/") { return "${line[16..line.len()]}" }
-            return if line.len() >= 7 { "${line[0..7]}" } else { "" }
+            // A commit checked out by itself has no branch, as Pi says it.
+            return if line.is_empty() { "" } else { "detached" }
         }
         let slash = at.rfind("/") ?? 0
         if slash == 0 { break }
@@ -80,6 +131,113 @@ priv fn read_field(json: str, key: str) -> Option<str> fails { std.json.Bad } {
 priv fn string_field(json: str, key: str) -> str {
     let read: Option<Option<str>> = try read_field(json, key)
     if read is .Some(.Some(value)) { value } else { "" }
+}
+
+priv fn hex_value(b: u8) -> u64 {
+    if b >= 48 && b <= 57 { return (b - 48).to_u64() }
+    if b >= 97 && b <= 102 { return (b - 87).to_u64() }
+    if b >= 65 && b <= 70 { return (b - 55).to_u64() }
+    0
+}
+
+priv fn push_code_point(mut out: std.bytes.Bytes, cp: u64) {
+    if cp < 128 { out.push_byte(cp.to_u8()) }
+    else if cp < 2048 {
+        out.push_byte((192 + cp / 64).to_u8())
+        out.push_byte((128 + cp % 64).to_u8())
+    } else if cp < 65536 {
+        out.push_byte((224 + cp / 4096).to_u8())
+        out.push_byte((128 + (cp / 64) % 64).to_u8())
+        out.push_byte((128 + cp % 64).to_u8())
+    } else {
+        out.push_byte((240 + cp / 262144).to_u8())
+        out.push_byte((128 + (cp / 4096) % 64).to_u8())
+        out.push_byte((128 + (cp / 64) % 64).to_u8())
+        out.push_byte((128 + cp % 64).to_u8())
+    }
+}
+
+/// A string argument out of arguments that are still arriving: as much of its
+/// value as has come. A JSON reader would refuse the unfinished text.
+priv fn arriving_field(json: str, key: str) -> str {
+    let needle = "\"$key\""
+    let at = json.find(needle) ?? json.len()
+    if at >= json.len() { return "" }
+    let i = at + needle.len()
+    while i < json.len() && (json.byte(i) == 32 || json.byte(i) == 10 || json.byte(i) == 9 || json.byte(i) == 13) { i += 1 }
+    if i >= json.len() || json.byte(i) != 58 { return "" }
+    i += 1
+    while i < json.len() && (json.byte(i) == 32 || json.byte(i) == 10 || json.byte(i) == 9 || json.byte(i) == 13) { i += 1 }
+    if i >= json.len() || json.byte(i) != 34 { return "" }
+    i += 1
+    let out = std.bytes.Bytes.new()
+    while i < json.len() {
+        let b = json.byte(i)
+        if b == 34 { break }
+        if b != 92 {
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+        // An escape cut in half waits for the rest.
+        if i + 1 >= json.len() { break }
+        let e = json.byte(i + 1)
+        if e == 117 {
+            if i + 6 > json.len() { break }
+            let cp = hex_value(json.byte(i + 2)) * 4096 + hex_value(json.byte(i + 3)) * 256 + hex_value(json.byte(i + 4)) * 16 + hex_value(json.byte(i + 5))
+            i += 6
+            if cp >= 55296 && cp < 56320 {
+                // The first half of a pair; the second follows as another escape.
+                if i + 6 > json.len() || json.byte(i) != 92 || json.byte(i + 1) != 117 { break }
+                let low = hex_value(json.byte(i + 2)) * 4096 + hex_value(json.byte(i + 3)) * 256 + hex_value(json.byte(i + 4)) * 16 + hex_value(json.byte(i + 5))
+                i += 6
+                if low >= 56320 && low < 57344 { push_code_point(mut out, 65536 + (cp - 55296) * 1024 + (low - 56320)) }
+            } else if cp < 55296 || cp >= 57344 { push_code_point(mut out, cp) }
+            continue
+        }
+        if e == 110 { out.push_byte(10) }
+        else if e == 116 { out.push_byte(9) }
+        else if e == 114 { out.push_byte(13) }
+        else if e == 98 || e == 102 { out.push_byte(32) }
+        else { out.push_byte(e) }
+        i += 2
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// A string argument, read whole when the arguments are complete and as far
+/// as it has come while they are still being written.
+priv fn text_field(json: str, key: str) -> str {
+    if json.is_empty() { return "" }
+    let read: Option<Option<str>> = try read_field(json, key)
+    match read {
+        .Some(.Some(value)) => value,
+        .Some(.None) => "",
+        .None => arriving_field(json, key),
+    }
+}
+
+priv fn read_raw(json: str, key: str) -> str fails { std.json.Bad } {
+    let root = std.json.Cursor.new(std.bytes.of_str(json.clone()).view_of())
+    match root.get_field(key)? {
+        .Some(value) => std.text.from_utf8_lossy(value.raw()?),
+        .None => "",
+    }
+}
+
+/// An argument as the model wrote it, "" when it is absent or null.
+priv fn raw_field(json: str, key: str) -> str {
+    if json.is_empty() { return "" }
+    let read: Option<str> = try read_raw(json, key)
+    let text = "${(read ?? "").trim()}"
+    if text == "null" { "" } else { text }
+}
+
+priv fn number_field(json: str, key: str) -> Option<u64> {
+    let raw = raw_field(json, key)
+    if raw.is_empty() { return .None }
+    let read: Option<u64> = try std.num.parse_u64(raw)
+    read
 }
 
 /// The one argument that says what a call is about.
@@ -122,12 +280,30 @@ priv fn kept(output: str) -> str {
     out
 }
 
+/// A field of an entry may not hold the separators that part its fields.
+priv fn field_safe(text: str) -> str {
+    if !text.contains("\x1e") && !text.contains("\x1f") { return text.clone() }
+    text.replace("\x1e", " ").replace("\x1f", " ")
+}
+
 /// The transcript entry for a call.
 pub fn entry(name: str, about: str, state: State, output: str) -> str {
     let mark = match state { .Running => "run", .Done => "ok", .Failed => "err" }
     let one_line = about.replace("\n", " ")
-    let body = kept(output)
+    let body = field_safe(kept(output))
     "[tool] $name  $one_line\x1f$mark\x1f$body"
+}
+
+/// The transcript entry for a call with all that is known of it: `parse`
+/// gives the same call back.
+pub fn entry_of(c: Call) -> str {
+    let flags = ""
+    if c.live { flags.push("live ") }
+    if c.timed { flags.push("ms=${c.ms} ") }
+    if c.preview_failed { flags.push("prefail ") }
+    let images = std.text.join(c.images, "\n")
+    let head = entry(c.name, field_safe(c.detail), c.state, c.output)
+    "$head\x1e${field_safe(c.args)}\x1e$flags\x1e${field_safe(images)}\x1e${field_safe(c.details)}\x1e${field_safe(c.preview)}"
 }
 
 pub fn parse(text: str) -> Option<Call> {
@@ -138,38 +314,911 @@ pub fn parse(text: str) -> Option<Call> {
     let gap = head.find("  ") ?? head.len()
     let name = head[0..gap].clone()
     let about = if gap + 2 <= head.len() { head[gap + 2..head.len()].clone() } else { "" }
-    let state: State = .Done
-    let output = ""
-    if first < rest.len() {
-        let tail = rest[first + 1..rest.len()].clone()
-        let second = tail.find("\x1f") ?? tail.len()
-        let mark = tail[0..second].clone()
-        state = if mark == "run" { .Running } else if mark == "err" { .Failed } else { .Done }
-        if second < tail.len() { output = tail[second + 1..tail.len()].clone() }
+    let call = Call { name, detail: about, state: .Done, output: "" }
+    if first >= rest.len() { return .Some(call) }
+    let tail = rest[first + 1..rest.len()].clone()
+    let second = tail.find("\x1f") ?? tail.len()
+    let mark = tail[0..second].clone()
+    call.state = if mark == "run" { .Running } else if mark == "err" { .Failed } else { .Done }
+    if second >= tail.len() { return .Some(call) }
+    let after = tail[second + 1..tail.len()].clone()
+    let fields = after.split("\x1e")
+    call.output = fields.get_cloned(0) ?? ""
+    call.args = fields.get_cloned(1) ?? ""
+    for flag in (fields.get_cloned(2) ?? "").split(" ") {
+        if flag == "live" { call.live = true }
+        if flag == "prefail" { call.preview_failed = true }
+        if flag.starts_with("ms=") {
+            let read: Option<u64> = try std.num.parse_u64(flag[3..flag.len()])
+            call.timed = true
+            call.ms = read ?? 0
+        }
     }
-    .Some(Call { name, detail: about, state, output })
+    let images = fields.get_cloned(3) ?? ""
+    if !images.is_empty() { for image in images.split("\n") { call.images.push(move image.clone()) } }
+    call.details = fields.get_cloned(4) ?? ""
+    call.preview = fields.get_cloned(5) ?? ""
+    .Some(call)
 }
 
-/// What was run, as a person would write it.
+/// How long a tool ran, as its row says it: "4.2s", "3m 5s", "1h 2m 3s".
+pub fn took(ms: u64) -> str {
+    if ms < 60000 {
+        let tenths = (ms + 50) / 100
+        return "${tenths / 10}.${tenths % 10}s"
+    }
+    let seconds = ms / 1000
+    let minutes = seconds / 60
+    if minutes < 60 { return "${minutes}m ${seconds % 60}s" }
+    "${minutes / 60}h ${minutes % 60}m ${seconds % 60}s"
+}
+
+/// A size as a truncation notice gives it: "512B", "50.0KB", "1.5MB".
+pub fn size_text(bytes: u64) -> str {
+    if bytes < 1024 { return "${bytes}B" }
+    let unit: u64 = if bytes < 1048576 { 1024 } else { 1048576 }
+    let tenths = (bytes * 10 + unit / 2) / unit
+    "${tenths / 10}.${tenths % 10}${if unit == 1024 { "KB" } else { "MB" }}"
+}
+
+/// `path` with the home folder written as "~".
+pub fn short_path(path: str, home: str) -> str {
+    if home.is_empty() { return path.clone() }
+    if path == home { return "~" }
+    if path.starts_with("$home/") { "~${path[home.len()..path.len()]}" } else { path.clone() }
+}
+
+priv fn seg(text: str, ink: Ink) -> Seg { Seg { text: text.clone(), ink } }
+
+priv fn strong(text: str, ink: Ink) -> Seg { Seg { text: text.clone(), ink, bold: true } }
+
+/// The file a call names. Pi's tools take `file_path` or `path`.
+priv fn path_of(c: Call) -> str {
+    if c.args.is_empty() { return c.detail.clone() }
+    let named = text_field(c.args, "file_path")
+    if named.is_empty() { text_field(c.args, "path") } else { named }
+}
+
+priv fn path_seg(path: str, home: str, fallback: str) -> Seg {
+    let shown = if path.is_empty() { fallback.clone() } else { path.clone() }
+    if shown.is_empty() { return seg(" ...", .Output) }
+    seg(" ${short_path(shown, home)}", .Accent)
+}
+
+/// The lines a read asks for, as ":start-end" after the path.
+priv fn read_range(args: str) -> str {
+    let offset = number_field(args, "offset")
+    let limit = number_field(args, "limit")
+    if offset is .None && limit is .None { return "" }
+    let start = offset ?? 1
+    match limit {
+        .Some(count) => ":$start-${if count == 0 { start } else { start + count - 1 }}",
+        .None => ":$start",
+    }
+}
+
+priv fn last_part(path: str) -> str {
+    let name = ""
+    for part in path.split("/") { if !part.is_empty() { name = "$part" } }
+    name
+}
+
+/// The reads Pi names by what they are for: ("skill", its folder) for a
+/// skill's instructions, ("resource", the path) for the project's guidance
+/// files, ("", "") for any other file.
+priv fn read_kind(path: str, cwd: str) -> (str, str) {
+    if path.is_empty() { return ("", "") }
+    let file = last_part(path)
+    if file == "SKILL.md" {
+        let cut = path.rfind("/") ?? std.u64.MAX
+        let folder = last_part(if cut == std.u64.MAX { cwd.clone() } else { path[0..cut].clone() })
+        return ("skill", if folder.is_empty() { file } else { folder })
+    }
+    if file == "AGENTS.override.md" || file == "AGENTS.md" || file == "AGENTS.MD" || file == "CLAUDE.md" || file == "CLAUDE.MD" {
+        let inside = !cwd.is_empty() && path.starts_with("$cwd/")
+        let shown = if inside { path[cwd.len() + 1..path.len()].clone() } else if path.starts_with("./") { path[2..path.len()].clone() } else { path.clone() }
+        return ("resource", shown)
+    }
+    ("", "")
+}
+
+/// JSON as `JSON.stringify` writes it: no space outside its strings.
+priv fn dense_json(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let quoted = false
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if quoted {
+            out.push_byte(b)
+            if b == 92 && i + 1 < raw.len() {
+                out.push_byte(raw.byte(i + 1))
+                i += 1
+            } else if b == 34 { quoted = false }
+        } else if b == 34 {
+            quoted = true
+            out.push_byte(b)
+        } else if b != 32 && b != 10 && b != 9 && b != 13 { out.push_byte(b) }
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Each argument of a call: its name, its value as JSON, and its value as
+/// text when it is a string.
+priv fn read_pairs(args: str) -> Vec<(str, str, str)> fails { std.json.Bad } {
+    let out: Vec<(str, str, str)> = []
+    let walk = std.json.Cursor.new(std.bytes.of_str(args.clone()).view_of())
+    loop (guard: u64 = 0) {
+        if guard > 64 { break }
+        match walk.next_field()? {
+            .Some(f) => {
+                let key = "${std.text.from_utf8_lossy(f.key_raw).trim()}"
+                let raw = std.text.from_utf8_lossy(f.value.raw()?)
+                let plain: Option<str> = try f.value.as_str()
+                let shown = plain ?? raw.clone()
+                out.push(move (key, raw, shown))
+            },
+            .None => break,
+        }
+        continue(guard + 1)
+    }
+    out
+}
+
+priv fn arg_pairs(args: str) -> Vec<(str, str, str)> {
+    let read: Option<Vec<(str, str, str)>> = try read_pairs(args)
+    read ?? []
+}
+
+/// The header of a call, in the words and colours Pi gives each tool:
+/// "$ command (timeout 5s)", "read ~/a.py:10-19", "grep /x/ in src (*.py)
+/// limit 5", and for a tool Pi does not know its name and arguments. A
+/// run's text may hold newlines: a long command, or arguments laid out
+/// one a line when `expanded`.
+pub fn header(c: Call, expanded: bool) -> Vec<Seg> {
+    let out: Vec<Seg> = []
+    let args = c.args.clone()
+    let name = c.name.clone()
+    if name == "bash" || name == "shell" {
+        let command = if args.is_empty() { c.detail.clone() } else { text_field(args, "command") }
+        out.push(move strong("$$ ${if command.is_empty() { "..." } else { command }}", .Title))
+        let timeout = raw_field(args, "timeout")
+        if !timeout.is_empty() { out.push(move seg(" (timeout ${timeout}s)", .Muted)) }
+        return out
+    }
+    if name == "read" {
+        let path = path_of(c)
+        let range = read_range(args)
+        let kind: (str, str) = if expanded { ("", "") } else { read_kind(path, c.cwd) }
+        if kind.0 == "skill" {
+            out.push(move strong("[skill] ", .Label))
+            out.push(move seg(kind.1, .Text))
+        } else if !kind.0.is_empty() {
+            out.push(move strong("read ${kind.0}", .Title))
+            out.push(move seg(" ${kind.1}", .Accent))
+        } else {
+            out.push(move strong("read", .Title))
+            out.push(move path_seg(path, c.home, ""))
+        }
+        if !range.is_empty() { out.push(move seg(range, .Warning)) }
+        if !kind.0.is_empty() { out.push(move seg(" (${c.key} to expand)", .Dim)) }
+        return out
+    }
+    if name == "write" || name == "edit" {
+        out.push(move strong(name, .Title))
+        out.push(move path_seg(path_of(c), c.home, ""))
+        return out
+    }
+    if name == "ls" {
+        out.push(move strong("ls", .Title))
+        out.push(move path_seg(path_of(c), c.home, "."))
+        let limit = raw_field(args, "limit")
+        if !limit.is_empty() { out.push(move seg(" (limit $limit)", .Output)) }
+        return out
+    }
+    if (name == "grep" || name == "find") && !args.is_empty() {
+        let pattern = text_field(args, "pattern")
+        let place = text_field(args, "path")
+        let limit = raw_field(args, "limit")
+        out.push(move strong(name, .Title))
+        out.push(move seg(if name == "grep" { " /$pattern/" } else { " $pattern" }, .Accent))
+        out.push(move seg(" in ${short_path(if place.is_empty() { "." } else { place }, c.home)}", .Output))
+        if name == "grep" {
+            let glob = text_field(args, "glob")
+            if !glob.is_empty() { out.push(move seg(" ($glob)", .Output)) }
+            if !limit.is_empty() { out.push(move seg(" limit $limit", .Output)) }
+        } else if !limit.is_empty() { out.push(move seg(" (limit $limit)", .Output)) }
+        return out
+    }
+    out.push(move strong(name, .Title))
+    if args.is_empty() {
+        if !c.detail.is_empty() { out.push(move seg(" ${c.detail}", .Accent)) }
+        return out
+    }
+    let pairs = arg_pairs(args)
+    if pairs.is_empty() { return out }
+    if expanded {
+        let text = ""
+        for pair in pairs {
+            let value = pair.2.replace("\t", "   ").replace("\r", "").replace("\n", "\n    ")
+            text.push("\n  ${pair.0}: $value")
+        }
+        out.push(move seg(text, .Muted))
+        return out
+    }
+    let joined = ""
+    for pair in pairs {
+        if !joined.is_empty() { joined.push(" ") }
+        joined.push("${pair.0}=${dense_json(pair.1)}")
+    }
+    let shown = if joined.len() > ARGS_SHOWN { "${joined[0..joined.floor_char_boundary(ARGS_SHOWN - 3)]}..." } else { joined }
+    out.push(move seg(" $shown", .Muted))
+    out
+}
+
+/// The header as lines of runs: a run that holds a newline is parted there.
+pub fn header_lines(c: Call, expanded: bool) -> Vec<Vec<Seg>> {
+    let out: Vec<Vec<Seg>> = []
+    let line: Vec<Seg> = []
+    for run in header(c, expanded) {
+        let pieces = run.text.split("\n")
+        for i in 0..pieces.len() {
+            if i > 0 {
+                out.push(move line)
+                line = []
+            }
+            if !pieces[i].is_empty() { line.push(move Seg { text: pieces[i].clone(), ink: run.ink, bold: run.bold }) }
+        }
+    }
+    out.push(move line)
+    out
+}
+
+/// One line of runs wrapped to `width` cells: each row keeps the colours of
+/// the runs it cuts through.
+pub fn wrap_segs(line: Vec<Seg>, width: u64) -> Vec<Vec<Seg>> {
+    let whole = ""
+    for run in line { whole.push(run.text) }
+    let out: Vec<Vec<Seg>> = []
+    let at: u64 = 0
+    while at <= whole.len() {
+        let row = ui.tokens.next_wrapped_line(whole, width, mut at)
+        let pieces: Vec<Seg> = []
+        let from: u64 = 0
+        for run in line {
+            let to = from + run.text.len()
+            let a = if row.start > from { row.start } else { from }
+            let b = if row.end < to { row.end } else { to }
+            if b > a { pieces.push(move Seg { text: whole[a..b].clone(), ink: run.ink, bold: run.bold }) }
+            from = to
+        }
+        out.push(move pieces)
+    }
+    out
+}
+
+/// What was run, as a person would write it: the header as plain text.
 pub fn title(c: Call) -> str {
-    if c.name == "bash" || c.name == "shell" { return "$$ ${c.detail}" }
-    if c.detail.is_empty() { c.name.clone() } else { "${c.name} ${c.detail}" }
+    let out = ""
+    for run in header(c, false) { out.push(run.text) }
+    out
 }
 
-priv fn is_diff(c: Call) -> bool { c.name == "edit" && c.state is .Done && c.output.contains("\n@@") }
+priv fn count_digits(n: u64) -> u64 {
+    let digits: u64 = 1
+    let rest = n / 10
+    while rest > 0 {
+        digits += 1
+        rest = rest / 10
+    }
+    digits
+}
 
-/// The hunks of a diff, without the file header lines the title already says.
-priv fn diff_lines(output: str) -> Vec<Line> {
-    let out: Vec<Line> = []
+priv fn numbered(sign: str, number: u64, width: u64, text: str) -> str {
+    let digits = "$number"
+    let out = sign.clone()
+    let blank = if width > digits.len() { width - digits.len() } else { 0 }
+    for _ in 0..blank { out.push(" ") }
+    out.push(digits)
+    out.push(" ")
+    out.push(text)
+    out
+}
+
+/// The line of a diff that stands for unchanged lines left out.
+priv fn skipped(width: u64) -> str {
+    let out = " "
+    for _ in 0..width { out.push(" ") }
+    out.push(" ...")
+    out
+}
+
+/// The lines two texts differ in, numbered the way Pi shows an edit:
+/// "+12 new", "-12 old", " 11 kept" with four unchanged lines around each
+/// change, and "    ..." where more are left out.
+pub fn numbered_diff(before: str, after: str) -> str {
+    let old = lines_of(before)
+    let new = lines_of(after)
+    let most = if before.split("\n").len() > after.split("\n").len() { before.split("\n").len() } else { after.split("\n").len() }
+    let width = count_digits(most)
+    let found = diff.diff_lines(std.bytes.of_str(before.clone()).view_of(), std.bytes.of_str(after.clone()).view_of())
+    // Removed lines read before the ones that replace them.
+    let edits: Vec<diff.Edit> = []
+    let at: u64 = 0
+    while at < found.len() {
+        if found[at].op is .Insert && at + 1 < found.len() && found[at + 1].op is .Delete {
+            edits.push(found[at + 1])
+            edits.push(found[at])
+            at += 2
+        } else {
+            edits.push(found[at])
+            at += 1
+        }
+    }
+    let out: Vec<str> = []
+    let after_change = false
+    for i in 0..edits.len() {
+        let e = edits[i]
+        if e.op is .Delete {
+            for k in 0..e.a_len { out.push(move numbered("-", e.a_start + k + 1, width, old.get_cloned(e.a_start + k) ?? "")) }
+            after_change = true
+            continue
+        }
+        if e.op is .Insert {
+            for k in 0..e.b_len { out.push(move numbered("+", e.b_start + k + 1, width, new.get_cloned(e.b_start + k) ?? "")) }
+            after_change = true
+            continue
+        }
+        let before_change = i + 1 < edits.len() && !(edits[i + 1].op is .Equal)
+        let count = e.a_len
+        // The stretches shown: [0, head) after a change, [tail, count) before one.
+        let head: u64 = if !after_change { 0 } else if before_change && count <= DIFF_CONTEXT * 2 { count } else if count < DIFF_CONTEXT { count } else { DIFF_CONTEXT }
+        let tail: u64 = if !before_change || head == count { count } else if count - head < DIFF_CONTEXT { head } else { count - DIFF_CONTEXT }
+        for k in 0..head { out.push(move numbered(" ", e.a_start + k + 1, width, old.get_cloned(e.a_start + k) ?? "")) }
+        if tail > head && (after_change || before_change) { out.push(move skipped(width)) }
+        for k in tail..count { out.push(move numbered(" ", e.a_start + k + 1, width, old.get_cloned(e.a_start + k) ?? "")) }
+        after_change = false
+    }
+    std.text.join(out, "\n")
+}
+
+/// The number after `mark` in a hunk header such as "@@ -12,5 +14,6 @@".
+priv fn hunk_start(line: str, mark: str) -> u64 {
+    let at = line.find(mark) ?? line.len()
+    let i = at + mark.len()
+    let n: u64 = 0
+    while i < line.len() && line.byte(i) >= 48 && line.byte(i) <= 57 {
+        n = n * 10 + (line.byte(i) - 48).to_u64()
+        i += 1
+    }
+    n
+}
+
+/// A unified diff as a numbered one, "" when `output` holds none.
+priv fn numbered_from_unified(output: str) -> str {
+    // (sign, line number, text); a sign of "" is a stretch left out.
+    let rows: Vec<(str, u64, str)> = []
+    let old: u64 = 0
+    let new: u64 = 0
     let inside = false
+    let most: u64 = 0
     for line in lines_of(output) {
         if line.starts_with("@@") {
+            old = hunk_start(line, " -")
+            new = hunk_start(line, " +")
+            if inside || old > 1 { rows.push(move ("", 0, "")) }
             inside = true
-            out.push(move Line { text: line.clone(), tone: .Hunk })
-        } else if inside {
-            let tone: Tone = if line.starts_with("+") { .Added } else if line.starts_with("-") { .Removed } else { .Plain }
-            out.push(move Line { text: line.clone(), tone })
+        } else if inside && !line.starts_with("\\") {
+            let text = if line.is_empty() { "" } else { line[1..line.len()].clone() }
+            if line.starts_with("+") {
+                rows.push(move ("+", new, text))
+                new += 1
+            } else if line.starts_with("-") {
+                rows.push(move ("-", old, text))
+                old += 1
+            } else {
+                rows.push(move (" ", old, text))
+                old += 1
+                new += 1
+            }
+            most = if old > new { old } else { new }
         }
+    }
+    if !inside { return "" }
+    let width = count_digits(most)
+    let out: Vec<str> = []
+    for row in rows { out.push(move if row.0.is_empty() { skipped(width) } else { numbered(row.0, row.1, width, row.2) }) }
+    std.text.join(out, "\n")
+}
+
+/// The numbered diff a result's details carry (Pi `details.diff`), or the one
+/// made from their unified patch (`details.patch`) when they carry only that.
+priv fn read_diff(details: str) -> str fails { std.json.Bad } {
+    let root = std.json.Cursor.new(std.bytes.of_str(details.clone()).view_of())
+    let numbered = root.opt_str("diff")? ?? ""
+    if !numbered.is_empty() { return numbered }
+    numbered_from_unified(root.opt_str("patch")? ?? "")
+}
+
+/// What an edit changed, numbered: from the result's details when it has
+/// them, else from the unified diff in its text, else what was worked out
+/// before it ran.
+priv fn edit_diff(c: Call) -> str {
+    if !c.details.is_empty() {
+        let read: Option<str> = try read_diff(c.details)
+        if read is .Some(text) && !text.is_empty() { return text }
+    }
+    let converted = numbered_from_unified(c.output)
+    if !converted.is_empty() { return converted }
+    if c.preview_failed { "" } else { c.preview.clone() }
+}
+
+priv fn word_byte(b: u8) -> bool {
+    b >= 128 || b == 95 || (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+/// Where the words, the runs of blanks and the single signs of `text` begin,
+/// from byte `from` on, ending with `text.len()`.
+priv fn word_starts(text: str, from: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i = from
+    while i < text.len() {
+        out.push(i)
+        let b = text.byte(i)
+        let j = i + 1
+        if word_byte(b) { while j < text.len() && word_byte(text.byte(j)) { j += 1 } }
+        else if b == 32 { while j < text.len() && text.byte(j) == 32 { j += 1 } }
+        i = j
+    }
+    out.push(text.len())
+    out
+}
+
+/// Where the text of a numbered diff line begins, after its sign and number.
+priv fn diff_text_start(line: str) -> u64 {
+    let i: u64 = 1
+    while i < line.len() && line.byte(i) == 32 { i += 1 }
+    while i < line.len() && line.byte(i) >= 48 && line.byte(i) <= 57 { i += 1 }
+    if i < line.len() && line.byte(i) == 32 { i += 1 }
+    if i > line.len() { line.len() } else { i }
+}
+
+/// The parts of a removed line and of the added line replacing it that are
+/// not in the other, as pairs of byte offsets. The shared indentation is
+/// left out, so a change of depth alone marks nothing.
+priv fn changed_words(removed: str, added: str) -> (Vec<u64>, Vec<u64>) {
+    let a = word_starts(removed, diff_text_start(removed))
+    let b = word_starts(added, diff_text_start(added))
+    let n = a.len() - 1
+    let m = b.len() - 1
+    if n == 0 || m == 0 || n * m > 250000 { return ([], []) }
+    // The longest run of words both lines share, in order.
+    let table: Vec<u32> = Vec.filled<u32>((n + 1) * (m + 1), 0)
+    for i in 0..n {
+        let row = n - 1 - i
+        for j in 0..m {
+            let col = m - 1 - j
+            let same = removed[a[row]..a[row + 1]] == added[b[col]..b[col + 1]]
+            let down = table[(row + 1) * (m + 1) + col]
+            let right = table[row * (m + 1) + col + 1]
+            table[row * (m + 1) + col] = if same { table[(row + 1) * (m + 1) + col + 1] + 1 } else if down > right { down } else { right }
+        }
+    }
+    let left_marks: Vec<u64> = []
+    let right_marks: Vec<u64> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < n || j < m {
+        if i < n && j < m && removed[a[i]..a[i + 1]] == added[b[j]..b[j + 1]] {
+            i += 1
+            j += 1
+        } else if j < m && (i == n || table[i * (m + 1) + j + 1] >= table[(i + 1) * (m + 1) + j]) {
+            mark_word(mut right_marks, added, b[j], b[j + 1], b[0])
+            j += 1
+        } else {
+            mark_word(mut left_marks, removed, a[i], a[i + 1], a[0])
+            i += 1
+        }
+    }
+    (left_marks, right_marks)
+}
+
+/// Adds [from, to) to `marks`, joined to the pair before when they touch.
+priv fn mark_word(mut marks: Vec<u64>, line: str, from: u64, to: u64, text_start: u64) {
+    let start = from
+    // Indentation at the start of the line is not shown as a change.
+    if start == text_start { while start < to && line.byte(start) == 32 { start += 1 } }
+    if start >= to { return }
+    let count = marks.len()
+    if count >= 2 && marks[count - 1] == start { marks[count - 1] = to }
+    else {
+        marks.push(start)
+        marks.push(to)
+    }
+}
+
+priv fn spaced(line: str) -> str { line.replace("\t", "   ").replace("\r", "") }
+
+/// A numbered diff as lines to draw. Where one line was replaced by one
+/// other, the words that changed are marked.
+priv fn diff_parts(mut out: Vec<Part>, text: str) {
+    let lines: Vec<str> = []
+    for line in text.split("\n") { lines.push(move spaced(line)) }
+    let i: u64 = 0
+    while i < lines.len() {
+        if !lines[i].starts_with("-") {
+            let ink: Ink = if lines[i].starts_with("+") { .Added } else { .Context }
+            out.push(move Part { text: lines[i].clone(), ink })
+            i += 1
+            continue
+        }
+        let first = i
+        while i < lines.len() && lines[i].starts_with("-") { i += 1 }
+        let middle = i
+        while i < lines.len() && lines[i].starts_with("+") { i += 1 }
+        if middle - first == 1 && i - middle == 1 {
+            let marks = changed_words(lines[first], lines[middle])
+            out.push(move Part { text: lines[first].clone(), ink: .Removed, marks: marks.0.clone() })
+            out.push(move Part { text: lines[middle].clone(), ink: .Added, marks: marks.1.clone() })
+        } else {
+            for k in first..middle { out.push(move Part { text: lines[k].clone(), ink: .Removed }) }
+            for k in middle..i { out.push(move Part { text: lines[k].clone(), ink: .Added }) }
+        }
+    }
+}
+
+priv fn value_text(value: std.json.Cursor) -> str fails { std.json.Bad } {
+    let plain: Option<str> = try value.as_str()
+    if plain is .Some(text) { return text }
+    "${std.text.from_utf8_lossy(value.raw()?).trim()}"
+}
+
+priv fn read_detail(json: str, first: str, second: str) -> str fails { std.json.Bad } {
+    let root = std.json.Cursor.new(std.bytes.of_str(json.clone()).view_of())
+    let .Some(outer) = root.get_field(first)? else { return "" }
+    if second.is_empty() { return value_text(outer)? }
+    let .Some(inner) = outer.get_field(second)? else { return "" }
+    value_text(inner)?
+}
+
+/// A value out of a result's details, as text: "" when it is not there.
+priv fn detail_text(details: str, first: str, second: str = "") -> str {
+    if details.is_empty() { return "" }
+    let read: Option<str> = try read_detail(details, first, second)
+    let text = read ?? ""
+    if text == "null" { "" } else { text }
+}
+
+priv fn detail_number(details: str, first: str, second: str = "") -> u64 {
+    let read: Option<u64> = try std.num.parse_u64(detail_text(details, first, second))
+    read ?? 0
+}
+
+priv fn detail_flag(details: str, first: str, second: str = "") -> bool {
+    detail_text(details, first, second) == "true"
+}
+
+/// The text between `open` and the "]" that ends the line, when `line` is
+/// such a bracketed note.
+priv fn noted(line: str, open: str) -> Option<str> {
+    if line.starts_with(open) && line.ends_with("]") { .Some(line[open.len()..line.len() - 1].clone()) } else { .None }
+}
+
+priv fn leading_number(text: str) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < text.len() && text.byte(i) >= 48 && text.byte(i) <= 57 {
+        n = n * 10 + (text.byte(i) - 48).to_u64()
+        i += 1
+    }
+    n
+}
+
+/// A result's text without the notes its tool added for the model about
+/// what was cut, and those notes as Pi words them for the reader. They come
+/// from the result's details when it has them, else from the notes.
+priv fn output_and_warnings(c: Call) -> (str, Vec<str>) {
+    let shell = c.name == "bash" || c.name == "shell"
+    let warnings: Vec<str> = []
+    let lines = lines_of(c.output.replace("\r", ""))
+    if !c.details.is_empty() {
+        let saved = detail_text(c.details, "fullOutputPath")
+        let unsaved = detail_text(c.details, "fullOutputError")
+        let cut = detail_flag(c.details, "truncation", "truncated")
+        let shown = detail_number(c.details, "truncation", "outputLines")
+        let total = detail_number(c.details, "truncation", "totalLines")
+        let by_lines = detail_text(c.details, "truncation", "truncatedBy") == "lines"
+        let limit = size_text(if detail_number(c.details, "truncation", "maxBytes") == 0 { 51200 } else { detail_number(c.details, "truncation", "maxBytes") })
+        if shell {
+            if !saved.is_empty() { warnings.push(move "Full output: $saved") }
+            if !unsaved.is_empty() { warnings.push(move "Could not save the full output: $unsaved") }
+            if cut { warnings.push(move if by_lines { "Truncated: showing $shown of $total lines" } else { "Truncated: $shown lines shown ($limit limit)" }) }
+            // The model's copy of the same note is left out.
+            let text = std.text.join(lines, "\n")
+            let footer = text.rfind("\n\n[") ?? text.len()
+            if !saved.is_empty() && footer < text.len() && text[footer..text.len()].contains(saved) && text.ends_with("]") {
+                return (text[0..footer].clone(), warnings)
+            }
+            return (text, warnings)
+        }
+        if c.name == "read" {
+            if detail_flag(c.details, "truncation", "firstLineExceedsLimit") { warnings.push(move "First line exceeds $limit limit") }
+            else if cut && by_lines { warnings.push(move "Truncated: showing $shown of $total lines (${detail_number(c.details, "truncation", "maxLines")} line limit)") }
+            else if cut { warnings.push(move "Truncated: $shown lines shown ($limit limit)") }
+        } else {
+            let listed: Vec<str> = []
+            let matches = detail_number(c.details, "matchLimitReached")
+            let results = detail_number(c.details, "resultLimitReached")
+            let entries = detail_number(c.details, "entryLimitReached")
+            if matches > 0 { listed.push(move "$matches matches limit") }
+            if results > 0 { listed.push(move "$results results limit") }
+            if entries > 0 { listed.push(move "$entries entries limit") }
+            if cut { listed.push(move "$limit limit") }
+            if detail_flag(c.details, "linesTruncated") { listed.push(move "some lines truncated") }
+            if !listed.is_empty() { warnings.push(move "Truncated: ${std.text.join(listed, ", ")}") }
+        }
+        return (std.text.join(lines, "\n"), warnings)
+    }
+    // Bloodpie's own tools say what they cut in a bracketed first or last line.
+    let dropped: u64 = 0
+    let saved = ""
+    let unsaved = false
+    let more: u64 = 0
+    let long_line = false
+    let grep_cut = false
+    if !lines.is_empty() {
+        if noted(lines[lines.len() - 1], "[full output: ") is .Some(path) {
+            saved = path
+            let _last = lines.try_pop()
+        } else if lines[lines.len() - 1] == "[could not save full output]" {
+            unsaved = true
+            let _last = lines.try_pop()
+        }
+    }
+    if !lines.is_empty() {
+        let last = lines[lines.len() - 1].clone()
+        if noted(last, "[truncated: ") is .Some(note) {
+            if note.ends_with(" more lines") {
+                more = leading_number(note)
+                let _last = lines.try_pop()
+            } else if note.starts_with("this line is ") {
+                long_line = true
+                let _last = lines.try_pop()
+            }
+        } else if last == "[grep truncated at 256 KiB; narrow the search]" {
+            grep_cut = true
+            let _last = lines.try_pop()
+        }
+    }
+    if !lines.is_empty() {
+        if noted(lines[0], "[truncated: ") is .Some(note) {
+            if note.ends_with(" earlier lines") {
+                dropped = leading_number(note)
+                let rest: Vec<str> = []
+                for i in 1..lines.len() { rest.push(move lines[i].clone()) }
+                lines = rest
+            } else if note.starts_with("the end of a ") {
+                long_line = true
+                let rest: Vec<str> = []
+                for i in 1..lines.len() { rest.push(move lines[i].clone()) }
+                lines = rest
+            }
+        }
+    }
+    let shown = lines.len()
+    if !saved.is_empty() { warnings.push(move "Full output: $saved") }
+    if unsaved { warnings.push(move "Could not save the full output") }
+    if dropped > 0 { warnings.push(move "Truncated: showing $shown of ${shown + dropped} lines") }
+    if more > 0 { warnings.push(move if shown >= 2000 { "Truncated: showing $shown of ${shown + more} lines ($shown line limit)" } else { "Truncated: $shown lines shown (${size_text(51200)} limit)" }) }
+    if long_line { warnings.push(move if c.name == "read" { "First line exceeds ${size_text(51200)} limit" } else { "Truncated: $shown lines shown (${size_text(51200)} limit)" }) }
+    if grep_cut { warnings.push(move "Truncated: ${size_text(262144)} limit") }
+    (std.text.join(lines, "\n"), warnings)
+}
+
+priv fn gap() -> Part { Part { text: "", ink: .Output, gap: true } }
+
+/// Lines of a result with nothing blank at either end.
+priv fn trimmed_lines(text: str) -> Vec<str> {
+    let all = lines_of(text)
+    let from: u64 = 0
+    while from < all.len() && all[from].trim().is_empty() { from += 1 }
+    let out: Vec<str> = []
+    for i in from..all.len() { out.push(move spaced(all[i])) }
+    out
+}
+
+priv fn more_hint(count: u64, key: str, total: u64 = 0) -> Part {
+    let of_all = if total > 0 { " $total total," } else { "" }
+    Part { text: "... ($count more lines,$of_all $key to expand)", ink: .Muted }
+}
+
+/// "[Image: [image/png] 640x480]", for a terminal that cannot show it.
+pub fn image_note(image: str) -> str {
+    let space = image.find(" ") ?? image.len()
+    let size = image_size(image)
+    bloodpie.termimage.fallback(image[0..space], size.0, size.1)
+}
+
+/// The width and height a picture's label names: "image/png 640x480" is
+/// (640, 480), and (0, 0) when it names none.
+pub fn image_size(image: str) -> (u64, u64) {
+    let space = image.find(" ") ?? image.len()
+    if space >= image.len() { return (0, 0) }
+    let size = image[space + 1..image.len()].clone()
+    let x = size.find("x") ?? size.len()
+    if x >= size.len() { return (0, 0) }
+    let wide: Option<u64> = try std.num.parse_u64(size[0..x])
+    let high: Option<u64> = try std.num.parse_u64(size[x + 1..size.len()])
+    (wide ?? 0, high ?? 0)
+}
+
+/// The language a file's name says it is written in, "" when it says none.
+pub fn language_of(path: str) -> str {
+    let file = last_part(path)
+    let dot = file.rfind(".") ?? std.u64.MAX
+    if dot == std.u64.MAX {
+        return if file == "Makefile" || file == "makefile" { "makefile" } else if file == "Dockerfile" { "dockerfile" } else { "" }
+    }
+    let ending = file[dot + 1..file.len()].clone()
+    let known: Vec<(str, str)> = [
+        ("py", "python"), ("rs", "rust"), ("js", "javascript"), ("mjs", "javascript"), ("cjs", "javascript"), ("jsx", "javascript"),
+        ("ts", "typescript"), ("tsx", "typescript"), ("go", "go"), ("c", "c"), ("h", "c"), ("cc", "cpp"), ("cpp", "cpp"), ("hpp", "cpp"),
+        ("java", "java"), ("kt", "kotlin"), ("swift", "swift"), ("rb", "ruby"), ("php", "php"), ("cs", "csharp"), ("lua", "lua"),
+        ("sh", "bash"), ("bash", "bash"), ("zsh", "bash"), ("fish", "fish"), ("ps1", "powershell"), ("sql", "sql"),
+        ("json", "json"), ("yaml", "yaml"), ("yml", "yaml"), ("toml", "toml"), ("xml", "xml"), ("html", "html"), ("css", "css"), ("scss", "scss"),
+        ("md", "markdown"), ("blood", "blood"), ("zig", "zig"), ("nix", "nix"), ("r", "r"), ("pl", "perl"), ("ex", "elixir"), ("hs", "haskell"),
+        ("scala", "scala"), ("dart", "dart"), ("vue", "vue"), ("svelte", "svelte"), ("tf", "hcl"), ("proto", "protobuf"), ("diff", "diff"),
+    ]
+    for pair in known { if pair.0 == ending { return pair.1.clone() } }
+    ""
+}
+
+/// A command's output: all of it expanded, else the last rows that fit a
+/// screen `width` wide under a line saying how many came before.
+priv fn shell_parts(mut out: Vec<Part>, c: Call, expanded: bool, width: u64) {
+    let cleaned = output_and_warnings(c)
+    let lines = trimmed_lines(cleaned.0)
+    if !lines.is_empty() {
+        out.push(move gap())
+        if expanded {
+            for line in lines { out.push(move Part { text: line.clone(), ink: .Output }) }
+        } else {
+            let rows: Vec<str> = []
+            for line in lines {
+                let at: u64 = 0
+                while at <= line.len() {
+                    let run = ui.tokens.next_wrapped_line(line, width, mut at)
+                    rows.push(move line[run.start..run.end].clone())
+                }
+            }
+            let hidden = if rows.len() > SHELL_PREVIEW { rows.len() - SHELL_PREVIEW } else { 0 }
+            if hidden > 0 { out.push(move Part { text: "... ($hidden earlier lines, ${c.key} to expand)", ink: .Muted }) }
+            for i in hidden..rows.len() { out.push(move Part { text: rows[i].clone(), ink: .Output }) }
+        }
+    }
+    if !cleaned.1.is_empty() {
+        out.push(move gap())
+        out.push(move Part { text: "[${std.text.join(cleaned.1, ". ")}]", ink: .Warning })
+    }
+    if c.timed {
+        out.push(move gap())
+        out.push(move Part { text: "${if c.state is .Running { "Elapsed" } else { "Took" }} ${took(c.ms)}", ink: .Muted })
+    }
+}
+
+priv fn image_parts(mut out: Vec<Part>, c: Call) {
+    for image in c.images { out.push(move Part { text: image_note(image), ink: .Output }) }
+}
+
+/// A file that was read: nothing while collapsed, for the model wanted the
+/// content and the reader wants to know it was read. Expanded, or when it
+/// failed, its lines.
+priv fn read_parts(mut out: Vec<Part>, c: Call, expanded: bool) {
+    if c.state is .Running { return }
+    let failed = c.state is .Failed
+    let blind = detail_text(c.details, "imageUnsupportedByModel")
+    if !expanded && !failed {
+        if !blind.is_empty() { out.push(move Part { text: "[$blind does not support images; it saw a placeholder instead]", ink: .Warning }) }
+        return
+    }
+    let cleaned = output_and_warnings(c)
+    let lines: Vec<str> = []
+    for line in lines_of(cleaned.0) { lines.push(move spaced(line)) }
+    let lang = if failed { "" } else { language_of(path_of(c)) }
+    let most = if expanded || lines.len() < READ_PREVIEW { lines.len() } else { READ_PREVIEW }
+    if most > 0 || !c.images.is_empty() { out.push(move gap()) }
+    for i in 0..most { out.push(move Part { text: lines[i].clone(), ink: .Output, lang: lang.clone() }) }
+    image_parts(mut out, c)
+    if lines.len() > most { out.push(move more_hint(lines.len() - most, c.key)) }
+    for warning in cleaned.1 { out.push(move Part { text: "[$warning]", ink: .Warning }) }
+    if !blind.is_empty() { out.push(move Part { text: "[$blind does not support images; it saw a placeholder instead]", ink: .Warning }) }
+}
+
+/// A file being written: the start of what goes in it, which grows while the
+/// model is still writing the call. Its result is shown only when it failed.
+priv fn write_parts(mut out: Vec<Part>, c: Call, expanded: bool) {
+    let failed = c.state is .Failed
+    let raw = raw_field(c.args, "content")
+    if !raw.is_empty() && !raw.starts_with("\"") {
+        out.push(move gap())
+        out.push(move Part { text: "[invalid content arg - expected string]", ink: .Error })
+    } else {
+        // An entry without arguments keeps what was written as its output.
+        let content = if c.args.is_empty() { if failed { "" } else { c.output.clone() } } else { text_field(c.args, "content") }
+        let lines: Vec<str> = []
+        for line in lines_of(content) { lines.push(move spaced(line)) }
+        let lang = language_of(path_of(c))
+        let most = if expanded || lines.len() < WRITE_PREVIEW { lines.len() } else { WRITE_PREVIEW }
+        if most > 0 { out.push(move gap()) }
+        for i in 0..most { out.push(move Part { text: lines[i].clone(), ink: .Output, lang: lang.clone() }) }
+        if lines.len() > most { out.push(move more_hint(lines.len() - most, c.key, lines.len())) }
+    }
+    if failed {
+        let problem = trimmed_lines(c.output)
+        if !problem.is_empty() { out.push(move gap()) }
+        for line in problem { out.push(move Part { text: line.clone(), ink: .Error }) }
+    }
+}
+
+/// An edit: what it changes, from before it runs. A failure says why.
+priv fn edit_parts(mut out: Vec<Part>, c: Call) {
+    if c.state is .Failed {
+        let problem = trimmed_lines(c.output)
+        if !problem.is_empty() { out.push(move gap()) }
+        for line in problem { out.push(move Part { text: line.clone(), ink: .Error }) }
+        return
+    }
+    let changes = edit_diff(c)
+    if !changes.is_empty() {
+        out.push(move gap())
+        diff_parts(mut out, changes)
+        return
+    }
+    // A look at the file that found nothing to change is only shown until
+    // the edit has ended: one that went through read the file before it.
+    if c.preview_failed && !c.preview.is_empty() && !(c.state is .Done) {
+        out.push(move gap())
+        for line in trimmed_lines(c.preview) { out.push(move Part { text: line.clone(), ink: .Error }) }
+        return
+    }
+    if c.state is .Done {
+        let said = trimmed_lines(c.output)
+        if !said.is_empty() { out.push(move gap()) }
+        for line in said { out.push(move Part { text: line.clone(), ink: .Output }) }
+    }
+}
+
+/// Search results or a listing: the first `preview` lines until expanded.
+priv fn listed_parts(mut out: Vec<Part>, c: Call, expanded: bool, preview: u64) {
+    if c.state is .Running { return }
+    let cleaned = output_and_warnings(c)
+    let lines = trimmed_lines(cleaned.0)
+    let most = if expanded || lines.len() < preview { lines.len() } else { preview }
+    if most > 0 || !cleaned.1.is_empty() { out.push(move gap()) }
+    for i in 0..most { out.push(move Part { text: lines[i].clone(), ink: .Output }) }
+    if lines.len() > most { out.push(move more_hint(lines.len() - most, c.key)) }
+    for warning in cleaned.1 { out.push(move Part { text: "[$warning]", ink: .Warning }) }
+}
+
+/// The lines to draw under a call's header, in Pi's layout for each tool.
+/// `width` is the cells a line has, which decides how much of a command's
+/// output still fits collapsed; 0 leaves lines unwrapped.
+pub fn parts(c: Call, expanded: bool, width: u64) -> Vec<Part> {
+    let out: Vec<Part> = []
+    if c.name == "bash" || c.name == "shell" { shell_parts(mut out, c, expanded, width) }
+    else if c.name == "read" { read_parts(mut out, c, expanded) }
+    else if c.name == "write" { write_parts(mut out, c, expanded) }
+    else if c.name == "edit" { edit_parts(mut out, c) }
+    else if c.name == "grep" { listed_parts(mut out, c, expanded, GREP_PREVIEW) }
+    else if c.name == "find" || c.name == "ls" { listed_parts(mut out, c, expanded, LIST_PREVIEW) }
+    else {
+        let lines: Vec<str> = []
+        for line in lines_of(c.output.replace("\r", "")) { lines.push(move spaced(line)) }
+        let most = if expanded || lines.len() < OTHER_PREVIEW { lines.len() } else { OTHER_PREVIEW }
+        for i in 0..most { out.push(move Part { text: lines[i].clone(), ink: .Output }) }
+        image_parts(mut out, c)
+        if lines.len() > most { out.push(move more_hint(lines.len() - most, c.key)) }
     }
     out
 }
@@ -178,50 +1227,91 @@ priv fn diff_lines(output: str) -> Vec<Line> {
 pub fn summary(c: Call) -> str {
     if c.state is .Running { return "" }
     if c.state is .Failed { return "failed" }
-    if is_diff(c) {
+    if c.name == "edit" {
         let added: u64 = 0
         let removed: u64 = 0
-        for line in diff_lines(c.output) {
-            if line.tone is .Added { added += 1 }
-            if line.tone is .Removed { removed += 1 }
+        for line in edit_diff(c).split("\n") {
+            if line.starts_with("+") { added += 1 }
+            if line.starts_with("-") { removed += 1 }
         }
-        return "+$added −$removed"
+        if added + removed > 0 { return "+$added −$removed" }
     }
     let n = lines_of(c.output).len()
     if n == 0 { "" } else if n == 1 { "1 line" } else { "$n lines" }
 }
 
-priv fn more(count: u64, which: str) -> Line {
-    let noun = if count == 1 { "line" } else { "lines" }
-    Line { text: "… $count $which $noun (Ctrl+O)", tone: .More }
-}
-
-/// The output lines to draw under the title. Reading and searching show none
-/// until expanded: the model wanted the content, the reader wants to know.
+/// The output lines to draw under the title, for a view that colours by
+/// `Tone`: the lines of `parts` without their layout gaps.
 pub fn body(c: Call, expanded: bool) -> Vec<Line> {
-    let diff = is_diff(c)
-    let all: Vec<Line> = []
-    if diff {
-        all = diff_lines(c.output)
-    } else {
-        let tone: Tone = if c.state is .Failed { .Error } else { .Plain }
-        for line in lines_of(c.output) { all.push(move Line { text: line.clone(), tone }) }
-    }
-    if expanded { return all }
-    let shell = c.name == "bash" || c.name == "shell"
-    let shown: u64 = if diff { DIFF_PREVIEW } else if shell || c.name == "write" || c.state is .Failed { PREVIEW } else { 0 }
-    if all.len() <= shown { return all }
     let out: Vec<Line> = []
-    if shown == 0 { return out }
-    // A command's last lines say how it ended.
-    if shell {
-        out.push(move more(all.len() - shown, "earlier"))
-        for i in all.len() - shown..all.len() { out.push(move Line { text: all[i].text.clone(), tone: all[i].tone }) }
-    } else {
-        for i in 0..shown { out.push(move Line { text: all[i].text.clone(), tone: all[i].tone }) }
-        out.push(move more(all.len() - shown, "more"))
+    for part in parts(c, expanded, 0) {
+        if part.gap { continue }
+        let tone: Tone = match part.ink {
+            .Added => .Added,
+            .Removed => .Removed,
+            .Error => .Error,
+            .Muted | .Dim | .Warning => .More,
+            _ => if c.state is .Failed { .Error } else { .Plain },
+        }
+        out.push(move Line { text: part.text.clone(), tone })
     }
     out
+}
+
+/// The edits a call asks for, as (old text, new text): Pi's `edits` list, or
+/// the single `oldText` and `newText`.
+priv fn read_edits(args: str) -> Vec<(str, str)> fails { std.json.Bad } {
+    let root = std.json.Cursor.new(std.bytes.of_str(args.clone()).view_of())
+    let out: Vec<(str, str)> = []
+    if root.get_field("edits")? is .Some(list) {
+        loop (i: u64 = 0) {
+            let item = try list.index(i)
+            match item {
+                .Ok(edit) => {
+                    out.push(move (edit.opt_str("oldText")? ?? "", edit.opt_str("newText")? ?? ""))
+                    continue(i + 1)
+                },
+                .Err(_) => break,
+            }
+        }
+    }
+    if out.is_empty() { out.push(move (root.opt_str("oldText")? ?? "", root.opt_str("newText")? ?? "")) }
+    out
+}
+
+priv fn occurrences(text: str, needle: str) -> u64 {
+    if needle.is_empty() { return 0 }
+    let count: u64 = 0
+    let from: u64 = 0
+    loop {
+        let at = text.find_from(needle, from) ?? text.len()
+        if at >= text.len() { break }
+        count += 1
+        from = at + needle.len()
+    }
+    count
+}
+
+/// What an edit would change in a file holding `before`, worked out from the
+/// call's arguments before it runs: (the numbered diff, false), or (why it
+/// cannot be made, true) in Pi's words.
+pub fn edit_preview(args: str, path: str, before: str) -> (str, bool) {
+    let read: Option<Vec<(str, str)>> = try read_edits(args)
+    let .Some(edits) = read else { return ("", false) }
+    let after = before.clone()
+    let many = edits.len() > 1
+    for i in 0..edits.len() {
+        let found = occurrences(before, edits[i].0)
+        if found == 0 {
+            return (if many { "Could not find edits[$i] in $path. The oldText must match exactly including all whitespace and newlines." } else { "Could not find the exact text in $path. The old text must match exactly including all whitespace and newlines." }, true)
+        }
+        if found > 1 {
+            return (if many { "Found $found occurrences of edits[$i] in $path. Each oldText must be unique. Please provide more context to make it unique." } else { "Found $found occurrences of the text in $path. The text must be unique. Please provide more context to make it unique." }, true)
+        }
+        after = after.replace(edits[i].0, edits[i].1)
+    }
+    if after == before { return ("No changes made to $path. The replacement produced identical content. This might indicate an issue with special characters or the text not existing as expected.", true) }
+    (numbered_diff(before, after), false)
 }
 
 /// Reads a `tool_execution_start` event.
@@ -240,28 +1330,111 @@ pub fn started(event: str) -> Started {
     }
 }
 
-/// Reads a `tool_execution_end` event.
+/// Reads a `tool_execution_end` event, or a `tool_execution_update` one,
+/// whose `partialResult` is the result so far. An edit answers the model with
+/// one short line and carries what changed in its details (Pi
+/// `details.patch`): the patch is put under that line, so the call is drawn
+/// as a diff.
 pub fn ended(event: str) -> Ended {
     try {
         let root = std.json.Cursor.new(std.bytes.of_str(event.clone()).view_of())
         let id = root.opt_str("toolCallId")? ?? ""
         let failed = match root.get_field("isError")? { .Some(f) => f.as_bool()?, .None => false }
-        let output = ""
-        if root.get_field("result")? is .Some(result) {
+        let done = Ended { id, failed, output: "" }
+        let whole = root.get_field("result")?
+        let holder = if whole is .Some(_) { whole } else { root.get_field("partialResult")? }
+        if holder is .Some(result) {
             if result.get_field("content")? is .Some(content) {
+                let texts: u64 = 0
                 loop (i: u64 = 0) {
                     let item = try content.index(i)
                     match item {
-                        .Ok(part) => { output.push(part.opt_str("text")? ?? ""); continue(i + 1) },
+                        .Ok(part) => {
+                            if (part.opt_str("type")? ?? "text") == "image" {
+                                done.images.push(move (part.opt_str("mimeType")? ?? "image/unknown", part.opt_str("data")? ?? ""))
+                            } else {
+                                if texts > 0 { done.output.push("\n") }
+                                done.output.push(part.opt_str("text")? ?? "")
+                                texts += 1
+                            }
+                            continue(i + 1)
+                        },
                         .Err(_) => break,
                     }
                 }
             }
+            if result.get_field("details")? is .Some(details) {
+                let raw = "${std.text.from_utf8_lossy(details.raw()?).trim()}"
+                if raw != "null" { done.details = raw.clone() }
+                if raw.starts_with("{") && (root.opt_str("toolName")? ?? "") == "edit" {
+                    let patch = details.opt_str("patch")? ?? ""
+                    if patch.contains("@@") {
+                        if !done.output.is_empty() && !done.output.ends_with("\n") { done.output.push("\n") }
+                        done.output.push(patch)
+                    }
+                }
+            }
         }
-        Ended { id, failed, output }
+        done
     } catch {
         std.json.Bad { .. } => Ended { id: "", failed: false, output: "" },
     }
+}
+
+/// A piece of a tool call the model is still writing, from a
+/// `toolcall_start`, `toolcall_delta` or `toolcall_end` event. `id` is the
+/// call's own id once the provider has sent it, else "#" and its place in
+/// the message, which is all some providers give until the call is whole.
+/// `args` is the arguments so far (start and end) and `delta` what was just
+/// added to them.
+pub struct Piece { id: str, place: str, name: str, args: str, delta: str }
+
+priv fn read_piece(event: str) -> Piece fails { std.json.Bad } {
+    let root = std.json.Cursor.new(std.bytes.of_str(event.clone()).view_of())
+    let index = root.opt_u64("contentIndex")?
+    let place = match index { .Some(at) => "#$at", .None => "" }
+    let piece = Piece { id: root.opt_str("id")? ?? (root.opt_str("toolCallId")? ?? ""), place, name: root.opt_str("name")? ?? (root.opt_str("toolName")? ?? ""), args: "", delta: root.opt_str("delta")? ?? "" }
+    // Pi sends the call whole at its end, and inside the partial message before.
+    let call = root.get_field("toolCall")?
+    if call is .None && index is .Some(at) {
+        if root.get_field("partial")? is .Some(partial) {
+            if partial.get_field("content")? is .Some(content) {
+                let item = try content.index(at)
+                if item is .Ok(block) { call = .Some(block) }
+            }
+        }
+    }
+    if call is .Some(block) {
+        if piece.id.is_empty() { piece.id = block.opt_str("id")? ?? "" }
+        if piece.name.is_empty() { piece.name = block.opt_str("name")? ?? "" }
+        if block.get_field("arguments")? is .Some(arguments) {
+            let plain: Option<str> = try arguments.as_str()
+            piece.args = plain ?? "${std.text.from_utf8_lossy(arguments.raw()?).trim()}"
+        }
+    }
+    piece
+}
+
+/// Reads a `toolcall_start`, `toolcall_delta` or `toolcall_end` event.
+pub fn call_piece(event: str) -> Piece {
+    let read: Option<Piece> = try read_piece(event)
+    read ?? Piece { id: "", place: "", name: "", args: "", delta: "" }
+}
+
+priv fn read_thought(event: str) -> str fails { std.json.Bad } {
+    let root = std.json.Cursor.new(std.bytes.of_str(event.clone()).view_of())
+    let delta = root.opt_str("delta")?
+    if delta is .Some(text) { return text }
+    root.opt_str("content")? ?? ""
+}
+
+/// The text of a `thinking_delta` event (what was just thought) or of a
+/// `thinking_end` one (the whole thought). An event that is not a JSON
+/// object is taken as the text itself.
+pub fn thought_piece(event: str) -> str {
+    if !event.trim().starts_with("{") { return event.clone() }
+    let read: Option<str> = try read_thought(event)
+    read ?? ""
 }
 
 /// The text of a finished assistant message that goes on to call tools, from a
@@ -450,7 +1623,7 @@ test "the branch is read from the repository above the folder" {
         std.sys.write_text("/r/.git/HEAD", "ref: refs/heads/feature/x\n")?
         assert bloodpie.toolview.git_branch("/r/a/b") == "feature/x"
         std.sys.write_text("/r/.git/HEAD", "0123456789abcdef\n")?
-        assert bloodpie.toolview.git_branch("/r") == "0123456"
+        assert bloodpie.toolview.git_branch("/r") == "detached"
         assert bloodpie.toolview.git_branch("/elsewhere") == ""
     }
 }
@@ -474,12 +1647,31 @@ test "an entry reads back as the call it was written from" {
 }
 
 test "an edit shows what changed" {
-    let out = "edited calc.py\n--- a/calc.py\n+++ b/calc.py\n@@ -1,2 +1,2 @@\n def add(a, b):\n-    return a - b\n+    return a + b\n"
-    let c = bloodpie.toolview.Call { name: "edit", detail: "calc.py", state: .Done, output: out }
+    // What the edit tool sends: Pi's one line for the model, and the patch in the details.
+    let event = r#"{"toolCallId":"c7","toolName":"edit","result":{"content":[{"type":"text","text":"Successfully replaced 1 block(s) in calc.py."}],"details":{"diff":"","patch":"--- calc.py\n+++ calc.py\n@@ -1,2 +1,2 @@\n def add(a, b):\n-    return a - b\n+    return a + b\n","firstChangedLine":2}},"isError":false}"#
+    let done = bloodpie.toolview.ended(event)
+    assert done.id == "c7" && done.output.starts_with("Successfully replaced 1 block(s) in calc.py.\n--- calc.py\n")
+    let c = bloodpie.toolview.Call { name: "edit", detail: "calc.py", state: .Done, output: done.output }
     assert bloodpie.toolview.summary(c) == "+1 −1"
+    // Pi numbers the lines and writes no hunk headers.
     let lines = bloodpie.toolview.body(c, false)
-    assert lines.len() == 4
-    assert lines[0].tone is .Hunk && lines[2].tone is .Removed && lines[3].tone is .Added
+    assert lines.len() == 3
+    assert lines[0].text == " 1 def add(a, b):" && lines[0].tone is .Plain
+    assert lines[1].text == "-2     return a - b" && lines[1].tone is .Removed
+    assert lines[2].text == "+2     return a + b" && lines[2].tone is .Added
+    // A session opened again holds the text and the details apart.
+    let resumed = bloodpie.toolview.Call { name: "edit", detail: "calc.py", state: .Done, output: "Successfully replaced 1 block(s) in calc.py.", details: done.details.clone() }
+    assert bloodpie.toolview.summary(resumed) == "+1 −1" && bloodpie.toolview.body(resumed, false).len() == 3
+    // An edit that went through is not called failed because a look at the
+    // file, taken after it ran, no longer found the old text.
+    let raced = bloodpie.toolview.Call { name: "edit", detail: "calc.py", state: .Done, output: "Successfully replaced 1 block(s) in calc.py.", preview: "Could not find the exact text in calc.py.", preview_failed: true }
+    let said = ""
+    for part in bloodpie.toolview.parts(raced, false, 80) { said.push("${part.text}\n") }
+    assert said.contains("Successfully replaced 1 block(s) in calc.py.") && !said.contains("Could not find")
+    let waiting = bloodpie.toolview.Call { name: "edit", detail: "calc.py", state: .Running, output: "", preview: "Could not find the exact text in calc.py.", preview_failed: true }
+    let early = ""
+    for part in bloodpie.toolview.parts(waiting, false, 80) { early.push("${part.text}\n") }
+    assert early.contains("Could not find the exact text in calc.py.")
 }
 
 test "a command keeps its last lines and a read shows none until asked" {
@@ -487,13 +1679,230 @@ test "a command keeps its last lines and a read shows none until asked" {
     for i in 0..20 { out.push("line $i\n") }
     let run = bloodpie.toolview.Call { name: "bash", detail: "make", state: .Done, output: out.clone() }
     let shown = bloodpie.toolview.body(run, false)
-    assert shown.len() == 7
-    assert shown[0].text == "… 14 earlier lines (Ctrl+O)"
-    assert shown[6].text == "line 19"
+    // Pi keeps the last five rows under a line counting the rest.
+    assert shown.len() == 6
+    assert shown[0].text == "... (15 earlier lines, ctrl+o to expand)"
+    assert shown[5].text == "line 19"
     assert bloodpie.toolview.body(run, true).len() == 20
     let read = bloodpie.toolview.Call { name: "read", detail: "a", state: .Done, output: out }
     assert bloodpie.toolview.body(read, false).is_empty()
     assert bloodpie.toolview.summary(read) == "20 lines"
+}
+
+priv fn head_text(name: str, args: str, expanded: bool = false) -> str {
+    let c = bloodpie.toolview.Call { name: name.clone(), detail: "", state: .Done, output: "", args: args.clone(), home: "/home/me", cwd: "/home/me/app" }
+    let out = ""
+    for run in bloodpie.toolview.header(c, expanded) { out.push(run.text) }
+    out
+}
+
+test "each tool's header reads as Pi writes it" {
+    assert head_text("bash", r#"{"command":"make test","timeout":30}"#) == "$$ make test (timeout 30s)"
+    assert head_text("bash", r#"{"command":"one\ntwo"}"#) == "$$ one\ntwo"
+    assert head_text("bash", "{}") == "$$ ..."
+    assert head_text("read", r#"{"path":"/home/me/app/a.py"}"#) == "read ~/app/a.py"
+    assert head_text("read", r#"{"path":"a.py","offset":10,"limit":5}"#) == "read a.py:10-14"
+    assert head_text("read", r#"{"path":"a.py","offset":7}"#) == "read a.py:7"
+    assert head_text("read", r#"{"file_path":"a.py","limit":3}"#) == "read a.py:1-3"
+    assert head_text("read", "{}") == "read ..."
+    assert head_text("write", r#"{"path":"out/x.txt","content":"hi"}"#) == "write out/x.txt"
+    assert head_text("edit", r#"{"path":"a.py","oldText":"a","newText":"b"}"#) == "edit a.py"
+    assert head_text("ls", "{}") == "ls ."
+    assert head_text("ls", r#"{"path":"/home/me/src","limit":50}"#) == "ls ~/src (limit 50)"
+    assert head_text("find", r#"{"pattern":"*.py","path":"src","limit":9}"#) == "find *.py in src (limit 9)"
+    assert head_text("find", r#"{"pattern":"*.py"}"#) == "find *.py in ."
+    assert head_text("grep", r#"{"pattern":"add\\(","path":"src","glob":"*.py","limit":5}"#) == "grep /add\\(/ in src (*.py) limit 5"
+    assert head_text("grep", r#"{"pattern":"x"}"#) == "grep /x/ in ."
+}
+
+test "reads of a skill or of the project's guidance are named for what they are" {
+    assert head_text("read", r#"{"path":"/home/me/.bloodpie/skills/pdf/SKILL.md","limit":40}"#) == "[skill] pdf:1-40 (ctrl+o to expand)"
+    assert head_text("read", r#"{"path":"/home/me/app/AGENTS.md"}"#) == "read resource AGENTS.md (ctrl+o to expand)"
+    assert head_text("read", r#"{"path":"docs/CLAUDE.md"}"#) == "read resource docs/CLAUDE.md (ctrl+o to expand)"
+    // Expanded, each is an ordinary read again.
+    assert head_text("read", r#"{"path":"/home/me/app/AGENTS.md"}"#, true) == "read ~/app/AGENTS.md"
+}
+
+test "a tool Pi does not know shows its name and arguments" {
+    assert head_text("fetch", r#"{"url": "https://example.com", "depth": 2, "tags": ["a", "b"]}"#) == "fetch url=\"https://example.com\" depth=2 tags=[\"a\",\"b\"]"
+    let long = ""
+    for _ in 0..30 { long.push("word ") }
+    let cut = head_text("fetch", "{\"q\":\"$long\"}")
+    assert cut.len() == 6 + 100 && cut.ends_with("...")
+    assert head_text("fetch", r#"{"url":"https://example.com","body":"one\ntwo"}"#, true) == "fetch\n  url: https://example.com\n  body: one\n    two"
+    assert head_text("fetch", "{}") == "fetch"
+    let c = bloodpie.toolview.Call { name: "fetch", detail: "", state: .Done, output: "", args: r#"{"a":1}"# }
+    assert bloodpie.toolview.header_lines(c, true).len() == 2
+}
+
+test "a header too wide for the screen wraps with its colours" {
+    let c = bloodpie.toolview.Call { name: "grep", detail: "", state: .Done, output: "", args: r#"{"pattern":"needle","path":"src/deep/folder"}"# }
+    let rows = bloodpie.toolview.wrap_segs(bloodpie.toolview.header(c, false), 16)
+    assert rows.len() == 2
+    assert rows[0].len() == 3 && rows[0][0].text == "grep" && rows[0][0].bold && rows[0][1].text == " /needle/" && rows[0][2].text == " in"
+    assert rows[1].len() == 1 && rows[1][0].text == "src/deep/folder" && rows[1][0].ink is .Output
+}
+
+priv fn texts(c: bloodpie.toolview.Call, expanded: bool, width: u64 = 0) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in bloodpie.toolview.parts(c, expanded, width) { out.push(move part.text.clone()) }
+    out
+}
+
+priv fn numbered_lines(count: u64) -> str {
+    let out = ""
+    for i in 0..count { out.push("line $i\n") }
+    out
+}
+
+test "a command shows its last rows, its time and what was cut" {
+    let c = bloodpie.toolview.Call { name: "bash", detail: "", state: .Done, output: numbered_lines(8), args: r#"{"command":"seq"}"#, timed: true, ms: 4230 }
+    let shown = texts(c, false)
+    assert shown == ["", "... (3 earlier lines, ctrl+o to expand)", "line 3", "line 4", "line 5", "line 6", "line 7", "", "Took 4.2s"]
+    assert texts(c, true).len() == 8 + 3
+    // A long line counts for the rows it takes on screen.
+    let wide = bloodpie.toolview.Call { name: "bash", detail: "", state: .Running, output: "aaaa bbbb cccc dddd eeee ffff gggg\n", timed: true, ms: 61000 }
+    let rows = texts(wide, false, 4)
+    assert rows[1] == "... (2 earlier lines, ctrl+o to expand)" && rows.len() == 9 && rows[8] == "Elapsed 1m 1s"
+    // What the tool cut is said in Pi's words, and the note for the model goes.
+    let cut = bloodpie.toolview.Call { name: "bash", detail: "", state: .Done, output: "[truncated: 300 earlier lines]\na\nb\n[full output: /tmp/pi-bash-x.log]" }
+    let said = texts(cut, false)
+    assert said == ["", "a", "b", "", "[Full output: /tmp/pi-bash-x.log. Truncated: showing 2 of 302 lines]"]
+    let detailed = bloodpie.toolview.Call { name: "bash", detail: "", state: .Done, output: "a\nb\n\n[Showing lines 1-2 of 9. Full output: /tmp/f.log]", details: r#"{"truncation":{"truncated":true,"truncatedBy":"bytes","outputLines":2,"totalLines":9,"maxBytes":51200},"fullOutputPath":"/tmp/f.log"}"# }
+    assert texts(detailed, false) == ["", "a", "b", "", "[Full output: /tmp/f.log. Truncated: 2 lines shown (50.0KB limit)]"]
+    let parts = bloodpie.toolview.parts(cut, false, 0)
+    assert parts[0].gap && parts[4].ink is .Warning && parts[1].ink is .Output
+}
+
+test "a read shows its lines only when expanded or failed" {
+    let c = bloodpie.toolview.Call { name: "read", detail: "", state: .Done, output: numbered_lines(30), args: r#"{"path":"a.py"}"# }
+    assert texts(c, false).is_empty()
+    let open = bloodpie.toolview.parts(c, true, 0)
+    assert open.len() == 31 && open[0].gap && open[1].lang == "python" && open[30].text == "line 29"
+    let failed = bloodpie.toolview.Call { name: "read", detail: "", state: .Failed, output: numbered_lines(13), args: r#"{"path":"a.py"}"# }
+    let shown = bloodpie.toolview.parts(failed, false, 0)
+    assert shown.len() == 12 && shown[1].lang.is_empty() && shown[11].text == "... (3 more lines, ctrl+o to expand)" && shown[11].ink is .Muted
+    let cut = bloodpie.toolview.Call { name: "read", detail: "a.txt", state: .Done, output: "a\nb\n[truncated: 40 more lines]" }
+    assert texts(cut, true) == ["", "a", "b", "[Truncated: 2 lines shown (50.0KB limit)]"]
+    let image = bloodpie.toolview.Call { name: "read", detail: "p.png", state: .Done, output: "", images: ["image/png 640x480"] }
+    assert texts(image, true) == ["", "[Image: [image/png] 640x480]"]
+    assert bloodpie.toolview.image_note("image/jpeg") == "[Image: [image/jpeg]]"
+}
+
+test "a write shows the start of the file, growing while the call is written" {
+    let content = ""
+    for i in 0..14 { content.push("row $i\\n") }
+    let c = bloodpie.toolview.Call { name: "write", detail: "", state: .Done, output: "wrote a.rs", args: "{\"path\":\"a.rs\",\"content\":\"$content\"}" }
+    let shown = bloodpie.toolview.parts(c, false, 0)
+    assert shown.len() == 12 && shown[1].text == "row 0" && shown[1].lang == "rust"
+    assert shown[11].text == "... (4 more lines, 14 total, ctrl+o to expand)"
+    assert texts(c, true).len() == 15
+    // The arguments so far, cut off mid-string and mid-escape.
+    let arriving = bloodpie.toolview.Call { name: "write", detail: "", state: .Running, output: "", args: "{\"path\":\"notes.md\",\"content\":\"one\\ntw\\", live: true }
+    assert texts(arriving, false) == ["", "one", "tw"]
+    assert bloodpie.toolview.title(arriving) == "write notes.md"
+    let failed = bloodpie.toolview.Call { name: "write", detail: "", state: .Failed, output: "write failed: read-only", args: r#"{"path":"a","content":"x"}"# }
+    let said = bloodpie.toolview.parts(failed, false, 0)
+    assert said.len() == 4 && said[3].text == "write failed: read-only" && said[3].ink is .Error
+    let wrong = bloodpie.toolview.Call { name: "write", detail: "", state: .Running, output: "", args: r#"{"path":"a","content":5}"# }
+    assert texts(wrong, false) == ["", "[invalid content arg - expected string]"]
+}
+
+test "searches and listings show Pi's number of lines" {
+    let grep = bloodpie.toolview.Call { name: "grep", detail: "", state: .Done, output: numbered_lines(18), args: r#"{"pattern":"x"}"# }
+    let shown = texts(grep, false)
+    assert shown.len() == 17 && shown[16] == "... (3 more lines, ctrl+o to expand)"
+    let find = bloodpie.toolview.Call { name: "find", detail: "", state: .Done, output: numbered_lines(25), args: r#"{"pattern":"x"}"# }
+    assert texts(find, false).len() == 22 && texts(find, true).len() == 26
+    let ls = bloodpie.toolview.Call { name: "ls", detail: "", state: .Done, output: numbered_lines(20), args: "{}" }
+    assert texts(ls, false).len() == 21
+    let other = bloodpie.toolview.Call { name: "fetch", detail: "", state: .Done, output: numbered_lines(12), args: "{}" }
+    let rest = texts(other, false)
+    assert rest.len() == 11 && rest[0] == "line 0" && rest[10] == "... (2 more lines, ctrl+o to expand)"
+    let capped = bloodpie.toolview.Call { name: "grep", detail: "", state: .Done, output: "a:1:x\n", details: r#"{"matchLimitReached":100,"linesTruncated":true,"truncation":{"truncated":true,"maxBytes":51200}}"# }
+    assert texts(capped, false) == ["", "a:1:x", "[Truncated: 100 matches limit, 50.0KB limit, some lines truncated]"]
+}
+
+test "an edit is numbered, keeps four lines around a change and skips the rest" {
+    let before = ""
+    for i in 1..31 { before.push("line $i\n") }
+    let after = before.replace("line 12\n", "line twelve\n").replace("line 27\n", "")
+    let diff = bloodpie.toolview.numbered_diff(before, after)
+    let want = "    ...\n  8 line 8\n  9 line 9\n 10 line 10\n 11 line 11\n-12 line 12\n+12 line twelve\n 13 line 13\n 14 line 14\n 15 line 15\n 16 line 16\n    ...\n 23 line 23\n 24 line 24\n 25 line 25\n 26 line 26\n-27 line 27\n 28 line 28\n 29 line 29\n 30 line 30"
+    assert diff == want
+    // Eight unchanged lines between two changes are all shown.
+    let near = bloodpie.toolview.numbered_diff("a\n1\n2\n3\n4\n5\n6\n7\n8\nb\n", "A\n1\n2\n3\n4\n5\n6\n7\n8\nB\n")
+    assert !near.contains("...") && near.starts_with("- 1 a\n+ 1 A\n  2 1")
+}
+
+test "one line replaced by another marks the words that changed" {
+    let c = bloodpie.toolview.Call { name: "edit", detail: "a.py", state: .Running, output: "", preview: "-2     return a - b\n+2     return a + b" }
+    let shown = bloodpie.toolview.parts(c, false, 0)
+    assert shown.len() == 3 && shown[1].ink is .Removed && shown[2].ink is .Added
+    assert shown[1].marks == [16, 17] && shown[1].text[16..17] == "-"
+    assert shown[2].marks == [16, 17] && shown[2].text[16..17] == "+"
+    // Two lines for one are left unmarked, as is a change of depth alone.
+    let many = bloodpie.toolview.Call { name: "edit", detail: "a.py", state: .Running, output: "", preview: "-1 a\n-2 b\n+1 c" }
+    for part in bloodpie.toolview.parts(many, false, 0) { assert part.marks.is_empty() }
+    let deeper = bloodpie.toolview.Call { name: "edit", detail: "a.py", state: .Running, output: "", preview: "-1 x = 1\n+1     x = 2" }
+    let moved = bloodpie.toolview.parts(deeper, false, 0)
+    assert moved[1].marks == [7, 8] && moved[2].marks == [11, 12]
+}
+
+test "an edit's change is worked out before it runs" {
+    let preview = bloodpie.toolview.edit_preview(r#"{"path":"a.py","oldText":"a - b","newText":"a + b"}"#, "a.py", "def add(a, b):\n    return a - b\n")
+    assert !preview.1 && preview.0 == " 1 def add(a, b):\n-2     return a - b\n+2     return a + b"
+    let both = bloodpie.toolview.edit_preview(r#"{"path":"a.py","edits":[{"oldText":"one","newText":"1"},{"oldText":"two","newText":"2"}]}"#, "a.py", "one\ntwo\n")
+    assert both.0 == "-1 one\n-2 two\n+1 1\n+2 2"
+    let missing = bloodpie.toolview.edit_preview(r#"{"oldText":"zzz","newText":"b"}"#, "a.py", "abc\n")
+    assert missing.1 && missing.0 == "Could not find the exact text in a.py. The old text must match exactly including all whitespace and newlines."
+    let twice = bloodpie.toolview.edit_preview(r#"{"oldText":"a","newText":"b"}"#, "a.py", "a a\n")
+    assert twice.1 && twice.0.starts_with("Found 2 occurrences of the text in a.py.")
+    let failed = bloodpie.toolview.Call { name: "edit", detail: "a.py", state: .Running, output: "", preview: missing.0.clone(), preview_failed: true }
+    let said = bloodpie.toolview.parts(failed, false, 0)
+    assert said.len() == 2 && said[1].ink is .Error
+}
+
+test "an entry keeps all that is known of a call" {
+    let c = bloodpie.toolview.Call { name: "bash", detail: "make", state: .Running, output: "one\n", args: r#"{"command":"make"}"#, live: true, timed: true, ms: 1500, images: ["image/png 2x3"], details: r#"{"a":1}"#, preview: "x\ny", preview_failed: true }
+    let back = bloodpie.toolview.parse(bloodpie.toolview.entry_of(c)) ?? bloodpie.toolview.Call { name: "", detail: "", state: .Done, output: "" }
+    assert back.name == "bash" && back.detail == "make" && back.state is .Running && back.output == "one\n"
+    assert back.args == r#"{"command":"make"}"# && back.live && back.timed && back.ms == 1500
+    assert back.images == ["image/png 2x3"] && back.details == r#"{"a":1}"# && back.preview == "x\ny" && back.preview_failed
+    // An entry written without the extras still reads.
+    let plain = bloodpie.toolview.parse(bloodpie.toolview.entry("read", "a.py", .Done, "x\n")) ?? bloodpie.toolview.Call { name: "", detail: "", state: .Running, output: "" }
+    assert plain.args.is_empty() && !plain.timed && plain.images.is_empty() && plain.output == "x\n"
+}
+
+test "durations and sizes read as Pi writes them" {
+    assert bloodpie.toolview.took(0) == "0.0s"
+    assert bloodpie.toolview.took(4230) == "4.2s"
+    assert bloodpie.toolview.took(59940) == "59.9s"
+    assert bloodpie.toolview.took(90000) == "1m 30s"
+    assert bloodpie.toolview.took(7384000) == "2h 3m 4s"
+    assert bloodpie.toolview.size_text(512) == "512B"
+    assert bloodpie.toolview.size_text(51200) == "50.0KB"
+    assert bloodpie.toolview.size_text(1572864) == "1.5MB"
+    assert bloodpie.toolview.short_path("/home/me/a/b", "/home/me") == "~/a/b"
+    assert bloodpie.toolview.short_path("/home/meme/a", "/home/me") == "/home/meme/a"
+    assert bloodpie.toolview.language_of("src/a.test.ts") == "typescript" && bloodpie.toolview.language_of("Makefile") == "makefile" && bloodpie.toolview.language_of("LICENSE") == ""
+}
+
+test "a call still being written and a result still arriving are read" {
+    let start = bloodpie.toolview.call_piece(r#"{"type":"toolcall_start","contentIndex":1,"partial":{"role":"assistant","content":[{"type":"text","text":"ok"},{"type":"toolCall","id":"c1","name":"write","arguments":{}}]}}"#)
+    assert start.id == "c1" && start.place == "#1" && start.name == "write" && start.args == "{}"
+    let delta = bloodpie.toolview.call_piece(r#"{"type":"toolcall_delta","contentIndex":1,"delta":"{\"path\":\"a"}"#)
+    assert delta.id.is_empty() && delta.place == "#1" && delta.delta == "{\"path\":\"a"
+    let end = bloodpie.toolview.call_piece(r#"{"type":"toolcall_end","contentIndex":1,"toolCall":{"type":"toolCall","id":"c1","name":"write","arguments":{"path":"a.py","content":"x"}}}"#)
+    assert end.id == "c1" && end.name == "write" && end.args == r#"{"path":"a.py","content":"x"}"#
+    assert bloodpie.toolview.call_piece("not json").id.is_empty()
+    assert bloodpie.toolview.thought_piece(r#"{"type":"thinking_delta","contentIndex":0,"delta":"Let me "}"#) == "Let me "
+    assert bloodpie.toolview.thought_piece(r#"{"type":"thinking_end","contentIndex":0,"content":"Let me see."}"#) == "Let me see."
+    assert bloodpie.toolview.thought_piece("plain words") == "plain words"
+    let so_far = bloodpie.toolview.ended(r#"{"toolCallId":"c2","toolName":"bash","args":{},"partialResult":{"content":[{"type":"text","text":"building\n"}],"details":null}}"#)
+    assert so_far.id == "c2" && !so_far.failed && so_far.output == "building\n" && so_far.details.is_empty()
+    let pictured = bloodpie.toolview.ended(r#"{"toolCallId":"c3","result":{"content":[{"type":"text","text":"Read image"},{"type":"image","data":"QUJD","mimeType":"image/png"}],"details":{"k":1}},"isError":false}"#)
+    assert pictured.output == "Read image" && pictured.images.len() == 1 && pictured.images[0].0 == "image/png" && pictured.images[0].1 == "QUJD" && pictured.details == r#"{"k":1}"#
 }
 
 test "the agent's events become calls and words" {
@@ -501,6 +1910,9 @@ test "the agent's events become calls and words" {
     assert s.id == "c1" && s.name == "edit" && bloodpie.toolview.detail(s.name, s.args) == "a.py"
     let e = bloodpie.toolview.ended(r#"{"toolCallId":"c1","toolName":"bash","result":{"content":[{"type":"text","text":"ran \"ok\"\n"}]},"isError":true}"#)
     assert e.id == "c1" && e.failed && e.output == "ran \"ok\"\n"
+    // Another tool's details are left alone.
+    let other = bloodpie.toolview.ended(r#"{"toolCallId":"c2","toolName":"bash","result":{"content":[{"type":"text","text":"x"}],"details":{"patch":"@@ no"}},"isError":false}"#)
+    assert other.output == "x"
     let said = r#"{"message":{"role":"assistant","content":[{"type":"text","text":"Looking."},{"type":"toolCall","id":"c1","name":"read","arguments":{}}]}}"#
     assert bloodpie.toolview.said_before_tools(said) == "Looking."
     assert bloodpie.toolview.said_before_tools(r#"{"message":{"role":"assistant","content":[{"type":"text","text":"Done."}]}}"#) == ""

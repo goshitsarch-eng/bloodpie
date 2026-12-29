@@ -1,0 +1,1059 @@
+/// The `auth` commands (Pi docs/cli.md): `login`, `logout`, `check`,
+/// `print-api-key` and `print-bearer-token`, with Pi's options, messages and
+/// exit codes, and Bloodpie's own `refresh`.
+///
+/// Bloodpie has no display names for providers, so where Pi prints a
+/// provider's name these messages print its id.
+namespace bloodpie.authcli
+
+const LOGIN_USAGE: str = "bloodpie auth login <provider> [--api-key] [--no-browser]"
+const LOGOUT_USAGE: str = "bloodpie auth logout <provider>"
+/// Pi renews an account token that has less than five minutes left.
+const REFRESH_MARGIN_MS: u64 = 300000
+
+/// What `check`, `print-api-key` or `print-bearer-token` was asked.
+pub struct Query {
+    /// Pi's names: "check", "api_key" or "bearer_token".
+    kind: str,
+    provider: str = "",
+    model: str = "",
+    json: bool = false,
+    credentials: bool = false,
+    no_refresh: bool = false,
+    /// Pi's default for `print-bearer-token`: valid for 30 more minutes.
+    min_expiry_ms: u64 = 1800000,
+}
+
+/// Arguments or a request that was refused: the lines for standard error and
+/// the exit code.
+pub struct Refused { lines: Vec<str>, code: u8 }
+
+/// A login that did not finish. "Login cancelled" is the user's own doing.
+pub struct Failed { message: str }
+
+/// auth.json could not be read as the credential store.
+pub struct Unreadable { message: str }
+
+/// One credential in auth.json: the provider it belongs to and whether it is
+/// an account sign-in ("oauth") or a key ("api_key").
+pub struct Stored { id: str, kind: str }
+
+/// What `auth check` reports for one provider. `credential` is never printed
+/// unless `--credentials` asks for it.
+pub struct CheckResult { status: str, provider: str, reason: str = "", auth_type: str = "", credential: str = "" }
+
+/// What `auth login` was asked.
+pub struct LoginRequest { provider: str, api_key: bool = false, browser: bool = true }
+
+/// A login that can go ahead: the provider's id and "oauth" or "api_key".
+pub struct LoginPlan { provider: str, kind: str, browser: bool, gateway: str = "" }
+
+/// The text `bloodpie auth`, `auth help` and `auth --help` print.
+pub fn help() -> str {
+    let lines: Vec<str> = [
+        "Usage:",
+        "  bloodpie auth login <provider> [--api-key] [--no-browser]",
+        "  bloodpie auth logout <provider>",
+        "  bloodpie auth print-api-key [--provider <provider>] [--model <model>]",
+        "  bloodpie auth print-bearer-token [--provider <provider>] [--model <model>] [--min-expiry <duration>]",
+        "  bloodpie auth check [--provider <provider>] [--model <model>] [--json] [--credentials] [--no-refresh]",
+        "  bloodpie auth refresh <provider>",
+        "",
+        "Log in to and out of model providers, print their credentials for external clients, or check that they are ready.",
+        "Credentials are stored in ~/.bloodpie/agent/auth.json.",
+        "",
+        "Commands:",
+        "  login <provider>        Sign in with an account in the browser, or save an API key, then exit",
+        "  logout <provider>       Remove the stored credentials; environment variables and models.json stay",
+        "  print-api-key           Print the resolved API key",
+        "  print-bearer-token      Print a resolved OAuth bearer token (refreshes if expired)",
+        "  check                   Print ready, not_ready, or invalid; exit with 0, 1, or 2",
+        "  refresh <provider>      Renew a stored account sign-in now",
+        "",
+        "Options for print-api-key, print-bearer-token, and check (at least one is required):",
+        "  --provider <provider>   Resolve credentials for a provider",
+        "  --model <model>         Resolve credentials from a model",
+        "",
+        "Options for login:",
+        "  --api-key               Save an API key instead of signing in with an account;",
+        "                          the key is taken from BLOODPIE_API_KEY when that is set",
+        "  --no-browser            Do not open a browser; use another sign-in method, e.g. device code",
+        "",
+        "Other options:",
+        "  --min-expiry <duration> Minimum remaining token lifetime for print-bearer-token, e.g. 30m or 1h",
+        "  --json                  Print the check result as JSON",
+        "  --credentials           Emit the credential from check, or include it in JSON output",
+        "  --no-refresh            Do not refresh expired OAuth credentials during check",
+    ]
+    std.text.join(lines, "\n")
+}
+
+/// Whether the arguments (`auth` first) ask for the help text: `auth` alone,
+/// `auth help`, or `--help` or `-h` anywhere.
+pub fn is_help(argv: Vec<str>) -> bool {
+    if argv.len() < 2 { return true }
+    argv[1] == "help" || argv.contains("--help") || argv.contains("-h")
+}
+
+/// `30m`, `1h`, `45s` or `500ms` in milliseconds; `None` for anything else.
+pub fn duration_ms(text: str) -> Option<u64> {
+    let lower = std.text.ascii_lower_str(text)
+    let unit = if lower.ends_with("ms") { "ms" } else if lower.ends_with("s") { "s" } else if lower.ends_with("m") { "m" } else if lower.ends_with("h") { "h" } else { "" }
+    if unit.is_empty() || lower.len() == unit.len() { return .None }
+    let digits = lower[0..lower.len() - unit.len()].clone()
+    for i in 0..digits.len() { if !std.text.is_ascii_digit(digits.byte(i)) { return .None } }
+    let parsed: Option<u64> = try std.num.parse_u64(digits)
+    let .Some(amount) = parsed else { return .None }
+    let scale: u64 = match unit { "ms" => 1, "s" => 1000, "m" => 60000, _ => 3600000 }
+    if amount > std.u64.MAX / scale { return .None }
+    .Some(amount * scale)
+}
+
+/// Pi's name for a command kind, as its error messages quote it.
+pub fn command_name(kind: str) -> str {
+    match kind { "check" => "auth check", "api_key" => "auth print-api-key", _ => "auth print-bearer-token" }
+}
+
+/// Pi's one-line usage for a command kind.
+pub fn command_usage(kind: str) -> str {
+    match kind {
+        "check" => "bloodpie auth check --provider <provider> [--json] [--credentials] [--no-refresh]",
+        "api_key" => "bloodpie auth print-api-key --provider <provider> [--model <model>]",
+        _ => "bloodpie auth print-bearer-token --provider <provider> [--model <model>] [--min-expiry <duration>]",
+    }
+}
+
+/// A refusal that prints `Error: <message>` and exits with 1.
+priv fn problem(message: str) -> Refused {
+    Refused { lines: ["Error: $message"], code: 1 }
+}
+
+/// Reads the arguments of `auth check`, `auth print-api-key` and
+/// `auth print-bearer-token` (`auth` first) as Pi does: the options that
+/// belong to one command are refused on the others, an unknown option is
+/// named, and at least one of `--provider` and `--model` is required.
+pub fn query(argv: Vec<str>) -> Query fails { Refused } {
+    let word = argv.get_cloned(1) ?? ""
+    let kind = match word { "check" => "check", "print-api-key" => "api_key", "print-bearer-token" => "bearer_token", _ => "" }
+    if kind.is_empty() {
+        fail problem("Unknown auth command \"$word\". Use \"bloodpie auth login\", \"bloodpie auth logout\", \"bloodpie auth print-api-key\", \"bloodpie auth print-bearer-token\", or \"bloodpie auth check\".")
+    }
+    let q = Query { kind: kind.clone() }
+    let rest: Vec<str> = []
+    let i: u64 = 2
+    while i < argv.len() {
+        let arg = argv[i].clone()
+        i += 1
+        if arg == "--min-expiry" {
+            if kind != "bearer_token" { fail problem("--min-expiry is only supported by print-bearer-token") }
+            let value = argv.get_cloned(i) ?? ""
+            i += 1
+            let .Some(ms) = duration_ms(value) else { fail problem("--min-expiry must use a duration such as 30m or 1h") }
+            q.min_expiry_ms = ms
+            continue
+        }
+        if arg == "--json" || arg == "--credentials" || arg == "--no-refresh" {
+            if kind != "check" { fail problem("$arg is only supported by auth check") }
+            if arg == "--json" { q.json = true } else if arg == "--credentials" { q.credentials = true } else { q.no_refresh = true }
+            continue
+        }
+        rest.push(move arg)
+    }
+    // What is left is read as Pi reads a command line: only --provider and
+    // --model mean something here.
+    let unknown = ""
+    let has_unknown = false
+    let complaints: Vec<str> = []
+    let extra = false
+    let j: u64 = 0
+    while j < rest.len() {
+        let arg = rest[j].clone()
+        j += 1
+        // main has applied --offline already.
+        if arg == "--offline" { continue }
+        if (arg == "--provider" || arg == "--model") && j < rest.len() {
+            if arg == "--provider" { q.provider = rest[j].trim().clone() } else { q.model = rest[j].trim().clone() }
+            j += 1
+            continue
+        }
+        if arg == "--api-key" && j < rest.len() {
+            extra = true
+            j += 1
+            continue
+        }
+        if arg.starts_with("@") {
+            extra = true
+            continue
+        }
+        if arg.starts_with("--") {
+            let eq = arg.find("=") ?? arg.len()
+            if !has_unknown { unknown = arg[2..eq].clone() }
+            has_unknown = true
+            if eq == arg.len() && j < rest.len() && !rest[j].starts_with("-") && !rest[j].starts_with("@") { j += 1 }
+            continue
+        }
+        if arg.starts_with("-") {
+            complaints.push(move "Unknown option: $arg")
+            continue
+        }
+        extra = true
+    }
+    if has_unknown {
+        fail Refused { lines: ["Unknown option --$unknown for \"${command_name(kind)}\".", "Use \"bloodpie --help\" or \"${command_usage(kind)}\"."], code: 1 }
+    }
+    // Pi exits with 2 when a check could not be made, and with 1 when a credential could not be printed.
+    let code: u8 = if kind == "check" { 2 } else { 1 }
+    if !complaints.is_empty() {
+        let joined = std.text.join(complaints, "\n")
+        fail Refused { lines: ["Error: $joined"], code: code }
+    }
+    if extra { fail Refused { lines: ["Error: Auth commands only accept --provider and --model"], code: code } }
+    if q.provider.is_empty() && q.model.is_empty() {
+        let wanted = if kind == "check" { "Auth checks require --provider <provider> or --model <model>" } else { "Credential printing requires --provider <provider> or --model <model>" }
+        fail Refused { lines: ["Error: $wanted"], code: code }
+    }
+    q
+}
+
+/// A typed word with its control characters replaced by spaces, so that
+/// echoing it cannot send escape sequences to the terminal.
+pub fn shown(s: str) -> str {
+    let bytes: Vec<u8> = []
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        bytes.push(if b < 32 || b == 127 { 32 } else { b })
+    }
+    std.bytes.to_str(bytes) ?? s.clone()
+}
+
+/// Whether a credential entry of auth.json is an account sign-in ("oauth") or
+/// a key ("api_key"); "" for a field that is not a credential.
+priv fn stored_kind(raw: str) -> str {
+    let .Some(fields) = bloodpie.jsonedit.fields(raw) else { return "" }
+    let declared = ""
+    let has_key = false
+    let has_access = false
+    let has_refresh = false
+    for f in fields {
+        if f.0 == "type" { declared = bloodpie.jsonedit.unquote(f.1.clone()) ?? "" }
+        if f.0 == "key" { has_key = true }
+        if f.0 == "access" { has_access = true }
+        if f.0 == "refresh" { has_refresh = true }
+    }
+    if declared == "oauth" || declared == "api_key" { return declared }
+    if has_refresh || (has_access && !has_key) { return "oauth" }
+    if has_key { return "api_key" }
+    ""
+}
+
+/// The provider credentials in the agent folder's auth.json. The file's other
+/// fields, and the `mcp:` sign-ins that `mcp login` keeps there, are not
+/// provider credentials.
+pub fn stored(root: str) -> Vec<Stored> needs { std.sys.Fs } fails { Unreadable } {
+    let path = "$root/auth.json"
+    if !(std.sys.Fs.exists(path.clone()) ?? false) { return [] }
+    let text = std.sys.Fs.read_text(path.clone()) catch {
+        std.sys.IoError { kind, .. } => fail Unreadable { message: "$path: ${std.sys.IoKind.message(kind)}" },
+        std.Malformed { .. } => fail Unreadable { message: "$path is not valid UTF-8" },
+    }
+    if text.trim().is_empty() { return [] }
+    let .Some(all) = bloodpie.jsonedit.fields(text) else { fail Unreadable { message: "$path is not a JSON object" } }
+    let out: Vec<Stored> = []
+    for entry in all {
+        if entry.0.starts_with("mcp:") { continue }
+        let kind = stored_kind(entry.1.clone())
+        if !kind.is_empty() { out.push(move Stored { id: entry.0.clone(), kind: kind }) }
+    }
+    out
+}
+
+/// The kind of the stored credential of one provider, "" when there is none.
+priv fn kind_of(all: Vec<Stored>, id: str) -> str {
+    for s in all { if s.id == id { return s.kind.clone() } }
+    ""
+}
+
+/// Every model Bloodpie knows: built in, from the catalog and from models.json.
+priv fn models_of(home: str) -> Vec<bloodpie.ai.Model> needs { std.sys.Fs, std.sys.Env } {
+    let agent = bloodpie.config.agent_dir("", home.clone())
+    bloodpie.catalog.load_models_json(bloodpie.catalog.merge(bloodpie.ai.builtin_models(), bloodpie.catalog.load_catalog(home.clone())), "$agent/models.json")
+}
+
+/// The ids of every provider Bloodpie knows: its own list, and the providers
+/// that the user's catalog and models.json define.
+pub fn providers(home: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let out = bloodpie.config.known_providers()
+    if !out.contains("google-ai-ultra") { out.push("google-ai-ultra") }
+    let models = models_of(home)
+    for m in models {
+        if !out.contains(m.provider.clone()) { out.push(move m.provider.clone()) }
+    }
+    out
+}
+
+/// The provider a typed word names: its id, ignoring case and the spaces
+/// around the word (Pi's rule). "" when it names none.
+pub fn matching(all: Vec<str>, typed: str) -> str {
+    let wanted = std.text.ascii_lower_str(typed.trim())
+    if wanted.is_empty() { return "" }
+    for id in all { if std.text.ascii_lower_str(id) == wanted { return id.clone() } }
+    ""
+}
+
+/// As `matching`, and a provider that models.json declares answers to its
+/// display name as well (Pi's provider matching).
+pub fn provider_for(all: Vec<str>, typed: str, home: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let by_id = matching(all, typed)
+    if !by_id.is_empty() { return by_id }
+    bloodpie.modelsfile.provider_named(bloodpie.modelsfile.providers_in(bloodpie.config.agent_dir("", home)), typed)
+}
+
+/// Prints a refusal and returns its exit code.
+priv fn refuse(r: Refused) -> u8 needs { std.sys.Stdio } {
+    for line in r.lines { std.sys.Stdio.eprintln(line) }
+    r.code
+}
+
+/// `bloodpie auth logout <provider>`: removes the stored credential and
+/// nothing else. Exit 0 also when nothing was stored for a known provider.
+pub fn logout(args: Vec<str>, home: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let typed = args.get_cloned(0) ?? ""
+    if args.len() != 1 || typed.starts_with("-") {
+        std.sys.Stdio.eprintln("Usage: $LOGOUT_USAGE")
+        return 1
+    }
+    let root = bloodpie.config.agent_root(home.clone())
+    let all = match try stored(root.clone()) {
+        .Ok(found) => found,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("Could not read stored credentials: ${e.message}")
+            return 1
+        },
+    }
+    let known = provider_for(providers(home), typed.clone(), home)
+    // A credential of a provider Bloodpie does not know is found by its id alone.
+    let id = if known.is_empty() { typed.clone() } else { known.clone() }
+    let kind = kind_of(all, id)
+    if known.is_empty() && kind.is_empty() {
+        std.sys.Stdio.eprintln("Unknown provider \"${shown(typed)}\".")
+        let ids: Vec<str> = []
+        for s in all { ids.push(move s.id.clone()) }
+        ids.sort()
+        std.sys.Stdio.eprintln("Stored credentials: ${if ids.is_empty() { "none" } else { std.text.join(ids, ", ") }}")
+        return 1
+    }
+    if kind.is_empty() {
+        std.sys.Stdio.write_out("No stored credentials for ${id}. Environment variables and models.json config are unchanged.\n")?
+        return 0
+    }
+    if !bloodpie.config.remove_auth_entry_in(root.clone(), id.clone()) {
+        std.sys.Stdio.eprintln("Logout failed: $root/auth.json could not be updated")
+        return 1
+    }
+    if kind == "oauth" {
+        std.sys.Stdio.write_out("Logged out of ${id}.\n")?
+    } else {
+        std.sys.Stdio.write_out("Removed stored API key for ${id}. Environment variables and models.json config are unchanged.\n")?
+    }
+    0
+}
+
+/// Renews one provider's account tokens and saves them (`auth refresh`,
+/// `auth check`, `print-bearer-token`). Returns the new access token and when
+/// it expires, in milliseconds.
+priv fn refresh_provider(home: str, provider: str, refresh: str) -> (str, u64) needs { std.sys.Env, std.sys.Fs, http.Client, std.sys.Clock, std.sys.Process, std.sys.Random } fails { bloodpie.oauth.OAuthError, std.sys.IoError } {
+    // An account the shared sign-in knows is renewed the way a session renews it.
+    if bloodpie.signin.has_account_signin(provider.clone()) {
+        let renewed = bloodpie.signin.renew_now(bloodpie.config.agent_root(home.clone()), provider.clone()) catch { bloodpie.signin.SigninError { message } => fail bloodpie.oauth.OAuthError { message } }
+        return (renewed.access.clone(), renewed.expires)
+    }
+    if provider == "google-ai-ultra" {
+        let client_id = std.sys.Env.var("BLOODPIE_GOOGLE_ULTRA_CLIENT_ID") ?? ""
+        let client_secret = std.sys.Env.var("BLOODPIE_GOOGLE_ULTRA_CLIENT_SECRET") ?? ""
+        if client_id.is_empty() || client_secret.is_empty() { fail bloodpie.oauth.OAuthError { message: "set BLOODPIE_GOOGLE_ULTRA_CLIENT_ID/SECRET to refresh" } }
+        let packed = bloodpie.config.auth_dpop(home.clone(), "google-ai-ultra")
+        if packed.is_empty() { fail bloodpie.oauth.OAuthError { message: "no DPoP key stored; run: bloodpie auth login google-ai-ultra" } }
+        let key = bloodpie.oauth.dpop_unpack(packed)
+        let tokens = bloodpie.oauth.ultra_refresh(client_id.clone(), client_secret.clone(), refresh.clone(), key.clone(), key.nonce.clone()) catch {
+            bloodpie.oauth.OAuthError { message } => fail bloodpie.oauth.OAuthError { message },
+            std.sys.IoError { .. } => fail bloodpie.oauth.OAuthError { message: "io error" },
+            std.os.Errno { .. } => fail bloodpie.oauth.OAuthError { message: "os error" },
+        }
+        key.nonce = tokens.nonce.clone()
+        bloodpie.config.save_oauth_entry_dpop(home.clone(), "google-ai-ultra", tokens.access.clone(), tokens.refresh.clone(), bloodpie.oauth.dpop_pack(key))?
+        let exp = if tokens.expires_in > 0 { bloodpie.cli.now_ms() + tokens.expires_in * 1000 } else { 0 }
+        return (tokens.access.clone(), exp)
+    }
+    let set = bloodpie.oauth.refresh_tokens(provider.clone(), refresh)?
+    if provider == "openai-codex" {
+        let root = bloodpie.config.agent_root(home)
+        bloodpie.oauth.save_codex(root, set)?
+        return (set.access.clone(), bloodpie.config.auth_expires_in(root, provider))
+    }
+    let exp = if set.expires_in > 0 { bloodpie.cli.now_ms() + set.expires_in * 1000 } else { 0 }
+    bloodpie.config.upsert_auth_entry(home.clone(), provider.clone(), oauth_entry(provider.clone(), set.access.clone(), set.refresh.clone(), exp))?
+    (set.access.clone(), exp)
+}
+
+/// An account sign-in as auth.json stores it (`"<provider>": {…}`).
+priv fn oauth_entry(provider: str, access: str, refresh: str, expires_ms: u64) -> str {
+    let exp_json = if expires_ms == 0 { "" } else { ",\"expires\":$expires_ms" }
+    "\"${bloodpie.rpc.esc(provider)}\":{\"type\":\"oauth\",\"access\":\"${bloodpie.rpc.esc(access)}\",\"refresh\":\"${bloodpie.rpc.esc(refresh)}\"$exp_json}"
+}
+
+priv fn not_ready(provider: str, reason: str) -> CheckResult {
+    CheckResult { status: "not_ready", provider: provider.clone(), reason: reason.clone() }
+}
+
+priv fn invalid(provider: str) -> CheckResult {
+    CheckResult { status: "invalid", provider: provider.clone(), reason: "invalid_state" }
+}
+
+/// The state of one provider's credentials (Pi `checkProviderAuth`). A stored
+/// credential comes before the environment. With `refresh`, an account token
+/// that is about to expire is renewed first, and a renewal that fails makes
+/// the state invalid; without it the stored token is reported as it is.
+pub fn provider_state(provider: str, home: str, refresh: bool) -> CheckResult needs { std.sys.Env, std.sys.Fs, http.Client, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    let root = bloodpie.config.agent_root(home.clone())
+    let all = match try stored(root.clone()) {
+        .Ok(found) => found,
+        .Err(_) => return invalid(provider),
+    }
+    if !providers(home.clone()).contains(provider.clone()) { return not_ready(provider, "provider_not_found") }
+    let kind = kind_of(all, provider)
+    if kind == "oauth" {
+        let pair = bloodpie.config.auth_entry_in(root.clone(), provider.clone())
+        let access = pair.0.clone()
+        if refresh {
+            let expires = bloodpie.config.auth_expires_in(root.clone(), provider.clone())
+            if expires > 0 && expires <= bloodpie.cli.now_ms() + REFRESH_MARGIN_MS {
+                if pair.1.is_empty() { return invalid(provider) }
+                let renewed: Option<(str, u64)> = try refresh_provider(home.clone(), provider.clone(), pair.1.clone())
+                let .Some(got) = renewed else { return invalid(provider) }
+                access = got.0.clone()
+            }
+            if access.is_empty() { return not_ready(provider, "credentials_not_configured") }
+        }
+        return CheckResult { status: "ready", provider: provider.clone(), auth_type: "oauth", credential: access }
+    }
+    if kind == "api_key" {
+        return CheckResult { status: "ready", provider: provider.clone(), auth_type: "api_key", credential: bloodpie.config.auth_key_in(root, provider) }
+    }
+    let env_name = bloodpie.config.provider_env_key(provider.clone())
+    let from_env = if env_name.is_empty() { "" } else { std.sys.Env.var(env_name) ?? "" }
+    if !from_env.is_empty() { return CheckResult { status: "ready", provider: provider.clone(), auth_type: "api_key", credential: from_env } }
+    // Credentials that are found where they lie (cloud credential chains, a
+    // configured llama.cpp server, keys in models.json) make a provider ready
+    // without there being one secret to print.
+    if bloodpie.providers.credentialed_provider_names(home).contains(provider.clone()) {
+        return CheckResult { status: "ready", provider: provider.clone(), auth_type: "api_key" }
+    }
+    not_ready(provider, "credentials_not_configured")
+}
+
+/// The provider that `--provider` and `--model` name together, with Pi's
+/// message when they name none. A model id the catalog does not list is
+/// accepted for a provider that exists, as Pi accepts it.
+pub fn target_provider(provider: str, model: str, home: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Refused } {
+    if model.is_empty() { return provider.clone() }
+    if !provider.is_empty() {
+        if !providers(home).contains(provider.clone()) { fail problem("Unknown provider \"$provider\". Use --list-models to see available providers/models.") }
+        return provider.clone()
+    }
+    let .Some(found) = bloodpie.ai.resolve_model(models_of(home), model.clone()) else { fail problem("Model \"$model\" not found. Use --list-models to see available models.") }
+    found.provider.clone()
+}
+
+/// The JSON line of `auth check --json`: Pi's `{status, provider, reason?,
+/// authType?, credentials?}`.
+pub fn check_json(r: CheckResult, credential: str) -> str {
+    let parts: Vec<str> = []
+    parts.push(move "\"status\":${bloodpie.jsonedit.quote(r.status)}")
+    parts.push(move "\"provider\":${bloodpie.jsonedit.quote(r.provider)}")
+    if !r.reason.is_empty() { parts.push(move "\"reason\":${bloodpie.jsonedit.quote(r.reason)}") }
+    if !r.auth_type.is_empty() { parts.push(move "\"authType\":${bloodpie.jsonedit.quote(r.auth_type)}") }
+    if !credential.is_empty() { parts.push(move "\"credentials\":${bloodpie.jsonedit.quote(credential)}") }
+    "{${std.text.join(parts, ",")}}"
+}
+
+/// `bloodpie auth check`: prints `ready`, `not_ready` or `invalid` (or the
+/// credential, or the JSON line) and exits with 0, 1 or 2.
+priv fn check(q: Query, home: str) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, http.Client, std.sys.Clock, std.sys.Process, std.sys.Random } fails { std.sys.IoError } {
+    // Like Pi, a provider or model that cannot be resolved is an invalid state, not an argument error.
+    let result = match try target_provider(q.provider.clone(), q.model.clone(), home.clone()) {
+        .Ok(id) => provider_state(id, home, !q.no_refresh),
+        .Err(_) => invalid(if q.provider.is_empty() { q.model.clone() } else { q.provider.clone() }),
+    }
+    if q.credentials && result.status == "ready" && result.credential.is_empty() {
+        result = not_ready(result.provider.clone(), "credential_not_available")
+    }
+    let credential = if q.credentials && result.status == "ready" { result.credential.clone() } else { "" }
+    let line = if q.json { check_json(result, credential) } else if credential.is_empty() { result.status.clone() } else { credential.clone() }
+    std.sys.Stdio.write_out("$line\n")?
+    match result.status { "ready" => 0, "not_ready" => 1, _ => 2 }
+}
+
+/// A provider's API key: the stored one, else the one in its environment variable.
+priv fn api_key_of(root: str, provider: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let saved = bloodpie.config.auth_key_in(root, provider)
+    if !saved.is_empty() { return saved }
+    let env_name = bloodpie.config.provider_env_key(provider.clone())
+    if env_name.is_empty() { "" } else { std.sys.Env.var(env_name) ?? "" }
+}
+
+/// A provider's account token that stays valid for at least `min_ms`, renewed
+/// when the stored one does not. "" when there is none to give.
+priv fn bearer_of(home: str, provider: str, min_ms: u64) -> str needs { std.sys.Env, std.sys.Fs, http.Client, std.sys.Clock, std.sys.Process, std.sys.Random } fails { Refused } {
+    let root = bloodpie.config.agent_root(home.clone())
+    let pair = bloodpie.config.auth_entry_in(root.clone(), provider.clone())
+    let expires = bloodpie.config.auth_expires_in(root, provider)
+    let now = bloodpie.cli.now_ms()
+    // A token stored without an expiry time is given as it is.
+    if !pair.0.is_empty() && (expires == 0 || (expires > now && expires - now >= min_ms)) { return pair.0.clone() }
+    if pair.1.is_empty() { return "" }
+    let renewed: Option<(str, u64)> = try refresh_provider(home.clone(), provider.clone(), pair.1.clone())
+    let .Some(got) = renewed else { fail problem("Failed to resolve credential") }
+    got.0.clone()
+}
+
+/// The credential `print-api-key` or `print-bearer-token` prints (Pi
+/// `resolveCredentialForPrint`): exactly one provider must have one.
+priv fn printed(q: Query, home: str) -> str needs { std.sys.Env, std.sys.Fs, http.Client, std.sys.Clock, std.sys.Process, std.sys.Random } fails { Refused } {
+    let root = bloodpie.config.agent_root(home.clone())
+    let all = match try stored(root.clone()) {
+        .Ok(found) => found,
+        .Err(_) => fail problem("Failed to resolve credential"),
+    }
+    let known = providers(home.clone())
+    let candidates: Vec<str> = []
+    if !q.provider.is_empty() {
+        if !known.contains(q.provider.clone()) { fail problem("Unknown provider \"${q.provider}\". Use --list-models to see available providers.") }
+        candidates.push(move q.provider.clone())
+    } else {
+        // Without --provider, every provider that has credentials and lists the model is a candidate.
+        let models = models_of(home.clone())
+        let configured = bloodpie.providers.credentialed_provider_names(home.clone())
+        for id in known {
+            if kind_of(all, id).is_empty() && !configured.contains(id.clone()) { continue }
+            let own: Vec<bloodpie.ai.Model> = []
+            for m in models { if m.provider == id { own.push(move m.clone()) } }
+            if bloodpie.ai.resolve_model(own, q.model) is .Some(_) { candidates.push(move id.clone()) }
+        }
+        if candidates.is_empty() { fail problem("Model \"${q.model}\" not found. Use --list-models to see available models.") }
+    }
+    let ids: Vec<str> = []
+    let values: Vec<str> = []
+    for id in candidates {
+        let kind = kind_of(all, id)
+        if q.kind == "api_key" {
+            if kind == "oauth" { continue }
+            let value = api_key_of(root, id)
+            if !value.is_empty() {
+                ids.push(move id.clone())
+                values.push(move value)
+            }
+        } else {
+            if kind != "oauth" { continue }
+            let value = bearer_of(home, id, q.min_expiry_ms)?
+            if !value.is_empty() {
+                ids.push(move id.clone())
+                values.push(move value)
+            }
+        }
+    }
+    if values.len() == 1 { return values[0].clone() }
+    if values.is_empty() {
+        let first = candidates.get_cloned(0) ?? ""
+        let kind = kind_of(all, first)
+        if !q.provider.is_empty() && q.kind == "api_key" && kind == "oauth" { fail problem("Provider \"$first\" is configured with OAuth, not an API key") }
+        if !q.provider.is_empty() && q.kind == "bearer_token" && kind != "oauth" { fail problem("Provider \"$first\" is not configured with an OAuth bearer token") }
+        fail problem(if q.kind == "api_key" { "No usable API key is configured" } else { "No usable OAuth bearer token is configured" })
+    }
+    fail problem("Multiple configured providers matched (${std.text.join(ids, ", ")}). Specify --provider.")
+}
+
+/// `bloodpie auth print-api-key` and `print-bearer-token`.
+priv fn print_credential(q: Query, home: str) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, http.Client, std.sys.Clock, std.sys.Process, std.sys.Random } fails { std.sys.IoError } {
+    match try printed(q, home) {
+        .Ok(value) => {
+            std.sys.Stdio.write_out("$value\n")?
+            0
+        },
+        .Err(e) => refuse(e),
+    }
+}
+
+/// `bloodpie auth refresh <provider>` (Bloodpie's own): renews a stored
+/// account sign-in now.
+priv fn refresh_now(args: Vec<str>, home: str) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, http.Client, std.sys.Clock, std.sys.Process, std.sys.Random } fails { std.sys.IoError } {
+    let provider = args.get_cloned(0) ?? ""
+    if args.len() != 1 || provider.starts_with("-") {
+        std.sys.Stdio.eprintln("Usage: bloodpie auth refresh <provider>")
+        return 1
+    }
+    let pair = bloodpie.config.auth_entry(home.clone(), provider.clone())
+    if pair.1.is_empty() {
+        std.sys.Stdio.eprintln(if pair.0.is_empty() { "No stored credentials for ${shown(provider)}." } else { "No refresh token is stored for ${shown(provider)}." })
+        return 1
+    }
+    let _renewed = refresh_provider(home, provider.clone(), pair.1.clone()) catch {
+        bloodpie.oauth.OAuthError { message } => {
+            std.sys.Stdio.eprintln("Refresh failed: $message")
+            return 1
+        },
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("Refresh failed: $path: ${std.sys.IoKind.message(kind)}")
+            return 1
+        },
+    }
+    std.sys.Stdio.write_out("Refreshed ${provider}.\n")?
+    0
+}
+
+/// Reads the arguments of `auth login` (after the word `login`) as Pi does.
+pub fn login_request(args: Vec<str>) -> LoginRequest fails { Refused } {
+    let req = LoginRequest { provider: "" }
+    for arg in args {
+        if arg == "--api-key" {
+            req.api_key = true
+        } else if arg == "--no-browser" {
+            req.browser = false
+        } else if arg.starts_with("-") || !req.provider.is_empty() {
+            fail Refused { lines: ["Usage: $LOGIN_USAGE"], code: 1 }
+        } else {
+            req.provider = arg.clone()
+        }
+    }
+    if req.provider.is_empty() { fail Refused { lines: ["Usage: $LOGIN_USAGE"], code: 1 } }
+    if req.api_key && !req.browser { fail Refused { lines: ["--no-browser only applies to account sign-in; omit it with --api-key."], code: 1 } }
+    req
+}
+
+/// Decides whether a login can go ahead and which one it is, with Pi's
+/// refusals in Pi's order: the arguments, an unknown provider (with the list
+/// of those that can be logged in to), `--api-key` for a provider that takes
+/// no key, and a terminal that cannot be asked. Which providers there are and
+/// how each signs in is the shared sign-in's knowledge (signin.blood), so the
+/// command line, the terminal app and the desktop app agree. The kinds:
+/// "gateway" (a models.json provider declared with `oauth: "radius"`, at its
+/// own gateway), "oauth" (an account), "key_fields" (a key that comes with
+/// other fields or a choice) and "api_key" (one key, or llama.cpp's server).
+/// `interactive` says whether input and output are a terminal. A key given
+/// in `BLOODPIE_API_KEY` needs no terminal: nothing is asked.
+pub fn login_plan(args: Vec<str>, home: str, interactive: bool) -> LoginPlan needs { std.sys.Fs, std.sys.Env } fails { Refused } {
+    let req = login_request(args)?
+    let root = bloodpie.config.agent_root(home.clone())
+    let typed = req.provider.trim().clone()
+    let found = provider_for(providers(home), typed, home)
+    // An id the shared sign-in knows is taken as it is written.
+    let provider = if found.is_empty() && bloodpie.signin.unknown_provider(typed, root).is_empty() { typed.clone() } else { found }
+    if provider.is_empty() {
+        let lines: Vec<str> = []
+        for line in bloodpie.signin.unknown_provider(typed, root).split("\n") { lines.push(move line.clone()) }
+        fail Refused { lines, code: 1 }
+    }
+    if req.api_key {
+        let no_key = bloodpie.signin.api_key_login_problem(provider)
+        if !no_key.is_empty() { fail Refused { lines: [no_key], code: 1 } }
+    }
+    let gateway = bloodpie.signin.models_gateway(root, provider)
+    let key_given = !(std.sys.Env.var("BLOODPIE_API_KEY") ?? "").is_empty()
+    let kind = if !req.api_key && !gateway.is_empty() {
+        "gateway"
+    } else if !req.api_key && bloodpie.signin.has_account_signin(provider) {
+        "oauth"
+    } else if bloodpie.signin.has_key_fields(provider) && !key_given {
+        "key_fields"
+    } else {
+        "api_key"
+    }
+    let asks_nothing = kind == "api_key" && key_given && provider != "llama.cpp"
+    if !interactive && !asks_nothing { fail Refused { lines: ["\"$LOGIN_USAGE\" requires an interactive terminal"], code: 1 } }
+    let at = if kind == "gateway" { gateway } else { "" }
+    LoginPlan { provider, kind, browser: req.browser, gateway: at }
+}
+
+/// Whether `url` is a web address that can be handed to the browser: http or
+/// https, with no space and no control character.
+pub fn web_url(url: str) -> bool {
+    if !(url.starts_with("https://") || url.starts_with("http://")) { return false }
+    for i in 0..url.len() { if url.byte(i) <= 32 || url.byte(i) == 127 { return false } }
+    true
+}
+
+/// Opens a web address in the browser, as Pi does at sign-in. The address is
+/// always printed as well, so a browser that does not open is not an error.
+/// Anything that is not a plain web address is not opened.
+pub fn open_url(url: str) needs { std.sys.Process } {
+    if !web_url(url) { return }
+    let cmd = std.sys.command(if std.os.target() is .MacOs { "open" } else { "xdg-open" })
+    cmd.args = [url.clone()]
+    cmd.timeout_ns = 3000000000
+    let _opened: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+}
+
+/// Asks one question on the terminal (Pi's `<message>: `) and returns the
+/// line typed, trimmed. The end of the input cancels the login.
+priv fn ask(mut reader: std.io.StdinLineReader, message: str) -> str needs { std.sys.Stdio } fails { Failed } {
+    match try std.sys.Stdio.write_out("$message: ") {
+        .Ok(_) => {},
+        .Err(_) => fail Failed { message: "Login cancelled" },
+    }
+    let typed = reader.next_line() catch {
+        std.sys.IoError { .. } => fail Failed { message: "Login cancelled" },
+        std.Malformed { .. } => fail Failed { message: "the answer is not valid UTF-8" },
+        std.io.TooLong { .. } => fail Failed { message: "the answer is too long" },
+    }
+    let .Some(line) = typed else { fail Failed { message: "Login cancelled" } }
+    line.trim().clone()
+}
+
+/// Asks for a secret without showing it as it is typed.
+priv fn ask_secret(message: str) -> str needs { std.sys.Stdio, std.sys.Tty } fails { Failed } {
+    let bytes = std.sys.Tty.prompt_no_echo("$message: ", 8192) catch { std.sys.IoError { .. } => fail Failed { message: "Login cancelled" } }
+    let text = bytes.to_str() catch { std.Malformed { .. } => fail Failed { message: "the answer is not valid UTF-8" } }
+    text.trim().clone()
+}
+
+/// Why auth.json could not be written, in words.
+priv fn store_problem(e: std.sys.IoError) -> Failed {
+    Failed { message: "${e.path}: ${std.sys.IoKind.message(e.kind)}" }
+}
+
+/// Saves an API key for a provider. Nothing is written when the key is empty
+/// or has a space in it, or when auth.json cannot be read as it is.
+pub fn save_key(provider: str, key: str, home: str) needs { std.sys.Fs, std.sys.Env } fails { Failed } {
+    if !bloodpie.config.valid_api_key(key) { fail Failed { message: "Enter one non-empty key without spaces" } }
+    match try bloodpie.config.save_api_key_entry(home, provider, key) {
+        .Ok(_) => {},
+        .Err(e) => fail store_problem(e),
+    }
+}
+
+/// Saves an account sign-in for a provider.
+priv fn save_account(provider: str, entry: str, home: str) needs { std.sys.Fs, std.sys.Env } fails { Failed } {
+    match try bloodpie.config.upsert_auth_entry(home, provider, entry) {
+        .Ok(_) => {},
+        .Err(e) => fail store_problem(e),
+    }
+}
+
+/// llama.cpp: the address of the server and an optional key, checked by
+/// listing the server's models before anything is saved.
+priv fn login_llama(home: str) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Tty, http.Client } fails { Failed } {
+    let default_url = std.sys.Env.var("LLAMA_BASE_URL") ?? "http://127.0.0.1:9931"
+    let reader = std.io.StdinLineReader.new(.{})
+    let entered = ask(mut reader, "llama.cpp server URL ($default_url)")?
+    let server = bloodpie.llama.normalize_server_url(if entered.is_empty() { default_url } else { entered })
+    let key = ask_secret("API key (optional)")?
+    match try bloodpie.llama.list_entries(server.clone(), key.clone()) {
+        .Ok(_) => {},
+        .Err(e) => fail Failed { message: e.message.clone() },
+    }
+    let key_json = if key.is_empty() { "" } else { ",\"key\":\"${bloodpie.rpc.esc(key)}\"" }
+    save_account("llama.cpp", "\"llama.cpp\":{\"type\":\"api_key\"$key_json,\"env\":{\"LLAMA_BASE_URL\":\"${bloodpie.rpc.esc(server)}\"}}", home)?
+}
+
+/// Saves one key for a provider, or llama.cpp's server: what is left to this
+/// file once the shared sign-in has taken the accounts and the keys with fields.
+priv fn sign_in(plan: LoginPlan, home: str) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Tty, http.Client } fails { Failed } {
+    if plan.provider == "llama.cpp" {
+        login_llama(home)?
+    } else {
+        let given = std.sys.Env.var("BLOODPIE_API_KEY") ?? ""
+        let key = if given.is_empty() { ask_secret("API key for ${plan.provider}")? } else { given.trim().clone() }
+        save_key(plan.provider.clone(), key, home)?
+    }
+}
+
+/// What Pi says after a key was saved: for which provider, and where.
+pub fn login_done(plan: LoginPlan, auth_path: str) -> str {
+    "Saved API key for ${bloodpie.signin.provider_name(plan.provider)}. Credentials saved to $auth_path"
+}
+
+/// Signs in as `plan` says and returns the exit code. Account sign-ins and
+/// keys with several fields are the shared ones (signin.blood): they ask, open
+/// the browser, wait, and say what was saved themselves.
+priv fn signed_in(plan: LoginPlan, home: str) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Tty, std.sys.Random, http.Client, std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let root = bloodpie.config.agent_root(home.clone())
+    if plan.kind == "gateway" { return bloodpie.signin.cli_login_gateway(root, plan.provider.clone(), plan.gateway.clone(), plan.browser) }
+    if plan.kind == "oauth" { return bloodpie.signin.cli_login(root, plan.provider.clone(), plan.browser) }
+    if plan.kind == "key_fields" { return bloodpie.signin.cli_key_login(root, plan.provider.clone()) }
+    match try sign_in(plan, home.clone()) {
+        .Ok(_) => {},
+        .Err(e) => {
+            std.sys.Stdio.eprintln(if e.message == "Login cancelled" { "Login cancelled." } else { "Failed to log in to ${bloodpie.signin.provider_name(plan.provider)}: ${e.message}" })
+            return 1
+        },
+    }
+    let done = login_done(plan, "$root/auth.json")
+    std.sys.Stdio.write_out("$done\n")?
+    0
+}
+
+/// `bloodpie auth login <provider> [--api-key] [--no-browser]`.
+priv fn login(args: Vec<str>, home: str) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Tty, std.sys.Random, http.Client, std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let interactive = std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)
+    let plan = match try login_plan(args, home.clone(), interactive) {
+        .Ok(p) => p,
+        .Err(e) => return refuse(e),
+    }
+    let code = signed_in(plan, home.clone())?
+    // The only catalog Bloodpie fetches per account is OpenRouter's.
+    if code == 0 && plan.provider == "openrouter" && !bloodpie.pkgcli.offline() && !bloodpie.catalog.openrouter_refresh(home) {
+        std.sys.Stdio.write_out("The openrouter model catalog could not be refreshed; bloodpie retries on next start.\n")?
+    }
+    code
+}
+
+/// Runs `bloodpie auth …` (`auth` is the first word) and returns the exit code.
+pub fn run(argv: Vec<str>, home: str) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Tty, std.sys.Random, http.Client, std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    if is_help(argv) {
+        std.sys.Stdio.write_out("${help()}\n")?
+        return 0
+    }
+    let word = argv[1].clone()
+    if word == "login" || word == "logout" || word == "refresh" {
+        // main has applied --offline already; Pi takes it out here too.
+        let rest: Vec<str> = []
+        let i: u64 = 2
+        while i < argv.len() {
+            if argv[i] != "--offline" { rest.push(move argv[i].clone()) }
+            i += 1
+        }
+        if word == "login" { return login(rest, home)? }
+        if word == "logout" { return logout(rest, home)? }
+        return refresh_now(rest, home)?
+    }
+    let q = match try query(argv) {
+        .Ok(parsed) => parsed,
+        .Err(e) => return refuse(e),
+    }
+    if q.kind == "check" { return check(q, home)? }
+    print_credential(q, home)?
+}
+
+test "auth help, and the options of check and the print commands" {
+    assert is_help(["auth"]) && is_help(["auth", "help"]) && is_help(["auth", "check", "--provider", "x", "-h"]) && is_help(["auth", "login", "--help"])
+    assert !is_help(["auth", "check", "--provider", "x"])
+    assert help().starts_with("Usage:\n  bloodpie auth login <provider> [--api-key] [--no-browser]\n")
+    assert help().contains("Credentials are stored in ~/.bloodpie/agent/auth.json.") && !help().contains(" pi ")
+    let checked = asked(["auth", "check", "--provider", " anthropic ", "--json", "--credentials", "--no-refresh", "--offline"])
+    assert checked.kind == "check" && checked.provider == "anthropic" && checked.json && checked.credentials && checked.no_refresh
+    let bearer = asked(["auth", "print-bearer-token", "--model", "m", "--min-expiry", "45S"])
+    assert bearer.kind == "bearer_token" && bearer.model == "m" && bearer.min_expiry_ms == 45000
+    // Pi's default: the token must stay valid for half an hour.
+    assert asked(["auth", "print-bearer-token", "--provider", "x"]).min_expiry_ms == 1800000
+    assert duration_ms("30m") == .Some(1800000) && duration_ms("1h") == .Some(3600000) && duration_ms("500ms") == .Some(500)
+    assert duration_ms("30") is .None && duration_ms("m") is .None && duration_ms("1.5h") is .None && duration_ms("-1m") is .None && duration_ms("") is .None
+}
+
+/// What a command line asks, or a query of kind "refused".
+priv fn asked(argv: Vec<str>) -> Query {
+    match try query(argv) {
+        .Ok(q) => q,
+        .Err(_) => Query { kind: "refused" },
+    }
+}
+
+/// The lines and exit code a refused `auth` command line gives.
+priv fn refusal(argv: Vec<str>) -> str {
+    match try query(argv) {
+        .Ok(_) => "accepted",
+        .Err(e) => "${e.code}: ${std.text.join(e.lines, " | ")}",
+    }
+}
+
+test "auth commands refuse what Pi refuses, in Pi's words" {
+    assert refusal(["auth", "status"]) == "1: Error: Unknown auth command \"status\". Use \"bloodpie auth login\", \"bloodpie auth logout\", \"bloodpie auth print-api-key\", \"bloodpie auth print-bearer-token\", or \"bloodpie auth check\"."
+    assert refusal(["auth", "check", "--min-expiry", "30m"]) == "1: Error: --min-expiry is only supported by print-bearer-token"
+    assert refusal(["auth", "print-bearer-token", "--provider", "x", "--min-expiry", "soon"]) == "1: Error: --min-expiry must use a duration such as 30m or 1h"
+    assert refusal(["auth", "print-bearer-token", "--provider", "x", "--min-expiry"]) == "1: Error: --min-expiry must use a duration such as 30m or 1h"
+    assert refusal(["auth", "print-api-key", "--provider", "x", "--json"]) == "1: Error: --json is only supported by auth check"
+    assert refusal(["auth", "print-bearer-token", "--provider", "x", "--no-refresh"]) == "1: Error: --no-refresh is only supported by auth check"
+    assert refusal(["auth", "check", "--provider", "x", "--verbose-ish"]) == "1: Unknown option --verbose-ish for \"auth check\". | Use \"bloodpie --help\" or \"bloodpie auth check --provider <provider> [--json] [--credentials] [--no-refresh]\"."
+    assert refusal(["auth", "print-api-key", "--provider"]) == "1: Unknown option --provider for \"auth print-api-key\". | Use \"bloodpie --help\" or \"bloodpie auth print-api-key --provider <provider> [--model <model>]\"."
+    // A check that cannot be made exits with 2, a credential that cannot be printed with 1.
+    assert refusal(["auth", "check"]) == "2: Error: Auth checks require --provider <provider> or --model <model>"
+    assert refusal(["auth", "print-api-key"]) == "1: Error: Credential printing requires --provider <provider> or --model <model>"
+    assert refusal(["auth", "check", "anthropic"]) == "2: Error: Auth commands only accept --provider and --model"
+    assert refusal(["auth", "print-api-key", "--provider", "x", "--api-key", "k"]) == "1: Error: Auth commands only accept --provider and --model"
+    assert refusal(["auth", "check", "--provider", "x", "-x"]) == "2: Error: Unknown option: -x"
+    assert refusal(["auth", "check", "--provider", "x"]) == "accepted"
+}
+
+/// The lines and exit code a refused login gives.
+priv fn login_refusal(args: Vec<str>, interactive: bool) -> str needs { std.sys.Fs, std.sys.Env } {
+    match try login_plan(args, "/home/u", interactive) {
+        .Ok(plan) => "${plan.provider} ${plan.kind}",
+        .Err(e) => "${e.code}: ${std.text.join(e.lines, " | ")}",
+    }
+}
+
+test "auth login: which sign-in, and Pi's refusals" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("BLOODPIE_CODING_AGENT_DIR", "/agent")
+        let usage = "1: Usage: bloodpie auth login <provider> [--api-key] [--no-browser]"
+        assert login_refusal([], true) == usage && login_refusal(["--force", "anthropic"], true) == usage && login_refusal(["anthropic", "openai"], true) == usage
+        assert login_refusal(["anthropic", "--api-key", "--no-browser"], true) == "1: --no-browser only applies to account sign-in; omit it with --api-key."
+        // The escape sequence in a mistyped name is not printed; the list is the shared sign-in's.
+        let unknown = login_refusal(["nope\x1b[31m"], true)
+        assert unknown.starts_with("1: Unknown provider \"nope?[31m\". | Providers: ")
+        assert unknown.contains(", anthropic, ") && unknown.contains("google-ai-ultra") && unknown.contains("amazon-bedrock") && !unknown.contains("faux")
+        // An account where there is one, unless a key is asked for; a key where there is no account.
+        assert login_refusal(["Anthropic"], true) == "anthropic oauth" && login_refusal([" anthropic ", "--api-key"], true) == "anthropic api_key"
+        assert login_refusal(["openai"], true) == "openai oauth" && login_refusal(["openai", "--api-key"], true) == "openai api_key"
+        assert login_refusal(["xai", "--api-key"], true) == "xai api_key" && login_refusal(["xai", "--no-browser"], true) == "xai oauth" && login_refusal(["mistral"], true) == "mistral api_key"
+        // The two accounts that have no key.
+        assert login_refusal(["openai-codex", "--api-key"], true) == "1: OpenAI Codex has no API key login. Omit --api-key to sign in."
+        assert login_refusal(["google-ai-ultra", "--api-key"], true) == "1: Google AI Ultra plan has no API key login. Omit --api-key to sign in."
+        // A key that comes with other fields is asked for by the shared sign-in, unless the key is given.
+        assert login_refusal(["amazon-bedrock"], true) == "amazon-bedrock key_fields" && login_refusal(["google-vertex"], true) == "google-vertex key_fields"
+        // A provider that models.json declares is found by its display name too.
+        std.sys.Fs.make_dir_all("/agent")?
+        std.sys.write_text("/agent/models.json", "{\"providers\": {\"corp\": {\"name\": \"Corp Gateway\", \"baseUrl\": \"https://corp.example/v1\", \"api\": \"openai-completions\", \"apiKey\": \"CORP_KEY\", \"models\": [{\"id\": \"m1\"}]}}}")?
+        assert login_refusal(["corp gateway"], true) == "corp api_key" && login_refusal([" Corp Gateway "], true) == "corp api_key" && login_refusal(["CORP"], true) == "corp api_key"
+        assert login_refusal(["Corp"], true) == "corp api_key" && login_refusal(["Corp Gate"], true).starts_with("1: Unknown provider \"Corp Gate\".")
+        // Nothing can be asked without a terminal, unless the key is already given.
+        let no_terminal = "1: \"bloodpie auth login <provider> [--api-key] [--no-browser]\" requires an interactive terminal"
+        assert login_refusal(["anthropic"], false) == no_terminal && login_refusal(["openai"], false) == no_terminal
+        std.sys.Env.Test.set("BLOODPIE_API_KEY", "sk-given")
+        assert login_refusal(["openai", "--api-key"], false) == "openai api_key" && login_refusal(["anthropic", "--api-key"], false) == "anthropic api_key" && login_refusal(["mistral"], false) == "mistral api_key"
+        assert login_refusal(["anthropic"], false) == no_terminal && login_refusal(["openai"], false) == no_terminal && login_refusal(["llama.cpp"], false) == no_terminal
+        assert login_refusal(["amazon-bedrock"], false) == "amazon-bedrock api_key"
+        // A models.json provider declared with `oauth: "radius"` signs in at its own gateway.
+        std.sys.write_text("/agent/models.json", "{\"providers\": {\"team\": {\"name\": \"Team\", \"baseUrl\": \"https://team.example/v1\", \"oauth\": \"radius\"}}}")?
+        let team = login_plan(["team"], "/home/u", true)?
+        assert team.kind == "gateway" && team.provider == "team" && team.gateway == "https://team.example" && login_refusal(["team"], false) == no_terminal
+        // What is said after a key was saved: the provider by its name.
+        assert login_done(LoginPlan { provider: "openai", kind: "api_key", browser: true }, "/agent/auth.json") == "Saved API key for OpenAI. Credentials saved to /agent/auth.json"
+        assert login_done(LoginPlan { provider: "corp", kind: "api_key", browser: true }, "/agent/auth.json") == "Saved API key for corp. Credentials saved to /agent/auth.json"
+        assert web_url("https://example.com/a?b=c") && !web_url("file:///etc/passwd") && !web_url("https://example.com/\x1b[0m") && !web_url("-https://x")
+    }
+}
+
+test "auth login saves a given key, and leaves a broken auth.json alone" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Tty.Live, std.sys.Net.Live, std.tasks.PoolTasks } {
+        std.sys.Env.Test.set("BLOODPIE_CODING_AGENT_DIR", "/agent")
+        std.sys.Env.Test.set("BLOODPIE_API_KEY", "sk-given")
+        std.sys.Fs.make_dir_all("/agent")?
+        std.sys.write_text("/agent/auth.json", "{\"opaque\": {\"keep\": [1, \"two\"]}, \"version\": 1}")?
+        assert run(["auth", "login", "openai", "--api-key", "--offline"], "/home/u")? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "Saved API key for OpenAI. Credentials saved to /agent/auth.json\n"
+        let saved = std.sys.Fs.read_text("/agent/auth.json")?
+        assert saved.contains("\"openai\":{\"type\":\"api_key\",\"key\":\"sk-given\"}") && saved.contains("\"opaque\":{\"keep\": [1, \"two\"]}") && saved.contains("\"version\":1")
+        // The key itself is never printed.
+        assert !std.sys.Stdio.Capture.stdout_text()?.contains("sk-given") && !std.sys.Stdio.Capture.stderr_text()?.contains("sk-given")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.write_text("/agent/auth.json", "{broken")?
+        assert run(["auth", "login", "openai", "--api-key"], "/home/u")? == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.starts_with("Failed to log in to OpenAI: ")
+        assert std.sys.Fs.read_text("/agent/auth.json")? == "{broken"
+        std.sys.Stdio.Capture.clear_stderr()
+        // Without a terminal and without a given key nothing is asked.
+        std.sys.Env.Test.set("BLOODPIE_API_KEY", "")
+        assert run(["auth", "login", "openai", "--api-key"], "/home/u")? == 1
+        assert std.sys.Stdio.Capture.stderr_text()? == "\"bloodpie auth login <provider> [--api-key] [--no-browser]\" requires an interactive terminal\n"
+        assert save_key_refused("openai", "two words") == "Enter one non-empty key without spaces"
+    }
+}
+
+priv fn save_key_refused(provider: str, key: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    match try save_key(provider, key, "/home/u") {
+        .Ok(_) => "saved",
+        .Err(e) => e.message.clone(),
+    }
+}
+
+test "auth logout says what Pi says" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("BLOODPIE_CODING_AGENT_DIR", "/agent")
+        std.sys.Fs.make_dir_all("/agent")?
+        assert logout([], "/home/u")? == 1 && logout(["--all"], "/home/u")? == 1 && logout(["a", "b"], "/home/u")? == 1
+        assert std.sys.Stdio.Capture.stderr_text()? == "Usage: bloodpie auth logout <provider>\nUsage: bloodpie auth logout <provider>\nUsage: bloodpie auth logout <provider>\n"
+        std.sys.Stdio.Capture.clear_stderr()
+        // No auth.json yet: a provider Bloodpie knows has nothing stored, and that is not an error.
+        assert logout(["OpenAI"], "/home/u")? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "No stored credentials for openai. Environment variables and models.json config are unchanged.\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        assert logout(["nope"], "/home/u")? == 1
+        assert std.sys.Stdio.Capture.stderr_text()? == "Unknown provider \"nope\".\nStored credentials: none\n"
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.write_text("/agent/auth.json", "{\"version\": 1, \"zed\": {\"key\": \"k1\"}, \"anthropic\": {\"type\": \"oauth\", \"access\": \"a\", \"refresh\": \"r\"}, \"openai\": {\"type\": \"api_key\", \"key\": \"k2\"}, \"mcp:docs\": {\"type\": \"oauth\", \"access\": \"m\"}, \"opaque\": {\"keep\": true}}")?
+        assert logout(["nope"], "/home/u")? == 1
+        assert std.sys.Stdio.Capture.stderr_text()? == "Unknown provider \"nope\".\nStored credentials: anthropic, openai, zed\n"
+        std.sys.Stdio.Capture.clear_stderr()
+        assert logout(["anthropic"], "/home/u")? == 0 && logout(["openai"], "/home/u")? == 0 && logout(["zed"], "/home/u")? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "Logged out of anthropic.\nRemoved stored API key for openai. Environment variables and models.json config are unchanged.\nRemoved stored API key for zed. Environment variables and models.json config are unchanged.\n"
+        // Only the credentials went: the rest of the file, and the MCP sign-in, are still there.
+        let left = std.sys.Fs.read_text("/agent/auth.json")?
+        assert left.contains("\"version\":1") && left.contains("\"mcp:docs\"") && left.contains("\"opaque\"") && !left.contains("anthropic") && !left.contains("zed")
+        assert logout(["mcp:docs"], "/home/u")? == 1
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.write_text("/agent/auth.json", "{broken")?
+        assert logout(["anthropic"], "/home/u")? == 1
+        assert std.sys.Stdio.Capture.stderr_text()? == "Could not read stored credentials: /agent/auth.json is not a JSON object\n"
+        assert std.sys.Fs.read_text("/agent/auth.json")? == "{broken"
+    }
+}
+
+test "auth check reports the state, the reason and the kind of credential" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Tty.Live, std.sys.Net.Live, std.tasks.PoolTasks } {
+        std.sys.Env.Test.set("BLOODPIE_CODING_AGENT_DIR", "/agent")
+        std.sys.Fs.make_dir_all("/agent")?
+        // An account token that expired long ago and has nothing to renew it with, a key, and an account token without an expiry time.
+        std.sys.write_text("/agent/auth.json", "{\"anthropic\": {\"type\": \"oauth\", \"access\": \"old-token\", \"expires\": 1}, \"openai\": {\"type\": \"api_key\", \"key\": \"sk-stored\"}, \"xai\": {\"type\": \"oauth\", \"access\": \"x-token\", \"refresh\": \"x-refresh\"}}")?
+        assert run(["auth", "check", "--provider", "openai"], "/home/u")? == 0
+        assert run(["auth", "check", "--provider", "openai", "--json"], "/home/u")? == 0
+        assert run(["auth", "check", "--provider", "openai", "--credentials"], "/home/u")? == 0
+        assert run(["auth", "check", "--provider", "openai", "--json", "--credentials"], "/home/u")? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "ready\n{\"status\":\"ready\",\"provider\":\"openai\",\"authType\":\"api_key\"}\nsk-stored\n{\"status\":\"ready\",\"provider\":\"openai\",\"authType\":\"api_key\",\"credentials\":\"sk-stored\"}\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(["auth", "check", "--provider", "groq", "--json"], "/home/u")? == 1
+        assert run(["auth", "check", "--provider", "no-such-provider", "--json"], "/home/u")? == 1
+        assert run(["auth", "check", "--model", "no-such-model-anywhere", "--json"], "/home/u")? == 2
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"status\":\"not_ready\",\"provider\":\"groq\",\"reason\":\"credentials_not_configured\"}\n{\"status\":\"not_ready\",\"provider\":\"no-such-provider\",\"reason\":\"provider_not_found\"}\n{\"status\":\"invalid\",\"provider\":\"no-such-model-anywhere\",\"reason\":\"invalid_state\"}\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        // The environment makes a provider ready too, and its key can be shown.
+        std.sys.Env.Test.set("GROQ_API_KEY", "gsk-env")
+        assert run(["auth", "check", "--provider", "groq", "--json", "--credentials"], "/home/u")? == 0
+        // An expired account token is reported as stored with --no-refresh; without it, it cannot be renewed and the state is invalid.
+        assert run(["auth", "check", "--provider", "anthropic", "--no-refresh", "--json"], "/home/u")? == 0
+        assert run(["auth", "check", "--provider", "anthropic", "--no-refresh", "--credentials"], "/home/u")? == 0
+        assert run(["auth", "check", "--provider", "anthropic"], "/home/u")? == 2
+        assert run(["auth", "check", "--provider", "xai", "--json"], "/home/u")? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"status\":\"ready\",\"provider\":\"groq\",\"authType\":\"api_key\",\"credentials\":\"gsk-env\"}\n{\"status\":\"ready\",\"provider\":\"anthropic\",\"authType\":\"oauth\"}\nold-token\ninvalid\n{\"status\":\"ready\",\"provider\":\"xai\",\"authType\":\"oauth\"}\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(["auth", "check"], "/home/u")? == 2
+        assert std.sys.Stdio.Capture.stderr_text()? == "Error: Auth checks require --provider <provider> or --model <model>\n"
+        // An auth.json that cannot be read is an invalid state.
+        std.sys.write_text("/agent/auth.json", "{broken")?
+        assert run(["auth", "check", "--provider", "openai", "--json"], "/home/u")? == 2
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"status\":\"invalid\",\"provider\":\"openai\",\"reason\":\"invalid_state\"}\n"
+    }
+}
+
+test "print-api-key and print-bearer-token print one credential or say why not" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Tty.Live, std.sys.Net.Live, std.tasks.PoolTasks } {
+        std.sys.Env.Test.set("BLOODPIE_CODING_AGENT_DIR", "/agent")
+        std.sys.Fs.make_dir_all("/agent")?
+        std.sys.write_text("/agent/auth.json", "{\"anthropic\": {\"type\": \"oauth\", \"access\": \"old-token\", \"expires\": 1}, \"openai\": {\"type\": \"api_key\", \"key\": \"sk-stored\"}, \"xai\": {\"type\": \"oauth\", \"access\": \"x-token\"}}")?
+        std.sys.Env.Test.set("OPENAI_API_KEY", "sk-env")
+        std.sys.Env.Test.set("GROQ_API_KEY", "gsk-env")
+        // The stored key comes before the environment; the environment is used when nothing is stored.
+        assert run(["auth", "print-api-key", "--provider", "openai"], "/home/u")? == 0
+        assert run(["auth", "print-api-key", "--provider", "groq"], "/home/u")? == 0
+        assert run(["auth", "print-bearer-token", "--provider", "xai"], "/home/u")? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "sk-stored\ngsk-env\nx-token\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(["auth", "print-api-key", "--provider", "anthropic"], "/home/u")? == 1
+        assert run(["auth", "print-bearer-token", "--provider", "openai"], "/home/u")? == 1
+        assert run(["auth", "print-api-key", "--provider", "mistral"], "/home/u")? == 1
+        assert run(["auth", "print-api-key", "--provider", "no-such-provider"], "/home/u")? == 1
+        assert run(["auth", "print-api-key", "--model", "no-such-model-anywhere"], "/home/u")? == 1
+        // An expired token with nothing to renew it is not printed.
+        assert run(["auth", "print-bearer-token", "--provider", "anthropic", "--min-expiry", "1s"], "/home/u")? == 1
+        assert std.sys.Stdio.Capture.stderr_text()? == "Error: Provider \"anthropic\" is configured with OAuth, not an API key\nError: Provider \"openai\" is not configured with an OAuth bearer token\nError: No usable API key is configured\nError: Unknown provider \"no-such-provider\". Use --list-models to see available providers.\nError: Model \"no-such-model-anywhere\" not found. Use --list-models to see available models.\nError: No usable OAuth bearer token is configured\n"
+        assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+    }
+}

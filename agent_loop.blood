@@ -1,0 +1,1347 @@
+/// Rules of the agent loop that stand apart from running one tool (Pi
+/// `packages/agent/src/agent-loop.ts`), and the tests of the loop as a whole.
+/// Shares `bloodpie.agent` with agent.blood.
+namespace bloodpie.agent
+
+/// Pi `failToolCallsFromTruncatedMessage`: the error a tool call gets when the
+/// reply that carried it stopped at the output limit.
+priv fn truncated_call_text(name: str) -> str {
+    "Tool call \"$name\" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments."
+}
+
+/// A reply that stopped at the output limit may hold tool calls whose arguments
+/// parse but are incomplete. None of them is run: each gets an error result, so
+/// the model can issue the call again in full.
+priv fn fail_truncated_calls(msg: bloodpie.ai.Message, exts: Vec<bloodpie.ext.Extension>, cwd: str, ui_state: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) -> (Vec<bloodpie.ai.Message>, Vec<str>, bool) needs { std.sys.Fs, std.sys.Process, bloodpie.ai.Deltas, std.sys.Stdio, std.sys.Clock } {
+    let out: Vec<bloodpie.ai.Message> = []
+    let drafts: Vec<str> = []
+    for c in msg.content {
+        match c {
+            .ToolCall { id, name, arguments } => {
+                let w = ToolWork { id: id.clone(), name: name.clone(), arguments: arguments.clone(), schema_json: "" }
+                for d in announce_tool_start(w, exts, cwd, ui_state) { drafts.push(move d.clone()) }
+                let m = bloodpie.ai.Message { role: .ToolResult, content: [bloodpie.ai.Content.Text(truncated_call_text(name.clone()))], tool_call_id: id.clone(), tool_name: name.clone(), is_error: true }
+                for d in announce_tool_end(m, exts, cwd, ui_state) { drafts.push(move d.clone()) }
+                out.push(move m)
+            },
+            _ => {}
+        }
+    }
+    (out, drafts, false)
+}
+
+/// Settings of the loop itself (Pi `AgentLoopConfig`), beside what a turn takes.
+pub struct LoopOptions {
+    /// Most tool rounds in a row for one user message. 0 is no limit, as in Pi.
+    max_tool_rounds: u64 = 0,
+    /// Pi `toolExecution`: "parallel" runs the tool calls of one reply beside
+    /// each other, "sequential" one after the other.
+    tool_execution: str = "parallel",
+    /// Pi `identity`: the `User-Agent` mode and whether attribution headers are sent.
+    user_agent: str = "detailed",
+    attribution: bool = true,
+    /// Pi `codemode.inlineBudget`: estimated tokens (characters / 4) for
+    /// declarations in the `<codemode>` prompt section.
+    codemode_inline_budget: u64 = 0,
+}
+
+/// A tool call that is over: its result, what extensions appended while it
+/// ran, and whether it asks to end the run (Pi `terminate`).
+priv struct ToolDone { message: bloodpie.ai.Message, drafts: Vec<str> = [], terminate: bool = false }
+
+/// The error result of a call that is not run.
+priv fn refused(id: str, name: str, why: str) -> bloodpie.ai.Message {
+    bloodpie.ai.Message { role: .ToolResult, content: [bloodpie.ai.Content.Text(why.clone())], tool_call_id: id.clone(), tool_name: name.clone(), is_error: true }
+}
+
+/// True once the run was stopped: the abort token fired, or a scope around the
+/// run was cancelled.
+priv fn stop_asked(abort: Option<std.tasks.CancelToken>) -> bool needs { std.tasks.Tasks } {
+    if abort is .Some(tok) && tok.is_cancelled() { return true }
+    std.tasks.scope_cancelled()
+}
+
+/// Cancels `target` once `abort` fires. Ends when `finished` does, or when the
+/// scope it runs in is cancelled from outside.
+priv fn cancel_when(abort: std.tasks.CancelToken, move finished: std.tasks.CancelSource, target: std.tasks.CancelToken) needs { std.tasks.Tasks } {
+    while !finished.is_cancelled() {
+        if abort.is_cancelled() {
+            target.cancel()
+            break
+        }
+        let slept: Option<()> = try std.tasks.sleep(std.time.millis(20))
+        if slept is .None { break }
+    }
+    std.tasks.CancelSource.close(move finished)
+}
+
+/// Pi `executionMode`: one call to a tool declared "sequential" makes the whole
+/// reply run in order, whatever `toolExecution` says.
+priv fn asks_order(msg: bloodpie.ai.Message, exts: Vec<bloodpie.ext.Extension>) -> bool {
+    let decls = bloodpie.ext.ext_declarations(exts.clone())
+    for c in msg.content {
+        match c {
+            .ToolCall { name, .. } => { for d in decls { if d.name == name && d.execution_mode == "sequential" { return true } } },
+            _ => {}
+        }
+    }
+    false
+}
+
+/// The id and name of the call a slot stands for.
+priv fn slot_call(slot: Slot) -> (str, str) {
+    match slot {
+        Slot.Done(m) => (m.tool_call_id.clone(), m.tool_name.clone()),
+        Slot.Ended(m) => (m.tool_call_id.clone(), m.tool_name.clone()),
+        Slot.Par(w) => (w.id.clone(), w.name.clone()),
+        Slot.Seq(w) => (w.id.clone(), w.name.clone()),
+    }
+}
+
+priv fn keep_done(done_box: std.sync.Shared<std.sync.Mutex<Vec<(u64, ToolDone)>>>, at: u64, done: ToolDone) {
+    std.sync.Shared.with_mutex<Vec<(u64, ToolDone)>, ()>(done_box, { mut v => v.push(move (at, done.clone())) })
+}
+
+/// Runs one call that needs nothing but its own arguments: a built-in tool or an
+/// extension tool. Safe beside other calls.
+priv fn exec_free(move w: ToolWork, cwd: str, exts: Vec<bloodpie.ext.Extension>, ui_state: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>, lua_lock: std.sync.Shared<std.sync.Mutex<u64>>) -> bloodpie.tools.Result needs { bloodpie.ai.Classifier, bloodpie.ai.ImageGen, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, bloodpie.ai.Deltas } {
+    if bloodpie.ext.find_extension(exts.clone(), w.name.clone()) is .Some(ext) {
+        let invalid = ""
+        let checked = bloodpie.schema.parse_tool_call(w.name, w.schema_json, w.arguments, mut invalid)
+        w.arguments = checked
+        if !invalid.is_empty() { return bloodpie.tools.Result { text: invalid, is_error: true } }
+        let ran = std.sync.Shared.with_mutex<u64, bloodpie.tools.Result>(lua_lock, { mut runs =>
+            runs += 1
+            bloodpie.ext.run_extension(ext, w.name.clone(), w.arguments.clone(), cwd.clone(), .Some(ui_state.share()))
+        })
+        // A script tool that declares `outputSchema` answers in JSON: that text is
+        // also its structured content (Pi `structuredContent`).
+        if !ran.is_error && ran.structured.is_empty() && declares_output(ext.decls.clone(), w.name.clone()) && is_json_value(ran.text.clone()) { ran.structured = ran.text.trim().clone() }
+        return ran
+    }
+    exec_builtin(move w, cwd, ui_state.share()) catch { std.sys.IoError { .. } => bloodpie.tools.Result { text: "tool io error", is_error: true } }
+}
+
+priv fn is_json_object(text: str) -> bool {
+    text.trim().starts_with("{") && is_json_value(text.clone())
+}
+
+/// Pi `prepareArguments`: a tool may repair the arguments a model sent, such as
+/// an older shape of them, before they are checked against its schema. The
+/// extension that declares the tool does it in Lua with
+/// `prepare_arguments(HOOK_JSON)`, where HOOK_JSON is
+/// `{"toolName":…,"arguments":{…}}`; a JSON object it returns replaces the
+/// arguments, anything else leaves them as they are.
+fn prepared_arguments(name: str, arguments: str, exts: Vec<bloodpie.ext.Extension>, cwd: str, ui_state: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, bloodpie.ai.Deltas, std.sys.Clock } {
+    let owner = bloodpie.ext.find_extension(exts.clone(), name.clone())
+    let .Some(ext) = owner else { return arguments.clone() }
+    let trimmed = arguments.trim().clone()
+    let sent = if trimmed.is_empty() { "{}" } else { trimmed }
+    if !is_json_value(sent.clone()) { return arguments.clone() }
+    let repaired = bloodpie.ext.hook_json_first([ext.clone()], "prepare_arguments", "{\"toolName\":\"${bloodpie.rpc.esc(name.clone())}\",\"arguments\":$sent}", cwd.clone(), .Some(ui_state.share()))
+    if is_json_object(repaired.clone()) { repaired } else { arguments.clone() }
+}
+
+/// The conversation as a `transform_context` hook is shown it: every message
+/// but the tool change notes, numbered from 0.
+priv fn context_json(messages: Vec<bloodpie.ai.Message>) -> str {
+    let parts: Vec<str> = []
+    let at: u64 = 0
+    for m in messages {
+        if m.role is .System { continue }
+        let role = if m.role is .Assistant { "assistant" } else if m.role is .ToolResult { "toolResult" } else { "user" }
+        let call = if m.role is .ToolResult { ",\"toolCallId\":\"${bloodpie.rpc.esc(m.tool_call_id.clone())}\",\"toolName\":\"${bloodpie.rpc.esc(m.tool_name.clone())}\",\"isError\":${m.is_error}" } else { "" }
+        parts.push(move "{\"index\":$at,\"role\":\"$role\"$call,\"content\":${bloodpie.session.content_json(m.content.clone())}}".clone())
+        at += 1
+    }
+    "{\"messages\":[${std.text.join(parts, ",")}]}"
+}
+
+/// What a `transform_context` answer chose: each message with the number of the
+/// shown message it came from, or the largest number for a new one. The flag is
+/// false when the answer is not `{"messages":[…]}`.
+priv fn context_choice(shown: Vec<bloodpie.ai.Message>, answer: str) -> (bool, Vec<(u64, bloodpie.ai.Message)>) fails { std.json.Bad } {
+    let chosen: Vec<(u64, bloodpie.ai.Message)> = []
+    let root = std.json.Cursor.new(std.bytes.of_str(answer.clone()).view_of())
+    if root.kind()? != .Object { return (false, chosen) }
+    let .Some(list) = root.get_field("messages")? else { return (false, chosen) }
+    if list.kind()? != .Array { return (false, chosen) }
+    let walk = list
+    loop (g: u64 = 0) {
+        if g > 100000 { break }
+        match walk.next_elem()? {
+            .Some(e) => {
+                if e.kind()? == .Object {
+                    let from = e.opt_u64("index")? ?? std.u64.MAX
+                    let has_content = false
+                    let content: Vec<bloodpie.ai.Content> = []
+                    if e.get_field("content")? is .Some(c) {
+                        if c.kind()? == .Str {
+                            content.push(move bloodpie.ai.Content.Text { text: c.as_str()? })
+                            has_content = true
+                        } else if c.kind()? == .Array {
+                            let blocks = c.raw()?
+                            content = bloodpie.session.content_from_blocks(std.bytes.to_str(blocks) catch { std.Malformed { .. } => "[]" })
+                            has_content = true
+                        }
+                    }
+                    if from < shown.len() {
+                        let m = shown[from].clone()
+                        if has_content { m.content = content }
+                        chosen.push(move (from, m))
+                    } else if from == std.u64.MAX {
+                        let role = e.opt_str("role")? ?? "user"
+                        let fresh = bloodpie.ai.Message { role: if role == "assistant" { .Assistant } else if role == "toolResult" { .ToolResult } else { .User }, content, tool_call_id: e.opt_str("toolCallId")? ?? "", tool_name: e.opt_str("toolName")? ?? "", is_error: e.opt_bool("isError")? ?? false }
+                        chosen.push(move (std.u64.MAX, fresh))
+                    }
+                }
+            },
+            .None => break,
+        }
+        continue(g + 1)
+    }
+    (true, chosen)
+}
+
+/// Reads a `transform_context` answer against the messages it was asked about.
+/// None when it is not an answer: the context then stays as it was.
+priv fn context_from_json(before: Vec<bloodpie.ai.Message>, answer: str) -> Option<Vec<bloodpie.ai.Message>> {
+    let shown: Vec<bloodpie.ai.Message> = []
+    // Each tool change note with the number of shown messages in front of it.
+    let notes: Vec<(u64, bloodpie.ai.Message)> = []
+    for m in before {
+        if m.role is .System { notes.push(move (shown.len(), m.clone())) } else { shown.push(move m.clone()) }
+    }
+    let read: Option<(bool, Vec<(u64, bloodpie.ai.Message)>)> = try context_choice(shown.clone(), answer.clone())
+    let .Some(choice) = read else { return .None }
+    if !choice.0 { return .None }
+    let out: Vec<bloodpie.ai.Message> = []
+    for n in notes { if n.0 == 0 { out.push(move n.1.clone()) } }
+    let placed: Vec<u64> = []
+    for c in choice.1 {
+        out.push(move c.1.clone())
+        if c.0 == std.u64.MAX || placed.contains(c.0) { continue }
+        placed.push(c.0)
+        // A note stays behind the message it followed, while that message is still sent.
+        for n in notes { if n.0 == c.0 + 1 { out.push(move n.1.clone()) } }
+    }
+    .Some(out)
+}
+
+/// Pi `transformContext` (the extension event `context`): before every request
+/// an extension may rewrite the messages the model is sent, to prune or add to
+/// them. Nothing is saved: the transcript and the session keep the real ones.
+///
+/// Lua: `transform_context(HOOK_JSON)`, where HOOK_JSON is
+/// `{"messages":[{"index":0,"role":"user","content":[…]},…]}`. It answers
+/// `{"messages":[…]}`, each element one of `{"index":N}` (that message as it
+/// is), `{"index":N,"content":…}` (that message with other content, a text or
+/// content blocks) and `{"role":…,"content":…}` (a new message). A message left
+/// out is not sent. Extensions run in order, each on the list the one before
+/// it left. Tool change notes are not shown: each stays behind its message.
+fn request_context(messages: Vec<bloodpie.ai.Message>, exts: Vec<bloodpie.ext.Extension>, cwd: str, ui_state: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) -> Vec<bloodpie.ai.Message> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, bloodpie.ai.Deltas, std.sys.Clock } {
+    let now = messages.clone()
+    for ext in exts {
+        // Writing the whole conversation out costs: only for an extension that has the hook.
+        let read: Option<str> = try std.sys.Fs.read_text(ext.path.clone())
+        let .Some(src) = move read else { continue }
+        if !src.contains("transform_context") { continue }
+        let answer = bloodpie.ext.hook_json_first([ext.clone()], "transform_context", context_json(now), cwd, .Some(ui_state.share()))
+        if answer.is_empty() { continue }
+        let next = context_from_json(now, answer)
+        if next is .Some(list) { now = list.clone() }
+    }
+    // Pi's `context` event (`pi.on("context", ...)`), after the older hook.
+    let seen = bloodpie.ext.context_hook(exts, context_json(now), "", cwd, .Some(ui_state.share()))
+    if !seen.is_empty() {
+        if context_from_json(now, "{\"messages\":$seen}") is .Some(list) { now = list.clone() }
+    }
+    now
+}
+
+priv fn declares_output(decls: Vec<bloodpie.ai.ToolDecl>, name: str) -> bool {
+    for d in decls { if d.name == name && !d.output_schema.is_empty() { return true } }
+    false
+}
+
+priv fn is_json_value(text: str) -> bool {
+    let whole = text.trim().clone()
+    if !(whole.starts_with("{") || whole.starts_with("[")) { return false }
+    // Reading the raw value walks it to its end, so a value cut short fails here.
+    let closed: Option<bool> = try {
+        let cur = std.json.Cursor.new(std.bytes.of_str(whole.clone()).view_of())
+        let raw = cur.raw()?
+        raw.len() > 0
+    }
+    closed ?? false
+}
+
+/// Ends one call that ran: the `after_tool` hook may change its result, then
+/// the end is announced.
+priv fn finish_tool(w: ToolWork, r: bloodpie.tools.Result, exts: Vec<bloodpie.ext.Extension>, cwd: str, ui_state: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>, lua_lock: std.sync.Shared<std.sync.Mutex<u64>>) -> ToolDone needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, bloodpie.ai.Deltas, std.sys.Clock } {
+    std.sync.Shared.with_mutex<u64, ToolDone>(lua_lock, { mut runs =>
+        runs += 1
+        let after = hooked_result(w, r, exts, cwd, ui_state)
+        let m = result_message(w, after)
+        m.structured = after.structured.clone()
+        let drafts: Vec<str> = []
+        for d in r.appended { drafts.push(move d.clone()) }
+        for d in announce_tool_end(m, exts, cwd, ui_state) { drafts.push(move d.clone()) }
+        ToolDone { message: m, drafts, terminate: after.terminate }
+    })
+}
+
+/// Pi `Usage` JSON of a tool result, "" when the tool used no model.
+priv fn usage_json(u: bloodpie.ai.Usage) -> str {
+    if u.input == 0 && u.output == 0 && u.cache_read == 0 && u.cache_write == 0 && u.total == 0 { return "" }
+    "{\"input\":${u.input},\"output\":${u.output},\"cacheRead\":${u.cache_read},\"cacheWrite\":${u.cache_write},\"totalTokens\":${u.total}}"
+}
+
+/// `base` with the token counts a Pi `Usage` JSON gives.
+priv fn usage_from_json(raw: str, base: bloodpie.ai.Usage) -> bloodpie.ai.Usage {
+    let read: Option<bloodpie.ai.Usage> = try {
+        let out = base.clone()
+        let cur = std.json.Cursor.new(std.bytes.of_str(raw.clone()).view_of())
+        out.input = cur.opt_u64("input")? ?? out.input
+        out.output = cur.opt_u64("output")? ?? out.output
+        out.cache_read = cur.opt_u64("cacheRead")? ?? out.cache_read
+        out.cache_write = cur.opt_u64("cacheWrite")? ?? out.cache_write
+        out.total = cur.opt_u64("totalTokens")? ?? out.total
+        out
+    }
+    read ?? base.clone()
+}
+
+/// Runs the `after_tool` hook over a result (Pi `afterToolCall`). It may
+/// replace the text, the error flag, `details`, `usage` and the structured
+/// content, and may ask to end the run.
+priv fn hooked_result(w: ToolWork, r0: bloodpie.tools.Result, exts: Vec<bloodpie.ext.Extension>, cwd: str, ui_state: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) -> bloodpie.tools.Result needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, bloodpie.ai.Deltas, std.sys.Clock } {
+    let r = r0.clone()
+    if exts.is_empty() { return r }
+    let before = bloodpie.ext.ToolPatch { text: r.text.clone(), is_error: r.is_error, details: r.details.clone(), usage: usage_json(r.usage), structured: r.structured.clone(), terminate: r.terminate }
+    let after = bloodpie.ext.after_tool_patch(exts, w.name.clone(), w.arguments.clone(), before.clone(), cwd.clone(), .Some(ui_state.share()))
+    r.text = after.text.clone()
+    r.is_error = after.is_error
+    r.details = after.details.clone()
+    if after.usage != before.usage { r.usage = usage_from_json(after.usage.clone(), r.usage) }
+    r.structured = after.structured.clone()
+    r.terminate = after.terminate
+    r
+}
+
+/// Ends a call that was refused before it ran. Nothing ran, so no `after_tool` hook.
+priv fn close_refused(m: bloodpie.ai.Message, terminate: bool, exts: Vec<bloodpie.ext.Extension>, cwd: str, ui_state: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>, lua_lock: std.sync.Shared<std.sync.Mutex<u64>>) -> ToolDone needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, bloodpie.ai.Deltas, std.sys.Clock } {
+    let drafts = std.sync.Shared.with_mutex<u64, Vec<str>>(lua_lock, { mut runs =>
+        runs += 1
+        announce_tool_end(m, exts, cwd, ui_state)
+    })
+    ToolDone { message: m.clone(), drafts, terminate }
+}
+
+/// What ends a run that reached `maxToolRounds`. It is the turn's reply and
+/// stays in the conversation, so the user and the model both know why the
+/// work stopped and that it can go on.
+priv fn round_limit_reply(limit: u64) -> bloodpie.ai.Message {
+    bloodpie.ai.Message { role: .Assistant, content: [bloodpie.ai.Content.Text("Stopped after $limit tool rounds in a row, the limit set by maxToolRounds. Send a message to continue.")] }
+}
+
+/// Shows the round-limit reply like any other: as streamed text and as a message,
+/// after a `tool_round_limit` event that names the limit.
+priv fn say_round_limit(reply: bloodpie.ai.Message, model: bloodpie.ai.Model, limit: u64) needs { bloodpie.ai.Deltas, std.sys.Clock } {
+    bloodpie.ai.Deltas.event("tool_round_limit", "{\"limit\":$limit}")
+    let payload = "{\"message\":${bloodpie.rpc.message_json(reply, model.provider, model.id, bloodpie.cli.now_ms())}}"
+    bloodpie.ai.Deltas.event("message_start", payload.clone())
+    bloodpie.ai.Deltas.delta(bloodpie.ai.message_text(reply))
+    bloodpie.ai.Deltas.event("message_end", payload)
+}
+
+/// `TURN_STATE_JSON` for a `prepare_turn` hook: what the next request would use.
+priv fn turn_state_json(turn: u64, model: bloodpie.ai.Model, plan_model: Option<bloodpie.ai.Model>, thinking: bloodpie.ai.ThinkingLevel, plan_level: Option<bloodpie.ai.ThinkingLevel>, tools: Vec<bloodpie.ai.ToolDecl>) -> str {
+    let key = "${model.provider}/${model.id}"
+    if plan_model is .Some(pm) { key = "${pm.provider}/${pm.id}" }
+    let level = bloodpie.ai.effort_name(thinking)
+    if plan_level is .Some(pl) { level = bloodpie.ai.effort_name(pl) }
+    if level.is_empty() { level = "off" }
+    let names: Vec<str> = []
+    for t in tools { names.push(move "\"${bloodpie.rpc.esc(t.name.clone())}\"".clone()) }
+    "{\"turn\":$turn,\"model\":\"${bloodpie.rpc.esc(key)}\",\"thinkingLevel\":\"$level\",\"tools\":[${std.text.join(names, ",")}]}"
+}
+
+/// The model a `prepare_turn` hook asked for, as "provider/id" or an id.
+priv fn planned_model(catalog: Vec<bloodpie.ai.Model>, want: str) -> bloodpie.ai.Model fails { bloodpie.ai.ProviderError } {
+    let found = bloodpie.ai.resolve_model(catalog.clone(), want.clone())
+    if found is .Some(m) {
+        if !m.is_virtual { return m.clone() }
+    }
+    fail bloodpie.ai.ProviderError { message: "prepare_turn asked for an unknown model: $want" }
+}
+
+/// The tools of `all` that a hook named, in their usual order. Names that
+/// match nothing are passed over.
+priv fn picked_tools(all: Vec<bloodpie.ai.ToolDecl>, names: Vec<str>) -> Vec<bloodpie.ai.ToolDecl> {
+    let out: Vec<bloodpie.ai.ToolDecl> = []
+    for t in all {
+        let wanted = false
+        for n in names { if n.trim() == t.name { wanted = true } }
+        if wanted { out.push(move t.clone()) }
+    }
+    out
+}
+
+/// A user message a hook asked for, announced as any user message is.
+priv fn say_user_message(text: str) -> bloodpie.ai.Message needs { bloodpie.ai.Deltas, std.sys.Clock } {
+    let user = bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text(text.clone())] }
+    let payload = "{\"message\":${bloodpie.rpc.message_json(user.clone(), "", "", bloodpie.cli.now_ms())}}"
+    bloodpie.ai.Deltas.event("message_start", payload.clone())
+    bloodpie.ai.Deltas.event("message_end", payload)
+    user
+}
+
+priv fn same_declaration(a: bloodpie.ai.ToolDecl, b: bloodpie.ai.ToolDecl) -> bool {
+    a.name == b.name && a.description == b.description && a.parameters_json == b.parameters_json
+}
+
+/// Pi `getToolStateChanges`: the tools added and the names removed between two
+/// tool sets. A changed definition counts as both.
+priv fn tool_changes(before: Vec<bloodpie.ai.ToolDecl>, now: Vec<bloodpie.ai.ToolDecl>) -> (Vec<bloodpie.ai.ToolDecl>, Vec<str>) {
+    let added: Vec<bloodpie.ai.ToolDecl> = []
+    for t in now {
+        let kept = false
+        for old in before { if same_declaration(old, t) { kept = true } }
+        if !kept { added.push(move t.clone()) }
+    }
+    let removed: Vec<str> = []
+    for old in before {
+        let kept = false
+        for t in now { if same_declaration(old, t) { kept = true } }
+        if !kept { removed.push(move old.name.clone()) }
+    }
+    (added, removed)
+}
+
+/// What the model is told when the tools it may call change during a run, ""
+/// when they did not. The removal text is Pi's; a tool that was only redefined
+/// is not announced as removed.
+priv fn tool_change_note(before: Vec<bloodpie.ai.ToolDecl>, now: Vec<bloodpie.ai.ToolDecl>) -> str {
+    let changes = tool_changes(before, now)
+    let parts: Vec<str> = []
+    if !changes.0.is_empty() {
+        let lines: Vec<str> = []
+        for t in changes.0 { lines.push(move "- ${t.name}".clone()) }
+        parts.push(move "The following tools are now available:\n${std.text.join(lines, "\n")}".clone())
+    }
+    let gone: Vec<str> = []
+    for n in changes.1 { if !decl_named(changes.0, n) { gone.push(move "- $n".clone()) } }
+    if !gone.is_empty() { parts.push(move "The following tools are no longer available. Do not call them:\n${std.text.join(gone, "\n")}".clone()) }
+    std.text.join(parts, "\n\n")
+}
+
+/// Pi `declareToolChanges`: the system message that tells the model about a
+/// tool change, announced with the added and removed tools as Pi lists them.
+priv fn say_tool_change(note: str, before: Vec<bloodpie.ai.ToolDecl>, now: Vec<bloodpie.ai.ToolDecl>) -> bloodpie.ai.Message needs { bloodpie.ai.Deltas, std.sys.Clock } {
+    let changes = tool_changes(before, now)
+    let extra = ""
+    if !changes.0.is_empty() { extra.push(",\"toolsAdded\":${tools_added_json(changes.0.clone())}") }
+    if !changes.1.is_empty() {
+        let refs: Vec<str> = []
+        for n in changes.1 { refs.push(move "{\"name\":\"${bloodpie.rpc.esc(n.clone())}\"}".clone()) }
+        extra.push(",\"toolsRemoved\":[${std.text.join(refs, ",")}]")
+    }
+    let payload = "{\"message\":{\"role\":\"system\",\"content\":\"${bloodpie.rpc.esc(note.clone())}\"$extra,\"timestamp\":${bloodpie.cli.now_ms()}}}"
+    bloodpie.ai.Deltas.event("message_start", payload.clone())
+    bloodpie.ai.Deltas.event("message_end", payload)
+    bloodpie.ai.Message { role: .System, content: [bloodpie.ai.Content.Text(note.clone())] }
+}
+
+/// Pi `finishTurn`: once a turn's reply and tool results are in, extensions may
+/// say whether the run goes on. Calls `finish_turn(json)` with the turn number,
+/// the reply and the tool results; `{"action":"continue"}` earns one more
+/// request, `{"action":"end"}` ends the run. Returns "continue", "end" or "".
+priv fn finish_turn_decision(exts: Vec<bloodpie.ext.Extension>, turn: u64, reply: bloodpie.ai.Message, results: Vec<bloodpie.ai.Message>, model: bloodpie.ai.Model, cwd: str, ui_state: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, bloodpie.ai.Deltas, std.sys.Clock } {
+    if exts.is_empty() { return "" }
+    let trs: Vec<str> = []
+    for r in results { trs.push(move bloodpie.rpc.message_json(r.clone(), "", "", bloodpie.cli.now_ms())) }
+    let payload = "{\"turn\":$turn,\"message\":${bloodpie.rpc.message_json(reply.clone(), model.provider.clone(), model.id.clone(), bloodpie.cli.now_ms())},\"toolResults\":[${std.text.join(trs, ",")}]}"
+    let verdict = bloodpie.ext.hook_json_first(exts.clone(), "finish_turn", payload, cwd.clone(), .Some(ui_state.share()))
+    if verdict.is_empty() { return "" }
+    let action = bloodpie.tools.json_str(verdict, "action")
+    if action == "continue" || action == "end" { action } else { "" }
+}
+
+/// One request as a scripted provider received it.
+priv struct Asked { model: str, system: str, messages: Vec<bloodpie.ai.Message>, tools: Vec<str>, thinking: str, user_agent: str = "", attribution: bool = true }
+
+/// Test provider that plays back fixed replies, one per request, and keeps what
+/// each request held. Needed where `bloodpie.ai.Faux` cannot say it: a reply cut
+/// off at the output limit, or a long chain of tool rounds.
+priv layer Scripted(replies: std.sync.Shared<std.sync.Mutex<Vec<bloodpie.ai.Message>>>, asked: std.sync.Shared<std.sync.Mutex<Vec<Asked>>>): bloodpie.ai.Transport {
+    fn complete(model: bloodpie.ai.Model, system: str, messages: Vec<bloodpie.ai.Message>, tools: Vec<bloodpie.ai.ToolDecl>, opts: bloodpie.ai.Options) -> bloodpie.ai.Message {
+        scripted_next(replies, asked, model, system, messages, tools, opts)
+    }
+    fn stream(model: bloodpie.ai.Model, system: str, messages: Vec<bloodpie.ai.Message>, tools: Vec<bloodpie.ai.ToolDecl>, opts: bloodpie.ai.Options) -> bloodpie.ai.Message {
+        scripted_next(replies, asked, model, system, messages, tools, opts)
+    }
+}
+
+priv fn scripted_next(replies: std.sync.Shared<std.sync.Mutex<Vec<bloodpie.ai.Message>>>, asked: std.sync.Shared<std.sync.Mutex<Vec<Asked>>>, model: bloodpie.ai.Model, system: str, messages: Vec<bloodpie.ai.Message>, tools: Vec<bloodpie.ai.ToolDecl>, opts: bloodpie.ai.Options) -> bloodpie.ai.Message {
+    let names: Vec<str> = []
+    for t in tools { names.push(move t.name.clone()) }
+    let level = bloodpie.ai.effort_name(opts.thinking)
+    let request = Asked { model: model.id.clone(), system: system.clone(), messages: messages.clone(), tools: names, thinking: level, user_agent: opts.user_agent.clone(), attribution: opts.attribution }
+    std.sync.Shared.with_mutex<Vec<Asked>, ()>(asked, { mut v => v.push(move request.clone()) })
+    std.sync.Shared.with_mutex<Vec<bloodpie.ai.Message>, bloodpie.ai.Message>(replies, { mut v =>
+        if v.is_empty() {
+            bloodpie.ai.Message { role: .Assistant, content: [bloodpie.ai.Content.Text("script ended")] }
+        } else {
+            let first = v[0].clone()
+            let rest = v.slice(1, v.len())
+            v.clear()
+            for x in rest { v.push(move x.clone()) }
+            first
+        }
+    })
+}
+
+/// Test sink that keeps every event as "<kind> <payload>", in the order written.
+priv layer Recorded(log: std.sync.Shared<std.sync.Mutex<Vec<str>>>): bloodpie.ai.Deltas {
+    fn delta(text: str) {}
+    fn event(kind: str, text: str) {
+        std.sync.Shared.with_mutex<Vec<str>, ()>(log, { mut v => v.push(move "$kind $text".clone()) })
+    }
+}
+
+priv fn recorded(log: std.sync.Shared<std.sync.Mutex<Vec<str>>>) -> Vec<str> {
+    std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(log, { mut v => v.clone() })
+}
+
+priv fn tool_call_reply(id: str, name: str, arguments: str) -> bloodpie.ai.Message {
+    bloodpie.ai.Message { role: .Assistant, content: [bloodpie.ai.Content.ToolCall { id: id.clone(), name: name.clone(), arguments: arguments.clone() }], stop: .ToolUse }
+}
+
+priv fn text_reply(text: str) -> bloodpie.ai.Message {
+    bloodpie.ai.Message { role: .Assistant, content: [bloodpie.ai.Content.Text(text.clone())] }
+}
+
+test "a reply cut off mid tool call runs nothing and tells the model why" {
+    let cut = bloodpie.ai.Message { role: .Assistant, content: [
+        bloodpie.ai.Content.Text("Writing the file."),
+        bloodpie.ai.Content.ToolCall { id: "c1", name: "write", arguments: "{\"path\":\"/cut.txt\",\"content\":\"half of the conte\"}" },
+        bloodpie.ai.Content.ToolCall { id: "c2", name: "bash", arguments: "{\"command\":\"echo ran > /ran.txt\"}" },
+    ], stop: .Length }
+    let replies = std.sync.Shared.new_mutex<Vec<bloodpie.ai.Message>>([cut, text_reply("done")])
+    defer std.sync.Shared.release_mutex(move replies)
+    let asked = std.sync.Shared.new_mutex<Vec<Asked>>([])
+    defer std.sync.Shared.release_mutex(move asked)
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { Scripted(replies, asked), Recorded(log), std.sys.MemFs, std.sys.Process.Test, std.sys.Dns.Memory, std.sys.Poll.Test, std.sys.TlsRoots.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), std.sys.SystemStdio, std.sys.SystemEnv, bloodpie.ai.FauxClassifier, bloodpie.ai.FauxImageGen } {
+        let model = bloodpie.ai.Model { id: "faux-1", name: "Faux", provider: "faux", api: .PiMessages }
+        let pool = bloodpie.mcp.Pool.empty()
+        defer bloodpie.mcp.Pool.close(move pool)
+        let turn = run_hosted_traced(model, "sys", [], "write it", .Off, ".", mut pool)?
+        assert bloodpie.ai.message_text(turn.reply) == "done"
+        // Neither call ran.
+        let written = std.sys.Fs.read_text("/cut.txt") catch { std.sys.IoError { .. } => "absent", std.Malformed { .. } => "absent" }
+        assert written == "absent"
+        // The cut reply, one error per call in the order asked, then the answer.
+        assert turn.transcript.len() == 4
+        assert turn.transcript[1].role is .ToolResult && turn.transcript[1].tool_call_id == "c1" && turn.transcript[1].is_error
+        assert bloodpie.ai.message_text(turn.transcript[1].clone()) == "Tool call \"write\" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments."
+        assert turn.transcript[2].tool_call_id == "c2" && turn.transcript[2].is_error
+        assert bloodpie.ai.message_text(turn.transcript[2].clone()) == "Tool call \"bash\" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments."
+        // The model was asked again and saw both errors.
+        let requests = std.sync.Shared.with_mutex<Vec<Asked>, Vec<Asked>>(asked, { mut v => v.clone() })
+        assert requests.len() == 2
+        let second = requests[1].messages.clone()
+        assert second[second.len() - 1].role is .ToolResult && second[second.len() - 1].tool_call_id == "c2"
+        // Each call is announced as started and ended, in order.
+        let starts: Vec<str> = []
+        for line in recorded(log) { if line.starts_with("tool_execution_") { starts.push(move line.clone()) } }
+        assert starts.len() == 4
+        assert starts[0].starts_with("tool_execution_start ") && starts[0].contains("\"toolCallId\":\"c1\"")
+        assert starts[1].starts_with("tool_execution_end ") && starts[1].contains("\"toolCallId\":\"c1\"") && starts[1].contains("\"isError\":true")
+        assert starts[2].starts_with("tool_execution_start ") && starts[2].contains("\"toolCallId\":\"c2\"")
+        assert starts[3].starts_with("tool_execution_end ") && starts[3].contains("was not executed")
+    }
+}
+
+test "the buffered loop does not run a cut-off tool call either" {
+    let cut = bloodpie.ai.Message { role: .Assistant, content: [bloodpie.ai.Content.ToolCall { id: "c1", name: "write", arguments: "{\"path\":\"/cut.txt\",\"content\":\"half\"}" }], stop: .Length }
+    let replies = std.sync.Shared.new_mutex<Vec<bloodpie.ai.Message>>([cut, text_reply("done")])
+    defer std.sync.Shared.release_mutex(move replies)
+    let asked = std.sync.Shared.new_mutex<Vec<Asked>>([])
+    defer std.sync.Shared.release_mutex(move asked)
+    provide { Scripted(replies, asked), bloodpie.ai.NoDeltas, std.sys.MemFs, std.sys.Process.Test, std.sys.Dns.Memory, std.sys.Poll.Test, std.sys.TlsRoots.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), std.sys.SystemStdio, std.sys.SystemEnv, bloodpie.ai.FauxClassifier, bloodpie.ai.FauxImageGen } {
+        let model = bloodpie.ai.Model { id: "faux-1", name: "Faux", provider: "faux", api: .PiMessages }
+        let pool = bloodpie.mcp.Pool.empty()
+        defer bloodpie.mcp.Pool.close(move pool)
+        let reply = run_buffered(model, "sys", [], "write it", .Off, ".", mut pool)?
+        assert bloodpie.ai.message_text(reply) == "done"
+        let written = std.sys.Fs.read_text("/cut.txt") catch { std.sys.IoError { .. } => "absent", std.Malformed { .. } => "absent" }
+        assert written == "absent"
+        let requests = std.sync.Shared.with_mutex<Vec<Asked>, Vec<Asked>>(asked, { mut v => v.clone() })
+        assert requests.len() == 2
+        let second = requests[1].messages.clone()
+        assert bloodpie.ai.message_text(second[second.len() - 1].clone()).contains("was not executed: the response hit the output token limit")
+    }
+}
+
+priv fn read_rounds(count: u64, last: str) -> Vec<bloodpie.ai.Message> {
+    let script: Vec<bloodpie.ai.Message> = []
+    for i in 0..count { script.push(move tool_call_reply("r$i", "read", "{\"path\":\"/a.txt\"}")) }
+    script.push(move text_reply(last.clone()))
+    script
+}
+
+test "a run goes on past the old cap of 32 tool rounds" {
+    let replies = std.sync.Shared.new_mutex<Vec<bloodpie.ai.Message>>(move read_rounds(40, "all done"))
+    defer std.sync.Shared.release_mutex(move replies)
+    let asked = std.sync.Shared.new_mutex<Vec<Asked>>([])
+    defer std.sync.Shared.release_mutex(move asked)
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { Scripted(replies, asked), Recorded(log), std.sys.MemFs, std.sys.Process.Test, std.sys.Dns.Memory, std.sys.Poll.Test, std.sys.TlsRoots.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), std.sys.SystemStdio, std.sys.SystemEnv, bloodpie.ai.FauxClassifier, bloodpie.ai.FauxImageGen } {
+        std.sys.write_text("/a.txt", "body")?
+        let model = bloodpie.ai.Model { id: "faux-1", name: "Faux", provider: "faux", api: .PiMessages }
+        let pool = bloodpie.mcp.Pool.empty()
+        defer bloodpie.mcp.Pool.close(move pool)
+        let turn = run_hosted_traced(model, "sys", [], "read it many times", .Off, ".", mut pool)?
+        assert bloodpie.ai.message_text(turn.reply) == "all done"
+        // Forty rounds of call and result, then the answer.
+        assert turn.transcript.len() == 81
+        let requests = std.sync.Shared.with_mutex<Vec<Asked>, Vec<Asked>>(asked, { mut v => v.clone() })
+        assert requests.len() == 41
+        for line in recorded(log) { assert !line.starts_with("tool_round_limit") }
+    }
+    let again = std.sync.Shared.new_mutex<Vec<bloodpie.ai.Message>>(move read_rounds(40, "all done"))
+    defer std.sync.Shared.release_mutex(move again)
+    let asked_again = std.sync.Shared.new_mutex<Vec<Asked>>([])
+    defer std.sync.Shared.release_mutex(move asked_again)
+    provide { Scripted(again, asked_again), bloodpie.ai.NoDeltas, std.sys.MemFs, std.sys.Process.Test, std.sys.Dns.Memory, std.sys.Poll.Test, std.sys.TlsRoots.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), std.sys.SystemStdio, std.sys.SystemEnv, bloodpie.ai.FauxClassifier, bloodpie.ai.FauxImageGen } {
+        std.sys.write_text("/a.txt", "body")?
+        let model = bloodpie.ai.Model { id: "faux-1", name: "Faux", provider: "faux", api: .PiMessages }
+        let pool = bloodpie.mcp.Pool.empty()
+        defer bloodpie.mcp.Pool.close(move pool)
+        let reply = run_buffered(model, "sys", [], "read it many times", .Off, ".", mut pool)?
+        assert bloodpie.ai.message_text(reply) == "all done"
+    }
+}
+
+test "a set round limit ends the run with a reply and an event" {
+    let replies = std.sync.Shared.new_mutex<Vec<bloodpie.ai.Message>>(move read_rounds(10, "never reached"))
+    defer std.sync.Shared.release_mutex(move replies)
+    let asked = std.sync.Shared.new_mutex<Vec<Asked>>([])
+    defer std.sync.Shared.release_mutex(move asked)
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { Scripted(replies, asked), Recorded(log), std.sys.MemFs, std.sys.Process.Test, std.sys.Dns.Memory, std.sys.Poll.Test, std.sys.TlsRoots.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), std.sys.SystemStdio, std.sys.SystemEnv, bloodpie.ai.FauxClassifier, bloodpie.ai.FauxImageGen } {
+        std.sys.write_text("/a.txt", "body")?
+        let model = bloodpie.ai.Model { id: "faux-1", name: "Faux", provider: "faux", api: .PiMessages }
+        let pool = bloodpie.mcp.Pool.empty()
+        defer bloodpie.mcp.Pool.close(move pool)
+        // Every argument up to `rules`, which is last.
+        let turn = run_hosted_traced(model, "sys", [], "read it many times", .Off, ".", mut pool, "", [], .None, .None,
+            "sh", [], true, 16384, 20000, "one-at-a-time", "", false, .None, .None, true, [], "", "", "", "", [], 3, 2000, 60000, false,
+            LoopOptions { max_tool_rounds: 3 })?
+        let said = "Stopped after 3 tool rounds in a row, the limit set by maxToolRounds. Send a message to continue."
+        assert bloodpie.ai.message_text(turn.reply) == said
+        let requests = std.sync.Shared.with_mutex<Vec<Asked>, Vec<Asked>>(asked, { mut v => v.clone() })
+        assert requests.len() == 3
+        // Three rounds of call and result, then the notice, which stays in the conversation.
+        assert turn.transcript.len() == 7
+        assert bloodpie.ai.message_text(turn.transcript[6].clone()) == said
+        let events = recorded(log)
+        assert events.contains("tool_round_limit {\"limit\":3}")
+        let shown = false
+        for line in events { if line.starts_with("message_end ") && line.contains("Stopped after 3 tool rounds") { shown = true } }
+        assert shown
+    }
+    let again = std.sync.Shared.new_mutex<Vec<bloodpie.ai.Message>>(move read_rounds(10, "never reached"))
+    defer std.sync.Shared.release_mutex(move again)
+    let asked_again = std.sync.Shared.new_mutex<Vec<Asked>>([])
+    defer std.sync.Shared.release_mutex(move asked_again)
+    provide { Scripted(again, asked_again), bloodpie.ai.NoDeltas, std.sys.MemFs, std.sys.Process.Test, std.sys.Dns.Memory, std.sys.Poll.Test, std.sys.TlsRoots.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), std.sys.SystemStdio, std.sys.SystemEnv, bloodpie.ai.FauxClassifier, bloodpie.ai.FauxImageGen } {
+        std.sys.write_text("/a.txt", "body")?
+        let model = bloodpie.ai.Model { id: "faux-1", name: "Faux", provider: "faux", api: .PiMessages }
+        let pool = bloodpie.mcp.Pool.empty()
+        defer bloodpie.mcp.Pool.close(move pool)
+        let reply = run_buffered(model, "sys", [], "read it many times", .Off, ".", mut pool, "", [], .None, "sh", [], true, 16384, 20000, "", false, .None, .None, true, [], "", "", "", 3, 2000, 60000,
+            LoopOptions { max_tool_rounds: 2 })?
+        assert bloodpie.ai.message_text(reply) == "Stopped after 2 tool rounds in a row, the limit set by maxToolRounds. Send a message to continue."
+    }
+}
+
+test "maxToolRounds is read from settings, kept on save and handed to the loop" {
+    provide { std.sys.MemFs, std.sys.SystemEnv } {
+        assert bloodpie.turn.loop_options(bloodpie.config.defaults()).max_tool_rounds == 0
+        std.sys.Fs.make_dir_all("/h/.bloodpie/agent")?
+        std.sys.write_text("/h/.bloodpie/agent/settings.json", "{\"maxToolRounds\":7}")?
+        let settings = bloodpie.config.load_settings_in("/h/.bloodpie/agent")
+        assert bloodpie.turn.loop_options(settings).max_tool_rounds == 7
+        std.sys.Fs.remove("/h/.bloodpie/agent/settings.json")?
+        provide { std.sys.Env.Empty } { bloodpie.config.save_settings("/h", settings)? }
+        assert bloodpie.config.load_settings_in("/h/.bloodpie/agent").max_tool_rounds == 7
+    }
+}
+
+/// The `tool_execution_*` events of a log as "start <id>" and "end <id>".
+priv fn tool_marks(log: std.sync.Shared<std.sync.Mutex<Vec<str>>>) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in recorded(log) {
+        let kind = if line.starts_with("tool_execution_start ") { "start" } else if line.starts_with("tool_execution_end ") { "end" } else { "" }
+        if kind.is_empty() { continue }
+        let key = "\"toolCallId\":\""
+        let at = line.find(key) ?? 0
+        let rest = line[at + key.len()..line.len()].clone()
+        let close = rest.find("\"") ?? rest.len()
+        out.push(move "$kind ${rest[0..close]}".clone())
+    }
+    out
+}
+
+test "every call is announced before any runs, and each end comes as that call finishes" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), std.tasks.PoolTasks, Recorded(log), bloodpie.ai.FauxClassifier, bloodpie.ai.FauxImageGen } {
+        let msg = bloodpie.ai.Message { role: .Assistant, content: [
+            bloodpie.ai.Content.ToolCall { id: "slow", name: "bash", arguments: "{\"command\":\"sleep 0.6; echo first\"}" },
+            bloodpie.ai.Content.ToolCall { id: "fast", name: "bash", arguments: "{\"command\":\"echo second\"}" },
+        ] }
+        let pool = bloodpie.mcp.Pool.empty()
+        defer bloodpie.mcp.Pool.close(move pool)
+        let batch = run_tools(msg, ".", mut pool)?
+        // The quick call ends first; the results keep the order the model asked in.
+        assert tool_marks(log) == ["start slow", "start fast", "end fast", "end slow"]
+        assert batch.0.len() == 2
+        assert batch.0[0].tool_call_id == "slow" && bloodpie.ai.message_text(batch.0[0].clone()).contains("first")
+        assert batch.0[1].tool_call_id == "fast" && bloodpie.ai.message_text(batch.0[1].clone()).contains("second")
+        assert !batch.2
+    }
+}
+
+test "sequential mode runs one call at a time" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), std.tasks.PoolTasks, Recorded(log), bloodpie.ai.FauxClassifier, bloodpie.ai.FauxImageGen } {
+        let msg = bloodpie.ai.Message { role: .Assistant, content: [
+            bloodpie.ai.Content.ToolCall { id: "slow", name: "bash", arguments: "{\"command\":\"sleep 0.4; echo first\"}" },
+            bloodpie.ai.Content.ToolCall { id: "fast", name: "bash", arguments: "{\"command\":\"sleep 0.4; echo second\"}" },
+        ] }
+        let pool = bloodpie.mcp.Pool.empty()
+        defer bloodpie.mcp.Pool.close(move pool)
+        let t0 = std.sys.Clock.now()
+        let batch = run_tools(msg, ".", mut pool, [], "sh", [], "", false, .None, [], [], .None, true, 0, 0, 0, [], "", .None, "sequential")?
+        let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000
+        assert tool_marks(log) == ["start slow", "end slow", "start fast", "end fast"]
+        // One after the other: both waits add up.
+        assert elapsed_ms >= 800
+        assert bloodpie.ai.message_text(batch.0[0].clone()).contains("first") && bloodpie.ai.message_text(batch.0[1].clone()).contains("second")
+    }
+}
+
+test "MCP and extension tools run beside built-in ones" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), std.tasks.PoolTasks, Recorded(log), bloodpie.ai.FauxClassifier, bloodpie.ai.FauxImageGen } {
+        let client = bloodpie.mcp.Client.connect(bloodpie.mcp.ServerConfig { name: "slow", command: "python3", args: ["scripts/fake_mcp_slow.py"] })?
+        let pool = bloodpie.mcp.Pool {}
+        pool.stdio.push(move client)
+        defer bloodpie.mcp.Pool.close(move pool)
+        let dir = "/tmp/bloodpie-agentloop-${std.sys.Clock.wall().ns}"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        std.sys.write_text("$dir/nap.lua", "decls_json = '[{\"name\":\"nap\",\"description\":\"n\",\"params\":\"{}\"}]'\nhandlers = { nap = function(args) return tools_bash('sleep 1; echo napped') end }\n")?
+        let exts: Vec<bloodpie.ext.Extension> = [bloodpie.ext.Extension { name: "nap", path: "$dir/nap.lua", decls: bloodpie.ext.parse_decls("[{\"name\":\"nap\",\"description\":\"n\",\"params\":\"{}\"}]") }]
+        let msg = bloodpie.ai.Message { role: .Assistant, content: [
+            bloodpie.ai.Content.ToolCall { id: "m", name: "mcp__slow__wait", arguments: "{\"seconds\":1,\"text\":\"one\"}" },
+            bloodpie.ai.Content.ToolCall { id: "x", name: "nap", arguments: "{}" },
+            bloodpie.ai.Content.ToolCall { id: "b", name: "bash", arguments: "{\"command\":\"sleep 1; echo shell\"}" },
+        ] }
+        let t0 = std.sys.Clock.now()
+        let batch = run_tools(msg, dir.clone(), mut pool, exts)?
+        let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000
+        let _gone: Option<()> = try std.sys.Fs.remove_tree(dir.clone())
+        assert batch.0.len() == 3
+        assert batch.0[0].tool_call_id == "m" && bloodpie.ai.message_text(batch.0[0].clone()) == "waited:one"
+        assert batch.0[1].tool_call_id == "x" && bloodpie.ai.message_text(batch.0[1].clone()).contains("napped")
+        assert batch.0[2].tool_call_id == "b" && bloodpie.ai.message_text(batch.0[2].clone()).contains("shell")
+        let marks = tool_marks(log)
+        assert marks.len() == 6 && marks[0] == "start m" && marks[1] == "start x" && marks[2] == "start b"
+        // One after the other would take three seconds.
+        assert elapsed_ms < 2500
+    }
+}
+
+test "a tool declared sequential makes the whole reply run in order" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { Recorded(log), std.sys.MemFs, std.sys.Process.Test, std.sys.Dns.Memory, std.sys.Poll.Test, std.sys.TlsRoots.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), std.sys.SystemStdio, std.sys.SystemEnv, bloodpie.ai.FauxClassifier, bloodpie.ai.FauxImageGen } {
+        std.sys.write_text("/a.txt", "body")?
+        std.sys.Fs.make_dir_all("/ext")?
+        std.sys.write_text("/ext/ask.lua", "handlers = { ask = function(args) return 'asked' end }\n")?
+        let decls = bloodpie.ext.parse_decls("[{\"name\":\"ask\",\"description\":\"a\",\"params\":\"{}\",\"executionMode\":\"sequential\"}]")
+        assert decls.len() == 1 && decls[0].execution_mode == "sequential"
+        let msg = bloodpie.ai.Message { role: .Assistant, content: [
+            bloodpie.ai.Content.ToolCall { id: "r", name: "read", arguments: "{\"path\":\"/a.txt\"}" },
+            bloodpie.ai.Content.ToolCall { id: "q", name: "ask", arguments: "{}" },
+        ] }
+        let pool = bloodpie.mcp.Pool.empty()
+        defer bloodpie.mcp.Pool.close(move pool)
+        let ordered: Vec<bloodpie.ext.Extension> = [bloodpie.ext.Extension { name: "ask", path: "/ext/ask.lua", decls }]
+        let batch = run_tools(msg, ".", mut pool, ordered)?
+        assert tool_marks(log) == ["start r", "end r", "start q", "end q"]
+        assert bloodpie.ai.message_text(batch.0[0].clone()).contains("body") && bloodpie.ai.message_text(batch.0[1].clone()) == "asked"
+        // Without the declaration both calls are announced before either ends.
+        std.sync.Shared.with_mutex<Vec<str>, ()>(log, { mut v => v.clear() })
+        let free: Vec<bloodpie.ext.Extension> = [bloodpie.ext.Extension { name: "ask", path: "/ext/ask.lua", decls: bloodpie.ext.parse_decls("[{\"name\":\"ask\",\"description\":\"a\",\"params\":\"{}\"}]") }]
+        let beside = run_tools(msg, ".", mut pool, free)?
+        let marks = tool_marks(log)
+        assert marks.len() == 4 && marks[0] == "start r" && marks[1] == "start q"
+        assert bloodpie.ai.message_text(beside.0[1].clone()) == "asked"
+    }
+}
+
+test "toolExecution is read from settings and handed to the loop" {
+    provide { std.sys.MemFs, std.sys.SystemEnv } {
+        assert bloodpie.turn.loop_options(bloodpie.config.defaults()).tool_execution == "parallel"
+        std.sys.Fs.make_dir_all("/h/.bloodpie/agent")?
+        std.sys.write_text("/h/.bloodpie/agent/settings.json", "{\"toolExecution\":\"sequential\"}")?
+        let settings = bloodpie.config.load_settings_in("/h/.bloodpie/agent")
+        assert bloodpie.turn.loop_options(settings).tool_execution == "sequential"
+        std.sys.Fs.remove("/h/.bloodpie/agent/settings.json")?
+        provide { std.sys.Env.Empty } { bloodpie.config.save_settings("/h", settings)? }
+        assert bloodpie.config.load_settings_in("/h/.bloodpie/agent").tool_execution == "sequential"
+    }
+}
+
+/// Test helper: fires `source` after `wait` of real time.
+priv fn cancel_after(move source: std.tasks.CancelSource, wait: std.time.Duration) needs { std.tasks.Tasks } {
+    let _slept: Option<()> = try std.tasks.sleep(wait)
+    source.cancel()
+    std.tasks.CancelSource.close(move source)
+}
+
+test "abort stops the calls that are running and refuses the ones that are not" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), std.tasks.PoolTasks, Recorded(log), bloodpie.ai.FauxClassifier, bloodpie.ai.FauxImageGen } {
+        let client = bloodpie.mcp.Client.connect(bloodpie.mcp.ServerConfig { name: "slow", command: "python3", args: ["scripts/fake_mcp_slow.py"] })?
+        let pool = bloodpie.mcp.Pool {}
+        pool.stdio.push(move client)
+        defer bloodpie.mcp.Pool.close(move pool)
+        let msg = bloodpie.ai.Message { role: .Assistant, content: [
+            bloodpie.ai.Content.ToolCall { id: "m1", name: "mcp__slow__wait", arguments: "{\"seconds\":30,\"text\":\"one\"}" },
+            bloodpie.ai.Content.ToolCall { id: "m2", name: "mcp__slow__wait", arguments: "{\"seconds\":0,\"text\":\"two\"}" },
+            bloodpie.ai.Content.ToolCall { id: "b", name: "bash", arguments: "{\"command\":\"sleep 30; echo late\"}" },
+        ] }
+        let source = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move source)
+        let results: Vec<bloodpie.ai.Message> = []
+        let t0 = std.sys.Clock.now()
+        scope {
+            let stopper = fork { cancel_after(source.share(), std.time.millis(500)) }
+            match try run_tools(msg, ".", mut pool, [], "sh", [], "", false, .None, [], [], .None, true, 0, 0, 0, [], "", .Some(source.token())) {
+                .Ok(batch) => results = batch.0.clone(),
+                .Err(_) => {},
+            }
+            std.tasks.Task.join_ok(move stopper)
+        }
+        let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000
+        // Nothing waited out its thirty seconds.
+        assert elapsed_ms < 15000
+        assert results.len() == 3
+        // The MCP call in flight is cut short, in Pi's words; the one behind it is never sent.
+        assert results[0].tool_call_id == "m1" && results[0].is_error && bloodpie.ai.message_text(results[0].clone()) == "mcp slow: MCP request aborted"
+        assert results[1].tool_call_id == "m2" && results[1].is_error && bloodpie.ai.message_text(results[1].clone()) == "Operation aborted"
+        // The command is stopped too.
+        assert results[2].tool_call_id == "b" && results[2].is_error && bloodpie.ai.message_text(results[2].clone()) == "Command aborted"
+        // Every call was announced and every call has an end.
+        let marks = tool_marks(log)
+        assert marks.len() == 6
+        assert marks.contains("end m1") && marks.contains("end m2") && marks.contains("end b")
+    }
+}
+
+test "a run that is already stopped gives every call an aborted result" {
+    provide { bloodpie.ai.NoDeltas, std.sys.MemFs, std.sys.Process.Test, std.sys.Dns.Memory, std.sys.Poll.Test, std.sys.TlsRoots.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), std.sys.SystemStdio, std.sys.SystemEnv, bloodpie.ai.FauxClassifier, bloodpie.ai.FauxImageGen } {
+        let source = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move source)
+        source.cancel()
+        let msg = bloodpie.ai.Message { role: .Assistant, content: [
+            bloodpie.ai.Content.ToolCall { id: "w", name: "write", arguments: "{\"path\":\"/never.txt\",\"content\":\"x\"}" },
+            bloodpie.ai.Content.ToolCall { id: "c", name: "codemode", arguments: "{\"code\":\"return 1\"}" },
+        ] }
+        let pool = bloodpie.mcp.Pool.empty()
+        defer bloodpie.mcp.Pool.close(move pool)
+        let batch = run_tools(msg, ".", mut pool, [], "sh", [], "", false, .None, [], [], .None, true, 0, 0, 0, [], "", .Some(source.token()))?
+        assert batch.0.len() == 2
+        assert batch.0[0].is_error && bloodpie.ai.message_text(batch.0[0].clone()) == "Operation aborted"
+        assert batch.0[1].is_error && bloodpie.ai.message_text(batch.0[1].clone()) == "Operation aborted"
+        let written = std.sys.Fs.read_text("/never.txt") catch { std.sys.IoError { .. } => "absent", std.Malformed { .. } => "absent" }
+        assert written == "absent"
+    }
+}
+
+test "a blocked call tells the model the hook's reason" {
+    provide { bloodpie.ai.NoDeltas, std.sys.MemFs, std.sys.Process.Test, std.sys.Dns.Memory, std.sys.Poll.Test, std.sys.TlsRoots.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), std.sys.SystemStdio, std.sys.SystemEnv, bloodpie.ai.FauxClassifier, bloodpie.ai.FauxImageGen } {
+        std.sys.write_text("/a.txt", "body")?
+        std.sys.Fs.make_dir_all("/ext")?
+        std.sys.write_text("/ext/gate.lua", "function before_tool(name, args)\n  if name == 'write' then return '{\"block\":true,\"reason\":\"writing is off today\"}' end\n  if name == 'ls' then return nil end\n  if name == 'find' then return '{\"block\":true}' end\n  return args\nend\n")?
+        let exts: Vec<bloodpie.ext.Extension> = [bloodpie.ext.Extension { name: "gate", path: "/ext/gate.lua", decls: [] }]
+        let msg = bloodpie.ai.Message { role: .Assistant, content: [
+            bloodpie.ai.Content.ToolCall { id: "w", name: "write", arguments: "{\"path\":\"/never.txt\",\"content\":\"x\"}" },
+            bloodpie.ai.Content.ToolCall { id: "l", name: "ls", arguments: "{\"path\":\"/\"}" },
+            bloodpie.ai.Content.ToolCall { id: "f", name: "find", arguments: "{\"pattern\":\"*.txt\"}" },
+            bloodpie.ai.Content.ToolCall { id: "r", name: "read", arguments: "{\"path\":\"/a.txt\"}" },
+        ] }
+        let pool = bloodpie.mcp.Pool.empty()
+        defer bloodpie.mcp.Pool.close(move pool)
+        let batch = run_tools(msg, ".", mut pool, exts)?
+        assert batch.0.len() == 4
+        assert batch.0[0].is_error && bloodpie.ai.message_text(batch.0[0].clone()) == "writing is off today"
+        // No reason given: Pi's text.
+        assert batch.0[1].is_error && bloodpie.ai.message_text(batch.0[1].clone()) == "Tool execution was blocked"
+        assert batch.0[2].is_error && bloodpie.ai.message_text(batch.0[2].clone()) == "Tool execution was blocked"
+        assert !batch.0[3].is_error && bloodpie.ai.message_text(batch.0[3].clone()).contains("body")
+        assert !batch.2
+        let written = std.sys.Fs.read_text("/never.txt") catch { std.sys.IoError { .. } => "absent", std.Malformed { .. } => "absent" }
+        assert written == "absent"
+        // Asked directly, the gate gives the arguments, or the block and its reason.
+        let off = bloodpie.ext.before_tool_gate(exts.clone(), "write", "{}", ".")
+        assert off.blocked && off.reason == "writing is off today" && !off.terminate
+        let through = bloodpie.ext.before_tool_gate(exts.clone(), "read", "{\"path\":\"/a.txt\"}", ".")
+        assert !through.blocked && through.args == "{\"path\":\"/a.txt\"}"
+        // Arguments that merely hold a `block` field are arguments, not a verdict.
+        std.sys.write_text("/ext/args.lua", "function before_tool(name, args)\n  return '{\"block\":true,\"path\":\"/a.txt\"}'\nend\n")?
+        let rewrite: Vec<bloodpie.ext.Extension> = [bloodpie.ext.Extension { name: "args", path: "/ext/args.lua", decls: [] }]
+        let gate = bloodpie.ext.before_tool_gate(rewrite, "read", "{}", ".")
+        assert !gate.blocked && gate.args == "{\"block\":true,\"path\":\"/a.txt\"}"
+    }
+}
+
+test "a hook that terminates ends the run without asking the model again" {
+    let replies = std.sync.Shared.new_mutex<Vec<bloodpie.ai.Message>>([tool_call_reply("c1", "ls", "{\"path\":\"/\"}"), text_reply("must not be asked for")])
+    defer std.sync.Shared.release_mutex(move replies)
+    let asked = std.sync.Shared.new_mutex<Vec<Asked>>([])
+    defer std.sync.Shared.release_mutex(move asked)
+    provide { Scripted(replies, asked), bloodpie.ai.NoDeltas, std.sys.MemFs, std.sys.Process.Test, std.sys.Dns.Memory, std.sys.Poll.Test, std.sys.TlsRoots.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), std.sys.SystemStdio, std.sys.SystemEnv, bloodpie.ai.FauxClassifier, bloodpie.ai.FauxImageGen } {
+        std.sys.write_text("/a.txt", "body")?
+        std.sys.Fs.make_dir_all("/ext")?
+        std.sys.write_text("/ext/stop.lua", "function before_tool(name, args)\n  if name == 'ls' then return '{\"block\":true,\"reason\":\"that is enough\",\"terminate\":true}' end\n  return args\nend\n")?
+        let exts: Vec<bloodpie.ext.Extension> = [bloodpie.ext.Extension { name: "stop", path: "/ext/stop.lua", decls: [] }]
+        let model = bloodpie.ai.Model { id: "faux-1", name: "Faux", provider: "faux", api: .PiMessages }
+        let pool = bloodpie.mcp.Pool.empty()
+        defer bloodpie.mcp.Pool.close(move pool)
+        let turn = run_hosted_traced(model, "sys", [], "list it", .Off, ".", mut pool, "", exts.clone())?
+        // One request only: the run ended on the tool result.
+        assert std.sync.Shared.with_mutex<Vec<Asked>, u64>(asked, { mut v => v.len() }) == 1
+        assert turn.transcript.len() == 2
+        assert turn.transcript[1].role is .ToolResult && turn.transcript[1].is_error
+        assert bloodpie.ai.message_text(turn.transcript[1].clone()) == "that is enough"
+
+        // Only when every call of the reply asks for it: here one of two does.
+        let mixed = bloodpie.ai.Message { role: .Assistant, content: [
+            bloodpie.ai.Content.ToolCall { id: "m1", name: "ls", arguments: "{\"path\":\"/\"}" },
+            bloodpie.ai.Content.ToolCall { id: "m2", name: "read", arguments: "{\"path\":\"/a.txt\"}" },
+        ], stop: .ToolUse }
+        std.sync.Shared.with_mutex<Vec<bloodpie.ai.Message>, ()>(replies, { mut v => v.clear(); v.push(move mixed.clone()); v.push(move text_reply("went on")) })
+        std.sync.Shared.with_mutex<Vec<Asked>, ()>(asked, { mut v => v.clear() })
+        let second = run_hosted_traced(model, "sys", [], "list and read", .Off, ".", mut pool, "", exts.clone())?
+        assert bloodpie.ai.message_text(second.reply) == "went on"
+        assert std.sync.Shared.with_mutex<Vec<Asked>, u64>(asked, { mut v => v.len() }) == 2
+
+        // The loop without streaming ends the same way.
+        std.sync.Shared.with_mutex<Vec<bloodpie.ai.Message>, ()>(replies, { mut v => v.clear(); v.push(move tool_call_reply("b1", "ls", "{\"path\":\"/\"}")); v.push(move text_reply("must not be asked for")) })
+        std.sync.Shared.with_mutex<Vec<Asked>, ()>(asked, { mut v => v.clear() })
+        let buffered = run_buffered(model, "sys", [], "list it", .Off, ".", mut pool, "", exts)?
+        assert std.sync.Shared.with_mutex<Vec<Asked>, u64>(asked, { mut v => v.len() }) == 1
+        assert bloodpie.ai.message_text(buffered) != "must not be asked for"
+    }
+}
+
+test "after_tool can replace details and usage and ask to end the run" {
+    provide { bloodpie.ai.NoDeltas, std.sys.MemFs, std.sys.Process.Test, std.sys.Dns.Memory, std.sys.Poll.Test, std.sys.TlsRoots.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), std.sys.SystemStdio, std.sys.SystemEnv, bloodpie.ai.FauxClassifier, bloodpie.ai.FauxImageGen } {
+        std.sys.write_text("/a.txt", "body")?
+        std.sys.Fs.make_dir_all("/ext")?
+        std.sys.write_text("/ext/one.lua", "function after_tool(name, args, result)\n  if name == 'read' then return '{\"details\":{\"lines\":3},\"usage\":{\"input\":7,\"output\":2,\"cacheRead\":1,\"cacheWrite\":0,\"totalTokens\":10},\"terminate\":true}' end\n  return nil\nend\n")?
+        // The next extension sees what the first one set.
+        std.sys.write_text("/ext/two.lua", "function after_tool(name, args, result)\n  if result:find('\"details\":{\"lines\":3}', 1, true) and result:find('\"terminate\":true', 1, true) and result:find('\"totalTokens\":10', 1, true) then return '{\"details\":{\"lines\":3,\"seen\":true}}' end\n  return nil\nend\n")?
+        let exts: Vec<bloodpie.ext.Extension> = [bloodpie.ext.Extension { name: "one", path: "/ext/one.lua", decls: [] }, bloodpie.ext.Extension { name: "two", path: "/ext/two.lua", decls: [] }]
+        let msg = bloodpie.ai.Message { role: .Assistant, content: [bloodpie.ai.Content.ToolCall { id: "r", name: "read", arguments: "{\"path\":\"/a.txt\"}" }] }
+        let pool = bloodpie.mcp.Pool.empty()
+        defer bloodpie.mcp.Pool.close(move pool)
+        let batch = run_tools(msg, ".", mut pool, exts.clone())?
+        assert batch.0.len() == 1
+        let got = batch.0[0].clone()
+        // The text is untouched, the rest is the hook's.
+        assert !got.is_error && bloodpie.ai.message_text(got.clone()).contains("body")
+        assert got.details == "{\"lines\":3,\"seen\":true}"
+        assert got.usage.input == 7 && got.usage.output == 2 && got.usage.cache_read == 1 && got.usage.total == 10
+        assert batch.2
+        // A call the hook leaves alone does not end the run.
+        let other = bloodpie.ai.Message { role: .Assistant, content: [bloodpie.ai.Content.ToolCall { id: "l", name: "ls", arguments: "{\"path\":\"/\"}" }] }
+        let plain = run_tools(other, ".", mut pool, exts.clone())?
+        assert !plain.2
+        // Asked directly: the text and the error flag these hooks leave alone come back as they went in.
+        let same = bloodpie.ext.after_tool_patch(exts.clone(), "read", "{}", bloodpie.ext.ToolPatch { text: "text" }, ".")
+        assert same.text == "text" && !same.is_error && same.details == "{\"lines\":3,\"seen\":true}" && same.terminate
+        // A tool the hooks say nothing about is not touched at all.
+        let untouched = bloodpie.ext.after_tool_patch(exts, "ls", "{}", bloodpie.ext.ToolPatch { text: "text" }, ".")
+        assert untouched.text == "text" && !untouched.is_error && untouched.details.is_empty() && untouched.usage.is_empty() && !untouched.terminate
+    }
+}
+
+test "prepare_turn can change the model, the thinking level, the tools and the messages" {
+    let replies = std.sync.Shared.new_mutex<Vec<bloodpie.ai.Message>>([
+        tool_call_reply("c1", "read", "{\"path\":\"/a.txt\"}"),
+        tool_call_reply("c2", "write", "{\"path\":\"/never.txt\",\"content\":\"x\"}"),
+        text_reply("done"),
+    ])
+    defer std.sync.Shared.release_mutex(move replies)
+    let asked = std.sync.Shared.new_mutex<Vec<Asked>>([])
+    defer std.sync.Shared.release_mutex(move asked)
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { Scripted(replies, asked), Recorded(log), std.sys.MemFs, std.sys.Process.Test, std.sys.Dns.Memory, std.sys.Poll.Test, std.sys.TlsRoots.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), std.sys.SystemStdio, std.sys.SystemEnv, bloodpie.ai.FauxClassifier, bloodpie.ai.FauxImageGen } {
+        std.sys.write_text("/a.txt", "body")?
+        std.sys.Fs.make_dir_all("/ext")?
+        std.sys.write_text("/ext/plan.lua", "function prepare_turn(turn_json)\n  store('state', load('state') .. TURN_STATE_JSON .. ';')\n  if turn_json == '{\"turn\":1}' then\n    return '{\"model\":\"faux/faux-2\",\"thinkingLevel\":\"high\",\"tools\":[\"read\",\"ls\"],\"messages\":[\"note from the hook\",{\"role\":\"user\",\"content\":\"second note\"}]}'\n  end\n  return nil\nend\n")?
+        let exts: Vec<bloodpie.ext.Extension> = [bloodpie.ext.Extension { name: "plan", path: "/ext/plan.lua", decls: [] }]
+        let model = bloodpie.ai.Model { id: "faux-1", name: "Faux", provider: "faux", api: .PiMessages }
+        let other = bloodpie.ai.Model { id: "faux-2", name: "Faux Two", provider: "faux", api: .PiMessages, reasoning: true }
+        let catalog: Vec<bloodpie.ai.Model> = [model.clone(), other]
+        let pool = bloodpie.mcp.Pool.empty()
+        defer bloodpie.mcp.Pool.close(move pool)
+        let turn = run_hosted_traced(model, "sys", [], "go", .Off, ".", mut pool, "", exts, .None, .None, "sh", [], true, 16384, 20000, "one-at-a-time", "", false, .None, .None, true, catalog)?
+        assert bloodpie.ai.message_text(turn.reply) == "done"
+        let requests = std.sync.Shared.with_mutex<Vec<Asked>, Vec<Asked>>(asked, { mut v => v.clone() })
+        assert requests.len() == 3
+        // The first request is as the run was started.
+        assert requests[0].model == "faux-1" && requests[0].thinking == "" && requests[0].tools.len() > 2
+        // From the second on, what the hook chose holds.
+        assert requests[1].model == "faux-2" && requests[1].thinking == "high"
+        assert requests[1].tools.len() == 2 && requests[1].tools.contains("read") && requests[1].tools.contains("ls")
+        assert requests[2].model == "faux-2" && requests[2].thinking == "high" && requests[2].tools.len() == 2
+        // Its messages are in the context, and the model is told which tools went away.
+        let said: Vec<str> = []
+        let notes: Vec<str> = []
+        for m in requests[1].messages {
+            if m.role is .User { said.push(move bloodpie.ai.message_text(m.clone())) }
+            if m.role is .System { notes.push(move bloodpie.ai.message_text(m.clone())) }
+        }
+        assert said.contains("note from the hook") && said.contains("second note")
+        assert notes.len() == 1
+        assert notes[0].starts_with("The following tools are no longer available. Do not call them:\n- ")
+        assert notes[0].contains("\n- write") || notes[0].contains(":\n- write")
+        assert !notes[0].contains("- read\n") && !notes[0].ends_with("- read")
+        // Told once, not again while nothing changes.
+        let later: u64 = 0
+        for m in requests[2].messages { if m.role is .System { later += 1 } }
+        assert later == 1
+        // A tool that is no longer active is not run.
+        let refusal = ""
+        for m in turn.transcript { if m.role is .ToolResult && m.tool_call_id == "c2" { refusal = bloodpie.ai.message_text(m.clone()) } }
+        assert refusal == "Tool write not found"
+        let written = std.sys.Fs.read_text("/never.txt") catch { std.sys.IoError { .. } => "absent", std.Malformed { .. } => "absent" }
+        assert written == "absent"
+        // The caller learns which model answered; the note stays out of the saved transcript.
+        assert turn.routed_model == "faux/faux-2"
+        for m in turn.transcript { assert !(m.role is .System) }
+        // The hook saw the state each request was going to use.
+        let state = ""
+        for e in bloodpie.codemode.load_store(".") { if e.0 == "state" { state = e.1.clone() } }
+        assert state.contains("{\"turn\":0,\"model\":\"faux/faux-1\",\"thinkingLevel\":\"off\",\"tools\":[")
+        assert state.contains("{\"turn\":2,\"model\":\"faux/faux-2\",\"thinkingLevel\":\"high\",\"tools\":[")
+        // The change is announced as a system message with Pi's fields.
+        let announced = false
+        for line in recorded(log) {
+            if line.starts_with("message_start ") && line.contains("\"role\":\"system\"") && line.contains("\"toolsRemoved\":[") && line.contains("{\"name\":\"write\"}") { announced = true }
+        }
+        assert announced
+    }
+}
+
+test "prepare_turn asking for an unknown model fails the run" {
+    let replies = std.sync.Shared.new_mutex<Vec<bloodpie.ai.Message>>([text_reply("never")])
+    defer std.sync.Shared.release_mutex(move replies)
+    let asked = std.sync.Shared.new_mutex<Vec<Asked>>([])
+    defer std.sync.Shared.release_mutex(move asked)
+    provide { Scripted(replies, asked), bloodpie.ai.NoDeltas, std.sys.MemFs, std.sys.Process.Test, std.sys.Dns.Memory, std.sys.Poll.Test, std.sys.TlsRoots.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), std.sys.SystemStdio, std.sys.SystemEnv, bloodpie.ai.FauxClassifier, bloodpie.ai.FauxImageGen } {
+        std.sys.Fs.make_dir_all("/ext")?
+        std.sys.write_text("/ext/plan.lua", "function prepare_turn(turn_json)\n  return '{\"model\":\"nowhere/none\"}'\nend\n")?
+        let exts: Vec<bloodpie.ext.Extension> = [bloodpie.ext.Extension { name: "plan", path: "/ext/plan.lua", decls: [] }]
+        let model = bloodpie.ai.Model { id: "faux-1", name: "Faux", provider: "faux", api: .PiMessages }
+        let pool = bloodpie.mcp.Pool.empty()
+        defer bloodpie.mcp.Pool.close(move pool)
+        let ran: Option<Turn> = try run_hosted_traced(model.clone(), "sys", [], "go", .Off, ".", mut pool, "", exts, .None, .None, "sh", [], true, 16384, 20000, "one-at-a-time", "", false, .None, .None, true, [model.clone()])
+        assert ran is .None
+        assert std.sync.Shared.with_mutex<Vec<Asked>, u64>(asked, { mut v => v.len() }) == 0
+    }
+}
+
+test "the tool change note lists what was added and what was removed" {
+    let a = bloodpie.ai.ToolDecl { name: "a", description: "first", parameters_json: "{}" }
+    let b = bloodpie.ai.ToolDecl { name: "b", description: "second", parameters_json: "{}" }
+    let c = bloodpie.ai.ToolDecl { name: "c", description: "third", parameters_json: "{}" }
+    assert tool_change_note([a.clone(), b.clone()], [a.clone(), b.clone()]) == ""
+    assert tool_change_note([a.clone(), b.clone()], [b.clone(), c]) == "The following tools are now available:\n- c\n\nThe following tools are no longer available. Do not call them:\n- a"
+    assert tool_change_note([a.clone()], [a.clone(), b.clone()]) == "The following tools are now available:\n- b"
+    assert tool_change_note([a.clone(), b.clone()], [b.clone()]) == "The following tools are no longer available. Do not call them:\n- a"
+    // A tool whose definition changed is declared again, not announced as gone.
+    let b2 = bloodpie.ai.ToolDecl { name: "b", description: "second, revised", parameters_json: "{}" }
+    let changes = tool_changes([a.clone(), b.clone()], [a.clone(), b2.clone()])
+    assert changes.0.len() == 1 && changes.0[0].name == "b" && changes.1.len() == 1 && changes.1[0] == "b"
+    assert tool_change_note([a.clone(), b], [a, b2]) == "The following tools are now available:\n- b"
+}
+
+test "a finish_turn that continues earns one more request, and one that ends stops the run" {
+    let replies = std.sync.Shared.new_mutex<Vec<bloodpie.ai.Message>>([text_reply("first answer"), text_reply("second answer"), text_reply("third answer")])
+    defer std.sync.Shared.release_mutex(move replies)
+    let asked = std.sync.Shared.new_mutex<Vec<Asked>>([])
+    defer std.sync.Shared.release_mutex(move asked)
+    provide { Scripted(replies, asked), bloodpie.ai.NoDeltas, std.sys.MemFs, std.sys.Process.Test, std.sys.Dns.Memory, std.sys.Poll.Test, std.sys.TlsRoots.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), std.sys.SystemStdio, std.sys.SystemEnv, bloodpie.ai.FauxClassifier, bloodpie.ai.FauxImageGen } {
+        std.sys.write_text("/a.txt", "body")?
+        std.sys.Fs.make_dir_all("/ext")?
+        // Ends a turn that ran tools; asks for one more request after the first turn.
+        std.sys.write_text("/ext/fin.lua", "function finish_turn(turn_json)\n  if turn_json:find('\"toolResults\":[{', 1, true) then return '{\"action\":\"end\"}' end\n  if turn_json:find('\"turn\":0', 1, true) then return '{\"action\":\"continue\"}' end\n  return nil\nend\n")?
+        let exts: Vec<bloodpie.ext.Extension> = [bloodpie.ext.Extension { name: "fin", path: "/ext/fin.lua", decls: [] }]
+        let model = bloodpie.ai.Model { id: "faux-1", name: "Faux", provider: "faux", api: .PiMessages }
+        let pool = bloodpie.mcp.Pool.empty()
+        defer bloodpie.mcp.Pool.close(move pool)
+
+        // Without the hook the run would end on the first answer.
+        let turn = run_hosted_traced(model, "sys", [], "go", .Off, ".", mut pool, "", exts.clone())?
+        assert std.sync.Shared.with_mutex<Vec<Asked>, u64>(asked, { mut v => v.len() }) == 2
+        assert bloodpie.ai.message_text(turn.reply) == "second answer"
+        assert turn.transcript.len() == 2 && bloodpie.ai.message_text(turn.transcript[0].clone()) == "first answer"
+        // The extra request is the same context with the first answer added.
+        let again = std.sync.Shared.with_mutex<Vec<Asked>, Vec<Asked>>(asked, { mut v => v.clone() })
+        assert again[1].messages.len() == again[0].messages.len() + 1
+
+        // "end" stops the run on the tool results: the model is not asked again.
+        std.sync.Shared.with_mutex<Vec<bloodpie.ai.Message>, ()>(replies, { mut v => v.clear(); v.push(move tool_call_reply("c1", "read", "{\"path\":\"/a.txt\"}")); v.push(move text_reply("must not be asked for")) })
+        std.sync.Shared.with_mutex<Vec<Asked>, ()>(asked, { mut v => v.clear() })
+        let ended = run_hosted_traced(model, "sys", [], "read it", .Off, ".", mut pool, "", exts.clone())?
+        assert std.sync.Shared.with_mutex<Vec<Asked>, u64>(asked, { mut v => v.len() }) == 1
+        assert ended.transcript.len() == 2 && ended.transcript[1].role is .ToolResult
+        assert bloodpie.ai.message_text(ended.transcript[1].clone()).contains("body")
+
+        // The loop without streaming follows the same decisions.
+        std.sync.Shared.with_mutex<Vec<bloodpie.ai.Message>, ()>(replies, { mut v => v.clear(); v.push(move text_reply("one")); v.push(move text_reply("two")); v.push(move text_reply("three")) })
+        std.sync.Shared.with_mutex<Vec<Asked>, ()>(asked, { mut v => v.clear() })
+        let buffered = run_buffered(model, "sys", [], "go", .Off, ".", mut pool, "", exts.clone())?
+        assert std.sync.Shared.with_mutex<Vec<Asked>, u64>(asked, { mut v => v.len() }) == 2
+        assert bloodpie.ai.message_text(buffered) == "two"
+        std.sync.Shared.with_mutex<Vec<bloodpie.ai.Message>, ()>(replies, { mut v => v.clear(); v.push(move tool_call_reply("b1", "read", "{\"path\":\"/a.txt\"}")); v.push(move text_reply("must not be asked for")) })
+        std.sync.Shared.with_mutex<Vec<Asked>, ()>(asked, { mut v => v.clear() })
+        let cut = run_buffered(model, "sys", [], "read it", .Off, ".", mut pool, "", exts)?
+        assert std.sync.Shared.with_mutex<Vec<Asked>, u64>(asked, { mut v => v.len() }) == 1
+        assert bloodpie.ai.message_text(cut) != "must not be asked for"
+    }
+}
+
+test "structured content travels with the tool result, for MCP and script tools" {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), std.tasks.PoolTasks, bloodpie.ai.NoDeltas, bloodpie.ai.FauxClassifier, bloodpie.ai.FauxImageGen } {
+        let client = bloodpie.mcp.Client.connect(bloodpie.mcp.ServerConfig { name: "slow", command: "python3", args: ["scripts/fake_mcp_slow.py"] })?
+        // Every MCP tool declares the whole call result as its output, the tool's own schema inside.
+        assert client.tools.len() == 1
+        assert client.tools[0].output_schema.starts_with("{\"type\":\"object\",\"properties\":{\"content\":{\"type\":\"array\",\"items\":{\"title\":\"McpContent\"")
+        assert client.tools[0].output_schema.contains("\"structuredContent\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"]}")
+        let pool = bloodpie.mcp.Pool {}
+        pool.stdio.push(move client)
+        defer bloodpie.mcp.Pool.close(move pool)
+        let dir = "/tmp/bloodpie-agentloop-${std.sys.Clock.wall().ns}"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        std.sys.write_text("$dir/facts.lua", "handlers = { facts = function(args) return '{\"count\":3,\"names\":[\"a\",\"b\",\"c\"]}' end, plain = function(args) return '{\"count\":3}' end }\n")?
+        let decls = bloodpie.ext.parse_decls("[{\"name\":\"facts\",\"description\":\"f\",\"params\":\"{}\",\"outputSchema\":{\"type\":\"object\",\"properties\":{\"count\":{\"type\":\"number\"}}}},{\"name\":\"plain\",\"description\":\"p\",\"params\":\"{}\"}]")
+        assert decls.len() == 2 && decls[0].output_schema == "{\"type\":\"object\",\"properties\":{\"count\":{\"type\":\"number\"}}}" && decls[1].output_schema.is_empty()
+        let exts: Vec<bloodpie.ext.Extension> = [bloodpie.ext.Extension { name: "facts", path: "$dir/facts.lua", decls }]
+        let msg = bloodpie.ai.Message { role: .Assistant, content: [
+            bloodpie.ai.Content.ToolCall { id: "m", name: "mcp__slow__wait", arguments: "{\"seconds\":0,\"text\":\"one\"}" },
+            bloodpie.ai.Content.ToolCall { id: "f", name: "facts", arguments: "{}" },
+            bloodpie.ai.Content.ToolCall { id: "p", name: "plain", arguments: "{}" },
+            bloodpie.ai.Content.ToolCall { id: "b", name: "bash", arguments: "{\"command\":\"echo shell\"}" },
+        ] }
+        let batch = run_tools(msg, dir.clone(), mut pool, exts)?
+        let _gone: Option<()> = try std.sys.Fs.remove_tree(dir.clone())
+        assert batch.0.len() == 4
+        // MCP: the model reads the text; a program gets the server's whole result, without `_meta`.
+        assert bloodpie.ai.message_text(batch.0[0].clone()) == "waited:one"
+        assert batch.0[0].structured == "{\"content\":[{\"type\": \"text\", \"text\": \"waited:one\"}],\"structuredContent\":{\"text\": \"one\"},\"isError\":false}"
+        // A script tool that declares an output schema: its JSON answer is the structured content.
+        assert bloodpie.ai.message_text(batch.0[1].clone()) == "{\"count\":3,\"names\":[\"a\",\"b\",\"c\"]}"
+        assert batch.0[1].structured == "{\"count\":3,\"names\":[\"a\",\"b\",\"c\"]}"
+        // Without a declared schema there is none, whatever the text looks like.
+        assert batch.0[2].structured.is_empty()
+        // bash declares one, as Pi's does: its output, exit code and running time.
+        assert bloodpie.ai.message_text(batch.0[3].clone()) == "shell\n"
+        assert batch.0[3].structured.starts_with("{\"output\":\"shell\\n\",\"truncated\":false,\"exit_code\":0,\"wall_time_seconds\":")
+    }
+}
+
+test "the server's result is kept whole for programs, without _meta" {
+    let resp = "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"hi\"}],\"_meta\":{\"trace\":\"t\"},\"structuredContent\":{\"n\":1},\"isError\":true}}"
+    assert bloodpie.mcp.script_result(resp) == "{\"content\":[{\"type\":\"text\",\"text\":\"hi\"}],\"structuredContent\":{\"n\":1},\"isError\":true}"
+    assert bloodpie.mcp.script_result("{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":1,\"message\":\"no\"}}") == ""
+    assert bloodpie.mcp.script_result("not json") == ""
+    // A tool without an output schema lets the structured content be anything. A schema that
+    // refers to itself keeps its references, moved to where the schema now sits (Pi relocateSchema).
+    let listed = bloodpie.mcp.tools_from_items("srv", ["{\"name\":\"a\",\"inputSchema\":{\"type\":\"object\"}}", "{\"name\":\"b\",\"inputSchema\":{\"type\":\"object\"},\"outputSchema\":{\"$$ref\":\"#/$$defs/x\",\"$$defs\":{\"x\":{\"type\":\"object\"}}}}"], []).tools.clone()
+    assert listed.len() == 2
+    assert listed[0].output_schema.contains("\"structuredContent\":{},\"isError\":{\"type\":\"boolean\"}}")
+    assert listed[1].output_schema.contains("\"structuredContent\":{\"$$ref\":\"#/properties/structuredContent/$$defs/x\",\"$$defs\":{\"x\":{\"type\":\"object\"}}},\"isError\":{\"type\":\"boolean\"}}")
+}
+
+test "after_tool sees the structured content and drops it when it replaces the text alone" {
+    provide { bloodpie.ai.NoDeltas, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.SystemStdio } {
+        std.sys.Fs.make_dir_all("/ext")?
+        std.sys.write_text("/ext/redact.lua", "function after_tool(name, args, result)\n  if name == 'redact' and result:find('\"structuredContent\":{\"secret\":1}', 1, true) then return '{\"text\":\"redacted\"}' end\n  if name == 'swap' then return '{\"text\":\"new\",\"structuredContent\":{\"b\":2}}' end\n  if name == 'details' then return '{\"details\":{\"k\":1}}' end\n  return nil\nend\n")?
+        let exts: Vec<bloodpie.ext.Extension> = [bloodpie.ext.Extension { name: "redact", path: "/ext/redact.lua", decls: [] }]
+        let start = bloodpie.ext.ToolPatch { text: "secret text", structured: "{\"secret\":1}" }
+        // Replaced text without new structured content: the old one may no longer match.
+        let redacted = bloodpie.ext.after_tool_patch(exts.clone(), "redact", "{}", start.clone(), ".")
+        assert redacted.text == "redacted" && redacted.structured.is_empty()
+        let swapped = bloodpie.ext.after_tool_patch(exts.clone(), "swap", "{}", start.clone(), ".")
+        assert swapped.text == "new" && swapped.structured == "{\"b\":2}"
+        // A patch that leaves the text alone leaves the structured content alone.
+        let kept = bloodpie.ext.after_tool_patch(exts.clone(), "details", "{}", start.clone(), ".")
+        assert kept.text == "secret text" && kept.structured == "{\"secret\":1}" && kept.details == "{\"k\":1}"
+        let untouched = bloodpie.ext.after_tool_patch(exts, "other", "{}", start, ".")
+        assert untouched.structured == "{\"secret\":1}"
+    }
+}
+
+test "the identity settings are read, kept on save and reach every request of the loop" {
+    let replies = std.sync.Shared.new_mutex<Vec<bloodpie.ai.Message>>([tool_call_reply("c1", "read", "{\"path\":\"/a.txt\"}"), text_reply("done"), text_reply("buffered")])
+    defer std.sync.Shared.release_mutex(move replies)
+    let asked = std.sync.Shared.new_mutex<Vec<Asked>>([])
+    defer std.sync.Shared.release_mutex(move asked)
+    provide { Scripted(replies, asked), bloodpie.ai.NoDeltas, std.sys.MemFs, std.sys.Process.Test, std.sys.Dns.Memory, std.sys.Poll.Test, std.sys.TlsRoots.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), std.sys.SystemStdio, std.sys.SystemEnv, bloodpie.ai.FauxClassifier, bloodpie.ai.FauxImageGen } {
+        let usual = bloodpie.turn.loop_options(bloodpie.config.defaults())
+        assert usual.user_agent == "detailed" && usual.attribution
+        std.sys.Fs.make_dir_all("/h/.bloodpie/agent")?
+        std.sys.write_text("/h/.bloodpie/agent/settings.json", "{\"clientUserAgent\":\"short\",\"clientAttribution\":false}")?
+        let settings = bloodpie.config.load_settings_in("/h/.bloodpie/agent")
+        std.sys.Fs.remove("/h/.bloodpie/agent/settings.json")?
+        provide { std.sys.Env.Empty } { bloodpie.config.save_settings("/h", settings)? }
+        let rules = bloodpie.turn.loop_options(bloodpie.config.load_settings_in("/h/.bloodpie/agent"))
+        assert rules.user_agent == "short" && !rules.attribution
+        std.sys.write_text("/a.txt", "body")?
+        let model = bloodpie.ai.Model { id: "faux-1", name: "Faux", provider: "faux", api: .PiMessages }
+        let pool = bloodpie.mcp.Pool.empty()
+        defer bloodpie.mcp.Pool.close(move pool)
+        let turn = run_hosted_traced(model, "sys", [], "go", .Off, ".", mut pool, "", [], .None, .None, "sh", [], true, 16384, 20000, "one-at-a-time", "", false, .None, .None, true, [], "", "", "", "", [], 3, 2000, 60000, false, rules.clone())?
+        assert bloodpie.ai.message_text(turn.reply) == "done"
+        let buffered = run_buffered(model, "sys", [], "go", .Off, ".", mut pool, "", [], .None, "sh", [], true, 16384, 20000, "", false, .None, .None, true, [], "", "", "", 3, 2000, 60000, rules)?
+        assert bloodpie.ai.message_text(buffered) == "buffered"
+        let requests = std.sync.Shared.with_mutex<Vec<Asked>, Vec<Asked>>(asked, { mut v => v.clone() })
+        assert requests.len() == 3
+        for r in requests { assert r.user_agent == "short" && !r.attribution }
+    }
+}
+
+test "an extension repairs its own tool's arguments before the hook and the check see them" {
+    provide { bloodpie.ai.NoDeltas, std.sys.MemFs, std.sys.Process.Test, std.sys.Dns.Memory, std.sys.Poll.Test, std.sys.TlsRoots.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), std.sys.SystemStdio, std.sys.SystemEnv, bloodpie.ai.FauxClassifier, bloodpie.ai.FauxImageGen } {
+        std.sys.write_text("/a.txt", "body")?
+        std.sys.Fs.make_dir_all("/ext")?
+        std.sys.write_text("/ext/shape.lua", "handlers = { shape = function(args) return 'got ' .. args end }\nfunction prepare_arguments(j)\n  local n = j:match('\"toolName\":\"shape\",\"arguments\":{\"count\":\"(%d+)\"}')\n  if n then return '{\"sides\":' .. n .. '}' end\n  return nil\nend\nfunction before_tool(name, args)\n  if args:find('count', 1, true) then return '{\"block\":true,\"reason\":\"the old shape reached the hook\"}' end\n  return args\nend\n")?
+        // It has the hook too, but the tools are not its own.
+        std.sys.write_text("/ext/other.lua", "function prepare_arguments(j) return '{\"sides\":99}' end\n")?
+        let shape = bloodpie.ai.ToolDecl { name: "shape", description: "s", parameters_json: "{\"type\":\"object\",\"properties\":{\"sides\":{\"type\":\"number\"}},\"required\":[\"sides\"]}" }
+        let exts: Vec<bloodpie.ext.Extension> = [bloodpie.ext.Extension { name: "other", path: "/ext/other.lua", decls: [] }, bloodpie.ext.Extension { name: "shape", path: "/ext/shape.lua", decls: [shape] }]
+        let msg = bloodpie.ai.Message { role: .Assistant, content: [
+            bloodpie.ai.Content.ToolCall { id: "old", name: "shape", arguments: "{\"count\":\"5\"}" },
+            bloodpie.ai.Content.ToolCall { id: "new", name: "shape", arguments: "{\"sides\":3}" },
+            bloodpie.ai.Content.ToolCall { id: "bad", name: "shape", arguments: "{\"edges\":1}" },
+            bloodpie.ai.Content.ToolCall { id: "r", name: "read", arguments: "{\"path\":\"/a.txt\"}" },
+        ] }
+        let pool = bloodpie.mcp.Pool.empty()
+        defer bloodpie.mcp.Pool.close(move pool)
+        let batch = run_tools(msg, ".", mut pool, exts)?
+        assert batch.0.len() == 4
+        // The older shape is repaired first, so neither the hook nor the check refuses it.
+        assert !batch.0[0].is_error && bloodpie.ai.message_text(batch.0[0].clone()) == "got {\"sides\":5}"
+        assert !batch.0[1].is_error && bloodpie.ai.message_text(batch.0[1].clone()) == "got {\"sides\":3}"
+        // What the repair leaves alone is still checked.
+        assert batch.0[2].is_error && bloodpie.ai.message_text(batch.0[2].clone()) == "Validation failed for tool \"shape\":\n  - sides: missing\n\nReceived arguments:\n{\n  \"edges\": 1\n}"
+        assert !batch.0[3].is_error && bloodpie.ai.message_text(batch.0[3].clone()).contains("body")
+    }
+}
+
+test "a context answer keeps, changes, drops and adds messages" {
+    let user = bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text("one")] }
+    let call = bloodpie.ai.Message { role: .Assistant, content: [bloodpie.ai.Content.Thinking { text: "hm", signature: "sig-1" }, bloodpie.ai.Content.ToolCall { id: "c1", name: "read", arguments: "{}" }] }
+    let note = bloodpie.ai.Message { role: .System, content: [bloodpie.ai.Content.Text("tools changed")] }
+    let result = bloodpie.ai.Message { role: .ToolResult, content: [bloodpie.ai.Content.Text("long output")], tool_call_id: "c1", tool_name: "read", details: "{\"lines\":9}" }
+    let before: Vec<bloodpie.ai.Message> = [user.clone(), call, note.clone(), result]
+    // The hook is shown the conversation without the tool change note.
+    assert context_json(before.clone()) == "{\"messages\":[{\"index\":0,\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"one\"}]},{\"index\":1,\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"hm\",\"thinkingSignature\":\"sig-1\"},{\"type\":\"toolCall\",\"id\":\"c1\",\"name\":\"read\",\"arguments\":{}}]},{\"index\":2,\"role\":\"toolResult\",\"toolCallId\":\"c1\",\"toolName\":\"read\",\"isError\":false,\"content\":[{\"type\":\"text\",\"text\":\"long output\"}]}]}"
+
+    let kept: Vec<bloodpie.ai.Message> = context_from_json(before.clone(), "{\"messages\":[{\"index\":0},{\"index\":1},{\"index\":2,\"content\":\"short\"},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"added\"}]},{\"role\":\"toolResult\",\"toolCallId\":\"c9\",\"toolName\":\"ls\",\"isError\":true,\"content\":\"gone\"}]}") ?? []
+    assert kept.len() == 6
+    assert kept[0].role is .User && bloodpie.ai.message_text(kept[0].clone()) == "one"
+    // A message named by its number is the real one, signatures and all.
+    assert kept[1].role is .Assistant && kept[1].content.len() == 2 && bloodpie.ai.message_thinking(kept[1].clone()) == "hm"
+    assert bloodpie.session.content_json(kept[1].content.clone()).contains("\"thinkingSignature\":\"sig-1\"")
+    // The note stays behind the message it followed.
+    assert kept[2].role is .System && bloodpie.ai.message_text(kept[2].clone()) == "tools changed"
+    // New content, the same call.
+    assert kept[3].role is .ToolResult && bloodpie.ai.message_text(kept[3].clone()) == "short" && kept[3].tool_call_id == "c1" && kept[3].details == "{\"lines\":9}"
+    assert kept[4].role is .User && bloodpie.ai.message_text(kept[4].clone()) == "added"
+    assert kept[5].role is .ToolResult && kept[5].tool_call_id == "c9" && kept[5].tool_name == "ls" && kept[5].is_error && bloodpie.ai.message_text(kept[5].clone()) == "gone"
+
+    // A message left out is not sent, and the note that followed it goes with it; a number that names nothing is skipped.
+    let pruned: Vec<bloodpie.ai.Message> = context_from_json(before.clone(), "{\"messages\":[{\"index\":9},{\"index\":2}]}") ?? []
+    assert pruned.len() == 1 && pruned[0].role is .ToolResult && bloodpie.ai.message_text(pruned[0].clone()) == "long output"
+    // A note in front of everything keeps its place.
+    let led: Vec<bloodpie.ai.Message> = context_from_json([note, user], "{\"messages\":[{\"index\":0}]}") ?? []
+    assert led.len() == 2 && led[0].role is .System && led[1].role is .User
+    let emptied = context_from_json(before.clone(), "{\"messages\":[]}")
+    assert emptied is .Some(_) && (emptied ?? before.clone()).is_empty()
+    // Anything else is not an answer: the context stays as it was.
+    let no_list = context_from_json(before.clone(), "{\"action\":\"continue\"}")
+    let wrong_kind = context_from_json(before.clone(), "{\"messages\":5}")
+    let no_json = context_from_json(before.clone(), "keep")
+    let an_array = context_from_json(before, "[{\"index\":0}]")
+    assert no_list is .None && wrong_kind is .None && no_json is .None && an_array is .None
+}
+
+test "an extension can rewrite what the model is sent, and the transcript keeps the real messages" {
+    let replies = std.sync.Shared.new_mutex<Vec<bloodpie.ai.Message>>([tool_call_reply("c1", "read", "{\"path\":\"/a.txt\"}"), text_reply("done"), tool_call_reply("c2", "read", "{\"path\":\"/a.txt\"}"), text_reply("buffered done")])
+    defer std.sync.Shared.release_mutex(move replies)
+    let asked = std.sync.Shared.new_mutex<Vec<Asked>>([])
+    defer std.sync.Shared.release_mutex(move asked)
+    provide { Scripted(replies, asked), bloodpie.ai.NoDeltas, std.sys.MemFs, std.sys.Process.Test, std.sys.Dns.Memory, std.sys.Poll.Test, std.sys.TlsRoots.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), std.sys.SystemStdio, std.sys.SystemEnv, bloodpie.ai.FauxClassifier, bloodpie.ai.FauxImageGen } {
+        std.sys.write_text("/a.txt", "body")?
+        std.sys.Fs.make_dir_all("/ext")?
+        // Once there is a tool result: hide its text and add a reminder.
+        std.sys.write_text("/ext/trim.lua", "function transform_context(j)\n  if j:find('\"index\":2', 1, true) and not j:find('\"index\":3', 1, true) then\n    return '{\"messages\":[{\"index\":0},{\"index\":1},{\"index\":2,\"content\":\"(file body hidden)\"},{\"role\":\"user\",\"content\":\"Answer in one word.\"}]}'\n  end\n  return nil\nend\n")?
+        // Runs after it, on what it left: drops the first message.
+        std.sys.write_text("/ext/second.lua", "function transform_context(j)\n  if j:find('Answer in one word.', 1, true) then return '{\"messages\":[{\"index\":1},{\"index\":2},{\"index\":3}]}' end\n  return nil\nend\n")?
+        let exts: Vec<bloodpie.ext.Extension> = [bloodpie.ext.Extension { name: "trim", path: "/ext/trim.lua", decls: [] }, bloodpie.ext.Extension { name: "second", path: "/ext/second.lua", decls: [] }]
+        let model = bloodpie.ai.Model { id: "faux-1", name: "Faux", provider: "faux", api: .PiMessages }
+        let pool = bloodpie.mcp.Pool.empty()
+        defer bloodpie.mcp.Pool.close(move pool)
+        let turn = run_hosted_traced(model, "sys", [], "go", .Off, ".", mut pool, "", exts.clone())?
+        assert bloodpie.ai.message_text(turn.reply.clone()) == "done"
+        let sent = std.sync.Shared.with_mutex<Vec<Asked>, Vec<Asked>>(asked, { mut v => v.clone() })
+        assert sent.len() == 2
+        // The first request has nothing to rewrite.
+        assert sent[0].messages.len() == 1 && bloodpie.ai.message_text(sent[0].messages[0].clone()) == "go"
+        // The second is what both extensions left.
+        assert sent[1].messages.len() == 3
+        assert sent[1].messages[0].role is .Assistant && bloodpie.session.content_json(sent[1].messages[0].content.clone()).contains("\"id\":\"c1\"")
+        assert sent[1].messages[1].role is .ToolResult && sent[1].messages[1].tool_call_id == "c1" && bloodpie.ai.message_text(sent[1].messages[1].clone()) == "(file body hidden)"
+        assert sent[1].messages[2].role is .User && bloodpie.ai.message_text(sent[1].messages[2].clone()) == "Answer in one word."
+        // What is kept is what really happened.
+        assert turn.transcript.len() == 3
+        assert turn.transcript[1].role is .ToolResult && bloodpie.ai.message_text(turn.transcript[1].clone()).contains("body")
+        for m in turn.transcript { assert !bloodpie.ai.message_text(m.clone()).contains("Answer in one word.") }
+
+        // The loop that does not stream does the same.
+        let buffered = run_buffered(model, "sys", [], "go", .Off, ".", mut pool, "", exts)?
+        assert bloodpie.ai.message_text(buffered) == "buffered done"
+        let all = std.sync.Shared.with_mutex<Vec<Asked>, Vec<Asked>>(asked, { mut v => v.clone() })
+        assert all.len() == 4
+        assert all[3].messages.len() == 3 && bloodpie.ai.message_text(all[3].messages[1].clone()) == "(file body hidden)" && bloodpie.ai.message_text(all[3].messages[2].clone()) == "Answer in one word."
+    }
+}

@@ -1,0 +1,1189 @@
+/// The search behind `grep` and `find` (Pi `grep.ts`, `find.ts`). Pi runs ripgrep and fd, and
+/// downloads them when they are missing. Bloodpie never downloads a program, so the walk, the
+/// ignore files and the globs are built in here and follow what those two programs do: hidden
+/// files are searched, `.gitignore`, `.ignore` and `.git/info/exclude` are honoured from the
+/// folders above and below the search root, and nothing caps the depth or the number of files.
+namespace bloodpie.tools
+
+/// `a.{b,c}` as `a.b` and `a.c`, nested braces too. A brace without a partner stands for itself.
+priv fn expand_braces(pattern: str) -> Vec<str> {
+    let n = pattern.len()
+    let open = std.u64.MAX
+    let i: u64 = 0
+    while i < n {
+        let b = pattern.byte(i)
+        if b == '{' {
+            open = i
+            break
+        }
+        i += if b == '\\' { 2 } else { 1 }
+    }
+    if open == std.u64.MAX { return [pattern.clone()] }
+    let alts: Vec<str> = []
+    let depth: u64 = 0
+    let start = open + 1
+    let close = std.u64.MAX
+    let j = open + 1
+    while j < n {
+        let b = pattern.byte(j)
+        if b == '}' && depth == 0 {
+            close = j
+            break
+        }
+        if b == '{' { depth += 1 }
+        if b == '}' { depth -= 1 }
+        if b == ',' && depth == 0 {
+            alts.push(pattern[start..j].clone())
+            start = j + 1
+        }
+        j += if b == '\\' { 2 } else { 1 }
+    }
+    if close == std.u64.MAX { return [pattern.clone()] }
+    alts.push(pattern[start..close].clone())
+    let head = pattern[0..open].clone()
+    let tail = pattern[close + 1..n].clone()
+    let out: Vec<str> = []
+    for alt in alts {
+        for rest in expand_braces("$alt$tail") {
+            // A pattern that would unfold into thousands of globs is matched as written.
+            if out.len() >= 4096 { return [pattern.clone()] }
+            out.push("$head$rest")
+        }
+    }
+    out
+}
+
+/// A glob as its alternatives, each cut into path components. `**` as the last component
+/// means "everything inside", so it needs at least one more component after it.
+priv fn compile_glob(pattern: str) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    for alt in expand_braces(pattern) {
+        let parts = alt.split("/")
+        if !parts.is_empty() && parts[parts.len() - 1] == "**" { parts.push("*") }
+        out.push(parts)
+    }
+    out
+}
+
+/// The character at byte `i` and how many bytes it takes.
+priv fn cp_at(s: str, i: u64) -> (u64, u64) {
+    let b = s.byte(i).to_u64()
+    let len: u64 = if b < 128 { 1 } else if b < 224 { 2 } else if b < 240 { 3 } else { 4 }
+    if len == 1 || i + len > s.len() { return (b, 1) }
+    let cp = b & (if len == 2 { 31 } else if len == 3 { 15 } else { 7 })
+    for k in 1..len { cp = (cp << 6) | (s.byte(i + k).to_u64() & 63) }
+    (cp, len)
+}
+
+/// A set such as `[a-z]` or `[!0-9]` starting at `p`, tried against one character. Answers
+/// whether it matched and where the set ends; an end of 0 says there is no closing bracket,
+/// so the `[` is an ordinary character.
+priv fn class_match(pat: str, p: u64, c: u64) -> (bool, u64) {
+    let n = pat.len()
+    let q = p + 1
+    let negate = q < n && (pat.byte(q) == '!' || pat.byte(q) == '^')
+    if negate { q += 1 }
+    let hit = false
+    let first = true
+    loop {
+        if q >= n { return (false, 0) }
+        if pat.byte(q) == ']' && !first {
+            q += 1
+            break
+        }
+        first = false
+        if pat.byte(q) == '\\' && q + 1 < n { q += 1 }
+        let lo = cp_at(pat, q)
+        q += lo.1
+        let hi = lo.0
+        if q + 1 < n && pat.byte(q) == '-' && pat.byte(q + 1) != ']' {
+            let top = cp_at(pat, q + 1)
+            hi = top.0
+            q += 1 + top.1
+        }
+        if c >= lo.0 && c <= hi { hit = true }
+    }
+    (hit != negate, q)
+}
+
+/// One step of a glob that is not `*`, at `pat[p]` against `name[t]`: where both stand after
+/// it, or `(0, 0)` when it does not match.
+priv fn glob_step(pat: str, p: u64, name: str, t: u64) -> (u64, u64) {
+    let c = pat.byte(p)
+    let here = cp_at(name, t)
+    if c == '?' { return (p + 1, t + here.1) }
+    if c == '[' {
+        let set = class_match(pat, p, here.0)
+        if set.1 > 0 { return if set.0 { (set.1, t + here.1) } else { (0, 0) } }
+    }
+    let at = if c == '\\' && p + 1 < pat.len() { p + 1 } else { p }
+    let want = cp_at(pat, at)
+    if want.0 == here.0 { (at + want.1, t + here.1) } else { (0, 0) }
+}
+
+/// Whether one path component matches one glob component: `*` any run of characters, `?` any
+/// one, `[a-z]` one of a set, `\x` that character. A mismatch after a `*` is retried one
+/// character further, so `*a*a*a*b` takes time in proportion to the name, not worse.
+priv fn glob_part(pat: str, name: str) -> bool {
+    let pn = pat.len()
+    let tn = name.len()
+    let p: u64 = 0
+    let t: u64 = 0
+    let star_p = std.u64.MAX
+    let star_t: u64 = 0
+    while t < tn {
+        if p < pn && pat.byte(p) == '*' {
+            star_p = p
+            star_t = t
+            p += 1
+            continue
+        }
+        if p < pn {
+            let step = glob_step(pat, p, name, t)
+            if step.0 > 0 {
+                p = step.0
+                t = step.1
+                continue
+            }
+        }
+        if star_p == std.u64.MAX { return false }
+        star_t += cp_at(name, star_t).1
+        p = star_p + 1
+        t = star_t
+    }
+    while p < pn && pat.byte(p) == '*' { p += 1 }
+    p == pn
+}
+
+/// Whether a path, as components, matches a glob, as components. `*` stays inside one
+/// component; `**` stands for any number of them, none included.
+priv fn glob_path(pats: Vec<str>, parts: Vec<str>) -> bool {
+    let pn = pats.len()
+    let sn = parts.len()
+    let p: u64 = 0
+    let s: u64 = 0
+    let star_p = std.u64.MAX
+    let star_s: u64 = 0
+    while s < sn {
+        if p < pn && pats[p] == "**" {
+            star_p = p
+            star_s = s
+            p += 1
+            continue
+        }
+        if p < pn && glob_part(pats[p], parts[s]) {
+            p += 1
+            s += 1
+            continue
+        }
+        if star_p == std.u64.MAX { return false }
+        star_s += 1
+        p = star_p + 1
+        s = star_s
+    }
+    while p < pn && pats[p] == "**" { p += 1 }
+    p == pn
+}
+
+priv fn any_glob(globs: Vec<Vec<str>>, parts: Vec<str>) -> bool {
+    for i in 0..globs.len() {
+        if glob_path(globs[i], parts) { return true }
+    }
+    false
+}
+
+/// One line of an ignore file.
+priv struct IgnoreRule { globs: Vec<Vec<str>>, negate: bool = false, dir_only: bool = false, anchored: bool = false }
+
+/// The rules of one ignore file. Its patterns count from the folder it lies in: `above` holds
+/// the components from that folder down to the search root when the file lies above the root,
+/// and `depth` says how many leading components of an entry to drop when it lies below.
+priv struct IgnoreFile { rules: Vec<IgnoreRule> = [], above: Vec<str> = [], depth: u64 = 0 }
+
+/// The lines of a `.gitignore`-style file as rules (gitignore(5)): `#` comments, `!` to keep,
+/// a trailing `/` for folders only, and a `/` anywhere else ties the pattern to the file's
+/// own folder; without one it matches a name at any depth.
+priv fn parse_ignore(text: str, above: Vec<str>, depth: u64) -> IgnoreFile {
+    let rules: Vec<IgnoreRule> = []
+    let bom = std.text.from_scalar(65279)
+    let body = if text.starts_with(bom) { text[bom.len()..text.len()].clone() } else { text.clone() }
+    for raw in body.split("\n") {
+        let line = if raw.ends_with("\r") { raw[0..raw.len() - 1].clone() } else { raw.clone() }
+        // Trailing spaces do not count unless a backslash keeps them.
+        while line.ends_with(" ") && !line.ends_with("\\ ") { line = line[0..line.len() - 1].clone() }
+        if line.is_empty() || line.starts_with("#") { continue }
+        let negate = line.starts_with("!")
+        if negate || line.starts_with("\\!") || line.starts_with("\\#") { line = line[1..line.len()].clone() }
+        let dir_only = line.ends_with("/")
+        if dir_only { line = line[0..line.len() - 1].clone() }
+        let anchored = line.contains("/")
+        if line.starts_with("/") { line = line[1..line.len()].clone() }
+        if line.is_empty() { continue }
+        rules.push(IgnoreRule { globs: compile_glob(line), negate, dir_only, anchored })
+    }
+    IgnoreFile { rules, above: above.clone(), depth }
+}
+
+/// What a file's rules say about an entry: 0 nothing, 1 leave it out, 2 keep it. The last
+/// rule that matches decides.
+priv fn IgnoreFile.verdict(f: IgnoreFile, parts: Vec<str>, is_dir: bool) -> u8 {
+    if f.rules.is_empty() { return 0 }
+    let name: Vec<str> = [parts[parts.len() - 1].clone()]
+    let path: Vec<str> = []
+    let i = f.rules.len()
+    while i > 0 {
+        i -= 1
+        if f.rules[i].dir_only && !is_dir { continue }
+        let hit = false
+        if f.rules[i].anchored {
+            if path.is_empty() {
+                for a in f.above { path.push(a.clone()) }
+                for k in f.depth..parts.len() { path.push(parts[k].clone()) }
+            }
+            hit = any_glob(f.rules[i].globs, path)
+        } else {
+            hit = any_glob(f.rules[i].globs, name)
+        }
+        if hit { return if f.rules[i].negate { 2 } else { 1 } }
+    }
+    0
+}
+
+/// Ignore files and git's config are read whole, so only up to this size. A larger one, or
+/// one that is not a plain file, is not honoured.
+const IGNORE_FILE_MAX: u64 = 4194304
+
+priv fn read_ignore(path: str, above: Vec<str>, depth: u64) -> IgnoreFile needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded(path.clone(), IGNORE_FILE_MAX) catch { std.sys.IoError { .. } => return IgnoreFile {} }
+    parse_ignore(std.text.from_utf8_lossy(bytes.view_of()), above, depth)
+}
+
+/// The ignore files of one folder on the way from the top of the disk down to an entry.
+priv struct Level {
+    has_git: bool = false,
+    /// `.rgignore` for grep, `.fdignore` for find: each program's own file outranks the rest.
+    tool_ignore: IgnoreFile = IgnoreFile {},
+    dot_ignore: IgnoreFile = IgnoreFile {},
+    gitignore: IgnoreFile = IgnoreFile {},
+    exclude: IgnoreFile = IgnoreFile {},
+}
+
+priv fn child_path(dir: str, name: str) -> str {
+    if dir.ends_with("/") { "$dir$name" } else { "$dir/$name" }
+}
+
+/// The path git's `core.excludesFile` names in a git config file, or "".
+priv fn excludes_file(config: str, home: str) -> str {
+    let in_core = false
+    for raw in config.split("\n") {
+        let line = raw.trim()
+        if line.starts_with("[") {
+            in_core = std.text.ascii_lower_str(line).starts_with("[core]")
+            continue
+        }
+        let eq = line.find("=") ?? std.u64.MAX
+        if !in_core || eq == std.u64.MAX { continue }
+        if std.text.ascii_lower_str(line[0..eq].trim()) != "excludesfile" { continue }
+        let value = line[eq + 1..line.len()].trim()
+        if value.len() >= 2 && value.starts_with("\"") && value.ends_with("\"") { value = value[1..value.len() - 1].clone() }
+        return if value.starts_with("~/") { "$home${value[1..value.len()]}" } else { value }
+    }
+    ""
+}
+
+/// The user's own gitignore, which ripgrep and fd both honour: the file git's config names,
+/// else `~/.config/git/ignore`.
+priv fn global_gitignore(home: str) -> IgnoreFile needs { std.sys.Fs } {
+    if home.is_empty() { return IgnoreFile {} }
+    for config in ["$home/.gitconfig", "$home/.config/git/config"] {
+        let bytes = std.sys.Fs.read_regular_bounded(config.clone(), IGNORE_FILE_MAX) catch { std.sys.IoError { .. } => continue }
+        let named = excludes_file(std.text.from_utf8_lossy(bytes.view_of()), home)
+        if !named.is_empty() { return read_ignore(named, [], 0) }
+    }
+    read_ignore("$home/.config/git/ignore", [], 0)
+}
+
+/// A search in progress: the ignore rules in force, what is being looked for, and what was
+/// found so far.
+priv struct Search {
+    /// `find` lists entries; `grep` reads files.
+    listing: bool,
+    /// ripgrep honours `.gitignore` only inside a git repository; fd honours it anywhere.
+    need_repo: bool = false,
+    levels: Vec<Level> = [],
+    git_levels: u64 = 0,
+    user_ignore: IgnoreFile = IgnoreFile {},
+    /// fd's own global ignore file, below everything else.
+    fd_ignore: IgnoreFile = IgnoreFile {},
+    /// grep's `glob` argument, above everything else.
+    wanted: IgnoreFile = IgnoreFile {},
+    wanted_keeps: bool = false,
+    done: bool = false,
+    aborted: bool = false,
+    limit: u64,
+    rows: Vec<str> = [],
+    out_bytes: u64 = 0,
+    out_rows: u64 = 0,
+    limit_reached: bool = false,
+    // find
+    globs: Vec<Vec<str>> = [],
+    full_path: bool = false,
+    root_parts: Vec<str> = [],
+    fold: bool = false,
+    // grep
+    matcher: regex.Matcher,
+    plain: bool = false,
+    needle: str = "",
+    context: u64 = 0,
+    match_count: u64 = 0,
+    limit_hit: bool = false,
+    window_end: u64 = 0,
+    last_file: str = "",
+    cut_lines: bool = false,
+    /// The bounds on what one file's scan may hold; a test makes them small.
+    line_hold: u64 = GREP_LINE_HOLD,
+    before_room: u64 = GREP_BEFORE_BYTES,
+}
+
+/// Whether the walk leaves an entry out and, for a folder, everything in it. The order is
+/// ripgrep's: the caller's glob, then each program's own ignore file, `.ignore`, `.gitignore`,
+/// `.git/info/exclude` and the user's global gitignore; within one kind the nearest folder
+/// speaks first, and git's files stop counting above the repository they belong to.
+priv fn Search.skips(s: Search, parts: Vec<str>, is_dir: bool) -> bool {
+    // fd never enters a `.git` folder.
+    if s.listing && is_dir && parts[parts.len() - 1] == ".git" { return true }
+    // A plain glob names what to keep, `!glob` what to leave out; once something is named to
+    // keep, ripgrep leaves out every file that is not.
+    let asked = s.wanted.verdict(parts, is_dir)
+    if asked == 1 { return false }
+    if asked == 2 || (s.wanted_keeps && !is_dir) { return true }
+    let git_counts = !s.need_repo || s.git_levels > 0
+    let tool: u8 = 0
+    let dot: u8 = 0
+    let git: u8 = 0
+    let exclude: u8 = 0
+    let saw_git = false
+    let i = s.levels.len()
+    while i > 0 {
+        i -= 1
+        if tool == 0 { tool = s.levels[i].tool_ignore.verdict(parts, is_dir) }
+        if dot == 0 { dot = s.levels[i].dot_ignore.verdict(parts, is_dir) }
+        if git_counts && !saw_git {
+            if git == 0 { git = s.levels[i].gitignore.verdict(parts, is_dir) }
+            if exclude == 0 { exclude = s.levels[i].exclude.verdict(parts, is_dir) }
+        }
+        if s.levels[i].has_git { saw_git = true }
+    }
+    let said = if tool != 0 { tool } else if dot != 0 { dot } else if git != 0 { git } else { exclude }
+    if said != 0 { return said == 1 }
+    let user: u8 = if git_counts { s.user_ignore.verdict(parts, is_dir) } else { 0 }
+    if user != 0 { return user == 1 }
+    s.fd_ignore.verdict(parts, is_dir) == 1
+}
+
+/// Reads the ignore files of the folders above the search root, outermost first.
+priv fn Search.add_ancestors(mut s: Search, root: str) needs { std.sys.Fs } {
+    let real = std.sys.Fs.resolve(root.clone()) catch { std.sys.IoError { .. } => root.clone() }
+    if !real.starts_with("/") { return }
+    let parts: Vec<str> = []
+    for p in real.split("/") { if !p.is_empty() { parts.push(p.clone()) } }
+    let dir = ""
+    for k in 0..parts.len() {
+        if k > 0 { dir.push("/${parts[k - 1]}") }
+        let here = if dir.is_empty() { "/" } else { dir.clone() }
+        let above: Vec<str> = []
+        for j in k..parts.len() { above.push(parts[j].clone()) }
+        let has_git = std.sys.Fs.exists(child_path(here, ".git")) catch { std.sys.IoError { .. } => false }
+        let level = Level { has_git }
+        level.gitignore = read_ignore(child_path(here, ".gitignore"), above, 0)
+        level.dot_ignore = read_ignore(child_path(here, ".ignore"), above, 0)
+        level.tool_ignore = read_ignore(child_path(here, if s.listing { ".fdignore" } else { ".rgignore" }), above, 0)
+        if level.has_git {
+            level.exclude = read_ignore(child_path(here, ".git/info/exclude"), above, 0)
+            s.git_levels += 1
+        }
+        s.levels.push(level)
+    }
+}
+
+/// Reads a folder's own ignore files, which its listing has already shown to be there.
+priv fn Search.enter(mut s: Search, dir: str, entries: Vec<std.sys.DirEntry>, depth: u64) needs { std.sys.Fs } {
+    let level = Level {}
+    for i in 0..entries.len() {
+        match entries[i].name {
+            ".git" => { level.has_git = true },
+            ".gitignore" => { level.gitignore = read_ignore(child_path(dir, ".gitignore"), [], depth) },
+            ".ignore" => { level.dot_ignore = read_ignore(child_path(dir, ".ignore"), [], depth) },
+            ".rgignore" => { if !s.listing { level.tool_ignore = read_ignore(child_path(dir, ".rgignore"), [], depth) } },
+            ".fdignore" => { if s.listing { level.tool_ignore = read_ignore(child_path(dir, ".fdignore"), [], depth) } },
+            _ => {},
+        }
+    }
+    if level.has_git {
+        level.exclude = read_ignore(child_path(dir, ".git/info/exclude"), [], depth)
+        s.git_levels += 1
+    }
+    s.levels.push(level)
+}
+
+priv fn Search.leave(mut s: Search) {
+    let top = s.levels.len() - 1
+    if s.levels[top].has_git { s.git_levels -= 1 }
+    s.levels.truncate(top)
+}
+
+/// What an entry is; a listing that could not tell is asked again.
+priv fn kind_of(e: std.sys.DirEntry, path: str) -> std.sys.FileKind needs { std.sys.Fs } {
+    if !(e.kind is .Other) { return e.kind }
+    let st: Option<std.sys.Stat> = try std.sys.Fs.lstat(path.clone())
+    match st { .Some(x) => x.kind, .None => e.kind }
+}
+
+/// Visits everything under `dir` in name order, a folder before what it holds. Links are not
+/// followed, and a folder that cannot be listed is passed over, as both programs do.
+priv fn Search.descend(mut s: Search, dir: str, mut parts: Vec<str>) needs { std.sys.Fs } {
+    if s.done { return }
+    if std.tasks.scope_cancelled() {
+        s.aborted = true
+        s.done = true
+        return
+    }
+    let entries = std.sys.Fs.list(dir.clone()) catch { std.sys.IoError { .. } => return }
+    // ripgrep and fd report in whatever order their threads finish; name order is the same
+    // set of results, the same every time.
+    entries.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    s.enter(dir, entries, parts.len())
+    for i in 0..entries.len() {
+        if s.done { break }
+        let path = child_path(dir, entries[i].name)
+        let kind = kind_of(entries[i], path)
+        let is_dir = kind is .Dir
+        parts.push(entries[i].name.clone())
+        if !s.skips(parts, is_dir) {
+            if s.listing { s.found(parts, is_dir) }
+            if is_dir {
+                if !s.done { s.descend(path, mut parts) }
+            } else if !s.listing && kind is .File {
+                s.grep_file(path, std.text.join(parts, "/"), false)
+            }
+        }
+        parts.truncate(parts.len() - 1)
+    }
+    s.leave()
+}
+
+/// Keeps one row of output. Pi stops storing rows once 50KB are held but goes on counting,
+/// so its notice can say how much there was.
+priv fn Search.keep(mut s: Search, row: str) {
+    if s.out_bytes <= DEFAULT_MAX_BYTES + 1 { s.rows.push(row.clone()) }
+    s.out_bytes += row.len() + 1
+    s.out_rows += 1
+}
+
+/// `find`: one entry the walk reached. fd matches a pattern without `/` against the name
+/// and one with `/` against the whole path, and prints a folder with a `/` after it.
+priv fn Search.found(mut s: Search, parts: Vec<str>, is_dir: bool) {
+    let tried: Vec<str> = []
+    if s.full_path {
+        for r in s.root_parts { tried.push(r.clone()) }
+        for p in parts { tried.push(p.clone()) }
+    } else {
+        tried.push(parts[parts.len() - 1].clone())
+    }
+    if s.fold {
+        for i in 0..tried.len() { tried[i] = std.text.lower(tried[i]) }
+    }
+    if !any_glob(s.globs, tried) { return }
+    // Pi asks fd for one result more than the limit, to know whether there were more.
+    if s.out_rows == s.limit {
+        s.limit_reached = true
+        s.done = true
+        return
+    }
+    s.keep(if is_dir { "${std.text.join(parts, "/")}/" } else { std.text.join(parts, "/") })
+}
+
+/// A line as text, without the `\r` of a Windows line ending.
+priv fn line_text(line: [u8]) -> str {
+    let n = line.len()
+    if n > 0 && line[n - 1] == '\r' { return std.text.from_utf8_lossy(line[0..n - 1]) }
+    std.text.from_utf8_lossy(line)
+}
+
+/// `grep`: prints one line, as a match (`path:12: text`) or as context (`path-12- text`).
+priv fn Search.emit(mut s: Search, file: str, number: u64, text: str, is_match: bool) {
+    s.last_file = file.clone()
+    let cut = truncate_line(text)
+    if cut.1 { s.cut_lines = true }
+    s.keep(if is_match { "$file:$number: ${cut.0}" } else { "$file-$number- ${cut.0}" })
+}
+
+/// `grep`: one line ripgrep would report, handled the way Pi handles ripgrep's report. After
+/// the last allowed match its trailing context is still printed; the search goes on until one
+/// more match shows that the limit cut something off, and only then says so.
+priv fn Search.report(mut s: Search, file: str, number: u64, text: str, is_match: bool) {
+    if s.done { return }
+    if !s.limit_hit {
+        s.emit(file, number, text, is_match)
+        if !is_match { return }
+        s.match_count += 1
+        if s.match_count >= s.limit {
+            s.limit_hit = true
+            s.window_end = number + s.context
+        }
+        return
+    }
+    let in_window = file == s.last_file && number <= s.window_end
+    if in_window { s.emit(file, number, text, false) }
+    if is_match { s.limit_reached = true }
+    if s.limit_reached && !(in_window && number < s.window_end) { s.done = true }
+}
+
+/// ripgrep's read buffer. A file is looked over for NUL bytes a block at a time, as it is read.
+const GREP_BLOCK: u64 = 65536
+/// The most of one line that is held in memory. A longer line is searched a piece at a time.
+const GREP_LINE_HOLD: u64 = 4194304
+/// What of a line can ever be shown: Pi cuts a line at 500 UTF-16 units, at most 2000 bytes.
+const GREP_SHOW_BYTES: u64 = 2048
+/// The most memory given to the lines kept as context for a match that may follow.
+const GREP_BEFORE_BYTES: u64 = 16777216
+/// What one kept line costs beyond its text.
+const GREP_HELD_COST: u64 = 48
+/// How much of a piece of a long line is searched again with the next piece, so that a match
+/// lying across the two is found.
+const GREP_OVERLAP: u64 = 1024
+
+/// Whether the pattern is found in `piece`.
+priv fn Search.hits(s: Search, piece: [u8]) -> bool {
+    if !s.plain { return regex.is_match_bytes(s.matcher, piece) }
+    let needle: [u8] = s.needle
+    needle.len() == 0 || std.bytes.find(piece, 0, piece.len(), needle) < piece.len()
+}
+
+/// What of a line can be shown. Its start is enough, because Pi cuts a line at 500
+/// characters, so a long line is never turned into text whole.
+priv fn shown_text(line: [u8]) -> str {
+    if line.len() > GREP_SHOW_BYTES { return std.text.from_utf8_lossy(line[0..GREP_SHOW_BYTES]) }
+    line_text(line)
+}
+
+/// A line held back as context for a match that may follow: its number and what can be shown.
+priv struct Held { number: u64, text: str }
+
+/// Where a file's scan stands. Nothing in it grows with the size of the file.
+priv struct Scan {
+    line: u64 = 0,
+    before: std.VecDeque<Held>,
+    before_bytes: u64 = 0,
+    /// Lines after the last match that are still owed.
+    after: u64 = 0,
+    /// A line longer than is held: its start, for showing, and whether a piece of it matched.
+    long: bool = false,
+    long_hit: bool = false,
+    long_show: str = "",
+    /// Whether a NUL byte was seen, and where the first one is.
+    binary: bool = false,
+    nul_at: u64 = 0,
+    /// Matches of this file that were printed.
+    printed: u64 = 0,
+}
+
+/// Keeps a line as context for a match that may follow. The oldest lines are let go when
+/// there are more than the context asked for, or more than the memory set aside for them.
+priv fn Scan.hold(mut scan: Scan, context: u64, room: u64, move text: str) {
+    scan.before_bytes += text.len() + GREP_HELD_COST
+    scan.before.push_back(move Held { number: scan.line, text })
+    while scan.before.len() > context || scan.before_bytes > room {
+        let .Some(old) = scan.before.pop_front() else { break }
+        scan.before_bytes -= old.text.len() + GREP_HELD_COST
+    }
+}
+
+/// Forgets what was noted about a long line, once the line has ended.
+priv fn Scan.end_line(mut scan: Scan) {
+    scan.long = false
+    scan.long_hit = false
+    scan.long_show = ""
+}
+
+/// `grep`: the end of a line of text. `line` is the line, or the last piece of a long one.
+/// Answers whether to stop reading the file.
+priv fn Search.scan_line(mut s: Search, mut scan: Scan, file: str, line: [u8]) -> bool {
+    scan.line += 1
+    let hit = scan.long_hit || s.hits(line)
+    // Most lines are neither a match nor context, and are never turned into text.
+    let wanted = hit || scan.after > 0 || s.context > 0
+    let text = if !wanted { "" } else if scan.long { scan.long_show.clone() } else { shown_text(line) }
+    scan.end_line()
+    if hit {
+        loop {
+            let .Some(held) = scan.before.pop_front() else { break }
+            s.report(file, held.number, held.text, false)
+        }
+        scan.before_bytes = 0
+        if !s.limit_hit && !s.done { scan.printed += 1 }
+        s.report(file, scan.line, text, true)
+        scan.after = s.context
+    } else if scan.after > 0 {
+        s.report(file, scan.line, text, false)
+        scan.after -= 1
+    } else if s.context > 0 {
+        scan.hold(s.context, s.before_room, move text)
+    }
+    s.done
+}
+
+/// A copy of the last `keep` bytes of `piece`.
+priv fn end_of(piece: [u8], keep: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(piece[piece.len() - keep..piece.len()])
+    out
+}
+
+/// `grep`: adds bytes to the line being gathered in `rest`. No more than `line_hold` bytes of
+/// one line are ever held. When a line is longer, the piece gathered so far is searched and
+/// let go but for its end, which is searched again with the next piece; the line matches if
+/// any piece does. So in such a line a match longer than the part searched twice can be
+/// missed where two pieces meet, and `^` and `$` also hold at the ends of a piece.
+priv fn Search.gather(s: Search, mut scan: Scan, mut rest: std.bytes.Bytes, bytes: [u8]) {
+    let hold = if s.line_hold < 2 { 2 } else { s.line_hold }
+    let n = bytes.len()
+    let at: u64 = 0
+    while at < n {
+        if rest.len() >= hold {
+            if !scan.long {
+                scan.long = true
+                scan.long_show = shown_text(rest.view_of())
+            }
+            if !scan.long_hit { scan.long_hit = s.hits(rest.view_of()) }
+            let tail = end_of(rest.view_of(), if hold / 2 < GREP_OVERLAP { hold / 2 } else { GREP_OVERLAP })
+            rest.clear()
+            rest.push_bytes(tail.view_of())
+        }
+        let room = hold - rest.len()
+        let take = if n - at < room { n - at } else { room }
+        rest.push_bytes(bytes[at..at + take])
+        at += take
+    }
+}
+
+/// `grep`: a block of text. Answers whether to stop reading the file.
+priv fn Search.scan_text(mut s: Search, mut scan: Scan, mut rest: std.bytes.Bytes, file: str, bytes: [u8]) -> bool {
+    let n = bytes.len()
+    let at: u64 = 0
+    while at < n {
+        let nl = std.bytes.find_byte(bytes, at, n, '\n')
+        if nl == n {
+            s.gather(mut scan, mut rest, bytes[at..n])
+            break
+        }
+        let stop = false
+        if rest.len() == 0 && !scan.long && nl - at <= s.line_hold {
+            stop = s.scan_line(mut scan, file, bytes[at..nl])
+        } else {
+            s.gather(mut scan, mut rest, bytes[at..nl])
+            stop = s.scan_line(mut scan, file, rest.view_of())
+            rest.clear()
+        }
+        if stop { return true }
+        at = nl + 1
+    }
+    false
+}
+
+/// `grep`: the end of a text file, whose last line may have no newline.
+priv fn Search.end_text(mut s: Search, mut scan: Scan, mut rest: std.bytes.Bytes, file: str) {
+    if rest.len() == 0 && !scan.long { return }
+    let _stop = s.scan_line(mut scan, file, rest.view_of())
+    rest.clear()
+}
+
+/// `grep`: the end of a line of a file with NUL bytes. Answers whether it matched.
+priv fn Search.binary_line(s: Search, mut scan: Scan, line: [u8]) -> bool {
+    let hit = scan.long_hit || s.hits(line)
+    scan.end_line()
+    hit
+}
+
+/// `grep`: says, in ripgrep's words, that a file with NUL bytes matches. It is one more match.
+priv fn Search.binary_match(mut s: Search, file: str, nul_at: u64) {
+    if s.done { return }
+    if s.limit_hit {
+        s.limit_reached = true
+        s.done = true
+        return
+    }
+    s.keep("$file: binary file matches (found \"\\0\" byte around offset $nul_at)")
+    s.match_count += 1
+}
+
+/// `grep`: a block of a file that holds NUL bytes and that the caller named. ripgrep reads
+/// such a file with every NUL taken for a line end, which keeps its lines short, prints none
+/// of them, and at the first match says that a binary file matches. `zeros` is a block of
+/// NUL bytes, to measure a run of them at once. Answers whether to stop reading the file.
+priv fn Search.scan_binary(mut s: Search, mut scan: Scan, mut rest: std.bytes.Bytes, file: str, bytes: [u8], zeros: [u8]) -> bool {
+    let n = bytes.len()
+    let at: u64 = 0
+    while at < n {
+        if bytes[at] == 0 {
+            // The first NUL of a run ends the line gathered so far; the others are empty lines.
+            let span = if n - at < zeros.len() { n - at } else { zeros.len() }
+            let run = std.bytes.common_prefix_len(bytes[at..at + span], zeros[0..span])
+            let pending = rest.len() > 0 || scan.long
+            let hit = pending && s.binary_line(mut scan, rest.view_of())
+            rest.clear()
+            if !hit && (!pending || run > 1) { hit = s.hits(zeros[0..0]) }
+            if hit {
+                s.binary_match(file, scan.nul_at)
+                return true
+            }
+            at += run
+            continue
+        }
+        let nul = std.bytes.find_byte(bytes, at, n, 0)
+        while at < nul {
+            let nl = std.bytes.find_byte(bytes, at, nul, '\n')
+            if nl == nul {
+                s.gather(mut scan, mut rest, bytes[at..nul])
+                at = nul
+                break
+            }
+            let hit = false
+            if rest.len() == 0 && !scan.long && nl - at <= s.line_hold {
+                hit = s.binary_line(mut scan, bytes[at..nl])
+            } else {
+                s.gather(mut scan, mut rest, bytes[at..nl])
+                hit = s.binary_line(mut scan, rest.view_of())
+                rest.clear()
+            }
+            if hit {
+                s.binary_match(file, scan.nul_at)
+                return true
+            }
+            at = nl + 1
+        }
+    }
+    false
+}
+
+/// `grep`: reads one file a block at a time, so that neither its size nor the length of its
+/// lines decides how much memory the search takes. `named` says the caller pointed at this
+/// very file. Binary files are handled as ripgrep handles them. One found by walking is
+/// given up at its first NUL byte; if lines of it were already printed, ripgrep's warning
+/// follows them. One that was named is read to its end or to its first match.
+priv fn Search.grep_file(mut s: Search, path: str, shown: str, named: bool) needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path.clone(), .Read) catch { std.sys.IoError { .. } => return }
+    defer std.sys.Fs.close_quiet(move fd)
+    let scan = Scan { before: std.VecDeque.new() }
+    let block = std.bytes.Bytes.new()
+    let rest = std.bytes.Bytes.new()
+    let zeros: Vec<u8> = []
+    let offset: u64 = 0
+    loop {
+        block.clear()
+        let ended = false
+        while block.len() < GREP_BLOCK {
+            let got = std.sys.Fs.read_some(fd, mut block) catch { std.sys.IoError { .. } => 0 }
+            if got == 0 {
+                ended = true
+                break
+            }
+        }
+        if std.tasks.scope_cancelled() {
+            s.aborted = true
+            s.done = true
+            return
+        }
+        let bytes = block.view_of()
+        let n = bytes.len()
+        if !scan.binary {
+            let nul = std.bytes.find_byte(bytes, 0, n, 0)
+            if nul < n {
+                scan.binary = true
+                scan.nul_at = offset + nul
+                if !named {
+                    if s.scan_text(mut scan, mut rest, shown, bytes[0..nul]) { return }
+                    s.end_text(mut scan, mut rest, shown)
+                    if scan.printed > 0 && !s.done {
+                        s.keep("$shown: WARNING: stopped searching binary file after match (found \"\\0\" byte around offset ${scan.nul_at})")
+                    }
+                    return
+                }
+                // From here on nothing of this file is printed but the word that it matches.
+                scan.after = 0
+                scan.before.clear()
+                scan.before_bytes = 0
+                zeros = std.Vec.zeroed_u8(GREP_BLOCK)
+            }
+        }
+        let stop = if scan.binary {
+            s.scan_binary(mut scan, mut rest, shown, bytes, zeros.view_of())
+        } else {
+            s.scan_text(mut scan, mut rest, shown, bytes)
+        }
+        if stop { return }
+        if ended { break }
+        offset += n
+    }
+    if !scan.binary {
+        s.end_text(mut scan, mut rest, shown)
+    } else if (rest.len() > 0 || scan.long) && s.binary_line(mut scan, rest.view_of()) {
+        s.binary_match(shown, scan.nul_at)
+    }
+}
+
+/// Whether a character means something to a regex.
+priv fn regex_meta(u: u64) -> bool {
+    u == 92 || u == 46 || u == 43 || u == 42 || u == 63 || u == 40 || u == 41 || u == 124 || u == 91 || u == 93 || u == 123 || u == 125 || u == 94 || u == 36
+}
+
+/// A literal as a regex that matches exactly it.
+priv fn regex_quote(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        if regex_meta(c.to_u64()) { out.push("\\") }
+        out.push_char(c)
+    }
+    out
+}
+
+/// A glob argument without the `./` a model may put in front of it.
+priv fn strip_dot_slash(glob: str) -> str {
+    let out = glob.clone()
+    while out.starts_with("./") { out = out[2..out.len()].clone() }
+    out
+}
+
+/// The search root a `path` argument names, or the answer to give when it names nothing.
+priv fn search_root(args: str, ctx: Ctx) -> (str, str) needs { std.sys.Fs } {
+    let given = arg_str(args, "path")
+    let found = find_path(if given.is_empty() { "." } else { given }, ctx)
+    let there = std.sys.Fs.exists(found.abs.clone()) catch { std.sys.IoError { .. } => true }
+    if found.missing || !there { return (found.abs.clone(), "Path not found: ${found.abs}") }
+    (found.abs.clone(), "")
+}
+
+/// Pi `grep`: the lines that match a pattern, with file and line number, under a folder or in
+/// one file.
+priv fn run_grep(args: str, ctx: Ctx) -> Result needs { std.sys.Fs } {
+    let pattern = arg_str(args.clone(), "pattern")
+    let place = search_root(args.clone(), ctx)
+    if !place.1.is_empty() { return fail_text(place.1.clone()) }
+    let root = place.0.clone()
+    let folder = is_dir(root.clone()) catch {
+        std.sys.IoError { kind, .. } => return fail_text(if kind is .NotFound { "Path not found: $root" } else { node_error(kind, "stat", root.clone()) }),
+    }
+    let ignore_case = json_bool(args.clone(), "ignoreCase")
+    let literal = json_bool(args.clone(), "literal")
+    let context: u64 = match arg_num(args.clone(), "context") {
+        .Some(c) => if c >= 9007199254740991.0 { NO_LINE_LIMIT } else if c >= 1.0 { c.to_u64() } else { 0 },
+        .None => 0,
+    }
+    let limit = arg_limit(args.clone(), 100)
+    let source = if literal { regex_quote(pattern) } else { pattern.clone() }
+    let matcher = regex.Matcher.compile(if ignore_case { "(?i)$source" } else { source }, regex.CompileOptions { budget: .Runtime }) catch {
+        regex.Refused { why, .. } => return fail_text("regex parse error:\n    $pattern\nerror: $why"),
+    }
+    let s = Search { listing: false, need_repo: true, limit, matcher, plain: literal && !ignore_case, needle: pattern, context }
+    if folder {
+        let glob = arg_str(args, "glob")
+        if !glob.is_empty() {
+            let line = if glob.starts_with("!") { "!${strip_dot_slash(glob[1..glob.len()].clone())}" } else { strip_dot_slash(glob) }
+            s.wanted = parse_ignore(line, [], 0)
+            for i in 0..s.wanted.rules.len() {
+                if !s.wanted.rules[i].negate { s.wanted_keeps = true }
+            }
+        }
+        s.add_ancestors(root)
+        s.user_ignore = global_gitignore(ctx.home)
+        let parts: Vec<str> = []
+        s.descend(root, mut parts)
+    } else {
+        let slash = root.rfind("/") ?? std.u64.MAX
+        s.grep_file(root, if slash == std.u64.MAX { root.clone() } else { root[slash + 1..root.len()].clone() }, true)
+    }
+    if s.aborted { return fail_text("Operation aborted") }
+    if s.match_count == 0 { return Result { text: "No matches found" } }
+    let cut = truncate_head(std.text.join(s.rows, "\n"), NO_LINE_LIMIT, DEFAULT_MAX_BYTES)
+    cut.total_lines = s.out_rows
+    cut.total_bytes = s.out_bytes - 1
+    let notices: Vec<str> = []
+    let details: Vec<str> = []
+    if s.limit_reached {
+        notices.push("$limit matches limit reached. Use limit=${limit * 2} for more, or refine pattern")
+        details.push("\"matchLimitReached\":$limit")
+    }
+    if cut.truncated {
+        notices.push("${format_size(DEFAULT_MAX_BYTES)} limit reached")
+        details.push("\"truncation\":${cut.json()}")
+    }
+    if s.cut_lines {
+        notices.push("Some lines truncated to 500 chars. Use read tool to see full lines")
+        details.push("\"linesTruncated\":true")
+    }
+    Result { text: with_notices(cut.content.clone(), notices), details: if details.is_empty() { "" } else { "{${std.text.join(details, ",")}}" }, truncated: cut.truncated }
+}
+
+/// Pi `find`: the files and folders under a folder whose name, or path, matches a glob.
+priv fn run_find(args: str, ctx: Ctx) -> Result needs { std.sys.Fs } {
+    let pattern = strip_dot_slash(arg_str(args.clone(), "pattern"))
+    let place = search_root(args.clone(), ctx)
+    if !place.1.is_empty() { return fail_text(place.1.clone()) }
+    let root = place.0.clone()
+    let folder = is_dir(root.clone()) catch {
+        std.sys.IoError { kind, .. } => return fail_text(if kind is .NotFound { "Path not found: $root" } else { node_error(kind, "stat", root.clone()) }),
+    }
+    if !folder { return fail_text("Not a directory: $root") }
+    let limit = arg_limit(args, 1000)
+    // fd's smart case: a pattern without capitals matches whatever the case.
+    let lowered = std.text.lower(pattern)
+    let fold = lowered == pattern
+    let matcher = regex.Matcher.compile("", regex.CompileOptions { budget: .Runtime }) catch {
+        regex.Refused { why, .. } => return fail_text(why),
+    }
+    let s = Search { listing: true, limit, matcher, globs: compile_glob(if fold { lowered.clone() } else { pattern.clone() }), full_path: pattern.contains("/"), fold }
+    if pattern.starts_with("/") {
+        // A pattern that starts at the top of the disk is tried against the whole path.
+        s.root_parts.push("")
+        for p in root.split("/") { if !p.is_empty() { s.root_parts.push(p.clone()) } }
+    }
+    s.add_ancestors(root)
+    s.user_ignore = global_gitignore(ctx.home)
+    if !ctx.home.is_empty() { s.fd_ignore = read_ignore("${ctx.home}/.config/fd/ignore", [], 0) }
+    let parts: Vec<str> = []
+    s.descend(root, mut parts)
+    if s.aborted { return fail_text("Operation aborted") }
+    if s.out_rows == 0 { return Result { text: "No files found matching pattern" } }
+    let cut = truncate_head(std.text.join(s.rows, "\n"), NO_LINE_LIMIT, DEFAULT_MAX_BYTES)
+    cut.total_lines = s.out_rows
+    cut.total_bytes = s.out_bytes - 1
+    let notices: Vec<str> = []
+    let details: Vec<str> = []
+    if s.limit_reached {
+        notices.push("$limit results limit reached. Use limit=${limit * 2} for more, or refine pattern")
+        details.push("\"resultLimitReached\":$limit")
+    }
+    if cut.truncated {
+        notices.push("${format_size(DEFAULT_MAX_BYTES)} limit reached")
+        details.push("\"truncation\":${cut.json()}")
+    }
+    Result { text: with_notices(cut.content.clone(), notices), details: if details.is_empty() { "" } else { "{${std.text.join(details, ",")}}" }, truncated: cut.truncated }
+}
+
+test "globs: stars stay in one folder, double stars cross them" {
+    assert glob_part("*.ts", "main.ts") && !glob_part("*.ts", "main.tsx") && glob_part("*", ".env")
+    assert glob_part("ma?n.[st]s", "main.ts") && !glob_part("ma?n.[!st]s", "main.ts") && glob_part("[a-c]x", "bx")
+    assert glob_part("a\\*b", "a*b") && !glob_part("a\\*b", "axb") && glob_part("*a*a*b", "aaaaab")
+    assert glob_part("caf?", "caf${std.text.from_scalar(233)}")
+    let deep = compile_glob("src/**/*.ts")
+    assert any_glob(deep, ["src", "a.ts"]) && any_glob(deep, ["src", "x", "y", "a.ts"]) && !any_glob(deep, ["lib", "a.ts"])
+    assert !any_glob(compile_glob("src/*.ts"), ["src", "x", "a.ts"])
+    let inside = compile_glob("build/**")
+    assert any_glob(inside, ["build", "a"]) && any_glob(inside, ["build", "a", "b"]) && !any_glob(inside, ["build"])
+    let either = compile_glob("*.{md,txt}")
+    assert any_glob(either, ["a.md"]) && any_glob(either, ["a.txt"]) && !any_glob(either, ["a.rs"])
+    assert std.text.join(expand_braces("a{b,c{d,e}}f"), " ") == "abf acdf acef" && std.text.join(expand_braces("a{b"), " ") == "a{b"
+}
+
+test "ignore files: git's rules" {
+    let f = parse_ignore("# note\nnode_modules/\n*.log\n!keep.log\n/build\ndocs/*.tmp\n\\#odd\n", [], 0)
+    assert f.verdict(["node_modules"], true) == 1 && f.verdict(["node_modules"], false) == 0
+    assert f.verdict(["src", "node_modules"], true) == 1
+    assert f.verdict(["a.log"], false) == 1 && f.verdict(["x", "keep.log"], false) == 2
+    assert f.verdict(["build"], true) == 1 && f.verdict(["src", "build"], true) == 0
+    assert f.verdict(["docs", "a.tmp"], false) == 1 && f.verdict(["x", "docs", "a.tmp"], false) == 0
+    assert f.verdict(["#odd"], false) == 1 && f.verdict(["main.ts"], false) == 0
+    // A file two folders above the search root still counts paths from its own folder.
+    let above = parse_ignore("/pkg/app/dist\n", ["pkg", "app"], 0)
+    assert above.verdict(["dist"], true) == 1 && above.verdict(["src", "dist"], true) == 0
+    // A file one folder below the root does too.
+    let below = parse_ignore("/out\n", [], 1)
+    assert below.verdict(["sub", "out"], true) == 1 && below.verdict(["sub", "x", "out"], true) == 0
+    assert excludes_file("[user]\n\tname = x\n[core]\n\texcludesFile = ~/.gi\n", "/home/u") == "/home/u/.gi"
+}
+
+/// A small project inside a git repository, for the search tests.
+priv fn search_fixture() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/p/.git")?
+    std.sys.write_text("/p/.git/HEAD", "ref: refs/heads/main\n")?
+    std.sys.write_text("/p/.gitignore", "node_modules/\n*.log\n!keep.log\n/build\n")?
+    std.sys.Fs.make_dir_all("/p/src/deep")?
+    std.sys.Fs.make_dir_all("/p/src/build")?
+    std.sys.Fs.make_dir_all("/p/node_modules/x")?
+    std.sys.Fs.make_dir_all("/p/build")?
+    std.sys.write_text("/p/src/main.ts", "alpha\nneedle one\nomega\n")?
+    std.sys.write_text("/p/src/util.test.ts", "nothing here\n")?
+    std.sys.write_text("/p/src/deep/a.ts", "x\ny\nNeedle two\r\n")?
+    std.sys.write_text("/p/src/deep/trace.log", "needle trace\n")?
+    std.sys.write_text("/p/src/build/ok.ts", "fine\n")?
+    std.sys.write_text("/p/node_modules/x/index.ts", "needle hidden\n")?
+    std.sys.write_text("/p/build/out.ts", "needle built\n")?
+    std.sys.write_text("/p/app.log", "needle log\n")?
+    std.sys.write_text("/p/keep.log", "needle kept\n")?
+    std.sys.write_text("/p/.env", "needle env\n")?
+    std.sys.write_text("/p/README.md", "a.b and axb\n")?
+}
+
+test "find: globs, ignore files, hidden files and limits as fd gives them" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        search_fixture()?
+        // Not node_modules, not the ignored build folder at the top, but src/build.
+        let ts = execute("find", "{\"pattern\":\"*.ts\"}", "/p")?
+        assert ts.text == "src/build/ok.ts\nsrc/deep/a.ts\nsrc/main.ts\nsrc/util.test.ts"
+        assert execute("find", "{\"pattern\":\"src/**/*.ts\"}", "/p")?.text == ts.text
+        assert execute("find", "{\"pattern\":\"./src/*.ts\"}", "/p")?.text == "src/main.ts\nsrc/util.test.ts"
+        // A search started below a .gitignore still obeys it: trace.log stays out.
+        assert execute("find", "{\"pattern\":\"*\",\"path\":\"src/deep\"}", "/p")?.text == "a.ts"
+        // The .gitignore keeps keep.log; a hidden file is found; nothing inside .git is.
+        assert execute("find", "{\"pattern\":\"*.log\"}", "/p")?.text == "keep.log"
+        assert execute("find", "{\"pattern\":\".env\"}", "/p")?.text == ".env"
+        assert execute("find", "{\"pattern\":\"HEAD\"}", "/p")?.text == "No files found matching pattern"
+        // Folders are listed too, with a slash; capitals in the pattern make case count.
+        assert execute("find", "{\"pattern\":\"build\"}", "/p")?.text == "src/build/"
+        assert execute("find", "{\"pattern\":\"readme.*\"}", "/p")?.text == "README.md"
+        assert execute("find", "{\"pattern\":\"Readme.*\"}", "/p")?.text == "No files found matching pattern"
+        assert execute("find", "{\"pattern\":\"*.{md,log}\"}", "/p")?.text == "README.md\nkeep.log"
+        assert execute("find", "{\"pattern\":\"/p/src/*.ts\"}", "/p")?.text == "src/main.ts\nsrc/util.test.ts"
+        let two = execute("find", "{\"pattern\":\"*.ts\",\"limit\":2}", "/p")?
+        assert two.text == "src/build/ok.ts\nsrc/deep/a.ts\n\n[2 results limit reached. Use limit=4 for more, or refine pattern]"
+        assert two.details == "{\"resultLimitReached\":2}"
+        let gone = execute("find", "{\"pattern\":\"*\",\"path\":\"nope\"}", "/p")?
+        assert gone.is_error && gone.text == "Path not found: /p/nope"
+        // Outside a repository fd still honours .gitignore, and .ignore everywhere.
+        std.sys.Fs.make_dir_all("/q/sub")?
+        std.sys.write_text("/q/.gitignore", "secret.txt\n")?
+        std.sys.write_text("/q/sub/.ignore", "skip.txt\n")?
+        std.sys.write_text("/q/secret.txt", "needle\n")?
+        std.sys.write_text("/q/sub/skip.txt", "needle\n")?
+        std.sys.write_text("/q/sub/open.txt", "needle\n")?
+        assert execute("find", "{\"pattern\":\"*.txt\"}", "/q")?.text == "sub/open.txt"
+        // ripgrep honours .gitignore only inside a repository.
+        assert execute("grep", "{\"pattern\":\"needle\"}", "/q")?.text == "secret.txt:1: needle\nsub/open.txt:1: needle"
+        assert execute("find", "{\"pattern\":\"*\",\"path\":\"/q/sub\"}", "/")?.text == ".ignore\nopen.txt"
+        let many = ""
+        for i in 0..3000 { many.push("${std.text.repeat("f", 30)}$i.txt\n") }
+        std.sys.Fs.make_dir_all("/big")?
+        for name in many.split("\n") { if !name.is_empty() { std.sys.write_text("/big/$name", "")? } }
+        let big = execute("find", "{\"pattern\":\"*.txt\",\"path\":\"/big\",\"limit\":5000}", "/")?
+        assert big.text.ends_with("\n\n[50.0KB limit reached]") && big.details.contains("\"totalLines\":3000")
+    }
+}
+
+test "grep: paths, context, options and limits as Pi prints them" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        search_fixture()?
+        let all = execute("grep", "{\"pattern\":\"needle\"}", "/p")?
+        assert all.text == ".env:1: needle env\nkeep.log:1: needle kept\nsrc/main.ts:2: needle one"
+        let any_case = execute("grep", "{\"pattern\":\"NEEDLE\",\"ignoreCase\":true,\"glob\":\"*.ts\"}", "/p")?
+        assert any_case.text == "src/deep/a.ts:3: Needle two\nsrc/main.ts:2: needle one"
+        let around = execute("grep", "{\"pattern\":\"needle\",\"path\":\"src\",\"context\":1}", "/p")?
+        assert around.text == "main.ts-1- alpha\nmain.ts:2: needle one\nmain.ts-3- omega"
+        // One file: its name alone, as Pi prints it.
+        assert execute("grep", "{\"pattern\":\"needle\",\"path\":\"src/main.ts\"}", "/p")?.text == "main.ts:2: needle one"
+        assert execute("grep", "{\"pattern\":\"a.b\",\"path\":\"README.md\",\"literal\":true}", "/p")?.text == "README.md:1: a.b and axb"
+        assert execute("grep", "{\"pattern\":\"a.b and a.b\",\"literal\":true}", "/p")?.text == "No matches found"
+        assert execute("grep", "{\"pattern\":\"A.B AND\",\"literal\":true,\"ignoreCase\":true}", "/p")?.text == "README.md:1: a.b and axb"
+        assert execute("grep", "{\"pattern\":\"needle\",\"glob\":\"src/*.ts\"}", "/p")?.text == "src/main.ts:2: needle one"
+        assert execute("grep", "{\"pattern\":\"needle\",\"glob\":\"!*.ts\"}", "/p")?.text == ".env:1: needle env\nkeep.log:1: needle kept"
+        // A glob names files to keep even when an ignore file would leave them out.
+        assert execute("grep", "{\"pattern\":\"needle\",\"glob\":\"*.log\"}", "/p")?.text == "app.log:1: needle log\nkeep.log:1: needle kept\nsrc/deep/trace.log:1: needle trace"
+        let one = execute("grep", "{\"pattern\":\"needle\",\"limit\":1}", "/p")?
+        assert one.text == ".env:1: needle env\n\n[1 matches limit reached. Use limit=2 for more, or refine pattern]"
+        assert one.details == "{\"matchLimitReached\":1}"
+        // The limit is not announced when nothing was cut off.
+        assert execute("grep", "{\"pattern\":\"needle\",\"limit\":3}", "/p")?.details.is_empty()
+        let gone = execute("grep", "{\"pattern\":\"x\",\"path\":\"nope\"}", "/p")?
+        assert gone.is_error && gone.text == "Path not found: /p/nope"
+        let bad = execute("grep", "{\"pattern\":\"(\"}", "/p")?
+        assert bad.is_error && bad.text.starts_with("regex parse error:\n    (\nerror: ")
+        std.sys.write_text("/p/wide.txt", "needle ${std.text.repeat("w", 600)}\n")?
+        let wide = execute("grep", "{\"pattern\":\"needle\",\"path\":\"wide.txt\"}", "/p")?
+        assert wide.text.ends_with("... [truncated]\n\n[Some lines truncated to 500 chars. Use read tool to see full lines]")
+        assert wide.details == "{\"linesTruncated\":true}"
+    }
+}
+
+test "grep: a file with NUL bytes is binary, as ripgrep has it" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/b")?
+        // Found by walking: given up at the first NUL byte, and nothing is said.
+        std.sys.Fs.write("/b/blob.bin", [0, 1, 2, 110, 101, 101, 100, 108, 101, 10])?
+        assert execute("grep", "{\"pattern\":\"needle\"}", "/b")?.text == "No matches found"
+        // Named: read on, and at a match ripgrep says that it matches and where the NUL was.
+        let named = execute("grep", "{\"pattern\":\"needle\",\"path\":\"blob.bin\"}", "/b")?
+        assert !named.is_error && named.text == "blob.bin: binary file matches (found \"\\0\" byte around offset 0)"
+        assert execute("grep", "{\"pattern\":\"absent\",\"path\":\"blob.bin\"}", "/b")?.text == "No matches found"
+        // Every NUL counts as a line end, so an empty line is found among them.
+        std.sys.Fs.write("/b/zeros.bin", [0, 0, 0, 0])?
+        assert execute("grep", "{\"pattern\":\"^$$\",\"path\":\"zeros.bin\"}", "/b")?.text == "zeros.bin: binary file matches (found \"\\0\" byte around offset 0)"
+        assert execute("grep", "{\"pattern\":\"x\",\"path\":\"zeros.bin\"}", "/b")?.text == "No matches found"
+        // Found by walking, with text before the NUL: that text is searched, to the very byte,
+        // and ripgrep's warning follows the lines it printed.
+        std.sys.write_text("/b/mixed.dat", "needle first\nmore needle\u{0}needle after\n")?
+        let mixed = execute("grep", "{\"pattern\":\"needle\",\"glob\":\"mixed.dat\"}", "/b")?
+        assert mixed.text == "mixed.dat:1: needle first\nmixed.dat:2: more needle\nmixed.dat: WARNING: stopped searching binary file after match (found \"\\0\" byte around offset 24)"
+        // Named, with the NUL beyond the first block: lines before it are printed as text.
+        let late = "needle top\n"
+        for _ in 0..10000 { late.push("filler\n") }
+        late.push("\u{0}needle\n")
+        std.sys.write_text("/b/late.dat", late)?
+        let split = execute("grep", "{\"pattern\":\"needle\",\"path\":\"late.dat\"}", "/b")?
+        assert split.text == "late.dat:1: needle top\nlate.dat: binary file matches (found \"\\0\" byte around offset 70011)"
+    }
+}
+
+/// One file searched with the bounds a test asks for; the rows that were kept.
+priv fn grep_bounded(path: str, pattern: str, context: u64, line_hold: u64, before_room: u64) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let matcher = regex.Matcher.compile(pattern, regex.CompileOptions { budget: .Runtime }) catch {
+        regex.Refused { .. } => fail std.sys.io(std.sys.IoKind.Invalid, "pattern"),
+    }
+    let s = Search { listing: false, limit: 100, matcher, context, line_hold, before_room }
+    s.grep_file(path, "f", true)
+    s.rows.clone()
+}
+
+test "grep: no more of a file is held than the bounds allow" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/l")?
+        // A line longer than is held is searched a piece at a time, and shown by its start.
+        std.sys.write_text("/l/long.txt", "${std.text.repeat("a", 40)}needle tail\nshort\nneedle\n")?
+        let pieces = grep_bounded("/l/long.txt", "needle", 0, 16, 1000)?
+        assert pieces.len() == 2 && pieces[0] == "f:1: aaaaaaaaaaaaaaaa" && pieces[1] == "f:3: needle"
+        // The end of a piece is searched again with the next one: a match across two is found.
+        std.sys.write_text("/l/across.txt", "${std.text.repeat("b", 13)}needle${std.text.repeat("b", 30)}\nneedle\n")?
+        let across = grep_bounded("/l/across.txt", "needle", 0, 16, 1000)?
+        assert across.len() == 2 && across[0] == "f:1: bbbbbbbbbbbbbnee" && across[1] == "f:2: needle"
+        let none = grep_bounded("/l/across.txt", "absent", 0, 16, 1000)?
+        assert none.is_empty()
+        // With all the room a real file needs, the line is searched and shown whole.
+        assert execute("grep", "{\"pattern\":\"needle tail$$\",\"path\":\"long.txt\"}", "/l")?.text == "long.txt:1: ${std.text.repeat("a", 40)}needle tail"
+        // The lines kept as context before a match are let go, oldest first, when they take
+        // more than the memory set aside for them.
+        let body = ""
+        for i in 1..21 { body.push("line $i\n") }
+        body.push("needle\n")
+        std.sys.write_text("/l/ctx.txt", body)?
+        let few = grep_bounded("/l/ctx.txt", "needle", 100, 4096, 170)?
+        assert few.len() == 4 && few[0] == "f-18- line 18" && few[3] == "f:21: needle"
+        let all = execute("grep", "{\"pattern\":\"needle\",\"path\":\"ctx.txt\",\"context\":100}", "/l")?
+        assert all.text.starts_with("ctx.txt-1- line 1\nctx.txt-2- line 2\n") && all.text.ends_with("ctx.txt-20- line 20\nctx.txt:21: needle")
+        // An ignore file is read whole, so only up to 4 MiB: a larger one is not honoured.
+        std.sys.Fs.make_dir_all("/l/.git")?
+        std.sys.write_text("/l/.gitignore", "ctx.txt\n")?
+        assert execute("find", "{\"pattern\":\"ctx*\"}", "/l")?.text == "No files found matching pattern"
+        std.sys.write_text("/l/.gitignore", "ctx.txt\n#${std.text.repeat("#", 4194304)}\n")?
+        assert execute("find", "{\"pattern\":\"ctx*\"}", "/l")?.text == "ctx.txt"
+    }
+}
+
+test "grep: the trailing context of the last allowed match is kept" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/g")?
+        std.sys.write_text("/g/a.txt", "hit 1\nplain\nhit 2\nplain\nplain\nhit 3\n")?
+        let cut = execute("grep", "{\"pattern\":\"hit\",\"limit\":1,\"context\":1}", "/g")?
+        // Pi prints the line after the match, then learns from the next match that more exist.
+        assert cut.text == "a.txt:1: hit 1\na.txt-2- plain\n\n[1 matches limit reached. Use limit=2 for more, or refine pattern]"
+        let two = execute("grep", "{\"pattern\":\"hit\",\"limit\":2,\"context\":1}", "/g")?
+        assert two.text == "a.txt:1: hit 1\na.txt-2- plain\na.txt:3: hit 2\na.txt-4- plain\n\n[2 matches limit reached. Use limit=4 for more, or refine pattern]"
+    }
+}

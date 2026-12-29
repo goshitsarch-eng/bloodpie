@@ -8,25 +8,13 @@ namespace bloodpie.codemode
 
 pub fn max_store_value_chars() -> u64 { 262144 }
 pub fn max_store_total_chars() -> u64 { 1048576 }
-pub fn default_max_output_tokens() -> u64 { 10000 }
-
-/// Parse the `// @options: {...}` first line (Pi codemode.md).
-pub fn options_line(script: str) -> str {
-    let first = script.lines().get_cloned(0) ?? ""
-    if first.starts_with("// @options:") { first[13..first.len()].trim().clone() } else { "" }
-}
-
-pub fn frame_result(ok: bool, wall_ms: u64, output: str) -> str {
-    let head = if ok { "Script completed" } else { "Script failed" }
-    "$head (${wall_ms}ms)\n$output"
-}
 
 pub fn declaration() -> bloodpie.ai.ToolDecl {
     bloodpie.ai.ToolDecl {
         name: "codemode",
-        description: "Run a Lua script that calls tools (tools_read(path), tools_write(path,content), tools_edit(path,old,new), tools_bash(cmd), tools_grep(pattern), tools_find(pattern), tools_ls(path)), persists values with store(key,value)/load(key), discovers functions with tools_search(query), calls any connected MCP/extension tool with tool_call(name, args_json) (also call_tool / tools.call / api.call), uses the tools.* table / api object aliases, and emits output with text(v). Only the output reaches you.",
-        parameters_json: "{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\"}},\"required\":[\"code\"]}",
-        grammar: "start: options_source | plain_source\noptions_source: OPTIONS_LINE NEWLINE SOURCE\nplain_source: SOURCE\n\nOPTIONS_LINE: /[ \t]*\\/\\/ @options:[^\\r\\n]*/\nNEWLINE: /\\r?\\n/\nSOURCE: /[\\s\\S]+/\n",
+        description: SCRIPT_DESCRIPTION,
+        parameters_json: "{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\",\"description\":\"Raw Lua source.\"}},\"required\":[\"code\"]}",
+        grammar: "start: options_source | plain_source\noptions_source: OPTIONS_LINE NEWLINE SOURCE\nplain_source: SOURCE\n\nOPTIONS_LINE: /[ \t]*(--|\\/\\/) @options:[^\\r\\n]*/\nNEWLINE: /\\r?\\n/\nSOURCE: /[\\s\\S]+/\n",
     }
 }
 
@@ -149,12 +137,25 @@ pub struct UiState {
     rpc_steering: Vec<str> = [],
     rpc_follow: Vec<str> = [],
     rpc_follow_all: bool = false,
+    /// The session of the turn that is running, which the run writes as it goes.
+    journal: bloodpie.cli.Journal = bloodpie.cli.Journal { on: false },
     rpc_compacting: bool = false,
     rpc_ack: str = "",
     rpc_answers: Vec<str> = [],
     seq: u64 = 0,
     question: str = "",
     answer: Option<str> = .None,
+    /// While a script's tool calls run: the id of the script's own call.
+    nested_parent: str = "",
+    /// What scripts stored that the session file may not hold yet, as
+    /// `(session file, data of a codemode-store entry)`, oldest first.
+    script_store: Vec<(str, str)> = [],
+    /// Providers the host knows to have credentials beyond the stored logins,
+    /// such as a key in an environment variable. `models.getAvailableOfType`
+    /// in scripts counts them.
+    credentialed: Vec<str> = [],
+    /// Extension VMs and what they share with the session (`bloodpie.extrt`).
+    hub: bloodpie.extrt.Hub = bloodpie.extrt.Hub {},
 }
 
 /// Prompt text for terminal/TUI presentation of a dialog.
@@ -242,7 +243,7 @@ pub fn ui_present(ui: std.sync.Shared<std.sync.Mutex<UiState>>, notes: std.sync.
         } else if method == "set_editor_text" {
             ",\"text\":\"${bloodpie.rpc.esc(a.clone())}\""
         } else if method == "notify" {
-            ",\"message\":\"${bloodpie.rpc.esc(a.clone())}\",\"notifyType\":\"info\""
+            ",\"message\":\"${bloodpie.rpc.esc(a.clone())}\",\"notifyType\":\"${if b == "warning" || b == "error" { b.clone() } else { "info" }}\""
         } else { "" }
         let _sent: Option<()> = try std.sys.Stdio.write_out("{\"type\":\"extension_ui_request\",\"id\":\"ui-$id\",\"method\":\"$method\"$extra}\n")
     } else if mode == "tui" {
@@ -252,7 +253,7 @@ pub fn ui_present(ui: std.sync.Shared<std.sync.Mutex<UiState>>, notes: std.sync.
         if method == "set_editor_text" { bloodpie.ai.Deltas.event("ui_editor_text", a.clone()) }
         if method == "setHeader" { bloodpie.ai.Deltas.event("ui_header", a.clone()) }
         if method == "setFooter" { bloodpie.ai.Deltas.event("ui_footer", a.clone()) }
-        if method == "notify" { std.sync.Shared.with_mutex<Vec<str>, ()>(notes, { mut v => v.push(move a.clone()) }) }
+        if method == "notify" { std.sync.Shared.with_mutex<Vec<str>, ()>(notes, { mut v => v.push(move notify_text(a.clone(), b.clone())) }) }
     } else if mode == "term" {
         if method == "setTitle" {
             let _t: Option<()> = try std.sys.Stdio.write_out("\u{1B}]2;$a\u{07}")
@@ -263,11 +264,16 @@ pub fn ui_present(ui: std.sync.Shared<std.sync.Mutex<UiState>>, notes: std.sync.
         } else if method == "set_editor_text" {
             let _t: Option<()> = try std.sys.Stdio.write_out("(editor text: $a)\n")
         } else {
-            std.sync.Shared.with_mutex<Vec<str>, ()>(notes, { mut v => v.push(move a.clone()) })
+            std.sync.Shared.with_mutex<Vec<str>, ()>(notes, { mut v => v.push(move if method == "notify" { notify_text(a.clone(), b.clone()) } else { a.clone() }) })
         }
     } else {
-        std.sync.Shared.with_mutex<Vec<str>, ()>(notes, { mut v => v.push(move if method == "setStatus" { "status $a: $b".clone() } else if method == "setWidget" { b.clone() } else { a.clone() }) })
+        std.sync.Shared.with_mutex<Vec<str>, ()>(notes, { mut v => v.push(move if method == "setStatus" { "status $a: $b".clone() } else if method == "setWidget" { b.clone() } else if method == "notify" { notify_text(a.clone(), b.clone()) } else { a.clone() }) })
     }
+}
+
+/// A notification as one line of text: warnings and errors say what they are.
+fn notify_text(message: str, kind: str) -> str {
+    if kind == "warning" || kind == "error" { "$kind: $message" } else { message.clone() }
 }
 
 /// Pending TUI dialog prompt ("" when no dialog is waiting).
@@ -379,6 +385,15 @@ fn ui_read_raw(ui: std.sync.Shared<std.sync.Mutex<UiState>>) -> str needs { std.
 /// Blocking dialog request/response over the shared line source. RPC mode
 /// speaks Pi's extension_ui_request/response JSON; terminal mode prompts.
 pub fn ui_dialog(ui: std.sync.Shared<std.sync.Mutex<UiState>>, method: str, title: str, message: str, options: Vec<str>) -> str needs { std.sys.Stdio, std.sys.Clock, bloodpie.ai.Deltas } {
+    ui_ask(ui, method, title, message, options, 0).0
+}
+
+/// A dialog that also says whether it was answered: (answer, answered).
+/// Unanswered means cancelled, timed out, or no interface to ask in.
+/// `timeout_ms` above zero gives up after that long (Pi dialog `timeout`):
+/// over RPC the request carries it and the wait ends while a run is active,
+/// the terminal app stops waiting; a typed line in the REPL cannot time out.
+pub fn ui_ask(ui: std.sync.Shared<std.sync.Mutex<UiState>>, method: str, title: str, message: str, options: Vec<str>, timeout_ms: u64) -> (str, bool) needs { std.sys.Stdio, std.sys.Clock, bloodpie.ai.Deltas } {
     let mode = ""
     let id: u64 = 0
     std.sync.Shared.with_mutex<UiState, ()>(ui, { mut st => mode = st.mode.clone(); st.seq += 1; id = st.seq })
@@ -395,9 +410,11 @@ pub fn ui_dialog(ui: std.sync.Shared<std.sync.Mutex<UiState>>, method: str, titl
         } else if method == "editor" {
             if message.is_empty() { "" } else { ",\"prefill\":\"${bloodpie.rpc.esc(message.clone())}\"" }
         } else { "" }
-        let _sent: Option<()> = try std.sys.Stdio.write_out("{\"type\":\"extension_ui_request\",\"id\":\"ui-$id\",\"method\":\"$method\",\"title\":\"${bloodpie.rpc.esc(title.clone())}\"$extra}\n")
+        let limit = if timeout_ms > 0 && method != "editor" { ",\"timeout\":$timeout_ms" } else { "" }
+        let _sent: Option<()> = try std.sys.Stdio.write_out("{\"type\":\"extension_ui_request\",\"id\":\"ui-$id\",\"method\":\"$method\",\"title\":\"${bloodpie.rpc.esc(title.clone())}\"$extra$limit}\n")
+        let waited_ms: u64 = 0
         loop (guard: u64 = 0) {
-            if guard > 64 { return "" }
+            if guard > 64 { return ("", false) }
             // During an operation only the watcher may read stdin. Never hold
             // the mutex while waiting for a response or cancellation.
             let waiting = false
@@ -413,27 +430,33 @@ pub fn ui_dialog(ui: std.sync.Shared<std.sync.Mutex<UiState>>, method: str, titl
                     first
                 }
             })
-            if waiting { std.sys.Clock.sleep(std.time.millis(5)); continue(guard) }
-            if line.is_empty() { return "" }
+            if waiting {
+                if timeout_ms > 0 && waited_ms >= timeout_ms { return ("", false) }
+                std.sys.Clock.sleep(std.time.millis(5))
+                waited_ms += 5
+                continue(guard)
+            }
+            if line.is_empty() { return ("", false) }
             if line.contains("\"extension_ui_response\"") && line.contains("\"ui-$id\"") {
-                if line.contains("\"cancelled\":true") { return "" }
+                if line.contains("\"cancelled\":true") { return ("", false) }
                 if method == "confirm" {
-                    return if line.contains("\"confirmed\":true") { "true" } else { "false" }
+                    return (if line.contains("\"confirmed\":true") { "true" } else { "false" }, true)
                 }
-                return bloodpie.tools.json_str(line.clone(), "value")
+                return (bloodpie.tools.json_str(line.clone(), "value"), true)
             }
             std.sync.Shared.with_mutex<UiState, ()>(ui, { mut st => st.backlog.push(move line.clone()) })
             continue(guard + 1)
         }
-        ""
+        ("", false)
     } else if mode == "tui" {
         let prompt = ui_prompt_text(method.clone(), title.clone(), message.clone(), options.clone())
         std.sync.Shared.with_mutex<UiState, ()>(ui, { mut st => st.question = prompt.clone(); st.answer = .None })
         bloodpie.ai.Deltas.event("extension_ui", prompt.clone())
         if method == "editor" && !message.is_empty() { bloodpie.ai.Deltas.event("ui_editor_text", message.clone()) }
         let found: Vec<str> = []
+        let rounds: u64 = if timeout_ms > 0 { timeout_ms / 50 + 1 } else { 6000 }
         loop (guard: u64 = 0) {
-            if guard > 6000 { break }
+            if guard > rounds { break }
             std.sync.Shared.with_mutex<UiState, ()>(ui, { mut st =>
                 match st.answer.clone() {
                     .Some(a) => { found.push(move a); st.answer = .None; st.question = "" },
@@ -445,24 +468,25 @@ pub fn ui_dialog(ui: std.sync.Shared<std.sync.Mutex<UiState>>, method: str, titl
             continue(guard + 1)
         }
         std.sync.Shared.with_mutex<UiState, ()>(ui, { mut st => st.question = "" })
+        let answered = !found.is_empty()
         let ans = (found.get_cloned(0) ?? "").trim().clone()
         if method == "confirm" {
-            if ans == "y" || ans == "yes" { "true" } else { "false" }
-        } else { ans }
+            (if ans == "y" || ans == "yes" { "true" } else { "false" }, answered)
+        } else { (ans, answered) }
     } else if mode == "term" {
         if method == "confirm" {
             let _p: Option<()> = try std.sys.Stdio.write_out("$title $message [y/N] ")
             let ans = ui_read_raw(ui).trim().clone()
-            if ans == "y" || ans == "yes" { "true" } else { "false" }
+            (if ans == "y" || ans == "yes" { "true" } else { "false" }, true)
         } else if method == "select" {
             let _p: Option<()> = try std.sys.Stdio.write_out("$title (options: ${std.text.join(options.clone(), ", ")}) > ")
-            ui_read_raw(ui).trim().clone()
+            (ui_read_raw(ui).trim().clone(), true)
         } else {
             let _p: Option<()> = try std.sys.Stdio.write_out("$title > ")
-            ui_read_raw(ui).trim().clone()
+            (ui_read_raw(ui).trim().clone(), true)
         }
     } else {
-        ""
+        ("", false)
     }
 }
 
@@ -519,10 +543,44 @@ pub struct ToolBridge {
     agent_root: str = "",
     providers: Vec<str> = [],
     images_out: Vec<(str, str)> = [],
+    /// A script the model wrote (`run_script`): the id of its `codemode` call
+    /// and the tools it may call. Extension code leaves these unset.
+    call_id: str = "",
+    catalog: Vec<bloodpie.ai.ToolDecl> = [],
+    /// Set by the agent when the turn is aborted. `stop` says why the host
+    /// ended the script: "aborted", "timeout", "exit" or "output".
+    abort: bool = false,
+    stop: str = "",
+    /// Monotonic time after which the script is out of time; 0 is no limit.
+    deadline: u64 = 0,
+    seq: u64 = 0,
+    arg_bytes: u64 = 0,
+    /// The script's tool calls as `(name, status)` and as rows of the result's details.
+    calls: Vec<(str, str)> = [],
+    call_rows: Vec<str> = [],
+    /// The script's output so far as `(kind, text)`: "text", "console", or
+    /// "image" with an index into `images_out`; and its size in characters.
+    items: Vec<(str, str)> = [],
+    out_chars: u64 = 0,
+    /// The session file whose entries hold the script store, whether the store
+    /// was read from it yet, and this script's writes as `(key, JSON, deleted)`.
+    session_file: str = "",
+    /// The namespaces the script's tools belong to: the MCP servers.
+    namespaces: Vec<ScriptNamespace> = [],
+    /// Whether scripts have `models`; how many model calls the script made;
+    /// and how many images they returned.
+    models: bool = true,
+    model_calls: u64 = 0,
+    generated_images: u64 = 0,
+    store_loaded: bool = false,
+    store_writes: Vec<(str, str, bool)> = [],
 }
 
 /// Record one nested tool call (Pi NestedToolCalls; bounded at 64).
 pub fn record_nested(bridge: std.sync.Shared<std.sync.Mutex<ToolBridge>>, name: str, args_json: str, ok: bool, started_ns: i64, ended_ns: i64, error: str = "") {
+    // A script's tool calls are recorded one by one, by `nested_answer`, and
+    // its model calls by the script side, which knows how they ended.
+    if name == BATCH || name == "__classify__" || name == "__generate_images__" { return }
     std.sync.Shared.with_mutex<ToolBridge, ()>(bridge, { mut b =>
         if b.nested.len() >= 64 { b.nested_complete = false; return }
         let seq = b.nested.len() + 1
@@ -537,6 +595,7 @@ pub layer ToolsHost(out: std.sync.Shared<std.sync.Mutex<Vec<str>>>, cwd: str, st
     fn call(name: str, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
         let argv: Vec<lua.Value> = []
         for a in args { argv.push(move a.clone()) }
+        if name.starts_with("__cm_") { return script_host(name, argv, bridge, store, ui)? }
         if name == "ui_confirm" {
             let ans = ui_dialog(ui, "confirm", arg(argv.clone(), 0), arg(argv.clone(), 1), [])
             return [lua.Value.Bool(ans == "true")]
@@ -814,7 +873,7 @@ pub fn run_bridged(move bridge: std.sync.Shared<std.sync.Mutex<ToolBridge>>, mov
     let cwd = ""
     std.sync.Shared.with_mutex<ToolBridge, ()>(bridge, { mut b => code = b.code.clone(); cwd = b.cwd.clone() })
     let r = run_script(code, cwd, ui.share(), .Some(bridge.share()))
-    std.sync.Shared.with_mutex<ToolBridge, ()>(bridge, { mut b => b.result = r.text.clone(); b.is_error = r.is_error; for d in r.appended { b.appended.push(move d.clone()) }; b.done = true })
+    std.sync.Shared.with_mutex<ToolBridge, ()>(bridge, { mut b => b.result = r.text.clone(); b.is_error = r.is_error; for d in r.appended { b.appended.push(move d.clone()) }; if !r.details.is_empty() { b.details = r.details.clone() }; b.done = true })
     std.sync.Shared.release_mutex(move bridge)
 }
 
@@ -1019,80 +1078,4 @@ pub fn bridge_usage(bridge: std.sync.Shared<std.sync.Mutex<ToolBridge>>) -> bloo
         u.cost_in_micro = b.usage_cost_in; u.cost_out_micro = b.usage_cost_out
     })
     u
-}
-
-pub fn run_script(code: str, cwd: str, move ui: std.sync.Shared<std.sync.Mutex<UiState>>, move bridge_in: Option<std.sync.Shared<std.sync.Mutex<ToolBridge>>> = .None, home: str = "") -> bloodpie.tools.Result needs { std.sys.Fs, std.sys.Process, std.sys.Stdio , std.sys.Clock, bloodpie.ai.Deltas} {
-    defer std.sync.Shared.release_mutex(move ui)
-    let bridge: std.sync.Shared<std.sync.Mutex<ToolBridge>> = match bridge_in {
-        .Some(b) => { let s2 = b.share(); std.sync.Shared.release_mutex(move b); s2 },
-        .None => std.sync.Shared.new_mutex(ToolBridge {}),
-    }
-    defer std.sync.Shared.release_mutex(move bridge)
-    if !home.is_empty() { std.sync.Shared.with_mutex<ToolBridge, ()>(bridge, { mut b => b.agent_root = home.clone() }) }
-    let out = std.sync.Shared.new_mutex<Vec<str>>([])
-    defer std.sync.Shared.release_mutex(move out)
-    let store = std.sync.Shared.new_mutex<Vec<(str, str)>>(load_store(cwd.clone()))
-    defer std.sync.Shared.release_mutex(move store)
-    let vm = lua.Vm.with_limits(lua.Limits { max_steps: 2_000_000 }) catch { _ => return bloodpie.tools.Result { text: "codemode: vm init failed", is_error: true } }
-    register_all(mut vm)
-    let notes = std.sync.Shared.new_mutex<Vec<str>>([])
-    defer std.sync.Shared.release_mutex(move notes)
-    let appended = appended_box()
-    defer std.sync.Shared.release_mutex(move appended)
-    let result = provide { ToolsHost(out, cwd.clone(), store, notes, ui, bridge, appended) , std.sys.SystemStdio } {
-        try vm.eval_with_host("${prelude()}$code")
-    }
-    let entries: Vec<(str, str)> = []
-    std.sync.Shared.with_mutex<Vec<(str, str)>, ()>(store, { mut v => for e in v { entries.push(move e.clone()) } })
-    save_store(cwd.clone(), entries)
-    let items: Vec<str> = []
-    std.sync.Shared.with_mutex<Vec<str>, ()>(out, { mut v => for s in v { items.push(move s.clone()) } })
-    std.sync.Shared.with_mutex<Vec<str>, ()>(notes, { mut v => for s in v { items.push(move "[ui] $s".clone()) } })
-    let drafts = take_appended(appended)
-    let nested_recs: Vec<str> = []
-    let nested_done = true
-    let det_out = ""
-    std.sync.Shared.with_mutex<ToolBridge, ()>(bridge, { mut b => for d in b.nested { nested_recs.push(move d.clone()) }; nested_done = b.nested_complete; det_out = b.details.clone() })
-    let usage_out = bridge_usage(bridge)
-    let images_out2 = bridge_images(bridge)
-    match result {
-        .Ok(v) => {
-            let ret = stringify(v.clone())
-            if !ret.is_empty() { items.push(move ret) }
-            bloodpie.tools.Result { text: frame_result(true, 0, std.text.join(items, "\n")), appended: drafts, nested_calls: nested_recs, nested_complete: nested_done, details: det_out, usage: usage_out, images: images_out2 }
-        },
-        .Err(e) => bloodpie.tools.Result { text: frame_result(false, 0, "${std.text.join(items, "\n")}\nScript error: ${e.message}"), is_error: true, appended: drafts, nested_calls: nested_recs, nested_complete: nested_done, details: det_out, usage: usage_out, images: images_out2 },
-    }
-}
-
-test "codemode contract" {
-    assert options_line("// @options: {\"timeout_ms\": 60000}\ncode") == "{\"timeout_ms\": 60000}"
-    assert options_line("code") == ""
-    assert frame_result(true, 12, "out") == "Script completed (12ms)\nout"
-}
-
-test "codemode runs lua tools" {
-    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Fixed, bloodpie.ai.NoDeltas, bloodpie.ai.FauxClassifier } {
-        std.sys.write_text("/a.txt", "lua-was-here")?
-        let r = run_script("local s = tools_read('/a.txt'); text('got:' .. s); return 'done'", "/", ui_new(""))
-        assert !r.is_error
-        assert r.nested_calls.len() == 1
-        assert r.nested_calls[0].contains("\"name\":\"read\"")
-        assert r.nested_calls[0].contains("\"status\":\"ok\"")
-        assert r.text.contains("got:lua-was-here")
-        assert r.text.contains("done")
-        let num = run_script("text(6 * 7)", "/", ui_new(""))
-        assert num.text.contains("42")
-        let bad = run_script("error('boom')", "/", ui_new(""))
-        assert bad.is_error
-        assert bad.text.contains("Script failed")
-        let put = run_script("store('k', 'persisted-7')", "/", ui_new(""))
-        assert !put.is_error
-        let got = run_script("text('loaded=' .. load('k'))", "/", ui_new(""))
-        assert got.text.contains("loaded=persisted-7")
-        let via_table = run_script("local s = tools.read('/a.txt'); api.text('tbl:' .. s)", "/", ui_new(""))
-        assert via_table.text.contains("tbl:lua-was-here")
-        let found = run_script("text(tools_search('persist'))", "/", ui_new(""))
-        assert found.text.contains("store(key, value)")
-    }
 }

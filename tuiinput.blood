@@ -17,13 +17,166 @@ pub fn key_name(s: State, id: str) -> str { s.keys.display(id) }
 /// `updatePendingMessagesDisplay`): a blank row, one row for each message and
 /// the key that brings them back. Empty with nothing queued.
 pub fn pending_lines(s: State) -> Vec<str> {
-    let out: Vec<str> = []
+    let out = shell_lines(s)
     if s.steering.is_empty() && s.followups.is_empty() { return out }
     out.push(move "")
-    for m in s.steering { out.push(move "Steering: ${queued_line(m)}") }
-    for m in s.followups { out.push(move "Follow-up: ${queued_line(m)}") }
+    for m in s.steering { out.push(move "Steering: ${queued_line(bloodpie.resources.display_text(m))}") }
+    for m in s.followups { out.push(move "Follow-up: ${queued_line(bloodpie.resources.display_text(m))}") }
     out.push(move "↳ ${s.keys.display("app.message.dequeue")} to edit all queued messages")
     out
+}
+
+/// Appends the last lines of `text` (at most 8, skipping any header row when
+/// `from` is 1), noting how many earlier lines were omitted.
+priv fn append_tail(mut out: Vec<str>, text: str, from_row: u64) {
+    let rows = text.trim_end().split("\n")
+    let start = if rows.len() > from_row + 8 { rows.len() - 8 } else { from_row }
+    if start > from_row { out.push(move "… ${start - from_row} earlier lines") }
+    for i in start..rows.len() { out.push(move rows[i].clone()) }
+}
+
+/// The `!commands` run beside the agent, as the pending area shows them (Pi
+/// puts their blocks there while a reply streams): the one running (with its
+/// output as it arrives), and those that have ended with the end of what they
+/// printed. They join the transcript when the turn is over.
+pub fn shell_lines(s: State) -> Vec<str> {
+    let out: Vec<str> = []
+    for done in s.shell_done {
+        out.push(move "")
+        let rows = done.0.split("\n")
+        out.push(move rows[0].clone())
+        append_tail(mut out, done.0, 1)
+    }
+    if s.shell_at == "side" || (s.shell_at == "main" && !s.shell_live.is_empty()) {
+        out.push(move "")
+        out.push(move "$$ ${shell_typed(s.shell_cmd)}")
+        if !s.shell_live.is_empty() { append_tail(mut out, s.shell_live, 0) }
+        // The interrupt key stops the reply first, and the command once no reply runs.
+        let key = s.keys.display("app.interrupt")
+        out.push(move if s.busy || key.is_empty() { "Running…" } else { "Running… ($key to cancel)" })
+    }
+    out
+}
+
+/// The command of a `!command` or `!!command` line.
+priv fn shell_typed(text: str) -> str {
+    let from: u64 = if text.starts_with("!!") { 2 } else if text.starts_with("!") { 1 } else { 0 }
+    text[from..text.len()].trim().clone()
+}
+
+/// True, with a line saying so, when a `!command` is already running (Pi:
+/// one at a time; the text typed stays in the editor).
+fn shell_busy(mut s: State) -> bool {
+    if s.shell_at.is_empty() { return false }
+    let key = s.keys.display("app.interrupt")
+    s.lines.push(move "(A bash command is already running. Press ${if key.is_empty() { "the interrupt key" } else { key }} to cancel it first.)")
+    true
+}
+
+/// True when the output of a `!command` ends in the note of a failure or a
+/// stop: "(exit N)" or "(cancelled)", which a note on cut output may follow.
+fn shell_failed(output: str) -> bool {
+    let rows = output.trim_end().split("\n")
+    let n = rows.len()
+    for back in 1..3 {
+        if back > n { break }
+        let row = rows[n - back].trim()
+        if row == "(cancelled)" || (row.starts_with("(exit ") && row.ends_with(")")) { return true }
+        if !row.starts_with("Output truncated") { break }
+    }
+    false
+}
+
+/// One `!command` for the runner that works beside the agent.
+pub struct ShellJob { text: str, shell: str, home: str, agent_root: str, trusted: bool, cancel: std.tasks.CancelSource }
+
+/// Forwards only `bash_execution_update` chunks from a running `!command` so
+/// nothing an extension's `on_user_bash` hook emits leaks into a live reply.
+layer ShellLiveDeltas(sink: std.sync.Shared<std.sync.Mutex<std.sync.Sink<Msg>>>, waker: terminal.Waker): bloodpie.ai.Deltas needs { terminal.TermWakeSys } {
+    fn delta(_text: str) {}
+    fn event(kind: str, text: str) {
+        if kind == "bash_execution_update" {
+            send_msg(sink, move Msg.ShellChunk { text: text.clone() })
+            let _woke = waker.wake()
+        }
+    }
+}
+
+/// Runs `!commands` while the worker is busy with a reply, one at a time,
+/// and reports each with `Msg.ShellDone`. Nothing it does reaches the reply
+/// that is streaming. Ends when its channel is closed.
+fn shell_runner(jobs: std.sync.Channel<ShellJob>, inbox: std.sync.Shared<std.sync.Mutex<std.sync.Sink<Msg>>>, waker: terminal.Waker, launch: bloodpie.cli.Args) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, terminal.TermWakeSys } {
+    loop {
+        let .Ok(item) = try std.sync.Channel.recv(jobs) else { break }
+        let ShellJob { text, shell, home, agent_root, trusted, cancel } = item
+        let ran: Option<(str, bloodpie.ai.Message)> = .None
+        // The stop key cancels `cancel`; the command stops with its task scope.
+        let finished = std.tasks.CancelSource.new()
+        provide { ShellLiveDeltas(inbox, waker) } {
+            let exts = bloodpie.cli.launch_exts(launch, agent_root.clone(), home.clone(), ".", trusted)
+            let prefix = bloodpie.tools.shell_prefix_in(agent_root.clone())
+            scope {
+                let control = std.tasks.scope_token()
+                scope {
+                    let watcher = fork { watch_interrupt(cancel.share(), finished.share(), control) }
+                    ran = try run_shell(exts, text, shell, prefix, true)
+                    finished.cancel()
+                    std.tasks.Task.join_ok(move watcher); ()
+                }
+            }
+        }
+        std.tasks.CancelSource.close(move finished)
+        std.tasks.CancelSource.close(move cancel)
+        match move ran {
+            .Some(done) => send_msg(inbox, move Msg.ShellDone { shown: done.0.clone(), records: [done.1.clone()] }),
+            .None => send_msg(inbox, move Msg.ShellDone { shown: "error: the command could not be run: ${shell_typed(text)}", records: [] }),
+        }
+        let _woke = waker.wake()
+    }
+}
+
+/// Hands a command typed while the agent works to the side runner, and
+/// passes on a wish to stop the one it has. Called by the screen loop, which
+/// holds the runner's channel. True when the screen has something new to show.
+fn shell_post(mut s: State, side: std.sync.Sink<ShellJob>, stop: std.sync.Shared<std.sync.Mutex<std.tasks.CancelSource>>) -> bool needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } {
+    if s.shell_stop {
+        s.shell_stop = false
+        std.sync.Shared.with_mutex<std.tasks.CancelSource, ()>(stop, { mut src => src.cancel() })
+    }
+    if s.shell_wanted.is_empty() { return false }
+    let text = s.shell_wanted.clone()
+    s.shell_wanted = ""
+    let job = ShellJob { text, shell: bloodpie.tools.shell_for_bash(), home: s.home.clone(), agent_root: s.agent_root.clone(), trusted: s.trusted, cancel: reset_cancel(stop) }
+    match side.try_send(move job) {
+        .Ok(_) => false,
+        .Err(.Full { item }) => { let ShellJob { cancel: c1, .. } = item; std.tasks.CancelSource.close(move c1); s.shell_at = ""; s.lines.push(move "error: the command runner is busy; retry shortly"); true },
+        .Err(.Closed { item }) => { let ShellJob { cancel: c2, .. } = item; std.tasks.CancelSource.close(move c2); s.shell_at = ""; s.lines.push(move "error: the command runner is unavailable"); true },
+    }
+}
+
+/// Adds the commands that ended beside a turn to the conversation, once no
+/// turn is running (Pi `_flushPendingBashMessages`): the transcript, the
+/// history the model sees, and the session file.
+fn shell_keep(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
+    if s.busy || s.shell_done.is_empty() { return }
+    let ended = s.shell_done.clone()
+    s.shell_done = []
+    for done in ended {
+        s.lines.push(move done.0.clone())
+        for record in done.1 {
+            s.history.push(move record.clone())
+            // A session not yet on disk is written whole by the next turn.
+            let .Some(records) = records_on_disk(s.session_file, s.revision, s.unsaved) else { continue }
+            let had = records.len()
+            records.push(move record_of(record.clone(), "$had", bloodpie.cli.last_entry_id(records), ""))
+            if !extend_session(s.session_file.clone(), mut records, had, s.session_name.clone(), mut s.revision, s.leaf.clone()) {
+                s.unsaved = true
+                s.lines.push(move "error: Session changed or not writable. Use /clone to preserve this conversation.")
+            } else {
+                s.leaf = ""
+            }
+        }
+    }
 }
 
 /// A queued message on one row: its first line, and a mark when there is more.
@@ -208,6 +361,21 @@ fn history_from(mut s: State, entries: Vec<bloodpie.session.Entry>, upto: u64) {
 /// True while a `!command` is being typed (Pi `isBashMode`).
 fn bash_mode(text: str) -> bool { text.trim_start().starts_with("!") }
 
+/// The colour of the editor's border: the theme's shell colour while a
+/// `!command` is being typed (Pi `updateEditorBorderColor`), else the accent.
+/// A focused box is drawn in the screen theme's focus colour, so the screen
+/// loop sets that.
+fn editor_edge(s: State) -> tui.Color { if s.edge_bash { theme_fg(s, "bashMode", "success") } else { theme_fg(s, "accent") } }
+
+/// True when what is typed has become a `!command`, or stopped being one,
+/// since the border was last coloured.
+fn edge_changed(mut s: State) -> bool {
+    let now = bash_mode(s.input.text())
+    if now == s.edge_bash { return false }
+    s.edge_bash = now
+    true
+}
+
 /// The completion list as it shows now: none once it was closed for this text.
 fn ac_listed(s: State) -> Vec<(str, str)> {
     if !s.ac_closed.is_empty() && s.ac_closed == s.input.text() {
@@ -264,15 +432,34 @@ priv fn typed_char(ev: terminal.Event) -> Option<str> {
 /// Takes `text`, sent while the agent works, into the queue: a steering
 /// message, which the model sees when its current step ends, or with the
 /// follow-up key a message for when it is done.
-fn queue_message(mut s: State, text: str, steer_box: std.sync.Shared<std.sync.Mutex<Vec<str>>>) -> tui.Action {
+fn queue_message(mut s: State, text: str, steer_box: std.sync.Shared<std.sync.Mutex<Vec<str>>>, expanded: bool = false) -> tui.Action {
     s.input.clear()
     s.ed.sent()
-    // A `!command` is not for the model: it runs when the reply is done.
-    if s.follow_next || is_shell_command(text) {
-        s.followups.push(move text.clone())
+    // A `!command` is not for the model. It runs at once beside the reply
+    // where there is a runner for it, and else when the reply is done.
+    // Expanded template/skill text starting with `!` is plain prompt text.
+    if !expanded && is_shell_command(text) && s.side_runner {
+        s.shell_wanted = text.clone()
+        s.shell_cmd = text.clone()
+        s.shell_live = ""
+        s.shell_at = "side"
         return .Redraw
     }
+    if s.follow_next || (!expanded && is_shell_command(text)) {
+        if s.followup_as_text.len() != s.followups.len() {
+            s.followup_as_text.clear()
+            while s.followup_as_text.len() < s.followups.len() { s.followup_as_text.push(false) }
+        }
+        s.followups.push(move text.clone())
+        s.followup_as_text.push(expanded)
+        return .Redraw
+    }
+    if s.steer_as_text.len() != s.steering.len() {
+        s.steer_as_text.clear()
+        while s.steer_as_text.len() < s.steering.len() { s.steer_as_text.push(false) }
+    }
     s.steering.push(move text.clone())
+    s.steer_as_text.push(expanded)
     if !s.steer_wait { std.sync.Shared.with_mutex<Vec<str>, ()>(steer_box, { mut v => v.push(move text.clone()) }) }
     .Redraw
 }
@@ -282,8 +469,10 @@ fn queue_message(mut s: State, text: str, steer_box: std.sync.Shared<std.sync.Mu
 priv fn steering_taken(mut s: State, left: u64) {
     while s.steering.len() > left {
         let taken = s.steering[0].clone()
+        let marked = s.steer_as_text.len() == s.steering.len()
         s.steering = s.steering.slice(1, s.steering.len())
-        s.lines.push(move "you: $taken")
+        if marked { s.steer_as_text = s.steer_as_text.slice(1, s.steer_as_text.len()) } else { s.steer_as_text.clear() }
+        put_sent(mut s, taken)
     }
 }
 
@@ -322,7 +511,9 @@ fn restore_queue(mut s: State, steer_box: std.sync.Shared<std.sync.Mutex<Vec<str
     if many == 0 { return 0 }
     let text = bloodpie.tuiedit.restored(s.steering, s.followups, s.input.text().clone())
     s.steering.clear()
+    s.steer_as_text.clear()
     s.followups.clear()
+    s.followup_as_text.clear()
     set_input(mut s, text)
     many
 }
@@ -336,11 +527,15 @@ fn send_queued(mut s: State, act: tui.Action, work_sink: std.sync.Sink<Work>, ca
     if s.busy || (s.steering.is_empty() && s.followups.is_empty()) { return act }
     let settings = bloodpie.config.load_settings(s.home.clone())
     let next = ""
+    let as_text = false
     if !s.steering.is_empty() {
         // What is still in the box starts the next turn instead of waiting in it.
         std.sync.Shared.with_mutex<Vec<str>, ()>(steer_box, { mut v => v.clear() })
+        let marked = s.steer_as_text.len() == s.steering.len()
+        as_text = marked && (s.steer_as_text.get_cloned(0) ?? false)
         next = s.steering[0].clone()
         s.steering = s.steering.slice(1, s.steering.len())
+        if marked { s.steer_as_text = s.steer_as_text.slice(1, s.steer_as_text.len()) } else { s.steer_as_text.clear() }
         if one_at_a_time(settings.steering_mode) {
             // The rest wait for the reply to this one to begin.
             s.steer_wait = !s.steering.is_empty()
@@ -350,18 +545,31 @@ fn send_queued(mut s: State, act: tui.Action, work_sink: std.sync.Sink<Work>, ca
             std.sync.Shared.with_mutex<Vec<str>, ()>(steer_box, { mut v => for m in rest { v.push(move m.clone()) } })
         }
     } else if one_at_a_time(settings.follow_up_mode) {
-        next = s.followups[0].clone()
-        s.followups = s.followups.slice(1, s.followups.len())
+        let taken = take_followup(mut s)
+        next = taken.0
+        as_text = taken.1
     } else {
+        let marked = s.followup_as_text.len() == s.followups.len()
+        as_text = marked && !s.followup_as_text.is_empty() && (s.followup_as_text.get_cloned(0) ?? false)
         next = std.text.join(s.followups, "\n\n")
         s.followups.clear()
+        s.followup_as_text.clear()
     }
     let draft = s.input.text().clone()
     let caret = s.input.caret()
     let recall = s.recall
     let kept = s.draft.clone()
-    s.input.set_text(move next)
-    let action = enqueue_or_submit(mut s, work_sink, cancel_box, steer_box, ui_box)
+    // Expanded template/skill text goes straight to the model, never re-read
+    // as a slash or `!` command; plain queued text keeps its command path.
+    let action = if as_text {
+        send_text(mut s, next, true, work_sink, cancel_box, steer_box, ui_box)
+    } else {
+        s.input.set_text(move next)
+        s.queue_sending = true
+        let act2 = enqueue_or_submit(mut s, work_sink, cancel_box, steer_box, ui_box)
+        s.queue_sending = false
+        act2
+    }
     bloodpie.tuiedit.place(mut s.input, draft, caret)
     s.recall = recall
     s.draft = kept
@@ -407,6 +615,11 @@ fn key_interrupt(mut s: State, cancel_box: std.sync.Shared<std.sync.Mutex<std.ta
         let _many = restore_queue(mut s, steer_box)
         std.sync.Shared.with_mutex<std.tasks.CancelSource, ()>(cancel_box, { mut src => src.cancel() })
         s.stopping = true
+        return .Redraw
+    }
+    // With no reply to stop, a command running beside it is stopped (Pi `abortBash`).
+    if s.shell_at == "side" {
+        s.shell_stop = true
         return .Redraw
     }
     // Back at the end of the transcript first.
@@ -582,8 +795,11 @@ priv fn editor_step(mut s: State, ev: terminal.Event, rx: [u8], work_sink: std.s
             s.lines.push(move "(Suspend to background is not supported on Windows)")
             return .Redraw
         }
+        // The screen is left as on a quit and opened again when the shell
+        // brings the app back (`session`).
         s.handover = "suspend"
-        return .Quit
+        s.scr.reopen = true
+        return .Redraw
     }
     if s.keys.matches("app.thinking.cycle", ev) {
         let levels = bloodpie.rpc.thinking_levels(s.model.clone())
@@ -594,6 +810,7 @@ priv fn editor_step(mut s: State, ev: terminal.Event, rx: [u8], work_sink: std.s
             let nxt2 = levels.get_cloned(if at2 + 1 < levels.len() { at2 + 1 } else { 0 }) ?? "off"
             let prev_t = bloodpie.rpc.thinking_name(s.thinking)
             s.thinking = bloodpie.ai.parse_thinking(nxt2.clone()) ?? bloodpie.ai.ThinkingLevel.Off
+            note_selection(mut s)
             bloodpie.ext.emit(s.exts.clone(), "thinking_level_select", "{\"level\":\"$nxt2\",\"previousLevel\":\"$prev_t\"}", ".", .None)
             s.lines.push(move "thinking: $nxt2".clone())
         }
@@ -611,6 +828,7 @@ priv fn editor_step(mut s: State, ev: terminal.Event, rx: [u8], work_sink: std.s
             let nxt = if !found { if back { pool.len() - 1 } else { 0 } } else if back { if at == 0 { pool.len() - 1 } else { at - 1 } } else if at + 1 < pool.len() { at + 1 } else { 0 }
             let prev = "${s.model.provider}/${s.model.id}"
             s.model = pool[nxt].clone()
+            note_selection(mut s)
             bloodpie.ext.emit(s.exts.clone(), "model_select", "{\"model\":\"${s.model.provider}/${s.model.id}\",\"previousModel\":\"$prev\",\"source\":\"cycle\"}", ".", .None)
             s.lines.push(move "model: ${s.model.provider}/${s.model.id}".clone())
         }
@@ -619,11 +837,13 @@ priv fn editor_step(mut s: State, ev: terminal.Event, rx: [u8], work_sink: std.s
     if s.keys.matches("app.model.select", ev) { key_command(mut s, "/model"); return .Redraw }
     if s.keys.matches("app.tools.expand", ev) {
         s.expand_tools = !s.expand_tools
+        s.row_open.clear()
         s.view = Transcript {}
         return .Redraw
     }
     if s.keys.matches("app.thinking.toggle", ev) {
         s.hide_thinking = !s.hide_thinking
+        s.row_open.clear()
         s.view = Transcript {}
         s.lines.push(move "thinking blocks: ${if s.hide_thinking { "hidden" } else { "shown" }}".clone())
         return .Redraw
@@ -632,7 +852,8 @@ priv fn editor_step(mut s: State, ev: terminal.Event, rx: [u8], work_sink: std.s
         // The editor takes the terminal, which a window does not have.
         if s.windowed { return .Redraw }
         s.handover = "editor"
-        return .Quit
+        s.scr.reopen = true
+        return .Redraw
     }
     if s.keys.matches("app.message.copy", ev) { copy_reply(mut s); return .Redraw }
     if s.keys.matches("app.message.dequeue", ev) {
@@ -690,8 +911,11 @@ priv fn editor_step(mut s: State, ev: terminal.Event, rx: [u8], work_sink: std.s
     if s.keys.matches("tui.editor.cursorWordRight", ev) { ed_move(mut s, bloodpie.tuiedit.word_right(s.ed, text, caret)); return .Redraw }
     let plain_enter = tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev)
     let slashed = caret > 0 && text.byte(caret - 1) == 92
-    // Alt+Enter is a new line too wherever it is not the follow-up key.
-    if s.keys.matches("tui.input.newLine", ev) || tui.matches_chord(tui.chord(terminal.KEY_ENTER, terminal.MOD_ALT), ev) {
+    // Alt+Enter is a new line too wherever it is not the follow-up key. So is
+    // `CSI 13 ; 2 ~`, which some terminals send for Shift+Enter and Pi's
+    // editor takes for a new line: the driver reads those bytes as Shift+F3.
+    let old_shift_enter = tui.matches_chord(tui.chord(terminal.KEY_F1 + 2, terminal.MOD_SHIFT), ev)
+    if s.keys.matches("tui.input.newLine", ev) || tui.matches_chord(tui.chord(terminal.KEY_ENTER, terminal.MOD_ALT), ev) || old_shift_enter {
         // With Enter as the new-line key and Shift+Enter sending, a backslash
         // before Enter sends (Pi `shouldSubmitOnBackslashEnter`).
         let sends = s.keys.keys("tui.input.submit")
@@ -854,16 +1078,6 @@ pub fn completion_sync(mut s: State) needs { std.sys.Fs, std.sys.Env } {
     }
 }
 
-/// The command that opens the external editor (Pi
-/// `getExternalEditorCommand`): the `externalEditor` setting, else `$VISUAL`,
-/// else `$EDITOR`, else nano.
-fn editor_command(configured: str, visual: str, editor: str, windows: bool) -> str {
-    if !configured.trim().is_empty() { return configured.clone() }
-    if !visual.is_empty() { return visual.clone() }
-    if !editor.is_empty() { return editor.clone() }
-    if windows { "notepad" } else { "nano" }
-}
-
 /// What the editor left in its file, as the prompt takes it: without a byte
 /// order mark and without the one line break that ends the file.
 fn edited_text(raw: str) -> str {
@@ -919,17 +1133,16 @@ fn edit_outside(command: str, content: str) -> (bool, str, str) needs { std.sys.
 
 /// The terminal is in another program's hands for a while, the app's own
 /// screen being closed: the external editor (`app.editor.external`), or the
-/// shell after a suspend (`app.suspend`). Returns when the app is to draw
-/// itself again. `cursor` is the cursor colour the app sets while it runs.
-fn hand_over(mut s: State, cursor: str, track_mouse: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+/// shell after a suspend (`app.suspend`). Returns when the app is to open its
+/// screen again. `cursor` is the cursor colour the app sets while it runs, and
+/// `wheel_keys` says that it stopped the wheel from arriving as arrow keys.
+fn hand_over(mut s: State, cursor: str, wheel_keys: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
     let what = s.handover.clone()
     s.handover = ""
-    s.keys_mode = false
     // Meanwhile the terminal has its own cursor colour, wheel and title.
-    let _back: Option<()> = try std.sys.Stdio.write_out("\x1b]112\x07${if track_mouse { "" } else { "\x1b[?1007h" }}\x1b[23;0t")
+    let _back: Option<()> = try std.sys.Stdio.write_out("\x1b]112\x07${if wheel_keys { "\x1b[?1007h" } else { "" }}\x1b[23;0t")
     if what == "editor" {
-        let settings = bloodpie.config.load_settings(s.home.clone())
-        let command = editor_command(settings.external_editor, std.sys.Env.var("VISUAL") ?? "", std.sys.Env.var("EDITOR") ?? "", std.os.target() is .Windows)
+        let command = bloodpie.env.external_editor(bloodpie.config.load_settings(s.home.clone()).external_editor)
         // The editor is shown the whole text, large pastes written out.
         let done = edit_outside(command, bloodpie.tuiedit.expand(s.ed, s.input.text().clone()))
         if done.0 { set_input(mut s, done.1) } else { s.lines.push(move "(${done.1})") }
@@ -948,33 +1161,7 @@ fn hand_over(mut s: State, cursor: str, track_mouse: bool) needs { std.sys.Fs, s
         // back before the shell has had it.
         std.sys.Clock.sleep(std.time.millis(60))
     }
-    let _again: Option<()> = try std.sys.Stdio.write_out("\x1b]12;$cursor\x07${if track_mouse { "" } else { "\x1b[?1007l" }}\x1b[22;0t")
-}
-
-/// Asks the terminal, once it is the app's, to report keys as xterm's
-/// modifyOtherKeys does, so that Shift+Enter and the like are told apart where
-/// the Kitty protocol is not spoken (Pi `enableModifyOtherKeys`). It goes
-/// through the terminal's exit record, which undoes it however the app ends
-/// and repeats it after a stop.
-fn keys_mode(mut s: State) needs { std.os.Libc } {
-    if s.keys_mode { return }
-    s.keys_mode = true
-    let _code = std.os.term_exit_step_for(1, 1, b"\x1b[>4;2m", b"\x1b[>4;0m")
-}
-
-/// How long a lone Escape waits for the rest of a key (Pi
-/// `resolveEscapeTimeoutMs`): the number of milliseconds asked for, else 100
-/// over SSH, where the bytes of one key can arrive apart, else 10.
-fn esc_wait_ns(asked: str, ssh: bool) -> u64 {
-    let ms = asked.trim().parse_u64() ?? 0
-    if ms > 0 { return ms * 1000000 }
-    if ssh { 100000000 } else { 10000000 }
-}
-
-/// The wait for this terminal, from the environment.
-fn esc_wait() -> u64 needs { std.sys.Env } {
-    let asked = std.sys.Env.var("BLOODPIE_TUI_ESC_TIMEOUT") ?? std.sys.Env.var("PI_TUI_ESC_TIMEOUT") ?? ""
-    esc_wait_ns(asked, env_set("SSH_CONNECTION") || env_set("SSH_TTY"))
+    let _again: Option<()> = try std.sys.Stdio.write_out("\x1b]12;$cursor\x07${if wheel_keys { "\x1b[?1007l" } else { "" }}\x1b[22;0t")
 }
 
 /// A paste into the editor (Pi `handlePaste`): cleaned of control characters,
@@ -1580,15 +1767,9 @@ test "the clipboard's image types, copied files and shell quoting" {
     assert spaced("", 0, "/a") == "/a"
 }
 
-test "the external editor's command, what it leaves, and the wait after Escape" {
-    assert editor_command("code --wait", "vim", "vi", false) == "code --wait"
-    assert editor_command("  ", "vim", "vi", false) == "vim"
-    assert editor_command("", "", "vi", false) == "vi"
-    assert editor_command("", "", "", false) == "nano" && editor_command("", "", "", true) == "notepad"
+test "what the external editor leaves is the prompt, without the mark and the last line break" {
     assert edited_text("\u{FEFF}one\ntwo\n") == "one\ntwo"
     assert edited_text("one\n\n") == "one\n" && edited_text("") == ""
-    assert esc_wait_ns("", false) == 10000000 && esc_wait_ns("", true) == 100000000
-    assert esc_wait_ns("250", true) == 250000000 && esc_wait_ns("0", false) == 10000000 && esc_wait_ns("soon", false) == 10000000
 }
 
 test "the editor and suspend keys hand the terminal over, and not in a window" {
@@ -1606,18 +1787,21 @@ test "the editor and suspend keys hand the terminal over, and not in a window" {
         defer std.sync.Shared.release_mutex(move ubox)
         s.input.set_text(move "draft")
         let act = handle_event(mut s, key_ctrl('g'), [], sink, cbox, sbox, ubox)
-        assert act is .Quit && s.handover == "editor" && s.input.text() == "draft"
+        // The screen is to be closed and opened again around the editor.
+        assert act is .Redraw && s.handover == "editor" && s.scr.reopen && s.input.text() == "draft"
         s.handover = ""
+        s.scr.reopen = false
         if !(std.os.target() is .Windows) {
             let stop = handle_event(mut s, key_ctrl('z'), [], sink, cbox, sbox, ubox)
-            assert stop is .Quit && s.handover == "suspend"
+            assert stop is .Redraw && s.handover == "suspend" && s.scr.reopen
             s.handover = ""
+            s.scr.reopen = false
         }
         // The desktop app shares these keys and has no terminal to hand over.
         s.windowed = true
         let held = handle_event(mut s, key_ctrl('g'), [], sink, cbox, sbox, ubox)
         let kept = handle_event(mut s, key_ctrl('z'), [], sink, cbox, sbox, ubox)
-        assert !(held is .Quit) && !(kept is .Quit) && s.handover.is_empty()
+        assert !(held is .Quit) && !(kept is .Quit) && s.handover.is_empty() && !s.scr.reopen
     }
 }
 
@@ -1640,6 +1824,83 @@ test "a draft longer than the editor says how many rows are out of view" {
     assert s.ed_scroll == 0 && app.contains("↓ 6 more") && !app.contains("↑") && app.contains("row 0") && !app.contains("row 9")
     s.input.set_text(move "short")
     app.draw { mut v => draw(mut s, mut v) }
-    assert !app.contains("more") && app.contains("short")
+    assert !app.contains("↑ ") && !app.contains("↓ ") && app.contains("short")
     assert bash_mode("  !ls") && bash_mode("!!ls") && !bash_mode("say !ls") && !bash_mode("")
+    // The border changes colour once when a `!command` begins, and once when it goes.
+    let plain = editor_edge(s)
+    s.input.set_text(move "!ls")
+    assert edge_changed(mut s) && !edge_changed(mut s) && s.edge_bash
+    assert editor_edge(s).raw() != plain.raw()
+    s.input.set_text(move "ls")
+    assert edge_changed(mut s) && !s.edge_bash && editor_edge(s).raw() == plain.raw()
+}
+
+test "a !command typed while the agent works runs beside it and joins the conversation when the turn ends" {
+    provide { bloodpie.ai.Faux, bloodpie.ai.NoDeltas, std.sys.MemFs, std.sys.Process.Test, std.sys.Dns.Memory, std.sys.Poll.Test, std.sys.TlsRoots.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), std.sys.SystemEnv, std.sys.SystemStdio, bloodpie.ai.FauxClassifier, bloodpie.ai.FauxImageGen } {
+        let s = State.new()
+        let chan = std.sync.Channel.new<Work>(4)
+        defer std.sync.Channel.close_drain(move chan) { move item => { std.tasks.CancelSource.close(move item.cancel); std.sync.Shared.release_mutex(move item.steer); std.sync.Shared.release_mutex(move item.ui) } }
+        let sink = chan.sink()
+        defer std.sync.Sink.release(move sink)
+        let cbox = std.sync.Shared.new_mutex(std.tasks.CancelSource.new())
+        defer std.sync.Shared.release_mutex_with(move cbox) { move src => std.tasks.CancelSource.close(move src) }
+        let sbox = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move sbox)
+        let ubox = bloodpie.codemode.ui_new("tui")
+        defer std.sync.Shared.release_mutex(move ubox)
+        // Without a side runner (the desktop app until it starts one) the
+        // command waits for the reply to end.
+        s.busy = true
+        s.input.set_text(move "!echo later")
+        let _w = handle_event(mut s, key_press(terminal.KEY_ENTER, 0), [], sink, cbox, sbox, ubox)
+        assert s.followups.len() == 1 && s.shell_wanted.is_empty() && s.shell_at.is_empty()
+        s.followups.clear()
+        // With one it is handed over at once and shown above the editor.
+        s.side_runner = true
+        s.input.set_text(move "!echo hi")
+        let _a = handle_event(mut s, key_press(terminal.KEY_ENTER, 0), [], sink, cbox, sbox, ubox)
+        assert s.shell_wanted == "!echo hi" && s.shell_at == "side" && s.input.text().is_empty() && s.followups.is_empty() && s.steering.is_empty()
+        assert pending_lines(s) == ["", "$$ echo hi", "Running…"]
+        // One at a time: a second is refused and what was typed stays.
+        s.input.set_text(move "!ls")
+        let before = s.lines.len()
+        let _b = handle_event(mut s, key_press(terminal.KEY_ENTER, 0), [], sink, cbox, sbox, ubox)
+        assert s.input.text() == "!ls" && s.lines.len() == before + 1
+        assert s.lines[before] == "(A bash command is already running. Press Escape to cancel it first.)"
+        s.input.clear()
+        // Live output appears above the editor while the command runs.
+        s.shell_wanted = ""
+        let _chunk = step(mut s, Msg.ShellChunk { text: "hi" }, sink, cbox, sbox, ubox)
+        assert pending_lines(s) == ["", "$$ echo hi", "hi", "Running…"]
+        let ran = bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text("Ran `echo hi`")], bash_command: "echo hi", bash_output: "hi", bash_exit: 0 }
+        let lines_then = s.lines.len()
+        let _c = step(mut s, Msg.ShellDone { shown: "$$ echo hi\nhi", records: [ran] }, sink, cbox, sbox, ubox)
+        assert s.shell_at.is_empty() && s.shell_live.is_empty() && s.shell_done.len() == 1 && s.lines.len() == lines_then && s.history.is_empty()
+        assert pending_lines(s) == ["", "$$ echo hi", "hi"]
+        // The turn ends: the command follows the turn's messages.
+        let reply = bloodpie.ai.Message { role: .Assistant, content: [bloodpie.ai.Content.Text("done")] }
+        let _d = step(mut s, Msg.Done { history: [reply], compacted: 0, text: "done", tokens: 0 }, sink, cbox, sbox, ubox)
+        assert !s.busy && s.shell_done.is_empty() && pending_lines(s).is_empty()
+        assert s.history.len() == 2 && s.history[1].bash_command == "echo hi"
+        assert s.lines[s.lines.len() - 1] == "$$ echo hi\nhi"
+        // With no reply running the interrupt key stops a command still running beside it.
+        s.shell_at = "side"
+        s.shell_cmd = "!sleep 30"
+        assert pending_lines(s) == ["", "$$ sleep 30", "Running… (Escape to cancel)"]
+        let _e = handle_event(mut s, key_press(terminal.KEY_ESCAPE, 0), [], sink, cbox, sbox, ubox)
+        assert s.shell_stop
+        // What a stopped command leaves is said on its row and joins at once.
+        let stopped = bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text("Ran `sleep 30`")], bash_command: "sleep 30", bash_cancelled: true }
+        let _f = step(mut s, Msg.ShellDone { shown: "$$ sleep 30\n(cancelled)", records: [stopped] }, sink, cbox, sbox, ubox)
+        assert s.shell_at.is_empty() && s.history.len() == 3 && s.history[2].bash_cancelled && s.lines[s.lines.len() - 1] == "$$ sleep 30\n(cancelled)"
+        // A row is marked as failed by the note its output ends in.
+        assert shell_failed("out\n(exit 3)") && shell_failed("(cancelled)\n") && shell_failed("a\n(exit 1)\nOutput truncated. Full output: /tmp/x")
+        assert !shell_failed("fine") && !shell_failed("") && !shell_failed("(exit 3)\nmore") && !shell_failed("Output truncated")
+        // A command on the worker counts as running too.
+        s.busy = true
+        s.shell_at = "main"
+        s.input.set_text(move "!pwd")
+        let _g = handle_event(mut s, key_press(terminal.KEY_ENTER, 0), [], sink, cbox, sbox, ubox)
+        assert s.input.text() == "!pwd" && s.shell_wanted.is_empty()
+    }
 }

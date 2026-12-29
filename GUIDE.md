@@ -70,11 +70,13 @@ Use `/compact` to summarize older context in a long chat. Use `/new` to start an
 
 ## Use the shell
 
-Try the offline test provider without an account. It echoes the prompt so you can check the installation.
+Try the built-in echo provider without an account. It echoes the prompt so you can check the installation.
 
 ```sh
-bloodpie --offline --no-session -p "hello"
+bloodpie --echo --no-session -p "hello"
 ```
+
+`--offline` is a different switch: as in Pi, it turns off the automatic network activity at startup (the same as `PI_OFFLINE=1`) and still uses your real models.
 
 After connecting a provider, list available models or run a single prompt. JSON mode emits one event per line.
 
@@ -86,11 +88,99 @@ bloodpie --mode json -p "List the test suites"
 
 To drive bloodpie from another program, `--mode rpc` reads JSON commands on standard input. The conversation is saved after each one; `--continue`, `--session <file>`, `--fork <file>` and `--name` work as in print mode, and `--no-session` keeps nothing.
 
+## Code mode
+
+The `codemode` tool lets the model write a Lua script that calls Bloodpie's other tools and runs classifier and image models. Only the script's output reaches the model, so a script can run several calls at once and cut large results down before the model sees them. Turn it on with `--tools +codemode`. It also turns on by itself when a connected MCP server keeps its tools for scripts, which is the default `exposure` of a server in `mcp.json`, unless `"autoEnableCodemode": false` is set there. With `"codemode": {"mode": "only"}` in `settings.json` the model is offered `codemode` alone and reaches every other tool through scripts.
+
+### Scripts
+
+The tool input is Lua 5.1 source, not JSON and not a code fence. A top-level `return` works. The sandbox has `string`, `table` and `math`, and no `io`, `os`, `require` or `coroutine`: a script reaches files, commands and the network only through tools and `models`.
+
+A script may start with an options line. It must be the first line (`// @options:` is read too):
+
+```lua
+-- @options: {"max_output_tokens": 2000, "timeout_ms": 60000}
+```
+
+- `max_output_tokens` (default 10000) limits the output. Longer output keeps its start and end, and the whole text is written to a temporary file that the result names. A script fails when its output passes 16777216 characters or 100000 `text()`, `image()` and `console` calls.
+- `timeout_ms` is a deadline for the whole script. It is unset by default.
+
+The result starts with `Script completed` or `Script failed`, the wall time and the output. With more than one text item each starts with a `==> text N/M <==` line. `console` calls follow in one `<console_output>` block. A failed script keeps its output so far, followed by `Script error:` and the error. Tool calls are real: calls made before a failure are not undone.
+
+### What a script has
+
+| Global | Purpose |
+|---|---|
+| `tools.<name>(args)` | Call a tool with one table of arguments. |
+| `text(value)` | Add a text item to the output: strings as they are, other values as JSON. |
+| `image(value)` | Add an image: a base64 `data:` URL, a table `{ image_url = ... }`, or an image block `{ type = "image", data = ..., mimeType = ... }` as `tools.read` and `models.generateImages` return. PNG, JPEG, GIF and WebP. The image is also saved to a temporary file. |
+| `console.log(...)`, `print(...)` | Add a line to the `<console_output>` block. `console.info`, `warn`, `error` and `debug` do the same. |
+| `return value` | Adds the value like `text()`. |
+| `exit()` | End the script successfully. |
+| `store(key, value)`, `load(key)` | Keep small JSON values across `codemode` calls in the session. `store(key, nil)` deletes a key. One value may have 262144 characters of JSON, all together 1048576. Values are kept only when the script succeeds. |
+| `parallel({ { "name", args }, ... })` | Run independent tool calls at once. Returns one `{ status = "fulfilled", value = ... }` or `{ status = "rejected", reason = ... }` per call, in order. |
+| `json.encode(value)`, `json.decode(text)` | Turn a value into JSON text and back. |
+| `api(...)` | Look up tool APIs (below). |
+| `ALL_TOOLS` | Every tool a script can call, as `{ name, description }`. |
+| `searchTools(query, { limit = 8, namespace = ... })` | The best matching tools, as `{ name, description }`. |
+| `describeTool(name)` | A tool's description and declaration, or `nil`. |
+| `describeNamespace(name)` | `{ name, description, instructions, tools }` for a namespace such as an MCP server, or `nil`. |
+| `models` | List and run classifier and image models (below). |
+
+### Call tools
+
+Every tool the session may call is a member of `tools`. Characters a Lua name cannot hold become `_`, so the MCP tool `mcp__dev-radius__search` is `tools.mcp__dev_radius__search`. A name that differs from exactly one tool's only in case and punctuation calls that tool. A script's call goes the same way as the model's own: extensions' `before_tool` hooks see it, its arguments are checked against the tool's schema, and a tool that is not active cannot be called.
+
+A tool that says what it gives programs returns that value as a table. Any other tool returns its text.
+
+- `bash` returns `{ output, truncated, full_output_path, full_output_error, exit_code, wall_time_seconds }`, also for a non-zero exit code. `output` holds up to 1 MiB; when more was printed, `truncated` is true and `full_output_path` names the file with all of it. A command stopped at its time limit raises an error instead.
+- `read` returns the file's text, or for an image `{ type = "image", data, mimeType, note }`.
+- MCP tools return the server's result: `{ content = { { type = "text", text = ... } }, structuredContent = ..., isError = ... }`, also when `isError` is true.
+- `list_mcp_resources`, `list_mcp_resource_templates` and `read_mcp_resource` return `{ resources = ... }`, `{ resourceTemplates = ... }` and `{ server, uri, contents = ... }`. They are offered the way their servers' tools are: a server whose `exposure` is `codemode` (the default) keeps them for scripts, `direct` declares them to the model, `deferred` leaves them to `tool_search`.
+- An extension's tool with an `outputSchema` returns its structured content.
+
+A call that fails, is refused, or has invalid arguments raises an error with the tool's error text: catch it with `pcall`, or use `parallel` to keep the results of the calls that worked. Scripts cannot start other `codemode` scripts.
+
+### Find tools
+
+`api(...)` answers with declarations. Each argument is a namespace (`"mcp__github"`), a tool by name (`"bash"`), `{ query = "what you want to do", namespace = ..., limit = ... }` to search, or any other string, which is searched for. Ask for everything in one call: `return api("mcp__github", { query = "latest release" })`. "…" marks text cut short.
+
+### Models
+
+`models.getModelsOfType(type, provider)` lists the models of type `"chat"`, `"classifier"` or `"image"`; `models.getAvailableOfType` lists those whose provider has a stored login or a key in `models.json`, or is a local server; `models.getModelOfType(type, provider, id)` returns one model or `nil`. A model is a table with `type`, `provider`, `id`, `name`, `api`, `input` and `cost`, never a key.
+
+`models.classify(model, context)` asks a classifier model typed questions:
+
+```lua
+local judge = models.getModelOfType("classifier", "typesafe", "jev-latest")
+local r = models.classify(judge, {
+  state = { message = "the build is broken again" },
+  questions = {
+    mood = { type = "choice", instructions = "How does the writer feel?", criteria = { calm = "no urgency", upset = "frustrated" } },
+    urgency = { type = "score", instructions = "How urgent is it?", criteria = { "can wait", "today", "now" } },
+    broken = { type = "bool", instructions = "Is something broken?", criteria = { ["true"] = "yes", ["false"] = "no" } },
+  },
+})
+if r.stopReason == "stop" then text(r.answers.mood.choice) end
+```
+
+`r.answers` has one table per question: `{ type = "choice", choice, probabilities, confidence }` with `probabilities` a table from label to share, `{ type = "score", score, confidence }` with `score` counted from 0 at the first level, or `{ type = "bool", probability }`. A provider's failure is not raised: the result has `stopReason = "error"` and `errorMessage`. Images go in `context.images` as image blocks, for models that take them.
+
+`models.generateImages(model, context, options)` generates images: `context` is `{ input = { { type = "text", text = "a prompt" } } }`, optionally with image blocks as references; `options` may hold `aspectRatio` and `size`. The result's `output` is a list of blocks; show each image block with `image(block)`, or the model sees none of them.
+
+### Limits
+
+- A script may run 100,000,000 interpreter steps and use 256 MB of memory. A loop that calls no tool is stopped only by the step limit, not by `timeout_ms` or Esc.
+- Each `codemode` call runs in its own interpreter; nothing but `store()` values carries over.
+- Runtime errors carry no line number; syntax errors do.
+
 ## Open Roam
 
-Run `bloodpie-chord` and open [Roam](http://127.0.0.1:8734/). Create a document, edit it and press **Ctrl+S** or **⌘S** to save. If another tab saves first, copy your changes before reloading.
+Run `bloodpie-chord` and open the link it prints (`http://127.0.0.1:8734/?token=…`). The link signs your browser in; without it the host answers nothing. Create a document, edit it and press **Ctrl+S** or **⌘S** to save. If another tab saves first, copy your changes before reloading.
 
 Chord stores documents in `chord-store.json` in the directory where you start it. Set `CHORD_STORE` to choose a different file or `CHORD_PORT` to change the port.
+
+The host makes a new secret each time it starts and keeps it beside the store, in `chord-store.json.token`, readable only by you. A script sends it with each request: `curl -H "Authorization: Bearer $(cat chord-store.json.token)" http://127.0.0.1:8734/docs`. To federate with another host, `POST /federate` takes `{"peer": "<address>", "token": "<that host's secret>"}`; the peer must be an `https://` address or `http://` on this machine.
 
 ## Recover a damaged session
 
@@ -105,6 +195,12 @@ Choose an unused destination. Recovery copies the intact prefix before the first
 ## Large files
 
 The read tool accepts regular text files up to 4 MiB and images up to 8 MiB. Grep skips files above 2 MiB, limits context to 100 lines and truncates results at 256 KiB. Narrow the search or split large inputs when these limits are reached.
+
+## Extensions
+
+An extension is a Lua file that adds tools, slash commands, command-line flags and shortcuts, and that can watch or change what the agent does (ask before a dangerous command, rewrite what you type, add to the system prompt). Bloodpie loads the `.lua` files in the `extensions` folder of your settings folder, those of a trusted project (`.bloodpie/extensions`), and any file named with `-e path/to/file.lua`; `--no-extensions` loads only the files named with `-e`. Extensions run with your rights: load only files you trust.
+
+Twenty-three examples are in [examples/extensions](examples/extensions). Try one with `bloodpie -e examples/extensions/permission-gate.lua`. The [extension reference](EXTENSIONS.md) lists every function, event and hook.
 
 ## Background goals (experimental, Linux)
 

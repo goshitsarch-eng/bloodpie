@@ -1,0 +1,597 @@
+/// What the terminal app shows of the conversation while it happens: a tool
+/// call's box, the model's thought and calls as they arrive, and the choices
+/// that decide how much of each row is shown.
+namespace bloodpie.tuiapp
+
+/// The events of the model's stream that only change what is on screen. They
+/// carry the names Pi gives them.
+fn streamed_kind(kind: str) -> bool {
+    noted_kind(kind) || kind == "thinking_start" || kind == "thinking_delta" || kind == "thinking_end" || kind == "toolcall_start" || kind == "toolcall_delta" || kind == "toolcall_end" || kind == "tool_execution_update"
+}
+
+/// What laying out an entry depends on beside its text.
+struct Layout {
+    width: u64,
+    pad: u64 = 1,
+    /// Ctrl+O shows every call in full, Ctrl+T hides every thought.
+    expanded: bool = false,
+    hide_thinking: bool = false,
+    /// Rows opened or closed one at a time: (entry, open).
+    open: Vec<(u64, bool)> = [],
+    home: str = "",
+    cwd: str = "",
+    key: str = "ctrl+o",
+    /// How the terminal draws pictures, and the most rows one may take.
+    pictures: bloodpie.termimage.Protocol = bloodpie.termimage.Protocol.None,
+    tall: u64 = 0,
+}
+
+/// Whether entry `at` is open: as the user set that row, else as `usual`.
+fn Layout.opens(l: Layout, at: u64, usual: bool) -> bool {
+    for pair in l.open { if pair.0 == at { return pair.1 } }
+    usual
+}
+
+/// The same layout with every call shown in full.
+fn Layout.opened(l: Layout) -> Layout {
+    Layout { width: l.width, pad: l.pad, expanded: true, hide_thinking: l.hide_thinking, home: l.home.clone(), cwd: l.cwd.clone(), key: l.key.clone() }
+}
+
+/// The key that expands a row, as its hints name it: "ctrl+o".
+fn expand_key(s: State) -> str {
+    let k = s.keys.keys("app.tools.expand")
+    if k.is_empty() { "" } else { bloodpie.tuikeys.key_text(k[0], false) }
+}
+
+fn layout_of(s: State, width: u64, pad: u64) -> Layout {
+    let cwd = if s.cwd.starts_with("~") { "${s.home}${s.cwd[1..s.cwd.len()]}" } else { s.cwd.clone() }
+    Layout { width, pad, expanded: s.expand_tools, hide_thinking: s.hide_thinking, open: s.row_open.clone(), home: s.home.clone(), cwd, key: expand_key(s), pictures: if s.scr.regular { bloodpie.termimage.Protocol.None } else { s.pictures } }
+}
+
+/// A row's words as the screen shows them after its left margin: what a
+/// search of the conversation looks through.
+fn row_text(row: TranscriptRow) -> str {
+    let out = ""
+    if !row.runs.is_empty() {
+        for run in row.runs { out.push(run.text) }
+    } else if !row.segs.is_empty() {
+        for seg in row.segs { out.push(seg.text) }
+    } else { out.push(row.text) }
+    out
+}
+
+/// The rows of what is still arriving: the thought being thought, then the
+/// words being said.
+fn index_live(mut live: Vec<TranscriptRow>, s: State, look: Layout) {
+    if !s.busy { return }
+    if !s.live_thinking.trim().is_empty() {
+        if !s.view.rows.is_empty() { live.push(move TranscriptRow { text: "", kind: .Body }) }
+        if s.hide_thinking { live.push(move TranscriptRow { text: "Thinking...", kind: .Thinking }) }
+        else { index_entry(mut live, "thinking: ${s.live_thinking.trim()}", look) }
+    }
+    if !s.live.is_empty() {
+        if !s.view.rows.is_empty() || !live.is_empty() { live.push(move TranscriptRow { text: "", kind: .Body }) }
+        index_entry(mut live, s.live, look)
+    }
+}
+
+/// A click on a call's box or on a thought opens or closes that one row.
+fn toggle_row(mut s: State, at: u64) {
+    if at >= s.lines.len() { return }
+    let usual = if s.lines[at].starts_with("thinking: ") { !s.hide_thinking } else { s.expand_tools }
+    let now = !layout_of(s, 0, 0).opens(at, usual)
+    let kept: Vec<(u64, bool)> = []
+    for pair in s.row_open { if pair.0 != at { kept.push(move (pair.0, pair.1)) } }
+    kept.push(move (at, now))
+    s.row_open = kept
+    s.view.forget_from(at)
+}
+
+/// A colour the built-in themes may not name: theirs when they do, else one
+/// that reads on the theme's ground (a warning is amber).
+fn themed_ink(s: State, token: str) -> tui.Color {
+    if bloodpie.tui.theme_lookup(s.theme_colors, token) != 0 || token != "warning" { return theme_fg(s, token) }
+    if s.theme_name == "light" { tui.Color.rgb(148, 100, 0) } else { tui.Color.rgb(224, 175, 104) }
+}
+
+/// A theme colour, and whether the theme in use names it at all.
+priv fn themed(s: State, token: str) -> (tui.Color, bool) {
+    (theme_fg(s, token), bloodpie.tui.theme_lookup(s.theme_colors, token) != 0)
+}
+
+/// How a piece of a call is drawn. The built-in themes name few colours, so
+/// the quiet ones fall back to dim text and a warning to amber.
+priv fn ink_style(s: State, ink: bloodpie.toolview.Ink, bold: bool) -> tui.Style {
+    let token = match ink {
+        .Title => "toolTitle", .Accent => "accent", .Warning => "warning", .Muted => "muted", .Dim => "dim",
+        .Output => "toolOutput", .Error => "error", .Added => "toolDiffAdded", .Removed => "toolDiffRemoved",
+        .Context => "toolDiffContext", .Label => "customMessageLabel", .Text => "customMessageText",
+    }
+    let found = themed(s, token)
+    if found.1 || ink is .Accent || ink is .Error || ink is .Added || ink is .Removed { return .{ foreground: found.0, bold } }
+    if ink is .Warning { return .{ foreground: themed_ink(s, "warning"), bold } }
+    if ink is .Label { return .{ foreground: theme_fg(s, "accent"), bold } }
+    .{ bold, dim: ink is .Muted || ink is .Dim || ink is .Output || ink is .Context }
+}
+
+priv fn code_style(s: State, kind: bloodpie.syntax.Kind) -> tui.Style {
+    match kind {
+        .Plain => .{ foreground: theme_fg(s, "mdCodeBlock", "text") },
+        .Keyword => .{ foreground: theme_fg(s, "syntaxKeyword", "accent") },
+        .Text => .{ foreground: theme_fg(s, "syntaxString", "success") },
+        .Number => .{ foreground: theme_fg(s, "syntaxNumber", "accent") },
+        .Comment => .{ foreground: theme_fg(s, "syntaxComment", "muted"), dim: true, italic: true },
+    }
+}
+
+/// One row of a call's box, on the tint that says how the call went.
+fn draw_call_row(mut v: tui.View<Msg>, s: State, row: TranscriptRow, padstr: str) {
+    let back = tool_back(s, if row.back == 3 { "toolErrorBg" } else if row.back == 2 { "toolSuccessBg" } else { "toolPendingBg" })
+    v.rich(.{ width: .Fill, background: back }) { mut v =>
+        v.span(if padstr.is_empty() && row.segs.is_empty() && row.text.is_empty() && row.pic == 0 { " " } else { padstr.clone() }, .{})
+        if row.pic > 0 { v.span(picture_room(row), .{ foreground: picture_tone(row) }) }
+        if !row.segs.is_empty() {
+            for run in row.segs { v.span(run.text.clone(), ink_style(s, run.ink, run.bold)) }
+        } else if !row.lang.is_empty() {
+            for token in bloodpie.syntax.highlight(row.text, row.lang) { v.span(token.text.clone(), code_style(s, token.kind)) }
+        } else {
+            // The words an edit changed are drawn inverse.
+            let plain = ink_style(s, row.ink, false)
+            let marked = ink_style(s, row.ink, false)
+            marked.reverse = true
+            let at: u64 = 0
+            let k: u64 = 0
+            while k + 1 < row.marks.len() {
+                let from = row.marks[k]
+                let to = row.marks[k + 1]
+                if from >= at && to > from && to <= row.text.len() {
+                    if from > at { v.span(row.text[at..from].clone(), plain) }
+                    v.span(row.text[from..to].clone(), marked)
+                    at = to
+                }
+                k += 2
+            }
+            if at < row.text.len() { v.span(row.text[at..row.text.len()].clone(), plain) }
+        }
+    }
+    if row.entry != std.u64.MAX { v.on_click(move Msg.ToggleRow { at: row.entry }) }
+}
+
+/// A row of a thought, or the mark left where a hidden one is.
+fn draw_thought(mut v: tui.View<Msg>, s: State, text: str, entry: u64) {
+    let found = themed(s, "thinkingText")
+    v.text_untrusted(text, .{ dim: !found.1, italic: true, foreground: found.0 })
+    if entry != std.u64.MAX { v.on_click(move Msg.ToggleRow { at: entry }) }
+}
+
+/// The time the app last heard anything, for timing calls: the clock where
+/// the front end stamps it, else how long the worker has been on its job.
+priv fn call_clock(s: State) -> u64 { if s.clock_ms > 0 { s.clock_ms } else { s.busy_ms } }
+
+priv fn running_at(s: State, id: str) -> Option<u64> {
+    if id.is_empty() { return .None }
+    for r in s.running { if r.0 == id && r.1 < s.lines.len() { return .Some(r.1) } }
+    .None
+}
+
+priv fn put_call(mut s: State, at: u64, call: bloodpie.toolview.Call) {
+    s.lines[at] = bloodpie.toolview.entry_of(call)
+    s.view.forget_from(at)
+}
+
+/// What a result's image is, for the row that names it: "image/png 640x480".
+priv fn image_label(mime: str, data: str) -> str {
+    let size = bloodpie.termimage.dimensions(data, mime)
+    if size.0 == 0 { mime.clone() } else { "$mime ${size.0}x${size.1}" }
+}
+
+/// A call is about to run. One the model was seen writing keeps its row.
+fn start_call(mut s: State, id: str, name: str, args: str) {
+    let call = bloodpie.toolview.Call { name: name.clone(), detail: bloodpie.toolview.detail(name, args), state: .Running, output: "", args: args.clone(), timed: name == "bash" || name == "shell" }
+    let known = running_at(s, id)
+    // A call seen being written before its id was known is the first one of
+    // that name still waiting for one.
+    if known is .None {
+        let renamed: Vec<(str, u64)> = []
+        for r in s.running {
+            let waits = known is .None && r.0.starts_with("#") && r.1 < s.lines.len() && bloodpie.toolview.parse(s.lines[r.1]) is .Some(seen) && seen.name == name
+            if waits { known = .Some(r.1) }
+            renamed.push(move (if waits { id.clone() } else { r.0.clone() }, r.1))
+        }
+        s.running = renamed
+    }
+    let at = known ?? s.lines.len()
+    if known is .None {
+        s.running.push(move (id.clone(), at))
+        s.lines.push(move bloodpie.toolview.entry_of(call))
+    } else {
+        if bloodpie.toolview.parse(s.lines[at]) is .Some(seen) {
+            call.preview = seen.preview.clone()
+            call.preview_failed = seen.preview_failed
+        }
+        put_call(mut s, at, call)
+    }
+    if call.timed { s.call_started.push(move (at, call_clock(s))) }
+    if name == "edit" && call.preview.is_empty() { s.want_preview.push(at) }
+}
+
+/// A call ended: its row takes the result, its images and how long it took.
+fn finish_call(mut s: State, id: str, failed: bool, output: str, images: Vec<(str, str)>, details: str) {
+    let found: Option<u64> = .None
+    let left: Vec<(str, u64)> = []
+    for r in s.running {
+        if r.0 == id && found is .None { found = .Some(r.1) } else { left.push(move (r.0.clone(), r.1)) }
+    }
+    s.running = left
+    let .Some(at) = found else { return }
+    if at >= s.lines.len() { return }
+    let .Some(call) = bloodpie.toolview.parse(s.lines[at]) else { return }
+    if call.name == "write" && !failed {
+        let made = if call.detail.starts_with("./") { call.detail[2..call.detail.len()].clone() } else { call.detail.clone() }
+        if s.mention_base.is_empty() && !made.is_empty() && !made.starts_with("/") && !s.mention_files.contains(made.clone()) { s.mention_files.push(move made) }
+    }
+    let started: Option<u64> = .None
+    let waiting: Vec<(u64, u64)> = []
+    for pair in s.call_started {
+        if pair.0 == at { started = .Some(pair.1) } else { waiting.push(move (pair.0, pair.1)) }
+    }
+    s.call_started = waiting
+    if call.timed && started is .Some(from) { call.ms = if call_clock(s) > from { call_clock(s) - from } else { 0 } }
+    call.state = if failed { .Failed } else { .Done }
+    call.live = false
+    call.output = output.clone()
+    call.details = details.clone()
+    // An edit that went through: a look at the file taken after it ran found
+    // nothing left to change, which is not what happened.
+    if !failed && call.preview_failed {
+        call.preview = ""
+        call.preview_failed = false
+    }
+    for image in images {
+        call.images.push(move image_label(image.0, image.1))
+        s.images.push(move (at, image.0.clone(), image.1.clone()))
+    }
+    s.call_ended.push(move (id.clone(), at))
+    put_call(mut s, at, call)
+}
+
+/// The pictures and details of this reply's results, for calls whose end
+/// did not bring them: the agent's event carries a result's text only, the
+/// history all of it. The details hold what an edit changed.
+fn late_pictures(mut s: State) {
+    let ended = s.call_ended.clone()
+    s.call_ended.clear()
+    for pair in ended {
+        if pair.1 >= s.lines.len() { continue }
+        let .Some(call) = bloodpie.toolview.parse(s.lines[pair.1]) else { continue }
+        let found: Vec<(str, str)> = []
+        let details = ""
+        for m in s.history {
+            if !(m.role is .ToolResult) || m.tool_call_id != pair.0 { continue }
+            if call.details.is_empty() { details = m.details.clone() }
+            if !call.images.is_empty() { continue }
+            for part in m.content {
+                if part is .Image { data, mime } { found.push(move (mime.clone(), data.clone())) }
+            }
+        }
+        if found.is_empty() && details.is_empty() { continue }
+        if !details.is_empty() { call.details = details.clone() }
+        for image in found {
+            call.images.push(move image_label(image.0, image.1))
+            s.images.push(move (pair.1, image.0.clone(), image.1.clone()))
+        }
+        put_call(mut s, pair.1, call)
+    }
+}
+
+/// Moves the clock on in each running call that shows one, a second at a
+/// time as Pi does.
+fn tick_calls(mut s: State) {
+    if s.call_started.is_empty() { return }
+    let now = call_clock(s)
+    for pair in s.call_started.clone() {
+        if pair.0 >= s.lines.len() { continue }
+        let .Some(call) = bloodpie.toolview.parse(s.lines[pair.0]) else { continue }
+        if !(call.state is .Running) || !call.timed { continue }
+        let ms = if now > pair.1 { now - pair.1 } else { 0 }
+        if ms / 1000 == call.ms / 1000 { continue }
+        call.ms = ms
+        put_call(mut s, pair.0, call)
+    }
+}
+
+/// The model's stream as it arrives, under the names Pi gives its events:
+/// a thought that grows, a call whose arguments fill in, a result so far.
+fn stream_event(mut s: State, kind: str, text: str) {
+    if noted_kind(kind) {
+        note_event(mut s, kind, text)
+        return
+    }
+    if kind == "thinking_start" {
+        s.live_thinking = ""
+        return
+    }
+    if kind == "thinking_delta" {
+        s.live_thinking.push(bloodpie.toolview.thought_piece(text))
+        return
+    }
+    if kind == "thinking_end" {
+        let whole = bloodpie.toolview.thought_piece(text)
+        let thought = if whole.trim().is_empty() { s.live_thinking.clone() } else { whole }
+        s.live_thinking = ""
+        if !thought.trim().is_empty() {
+            s.lines.push(move "thinking: ${thought.trim()}")
+            s.thinking_shown = true
+        }
+        return
+    }
+    if kind == "tool_execution_update" {
+        let so_far = bloodpie.toolview.ended(text)
+        let .Some(at) = running_at(s, so_far.id) else { return }
+        let .Some(call) = bloodpie.toolview.parse(s.lines[at]) else { return }
+        call.output = so_far.output.clone()
+        if !so_far.details.is_empty() { call.details = so_far.details.clone() }
+        put_call(mut s, at, call)
+        return
+    }
+    if kind != "toolcall_start" && kind != "toolcall_delta" && kind != "toolcall_end" { return }
+    let piece = bloodpie.toolview.call_piece(text)
+    // A call is known by its id once the provider has sent it, and by its
+    // place in the message all along.
+    let by_id = running_at(s, piece.id)
+    if kind == "toolcall_start" {
+        if by_id is .Some(_) || (piece.id.is_empty() && piece.place.is_empty()) { return }
+        // What was said before the call belongs above it.
+        if !s.live.trim().is_empty() {
+            s.lines.push(move s.live.clone())
+            s.live = ""
+            s.said_early = true
+        }
+        let at = s.lines.len()
+        let places: Vec<(str, u64)> = []
+        for known in s.stream_calls { if known.0 != piece.place { places.push(move (known.0.clone(), known.1)) } }
+        if !piece.place.is_empty() { places.push(move (piece.place.clone(), at)) }
+        s.stream_calls = places
+        s.running.push(move (if piece.id.is_empty() { piece.place.clone() } else { piece.id.clone() }, at))
+        s.lines.push(move bloodpie.toolview.entry_of(bloodpie.toolview.Call { name: piece.name.clone(), detail: bloodpie.toolview.detail(piece.name, piece.args), state: .Running, output: "", args: if piece.args == "{}" { "" } else { piece.args.clone() }, live: true }))
+        return
+    }
+    let found = by_id
+    if found is .None && !piece.place.is_empty() {
+        for known in s.stream_calls { if known.0 == piece.place && known.1 < s.lines.len() { found = .Some(known.1) } }
+    }
+    let .Some(at) = found else { return }
+    let .Some(call) = bloodpie.toolview.parse(s.lines[at]) else { return }
+    if !(call.state is .Running) { return }
+    if !piece.name.is_empty() { call.name = piece.name.clone() }
+    if kind == "toolcall_delta" { call.args.push(piece.delta) }
+    if kind == "toolcall_end" {
+        if !piece.args.is_empty() { call.args = piece.args.clone() }
+        call.live = false
+        if call.name == "edit" { s.want_preview.push(at) }
+    }
+    call.detail = bloodpie.toolview.detail(call.name, call.args)
+    if !piece.id.is_empty() {
+        let renamed: Vec<(str, u64)> = []
+        for r in s.running { renamed.push(move (if r.1 == at { piece.id.clone() } else { r.0.clone() }, r.1)) }
+        s.running = renamed
+    }
+    put_call(mut s, at, call)
+}
+
+/// A reply ended, however it did: nothing of its stream is left over.
+fn end_stream(mut s: State) {
+    s.live_thinking = ""
+    s.thinking_shown = false
+    s.said_early = false
+    s.want_preview.clear()
+    s.stream_calls.clear()
+}
+
+/// What a new or reopened session starts from.
+fn reset_view_state(mut s: State) {
+    end_stream(mut s)
+    s.row_open.clear()
+    s.call_started.clear()
+    s.images.clear()
+    s.call_ended.clear()
+    forget_pictures(mut s)
+    s.spent = Spent {}
+    s.context_unknown = false
+    s.context_len = std.u64.MAX
+    s.routed = ""
+    s.compactions = 0
+    s.cards.clear()
+    s.status_at = std.u64.MAX
+    s.activity = ""
+    s.retry_most = 0
+    s.retry_failed = 0
+    s.warmed_at = std.u64.MAX
+}
+
+/// What the footer says of the context, worked out again only when the
+/// conversation has changed.
+fn refresh_context(mut s: State) {
+    let spent = s.spent.tokens()
+    if s.history.len() == s.context_len && spent == s.context_spent { return }
+    s.context_held = context_now(s.history)
+    s.context_len = s.history.len()
+    s.context_spent = spent
+}
+
+/// What follows every message the app takes in, where the disk, the clock
+/// and the terminal can be reached.
+fn after_message(mut s: State, ended: bool) needs { std.sys.Fs } {
+    fill_previews(mut s)
+    if ended { late_pictures(mut s) }
+    refresh_chrome(mut s, ended)
+}
+
+/// What the view reads once at the start.
+fn boot_view(mut s: State) needs { std.sys.Fs, std.sys.Env } {
+    s.experimental = (std.sys.Env.var("BLOODPIE_EXPERIMENTAL") ?? "") == "1" || (std.sys.Env.var("PI_EXPERIMENTAL") ?? "") == "1"
+    s.billing = billing_label(s.agent_root, s.model.provider)
+    s.billing_for = s.model.provider.clone()
+}
+
+/// Works out what each waiting edit would change, from the file as it is
+/// now. A file that cannot be read is left for the edit itself to report.
+fn fill_previews(mut s: State) needs { std.sys.Fs } {
+    if s.want_preview.is_empty() { return }
+    let waiting = s.want_preview.clone()
+    s.want_preview.clear()
+    for at in waiting {
+        if at >= s.lines.len() { continue }
+        let .Some(call) = bloodpie.toolview.parse(s.lines[at]) else { continue }
+        if !(call.state is .Running) || call.live || call.name != "edit" { continue }
+        let path = bloodpie.toolview.detail("edit", call.args)
+        if path.is_empty() { continue }
+        let file = if path.starts_with("~/") && !s.home.is_empty() { "${s.home}${path[1..path.len()]}" } else { path.clone() }
+        let read: Option<str> = try std.sys.Fs.read_text(file)
+        let .Some(before) = read else { continue }
+        let preview = bloodpie.toolview.edit_preview(call.args, path, before)
+        if preview.0.is_empty() { continue }
+        call.preview = preview.0.clone()
+        call.preview_failed = preview.1
+        put_call(mut s, at, call)
+    }
+}
+
+/// The entry for a call of a session being reopened: its arguments come from
+/// the assistant message that made it, its images from the result.
+fn resumed_call(name: str, about: str, state: bloodpie.toolview.State, text: str, calls: Vec<(str, str)>, id: str, result: bloodpie.ai.Message) -> str {
+    // The details hold what an edit changed and what a result left out.
+    let call = bloodpie.toolview.Call { name: name.clone(), detail: about.clone(), state, output: text.clone(), details: result.details.clone() }
+    for c in calls { if c.0 == id { call.args = c.1.clone() } }
+    for part in result.content {
+        if part is .Image { data, mime } { call.images.push(move image_label(mime, data)) }
+    }
+    bloodpie.toolview.entry_of(call)
+}
+
+test "a call is boxed as Pi boxes it, and Ctrl+O or a click opens it" {
+    let s = State.new()
+    s.busy = true
+    let _a = on(mut s, .ToolStart { id: "1", name: "bash", args: "{\"command\":\"seq 9\",\"timeout\":5}" })
+    let app = tui.TestApp.new<Msg>(60, 30)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("$$ seq 9 (timeout 5s)")
+    assert app.contains("Elapsed 0.0s")
+    let _b = on(mut s, .ToolEnd { id: "1", failed: false, output: "row-1\nrow-2\nrow-3\nrow-4\nrow-5\nrow-6\nrow-7\nrow-8\nrow-9\n" })
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("... (4 earlier lines, ctrl+o to expand)")
+    assert app.contains("row-9") && app.contains("row-5") && !app.contains("row-4") && app.contains("Took 0.0s")
+    // A click on the box opens that call alone.
+    let at = s.lines.len() - 1
+    let _c = on(mut s, .ToggleRow { at })
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("row-1") && !app.contains("earlier lines")
+    let _d = on(mut s, .ToggleRow { at })
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("earlier lines")
+}
+
+test "a read says its lines and shows them only when opened" {
+    let s = State.new()
+    s.busy = true
+    s.home = "/home/me"
+    let _a = on(mut s, .ToolStart { id: "1", name: "read", args: "{\"path\":\"/home/me/app/calc.py\",\"offset\":3,\"limit\":2}" })
+    let _b = on(mut s, .ToolEnd { id: "1", failed: false, output: "def add(a, b):\n    return a + b\n" })
+    let app = tui.TestApp.new<Msg>(60, 24)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("read ~/app/calc.py:3-4") && !app.contains("def add")
+    s.expand_tools = true
+    s.view = Transcript {}
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("def add(a, b):") && app.contains("return a + b")
+}
+
+test "a thought grows while it is thought and stays when it is done" {
+    let s = State.new()
+    s.busy = true
+    let _a = on(mut s, .Stream { kind: "thinking_start", text: "{\"contentIndex\":0}" })
+    let _b = on(mut s, .Stream { kind: "thinking_delta", text: "{\"contentIndex\":0,\"delta\":\"The file is \"}" })
+    let app = tui.TestApp.new<Msg>(60, 20)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("The file is")
+    let _c = on(mut s, .Stream { kind: "thinking_delta", text: "{\"contentIndex\":0,\"delta\":\"short.\"}" })
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("The file is short.")
+    let _d = on(mut s, .Stream { kind: "thinking_end", text: "{\"contentIndex\":0,\"content\":\"The file is short.\"}" })
+    assert s.live_thinking.is_empty() && s.lines[s.lines.len() - 1] == "thinking: The file is short."
+    // The end of the reply does not show the same thought twice.
+    let _e = on(mut s, .Done { history: [], compacted: 0, text: "Done.", tokens: 0, thinking: "The file is short." })
+    let thoughts: u64 = 0
+    for line in s.lines { if line.starts_with("thinking: ") { thoughts += 1 } }
+    assert thoughts == 1 && s.lines[s.lines.len() - 1] == "Done."
+    // Hidden, a thought leaves "Thinking..." where it is; a click shows it.
+    s.hide_thinking = true
+    s.view = Transcript {}
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("Thinking...") && !app.contains("The file is short.")
+    let at = s.lines.len() - 2
+    let _f = on(mut s, .ToggleRow { at })
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("The file is short.") && !app.contains("Thinking...")
+}
+
+test "a call shows while the model writes it, then runs in the same row" {
+    let s = State.new()
+    s.busy = true
+    s.live = "I'll write it."
+    let _a = on(mut s, .Stream { kind: "toolcall_start", text: "{\"contentIndex\":1,\"partial\":{\"content\":[{\"type\":\"text\",\"text\":\"I'll write it.\"},{\"type\":\"toolCall\",\"id\":\"c1\",\"name\":\"write\",\"arguments\":{}}]}}" })
+    // The words said first stay above the call.
+    assert s.live.is_empty() && s.lines[s.lines.len() - 2] == "I'll write it."
+    let _b = on(mut s, .Stream { kind: "toolcall_delta", text: "{\"contentIndex\":1,\"delta\":\"{\\\"path\\\":\\\"notes.md\\\",\\\"content\\\":\\\"alpha\\\\nbe\"}" })
+    let app = tui.TestApp.new<Msg>(60, 24)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("write notes.md") && app.contains("alpha") && app.contains("be")
+    let _c = on(mut s, .Stream { kind: "toolcall_delta", text: "{\"contentIndex\":1,\"delta\":\"ta\\\\ngamma\\\"}\"}" })
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("beta") && app.contains("gamma")
+    let _d = on(mut s, .Stream { kind: "toolcall_end", text: "{\"contentIndex\":1,\"toolCall\":{\"id\":\"c1\",\"name\":\"write\",\"arguments\":{\"path\":\"notes.md\",\"content\":\"alpha\\nbeta\\ngamma\"}}}" })
+    let _e = on(mut s, .Said { text: "I'll write it." })
+    let rows = s.lines.len()
+    let _f = on(mut s, .ToolStart { id: "c1", name: "write", args: "{\"path\":\"notes.md\",\"content\":\"alpha\\nbeta\\ngamma\"}" })
+    // Neither the words nor the call are there twice.
+    assert s.lines.len() == rows && s.running.len() == 1
+    let _g = on(mut s, .ToolEnd { id: "c1", failed: false, output: "wrote notes.md" })
+    assert bloodpie.toolview.parse(s.lines[rows - 1]) is .Some(call) && call.state is .Done && !call.live && call.name == "write"
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("gamma") && !app.contains("wrote notes.md")
+}
+
+test "a running command shows its output so far and how long it has run" {
+    let s = State.new()
+    s.busy = true
+    s.clock_ms = 1000
+    let _a = on(mut s, .ToolStart { id: "7", name: "bash", args: "{\"command\":\"make\"}" })
+    s.clock_ms = 3500
+    let _b = on(mut s, .Stream { kind: "tool_execution_update", text: "{\"toolCallId\":\"7\",\"toolName\":\"bash\",\"partialResult\":{\"content\":[{\"type\":\"text\",\"text\":\"compiling a\\ncompiling b\\n\"}]}}" })
+    let _c = on(mut s, .Tick { ms: 2500 })
+    let app = tui.TestApp.new<Msg>(60, 24)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("compiling b") && app.contains("Elapsed 2.5s")
+    s.clock_ms = 5300
+    let _d = on(mut s, .ToolEnd { id: "7", failed: true, output: "compiling a\ncompiling b\nerror: no rule\n" })
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("error: no rule") && app.contains("Took 4.3s") && !app.contains("Elapsed")
+    assert s.call_started.is_empty()
+}
+
+test "an edit shows what it will change before it runs" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("calc.py", "def add(a, b):\n    return a - b\n")?
+        let s = State.new()
+        s.busy = true
+        let _a = on(mut s, .ToolStart { id: "e", name: "edit", args: "{\"path\":\"calc.py\",\"oldText\":\"a - b\",\"newText\":\"a + b\"}" })
+        fill_previews(mut s)
+        let app = tui.TestApp.new<Msg>(60, 24)
+        app.draw { mut v => draw(mut s, mut v) }
+        assert app.contains("edit calc.py") && app.contains("-2     return a - b") && app.contains("+2     return a + b")
+        assert s.want_preview.is_empty()
+        let _b = on(mut s, .ToolEnd { id: "e", failed: false, output: "edited calc.py\n--- a/calc.py\n+++ b/calc.py\n@@ -1,2 +1,2 @@\n def add(a, b):\n-    return a - b\n+    return a + b\n" })
+        app.draw { mut v => draw(mut s, mut v) }
+        assert app.contains(" 1 def add(a, b):") && app.contains("+2     return a + b") && !app.contains("@@")
+    }
+}

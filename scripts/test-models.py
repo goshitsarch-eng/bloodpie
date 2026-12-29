@@ -32,7 +32,7 @@ def picker(binary, home, env):
     try:
         wait(b"Enter sends")
         for command, key in [(b"/mode", b"openai/gpt-5.4"),
-                             (b"/mo", b"cloudflare-ai-gateway/openai/gpt-5.4"),
+                             (b"/mo", b"vercel-ai-gateway/openai/gpt-5.4"),
                              (b"/model", b"openrouter/openai/gpt-5.4")]:
             os.write(master, command + b"\r")
             wait(b"Select model")
@@ -70,7 +70,11 @@ def run(binary, catalog, home):
     result = subprocess.run([binary, "--mode", "rpc"], cwd=home, env=env,
                             input="".join(json.dumps(q) + "\n" for q in queries),
                             capture_output=True, check=True, text=True, timeout=60)
-    replies = [json.loads(line) for line in result.stdout.splitlines()]
+    events = [json.loads(line) for line in result.stdout.splitlines()]
+    for ev in events:
+        if ev.get("type") != "response":
+            assert ev.get("type") == "thinking_level_changed" and ev.get("level"), ev
+    replies = [ev for ev in events if ev.get("type") == "response"]
     assert len(replies) == len(queries)
     for pair, reply in zip(expected, replies):
         assert reply["success"], (pair, reply)
@@ -79,7 +83,7 @@ def run(binary, catalog, home):
     assert not replies[-1]["success"] and not replies[-2]["success"]
     print(f"Passed {len(direct)} direct selections across {len({p for p, _ in direct})} providers and {len(gateways)} gateway selections in both RPC formats")
 
-    for provider, model in [("openai", "gpt-5.4"), ("cloudflare-ai-gateway", "openai/gpt-5.4")]:
+    for provider, model in [("openai", "gpt-5.4"), ("vercel-ai-gateway", "openai/gpt-5.4")]:
         result = subprocess.run([binary, "--provider", provider, "--model", model,
                                  "--mode", "json", "--no-session", "-p", "fixture"],
                                 cwd=home, env=env, capture_output=True, text=True, check=True, timeout=12)
