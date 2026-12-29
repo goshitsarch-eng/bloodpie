@@ -63,6 +63,29 @@ pub struct Work { unsaved: bool = false, workspace: str = ".", shell: str = "sh"
     images: Vec<(str, str)> = [],
 }
 
+/// Unwraps `message_update` envelopes into the inner Pi event when the terminal
+/// view tracks that event kind; passes directly tracked events through.
+fn unwrap_stream_event(kind: str, text: str) -> Option<(str, str)> {
+    if kind == "message_update" {
+        let parsed: Option<(str, str)> = try {
+            let root = std.json.Cursor.new(std.bytes.of_str(text.clone()).view_of())
+            match root.get_field("assistantMessageEvent")? {
+                .Some(inner) => {
+                    let ev_type = inner.opt_str("type")? ?? ""
+                    let raw = std.text.from_utf8_lossy(inner.raw()?)
+                    (ev_type, raw)
+                },
+                .None => ("", ""),
+            }
+        }
+        return match move parsed {
+            .Some(ev) => if streamed_kind(ev.0.clone()) { .Some(ev) } else { .None },
+            .None => .None,
+        }
+    }
+    if streamed_kind(kind.clone()) { .Some((kind.clone(), text.clone())) } else { .None }
+}
+
 /// Deltas -> TUI inbox channel + waker (provided around the worker's agent run).
 pub layer ChannelDeltas(sink: std.sync.Shared<std.sync.Mutex<std.sync.Sink<Msg>>>, waker: terminal.Waker): bloodpie.ai.Deltas needs { terminal.TermWakeSys } {
     fn delta(text: str) {
@@ -133,8 +156,8 @@ pub layer ChannelDeltas(sink: std.sync.Shared<std.sync.Mutex<std.sync.Sink<Msg>>
             let _woke = waker.wake()
         }
         // tuiview: thinking, tool calls and tool output while they arrive.
-        if streamed_kind(kind) {
-            send_msg(sink, move Msg.Stream { kind: kind.clone(), text: text.clone() })
+        if unwrap_stream_event(kind, text) is .Some(ev) {
+            send_msg(sink, move Msg.Stream { kind: ev.0, text: ev.1 })
             let _woke = waker.wake()
         }
     }
@@ -1256,6 +1279,7 @@ fn apply_entries(mut s: State, entries: Vec<bloodpie.session.Entry>, upto: u64, 
     }
     s.context_tokens = bloodpie.ai.context_tokens(s.history)
     restore_spent(mut s, entries, all_entries)
+    s.compactions = bloodpie.cli.compaction_count(entries)
     if s.compactions > 0 { status_note(mut s, "Session compacted ${if s.compactions == 1 { "1 time" } else { "${s.compactions} times" }}") }
 }
 
@@ -2251,7 +2275,7 @@ fn worker(work: std.sync.Channel<Work>, inbox: std.sync.Shared<std.sync.Mutex<st
                     std.sync.Shared.release_mutex(move steer)
                     std.tasks.CancelSource.close(move cancel)
                     let own = bloodpie.cli.launch_exts(launch, agent_root.clone(), home.clone(), ".", trusted)
-                    let outcome = provide { ChannelDeltas(inbox, waker), std.sys.SystemStdio } {
+                    let outcome = provide { std.sys.SystemStdio } {
                         bloodpie.ext.publish_run(ui, model, bloodpie.rpc.thinking_name(thinking), session_file, bloodpie.session.session_id_of_file(session_file.clone()), session_name, system, trusted, route_catalog, [], bloodpie.ai.context_tokens(history))
                         bloodpie.ext.host_job(own, kind, prompt, bloodpie.cli.given_flags(launch), ".", ui)
                     }
@@ -2348,7 +2372,7 @@ fn worker(work: std.sync.Channel<Work>, inbox: std.sync.Shared<std.sync.Mutex<st
                     }
                     let verb = if action.starts_with("load:") { "load" } else if action.starts_with("unload:") { "unload" } else if action.starts_with("download:") { "download" } else { "" }
                     let target = if verb.is_empty() { "".clone() } else { action[verb.len() + 1..action.len()].clone() }
-                    let res = provide { ChannelDeltas(inbox, waker), std.sys.SystemStdio } { bloodpie.llama.act_and_list(server, lkey, verb.clone(), target) }
+                    let res = provide { std.sys.SystemStdio } { bloodpie.llama.act_and_list(server, lkey, verb.clone(), target) }
                     let items: Vec<str> = []
                     items.push(move "+ Download model from Hugging Face".clone())
                     for m in res.0 { items.push(move "${m.0} [${m.1}]".clone()) }
@@ -2449,7 +2473,11 @@ fn worker(work: std.sync.Channel<Work>, inbox: std.sync.Shared<std.sync.Mutex<st
                 // so a terminal that closes or a process that stops loses none of them.
                 let journaled = begin_journal(ui, session_file, revision, unsaved, leaf, prompt, history, model, thinking, route_catalog, workspace)
                 let was = revision.clone()
-                let reply_turn: Option<bloodpie.agent.Turn> = provide { ChannelDeltas(inbox, waker) , std.sys.SystemStdio } {
+                let req_entry_ids: Vec<str> = match records_on_disk(session_file, revision, unsaved) {
+                    .Some(records) => bloodpie.cli.resume_context(bloodpie.session.branch(records, leaf)).1,
+                    .None => [],
+                }
+                let reply_turn: Option<bloodpie.agent.Turn> = provide { std.sys.SystemStdio } {
                     try {
                         // What `ctx` says in extension handlers during this turn.
                         if !exts.is_empty() { bloodpie.ext.publish_run(ui, model, bloodpie.rpc.thinking_name(thinking), session_file, bloodpie.session.session_id_of_file(session_file.clone()), session_name, system, trusted, route_catalog, [], bloodpie.ai.context_tokens(history)) }
@@ -2460,6 +2488,7 @@ fn worker(work: std.sync.Channel<Work>, inbox: std.sync.Shared<std.sync.Mutex<st
                             session_id: bloodpie.session.session_id_of_file(session_file.clone()), session_file: session_file.clone(),
                             compact: compact_on, steering: worker_settings.steering_mode.clone(),
                             keep_aborted: true,
+                            entry_ids: req_entry_ids,
                         }
                         .Some(bloodpie.turn.run(request, worker_settings, model, system, history,
                             mut no_mcp, exts, worker_tools, route_catalog, images, .Some(ui.share()), .Some(tok), move .Some(steer))?)
@@ -2469,7 +2498,7 @@ fn worker(work: std.sync.Channel<Work>, inbox: std.sync.Shared<std.sync.Mutex<st
                     }
                 }
                 // What extension code asked for during the turn runs when the turn has ended.
-                let wanted = provide { ChannelDeltas(inbox, waker), std.sys.SystemStdio } {
+                let wanted = provide { std.sys.SystemStdio } {
                     let live = exts.clone()
                     bloodpie.ext.settle(mut live, ".", ui)
                 }
@@ -3065,7 +3094,7 @@ fn boot_state(settings: bloodpie.config.Settings, theme_setting: str, theme_colo
     // quietStartup hides the opening hints; --verbose shows them anyway (Pi).
     if bloodpie.cli.quiet_start(settings.clone(), options.clone()) { state.lines.clear() }
     let home = std.sys.Env.var("HOME") ?? ""
-    let offline = bloodpie.cli.truthy(std.sys.Env.var("PI_OFFLINE") ?? "")
+    let offline = bloodpie.packages.is_offline()
     state.models = bloodpie.catalog.resolve_model_headers(bloodpie.catalog.load_models_json(bloodpie.catalog.merge(bloodpie.ai.builtin_models(), bloodpie.catalog.load_catalog(home.clone())), "${bloodpie.config.agent_dir("", home.clone())}/models.json"))
     state.mention_files = bloodpie.tuimention.scan(bloodpie.config.work_dir(), 5000, home.clone(), std.sys.Env.var("XDG_CONFIG_HOME") ?? "")
     // --approve and --no-approve decide without asking.
@@ -4360,7 +4389,7 @@ pub fn main() -> u8 {
         }
         let home = std.sys.Env.var("HOME") ?? ""
         options.agent_dir = if taken.1.is_empty() { "" } else { bloodpie.cli.absolute_path(taken.1.clone(), bloodpie.config.work_dir(), home) }
-        let wanted = bloodpie.env.process_env(options.offline || bloodpie.cli.truthy(std.sys.Env.var("PI_OFFLINE") ?? ""), options.agent_dir.clone())
+        let wanted = bloodpie.env.process_env(options.offline || bloodpie.packages.is_offline(), options.agent_dir.clone())
         bloodpie.env.restart_with(wanted.clone(), std.os.args())
         let marks = bloodpie.env.patch_of(wanted)
         // --approve, --no-approve, --use-theme and --tui-mode for every settings read.
@@ -5248,5 +5277,30 @@ test "a save after a failed one keeps the other branches of the file" {
         // What was in memory is the branch the file now ends on.
         let context = bloodpie.cli.resume_context(kept).0
         assert context.len() == 2 && bloodpie.ai.message_text(context[1]) == "only in memory"
+    }
+}
+
+test "unwrap_stream_event unwraps message_update envelopes for terminal streaming" {
+    let wrapped = "{\"usage\":{\"input\":1},\"assistantMessageEvent\":{\"type\":\"thinking_delta\",\"contentIndex\":0,\"delta\":\"hmm\"}}"
+    match unwrap_stream_event("message_update", wrapped) {
+        .Some(ev) => assert ev.0 == "thinking_delta" && ev.1.contains("\"delta\":\"hmm\""),
+        .None => assert false,
+    }
+    let call_start = "{\"usage\":{},\"assistantMessageEvent\":{\"type\":\"toolcall_start\",\"contentIndex\":1,\"id\":\"c1\",\"toolName\":\"edit\"}}"
+    match unwrap_stream_event("message_update", call_start) {
+        .Some(ev) => {
+            assert ev.0 == "toolcall_start"
+            let piece = bloodpie.toolview.call_piece(ev.1)
+            assert piece.id == "c1" && piece.name == "edit" && piece.place == "#1"
+        },
+        .None => assert false,
+    }
+    // Text deltas go through Deltas.delta directly, so message_update text_delta is ignored here.
+    assert unwrap_stream_event("message_update", "{\"assistantMessageEvent\":{\"type\":\"text_delta\",\"contentIndex\":0,\"delta\":\"hi\"}}") is .None
+    assert unwrap_stream_event("message_update", "not json") is .None
+    // Direct events tracked by tuiview still pass straight through.
+    match unwrap_stream_event("tool_execution_update", "{\"toolCallId\":\"c1\"}") {
+        .Some(ev) => assert ev.0 == "tool_execution_update",
+        .None => assert false,
     }
 }

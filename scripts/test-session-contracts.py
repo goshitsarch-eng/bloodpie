@@ -1142,6 +1142,25 @@ end
         client.send('reload')
         self.assertEqual([c['name'] for c in client.send('get_commands')['commands']], ['late'])
 
+    def test_rpc_navigate_tree(self):
+        client = self.client()
+        client.prompt_and_wait('first-branch-question')
+        client.prompt_and_wait('second-turn-question')
+        tree = client.send('get_tree')
+        self.assertIn('second-turn-question', json.dumps(tree['tree']))
+        forks = client.send('get_fork_messages')['messages']
+        second_user = next(m['entryId'] for m in forks if 'second-turn-question' in m['text'])
+        with self.assertRaisesRegex(RpcError, 'Entry nope not found'):
+            client.send('navigate_tree', targetId='nope')
+        nav = client.send('navigate_tree', targetId=second_user, summarize=False, label='rewind')
+        self.assertFalse(nav['cancelled'])
+        self.assertIn('second-turn-question', nav['editorText'])
+        client.prompt_and_wait('alternate-branch-question')
+        after = client.send('get_tree')
+        self.assertIn('alternate-branch-question', json.dumps(after['tree']))
+        self.assertIn('second-turn-question', json.dumps(after['tree']))
+        self.assertIn('rewind', json.dumps(after['tree']))
+
 
 if __name__ == '__main__':
     unittest.main(argv=sys.argv[:1])
