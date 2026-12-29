@@ -503,12 +503,17 @@ priv fn Capture.answer(c: Capture, cut: Truncation, empty: str) -> (str, str) {
 
 /// A running command's output handed on as `tool_execution_update` events: at once when
 /// 100ms have passed since the last one, else as soon as they have (Pi's throttle).
-priv struct Updates { on: bool = false, head: str = "", dirty: bool = false, last: u64 = 0 }
+priv struct Updates { on: bool = false, head: str = "", dirty: bool = false, last: u64 = 0, raw_kind: str = "" }
 
 priv fn Updates.send(mut up: Updates, mut out: Capture, last: bool) needs { std.sys.Fs, Ticks, bloodpie.ai.Deltas } {
     if !up.on || !up.dirty { return }
     up.dirty = false
     up.last = Ticks.now()
+    if !up.raw_kind.is_empty() {
+        let cut = truncate_tail(out.kept, DEFAULT_MAX_LINES, DEFAULT_MAX_BYTES)
+        bloodpie.ai.Deltas.event(up.raw_kind.clone(), if cut.truncated { cut.content.clone() } else { out.kept.clone() })
+        return
+    }
     let cut = out.snapshot(last)
     let details: Vec<str> = []
     if cut.truncated { details.push("\"truncation\":${cut.json()}") }
@@ -713,22 +718,30 @@ priv fn run_bash(args: str, ctx: Ctx) -> Result needs { std.sys.Fs, std.sys.Proc
 /// `text` adds what Pi shows under it: `(exit N)`, `(cancelled)`, and where the full output is.
 pub fn user_bash(command: str, cwd: str, shell: str, prefix: str = "", tmp_dir: str = "") -> Result needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let ctx = Ctx { cwd: cwd.clone(), shell: shell.clone(), cmd_prefix: prefix.clone(), tmp_dir: tmp_dir.clone() }
-    provide { WallTicks, bloodpie.ai.NoDeltas } { run_user_bash(command, ctx) }
+    provide { WallTicks, bloodpie.ai.NoDeltas } { run_user_bash(command, ctx, false) }
 }
 
-priv fn run_user_bash(command: str, ctx: Ctx) -> Result needs { std.sys.Fs, std.sys.Process, Ticks, bloodpie.ai.Deltas } {
+/// Like `user_bash`, emitting `bash_execution_update` events with the cleaned
+/// output so far (throttled at 100ms, as in Pi).
+pub fn user_bash_live(command: str, cwd: str, shell: str, prefix: str = "", tmp_dir: str = "") -> Result needs { std.sys.Fs, std.sys.Process, std.sys.Clock, bloodpie.ai.Deltas } {
+    let ctx = Ctx { cwd: cwd.clone(), shell: shell.clone(), cmd_prefix: prefix.clone(), tmp_dir: tmp_dir.clone() }
+    provide { WallTicks } { run_user_bash(command, ctx, true) }
+}
+
+priv fn run_user_bash(command: str, ctx: Ctx, live: bool) -> Result needs { std.sys.Fs, std.sys.Process, Ticks, bloodpie.ai.Deltas } {
     if !ctx.cwd.is_empty() && ctx.cwd != "." {
         let there = std.sys.Fs.exists(ctx.cwd.clone()) catch { std.sys.IoError { .. } => true }
         if !there { return fail_text("Working directory does not exist: ${ctx.cwd}\nCannot execute bash commands.") }
     }
     let out = Capture.new(true, ctx.tmp_dir)
-    let up = Updates {}
+    let up = Updates { on: live, raw_kind: if live { "bash_execution_update" } else { "" } }
     let end = run_command(shell_line(command, ctx), ctx, 0, mut out, mut up)
     if !end.failed.is_empty() { return fail_text(end.failed.clone()) }
     // What the last block held back, now that nothing more comes.
     let rest = "${out.pending}${std.text.from_utf8_lossy(out.carry.view_of())}"
     out.pending = ""
     out.add_text(rest)
+    if live && up.dirty { up.send(mut out, true) }
     let cut = truncate_tail(out.kept, DEFAULT_MAX_LINES, DEFAULT_MAX_BYTES)
     if cut.truncated { out.save() }
     let output = if cut.truncated { cut.content.clone() } else { out.kept.clone() }
@@ -951,4 +964,20 @@ test "user shell commands: escape sequences, control characters and carriage ret
         assert long.text.ends_with("30000\nOutput truncated. Full output: ${long.full_output_path}")
         assert std.sys.Fs.read_text(long.full_output_path.clone())?.starts_with("1\n2\n3\n")
     }
+}
+
+test "user shell commands: live output emits bash_execution_update events" {
+    let seen = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move seen)
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, SeenDeltas(seen) } {
+        let dir = std.test.TempDir.with_prefix("bloodpie-bash")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let r = user_bash_live("printf one; sleep 0.3; printf two", dir.path(), "sh")
+        assert r.raw == "onetwo" && r.exit_code == 0
+    }
+    let events: Vec<str> = []
+    std.sync.Shared.with_mutex<Vec<str>, ()>(seen, { mut v => for e in v { events.push(e.clone()) } })
+    assert events.len() >= 2
+    assert events[0] == "bash_execution_update one"
+    assert events[events.len() - 1] == "bash_execution_update onetwo"
 }
