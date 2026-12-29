@@ -205,8 +205,12 @@ priv fn session(options: desktop.Options, wake: terminal.WakeChannel, inbox: std
     desktop.refresh_sessions(mut app)
     desktop.refresh_projects(mut app)
     let work_sink = work.sink()
+    // Stream events the core has no message for wait here for the window.
+    let tap = std.sync.Shared.new_mutex<Vec<str>>([])
     let status = scope {
-        let task = fork { bloodpie.tuiapp.worker(work, inbox_sink, worker_waker, 1000) }
+        let task = fork {
+            provide { desktop.StreamTap(tap, writer_raw) } { bloodpie.tuiapp.worker(work, inbox_sink, worker_waker, 1000) }
+        }
         let bridge = fork {
             loop {
                 let .Ok(msg) = try std.sync.Channel.recv(inbox) else { break }
@@ -214,7 +218,7 @@ priv fn session(options: desktop.Options, wake: terminal.WakeChannel, inbox: std
                 let _sent = try std.os.write_raw_all(writer_raw, [1u8])
             }
         }
-        let code = window(options, mut app, reader, mailbox, work_sink, cancel_box, steer_box, ui_box)
+        let code = window(options, mut app, reader, mailbox, work_sink, cancel_box, steer_box, ui_box, tap)
         // Release a sender waiting for space before joining the worker.
         std.sync.Channel.close(inbox)
         std.sync.Channel.close(mailbox)
@@ -228,6 +232,7 @@ priv fn session(options: desktop.Options, wake: terminal.WakeChannel, inbox: std
     std.sync.Sink.release(move post)
     std.sync.Shared.release_mutex_with(move cancel_box) { move src => std.tasks.CancelSource.close(move src) }
     std.sync.Shared.release_mutex(move steer_box)
+    std.sync.Shared.release_mutex(move tap)
     std.sync.Shared.release_mutex(move ui_box)
     let _a = try std.os.close(move reader)
     let _b = try std.os.close(move std.os.from_raw(writer_raw))
@@ -258,7 +263,22 @@ priv fn wide_font() -> str needs { std.sys.Process, std.sys.Env } {
     if answer.status is .Code(0) { "${answer.stdout.trim()}" } else { "" }
 }
 
-priv fn window(options: desktop.Options, mut app: desktop.App, reader: std.os.Fd, mailbox: std.sync.Channel<bloodpie.tuiapp.Msg>, work_sink: std.sync.Sink<bloodpie.tuiapp.Work>, cancel_box: std.sync.Shared<std.sync.Mutex<std.tasks.CancelSource>>, steer_box: std.sync.Shared<std.sync.Mutex<Vec<str>>>, ui_box: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) -> u8 needs { DesktopSys, ui.WindowHost, bloodpie.ai.Classifier, bloodpie.ai.ImageGen, bloodpie.ai.Transport, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, http.Client, std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Random, bloodpie.ai.Deltas, std.sys.Stdio } {
+/// An italic face for emphasis: the program's own copy, or the one fontconfig
+/// finds. Empty where there is neither, and emphasis is then drawn upright.
+priv fn italic_font() -> str needs { std.sys.Process, std.sys.Fs } {
+    let own = face_of("IBMPlexSans-Italic.ttf", "")
+    if !own.is_empty() { return own }
+    let ask = std.sys.command("fc-match")
+    ask.args = ["-f", "%{slant} %{file}", "IBM Plex Sans:italic"]
+    let answer = std.sys.Process.run(ask) catch { _ => std.sys.Output { status: .Code(1), stdout: "", stderr: "" } }
+    let found = answer.stdout.trim().clone()
+    let cut = found.find(" ") ?? found.len()
+    // Slant 0 is an upright face offered in place of an italic one.
+    if !(answer.status is .Code(0)) || cut == 0 || cut + 1 >= found.len() || found[0..cut] == "0" { return "" }
+    found[cut + 1..found.len()].clone()
+}
+
+priv fn window(options: desktop.Options, mut app: desktop.App, reader: std.os.Fd, mailbox: std.sync.Channel<bloodpie.tuiapp.Msg>, work_sink: std.sync.Sink<bloodpie.tuiapp.Work>, cancel_box: std.sync.Shared<std.sync.Mutex<std.tasks.CancelSource>>, steer_box: std.sync.Shared<std.sync.Mutex<Vec<str>>>, ui_box: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>, tap: std.sync.Shared<std.sync.Mutex<Vec<str>>>) -> u8 needs { DesktopSys, ui.WindowHost, bloodpie.ai.Classifier, bloodpie.ai.ImageGen, bloodpie.ai.Transport, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, http.Client, std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Random, bloodpie.ai.Deltas, std.sys.Stdio } {
     let shooting = !options.screenshot.is_empty()
     let r = if shooting { ui.app.Runner.open_headless<ui.app.Main, desktop.Act>() } else { ui.app.Runner.open<ui.app.Main, desktop.Act>() }
     defer r.close()
@@ -267,6 +287,11 @@ priv fn window(options: desktop.Options, mut app: desktop.App, reader: std.os.Fd
     r.font(desktop.FACE_CODE, face_of("IBMPlexMono-Regular.ttf", "IBM Plex Mono"))
     let wide = wide_font()
     if !wide.is_empty() { r.font(desktop.FACE_WIDE, wide) }
+    let italic = italic_font()
+    if !italic.is_empty() {
+        r.font(desktop.FACE_ITALIC, italic)
+        app.chat.italic = true
+    }
     if shooting { r.set_idle_wait_ms(40) }
     let reader_raw = reader.borrow().raw_fd()
     let quiet: u64 = 0
@@ -279,8 +304,9 @@ priv fn window(options: desktop.Options, mut app: desktop.App, reader: std.os.Fd
         let _unset = DesktopSys.unsetenv(name[0..name.len()])
     }
     while r.next(mut app,
-        |_app, mut sh| {
-            sh.window(ui.app.MAIN, "Bloodpie", options.width, options.height)
+        |state, mut sh| {
+            // The session's name and the project, as the taskbar shows them.
+            sh.window(ui.app.MAIN, if state.chat.title.is_empty() { "Bloodpie" } else { state.chat.title }, options.width, options.height)
             sh.fd(reader_raw, desktop.Act.Wake)
         },
         |_window, view, mut v| desktop.draw(view, mut v),
@@ -308,16 +334,48 @@ priv fn window(options: desktop.Options, mut app: desktop.App, reader: std.os.Fd
         }
         if app.paste_wanted {
             app.paste_wanted = false
-            let pasted = ""
-            let _found = r.with_window(ui.app.MAIN, |mut w| { if w.clipboard_read() is .Some(text) { pasted = text.clone() } })
-            desktop.paste(mut app, pasted)
+            let before = app.composer.clone()
+            // Copied files and pictures come as paths; the library reads only text.
+            let files: Vec<str> = if app.chat.paste_files { desktop.clipboard_files() } else { [] }
+            app.chat.paste_files = false
+            if files.is_empty() {
+                let pasted = ""
+                let _found = r.with_window(ui.app.MAIN, |mut w| { if w.clipboard_read() is .Some(text) { pasted = text.clone() } })
+                desktop.paste(mut app, pasted)
+            } else {
+                desktop.paste_paths(mut app, files)
+            }
+            desktop.after_act(mut app, before, steer_box)
             r.invalidate_all()
+        }
+        if desktop.drain_stream(mut app, tap) { r.invalidate_all() }
+        // One image a turn is decoded and given to the graphics card.
+        if desktop.picture_pending(app) is .Some(key) {
+            let id: u32 = 0
+            let own_w: u64 = 0
+            let own_h: u64 = 0
+            if desktop.decode_picture(desktop.picture_data(app, key)) is .Some((pixels, w, h, full_w, full_h)) {
+                let _found = r.with_window(ui.app.MAIN, |mut win| { id = win.upload_image(pixels[0..pixels.len()], w, h).raw })
+                own_w = full_w
+                own_h = full_h
+            }
+            desktop.picture_done(mut app, key, id, own_w, own_h)
+            r.invalidate_all()
+        }
+        // The library keeps the transcript's place; staying at its end is done here.
+        if r.find_slot(ui.app.MAIN) is .Some(ix) {
+            if r.take_slot(ix) is .Some(slot) {
+                let moved = desktop.follow(mut app.chat, mut slot.session.scene)
+                if moved { slot.session.dirty = true }
+                r.restore_slot(ix, move slot)
+            }
         }
         if shooting {
             // Capture once the window has been still for a few turns.
             turns += 1
-            quiet = if app.core.busy { 0 } else { quiet + 1 }
-            if quiet >= 8 || turns >= 2000 {
+            quiet = if (app.core.busy && !app.chat.script.frozen) || desktop.scripting(app) || app.chat.to_end { 0 } else { quiet + 1 }
+            // A script may be long; without one, a window that never settles is cut short.
+            if quiet >= 8 || (turns >= 2000 && !desktop.scripting(app)) {
                 let saved = false
                 let _found = r.with_window(ui.app.MAIN, |mut w| { saved = w.screenshot(options.screenshot) })
                 return if saved { 0 } else { 3 }
