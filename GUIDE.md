@@ -78,6 +78,8 @@ bloodpie -p "Explain how this project starts"
 bloodpie --mode json -p "List the test suites"
 ```
 
+To drive bloodpie from another program, `--mode rpc` reads JSON commands on standard input. The conversation is saved after each one; `--continue`, `--session <file>`, `--fork <file>` and `--name` work as in print mode, and `--no-session` keeps nothing.
+
 ## Open Roam
 
 Run `bloodpie-chord` and open [Roam](http://127.0.0.1:8734/). Create a document, edit it and press **Ctrl+S** or **⌘S** to save. If another tab saves first, copy your changes before reloading.

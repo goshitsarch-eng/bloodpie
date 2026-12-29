@@ -55,9 +55,13 @@ A native window over the same core as the terminal UI. Clicks and keys become te
 
 `tuiapp.blood` changed only by moving code into `boot_state`, `step` and `handle_event`. It was reindented, so merge with `git merge -Xignore-space-change`.
 
+## RPC sessions
+
+`--mode rpc` wrote a session only for `clone`: everything else was lost on exit. It now saves after each command, opens the session named by the usual flags, and resumes with tool calls and command output intact. One existing contract (`test_clone_creates_distinct_snapshots`) assumed turns after a clone were not saved; it now expects them in the clone, which is what Pi does, and still checks that a later clone leaves an earlier file alone.
+
 ## Next
 
-1. TUI, CLI and RPC improvements.
+1. TUI and CLI improvements.
 2. Desktop: opening another project from the window; long-session soak test; memory use (about 175 MB resident with software rendering).
 
 ## Platform status
