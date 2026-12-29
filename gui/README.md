@@ -26,7 +26,8 @@ The screenshots use the offline provider, which echoes the prompt.
 
 The app runs as a native Wayland client. GNOME draws no title bar for one that
 draws none itself, so under GNOME it opens through XWayland. Set
-`BLOODPIE_WAYLAND=1` to keep native Wayland there.
+`BLOODPIE_WAYLAND=1` to keep native Wayland there. At fractional display
+scales an XWayland window can look soft.
 
 ## Projects
 
