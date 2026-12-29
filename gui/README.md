@@ -85,6 +85,8 @@ at the top for the rest.
   lists, quotes, rules, tables with wrapping cells, and code blocks with
   syntax colours and their own **Copy**. **Copy** under a reply takes all of
   it, as does Ctrl+Shift+C.
+- **Your messages** are drawn as Markdown too. One that called a skill shows
+  `[skill] name`; a click, or Ctrl+O, shows the skill's text.
 - **Thinking** is a block you open and close with a click; Ctrl+T shows or
   hides all of it, leaving the line `Thinking...`.
 - **Tool calls** are rows with a mark (running, done, failed), the tool and

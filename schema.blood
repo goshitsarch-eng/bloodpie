@@ -1,6 +1,9 @@
-/// JSON Schema validation (Pi `packages/schema`: drafts 2020-12 + 7, no eval).
-/// Validates the subset tool arguments use: type, required, properties, enum,
-/// string min/max length, numeric bounds, array items. Returns an error string.
+/// JSON Schema validation and coercion of tool arguments (Pi `packages/schema`):
+/// drafts 2020-12 and 7. A schema and a value are parsed once into one tree of
+/// nodes and the schema is interpreted over it; nothing is evaluated as code.
+/// The check is in this file, the errors of a failed value in
+/// `schema_explain.blood`, coercion in `schema_coerce.blood` and the `format`
+/// checks in `schema_formats.blood`.
 namespace bloodpie.schema
 
 pub fn json_type_of(value_json: str) -> str {
@@ -25,527 +28,2646 @@ pub fn validate_tool_args(schema_type: str, value_json: str, required: Vec<str>)
     json_type_of(value_json.clone()) == schema_type && has_required(value_json, required)
 }
 
-fn kind_name(k: std.json.Kind) -> str {
-    match k {
-        .Object => "object",
-        .Array => "array",
-        .Str => "string",
-        .Number => "number",
-        .Bool => "boolean",
-        .Null => "null",
-    }
+// ---------------------------------------------------------------------------
+// The tree
+// ---------------------------------------------------------------------------
+
+/// "No node", "no member", "no keyword".
+priv const NONE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+priv const K_NULL: u8 = 0
+priv const K_FALSE: u8 = 1
+priv const K_TRUE: u8 = 2
+priv const K_NUM: u8 = 3
+priv const K_STR: u8 = 4
+priv const K_ARR: u8 = 5
+priv const K_OBJ: u8 = 6
+/// A bigint and `undefined` never come from JSON: only coercion to the types
+/// `bigint` and `undefined` (TypeBox's) makes them.
+priv const K_BIG: u8 = 7
+priv const K_UNDEF: u8 = 8
+
+// Schema keywords, as bit numbers of an object's `mask`.
+priv const KW_REF: u64 = 0
+priv const KW_DYNREF: u64 = 1
+priv const KW_ID: u64 = 2
+priv const KW_ANCHOR: u64 = 3
+priv const KW_DYNANCHOR: u64 = 4
+priv const KW_TYPE: u64 = 5
+priv const KW_ENUM: u64 = 6
+priv const KW_CONST: u64 = 7
+priv const KW_ALLOF: u64 = 8
+priv const KW_ANYOF: u64 = 9
+priv const KW_ONEOF: u64 = 10
+priv const KW_NOT: u64 = 11
+priv const KW_IF: u64 = 12
+priv const KW_THEN: u64 = 13
+priv const KW_ELSE: u64 = 14
+priv const KW_MINLEN: u64 = 15
+priv const KW_MAXLEN: u64 = 16
+priv const KW_PATTERN: u64 = 17
+priv const KW_FORMAT: u64 = 18
+priv const KW_MIN: u64 = 19
+priv const KW_MAX: u64 = 20
+priv const KW_XMIN: u64 = 21
+priv const KW_XMAX: u64 = 22
+priv const KW_MULT: u64 = 23
+priv const KW_PROPS: u64 = 24
+priv const KW_REQUIRED: u64 = 25
+priv const KW_PATPROPS: u64 = 26
+priv const KW_ADDPROPS: u64 = 27
+priv const KW_PROPNAMES: u64 = 28
+priv const KW_MINPROPS: u64 = 29
+priv const KW_MAXPROPS: u64 = 30
+priv const KW_DEPREQ: u64 = 31
+priv const KW_DEPSCH: u64 = 32
+priv const KW_DEPS: u64 = 33
+priv const KW_ITEMS: u64 = 34
+priv const KW_PREFIX: u64 = 35
+priv const KW_ADDITEMS: u64 = 36
+priv const KW_MINITEMS: u64 = 37
+priv const KW_MAXITEMS: u64 = 38
+priv const KW_UNIQUE: u64 = 39
+priv const KW_CONTAINS: u64 = 40
+priv const KW_MINCONTAINS: u64 = 41
+priv const KW_MAXCONTAINS: u64 = 42
+priv const KW_UNEVALPROPS: u64 = 43
+priv const KW_UNEVALITEMS: u64 = 44
+priv const KW_DEFS: u64 = 45
+priv const KW_DEFINITIONS: u64 = 46
+priv const KW_CONTENTSCHEMA: u64 = 47
+/// An annotation that never affects a check (`title`, `description`, ...).
+priv const KW_NEUTRAL: u64 = 62
+/// Any other key.
+priv const KW_OTHER: u64 = 63
+
+/// How deep checks may nest. JSON nests at most `std.json.MAX_DEPTH` deep, so
+/// only a schema that references itself without consuming the value gets here.
+priv const MAX_NEST: u64 = 1200
+
+/// The base URI of a root schema without `$id` (upstream's DEFAULT_BASE).
+priv const DEFAULT_BASE: str = "https://json-schema.invalid/root.json"
+
+/// One JSON value. `a`: the text index of a string, number or bigint, the
+/// first slot in `kids` of an array or object. `b`: the item or member count.
+/// `h`: where an object's key table starts in `htab` (NONE for a small one).
+/// `mask`: the schema keywords an object has. `base`: the base URI an object
+/// was indexed under (NONE until the schema is indexed).
+@derive(Copy)
+priv struct Node {
+    kind: u8
+    a: u64
+    b: u64
+    h: u64
+    mask: u64
+    num: f64
+    base: u64
 }
 
-fn check_each(root: std.json.Cursor, schemas: std.json.Cursor, value: std.json.Cursor, path: str, mode: str) -> str fails { std.json.Bad } {
-    let passed: u64 = 0
-    let total: u64 = 0
-    let first_err = ""
-    loop (i: u64 = 0) {
-        let item = try schemas.index(i)
-        match item {
-            .Ok(sub) => {
-                total += 1
-                let e = check_value(root, sub, value, path.clone())?
-                if e.is_empty() { passed += 1 } else if first_err.is_empty() { first_err = e }
-                continue(i + 1)
-            },
-            .Err(_) => break,
-        }
-    }
-    match mode {
-        "allOf" => if passed == total { "" } else { first_err },
-        "anyOf" => if passed > 0 { "" } else { "$path: matches no anyOf schema" },
-        _ => if passed == 1 { "" } else { "$path: matches $passed oneOf schemas (want 1)" },
-    }
+/// A resolved reference: `missing` when it names nothing (then `node` is the
+/// `false` schema when such references reject, NONE when they fail the schema).
+@derive(Copy)
+priv struct Target {
+    node: u64
+    base: u64
+    missing: bool
 }
 
-/// Deep-search for a subschema carrying `$dynamicAnchor`/`$anchor` == name;
-/// returns its raw JSON text (cursors are views and cannot be returned).
-fn find_anchor(mut cur: std.json.Cursor, name: str, depth: u64) -> Option<str> fails { std.json.Bad } {
-    if depth > 32 { return .None }
-    let kind = cur.kind()?
-    if kind == .Object {
-        for key in ["$$dynamicAnchor", "$$anchor"] {
-            if cur.get_field(key.clone())? is .Some(a) {
-                if (a.as_str() catch { std.json.Bad { .. } => "" }) == name {
-                    let raw = cur.raw()?
-                    return .Some(std.bytes.to_str(raw) catch { std.Malformed { .. } => "{}" })
-                }
-            }
-        }
-        loop (guard: u64 = 0) {
-            if guard > 512 { break }
-            match cur.next_field()? {
-                .Some(f) => {
-                    let child = f.value
-                    if find_anchor(mut child, name.clone(), depth + 1)? is .Some(hit) { return .Some(hit) }
-                    continue(guard + 1)
-                },
-                .None => break,
-            }
-        }
-    } else if kind == .Array {
-        loop (i: u64 = 0) {
-            match try cur.index(i) {
-                .Ok(item) => {
-                    let child = item
-                    if find_anchor(mut child, name.clone(), depth + 1)? is .Some(hit) { return .Some(hit) }
-                    continue(i + 1)
-                },
-                .Err(_) => break,
-            }
-        }
-    }
-    .None
+priv enum Re {
+    Std(regex.Matcher)
+    Pcre(regex.PcreMatcher)
+    Bad
 }
 
-fn check_value(root: std.json.Cursor, schema: std.json.Cursor, value: std.json.Cursor, path: str) -> str fails { std.json.Bad } {
-    let ref_field = if schema.get_field("$$dynamicRef")? is .Some(_) { "$$dynamicRef" } else { "$$ref" }
-    if schema.get_field(ref_field.clone())? is .Some(r) {
-        let ref_name = r.as_str() catch { std.json.Bad { .. } => "" }
-        let parts = ref_name.split("/")
-        let name = parts.get_cloned(parts.len() - 1) ?? ""
-        // Plain-fragment refs and dynamic refs resolve through anchors first.
-        if !ref_name.starts_with("#/") {
-            let anchor = if ref_name.starts_with("#") { ref_name[1..ref_name.len()].clone() } else { ref_name.clone() }
-            if find_anchor(mut root.clone(), anchor, 0)? is .Some(raw) {
-                let target = std.json.Cursor.new(std.bytes.of_str(raw).view_of())
-                return check_value(root, target, value, path)?
-            }
-        }
-        if root.get_field("$$defs")? is .Some(defs) {
-            if defs.get_field(name.clone())? is .Some(target) { return check_value(root, target, value, path)? }
-        }
-        if root.get_field("definitions")? is .Some(defs) {
-            if defs.get_field(name.clone())? is .Some(target) { return check_value(root, target, value, path)? }
-        }
-        return "$path: unresolved $$ref $ref_name"
-    }
-    for mode in ["allOf", "anyOf", "oneOf"] {
-        if schema.get_field(mode.clone())? is .Some(subs) {
-            let e = check_each(root, subs, value, path.clone(), mode.clone())?
-            if !e.is_empty() { return e }
-        }
-    }
-    if schema.get_field("if")? is .Some(cond) {
-        let cond_err = check_value(root, cond, value, path.clone())?
-        if cond_err.is_empty() {
-            if schema.get_field("then")? is .Some(then_s) {
-                let e = check_value(root, then_s, value, path.clone())?
-                if !e.is_empty() { return e }
-            }
-        } else if schema.get_field("else")? is .Some(else_s) {
-            let e = check_value(root, else_s, value, path.clone())?
-            if !e.is_empty() { return e }
-        }
-    }
-    if schema.get_field("not")? is .Some(sub) {
-        let e = check_value(root, sub, value, path.clone())?
-        if e.is_empty() { return "$path: matches `not` schema" }
-    }
-    let want = schema.opt_str("type")? ?? ""
-    let got = kind_name(value.kind()?)
-    if !want.is_empty() {
-        let ok = want == got || (want == "integer" && got == "number")
-        if !ok { return "$path: expected $want, got $got" }
-    }
-    if schema.get_field("enum")? is .Some(options) {
-        let v = value.as_str() catch { std.json.Bad { .. } => "" }
-        let found = false
-        loop (i: u64 = 0) {
-            let item = try options.index(i)
-            match item {
-                .Ok(o) => { if (o.as_str() catch { std.json.Bad { .. } => "" }) == v { found = true }; continue(i + 1) },
-                .Err(_) => break,
-            }
-        }
-        if !found { return "$path: not in enum" }
-    }
-    if got == "string" {
-        let v = value.as_str()?
-        let lo = schema.opt_u64("minLength")? ?? 0
-        let hi = schema.opt_u64("maxLength")? ?? 0
-        if v.len() < lo { return "$path: shorter than minLength $lo" }
-        if hi > 0 && v.len() > hi { return "$path: longer than maxLength $hi" }
-        let fmt = schema.opt_str("format")? ?? ""
-        if !fmt.is_empty() {
-            let ok_fmt = match fmt {
-                "email" => v.contains("@") && v.contains("."),
-                "uri" | "url" => v.contains("://"),
-                "uuid" => v.len() == 36 && v.byte(8) == '-' && v.byte(13) == '-' && v.byte(18) == '-' && v.byte(23) == '-',
-                "date" => v.len() == 10 && v.byte(4) == '-' && v.byte(7) == '-',
-                "time" => v.len() >= 8 && v.byte(2) == ':' && v.byte(5) == ':',
-                "date-time" => v.len() >= 19 && v.byte(4) == '-' && v.byte(10) == 'T' && v.byte(13) == ':' && v.byte(16) == ':',
-                "duration" => v.starts_with("P") && v.len() > 1,
-                "ipv4" => {
-                    let parts = v.split(".")
-                    let good = parts.len() == 4
-                    if good {
-                        for part in parts {
-                            let n = std.num.parse_u64(part) catch { _ => 999 }
-                            if n > 255 || part.is_empty() { good = false }
-                        }
-                    }
-                    good
-                },
-                "ipv6" => v.contains(":") && v.split(":").len() >= 3,
-                "hostname" => !v.contains(" ") && !v.starts_with("-") && !v.contains("..") && v.len() <= 253,
-                "json-pointer" => v.is_empty() || v.starts_with("/"),
-                "regex" => match try regex.Matcher.compile(v.clone(), regex.CompileOptions { budget: .Runtime }) { .Ok(_) => true, .Err(_) => false },
-                _ => true,
-            }
-            if !ok_fmt { return "$path: bad $fmt format" }
-        }
-        let pattern = schema.opt_str("pattern")? ?? ""
-        if !pattern.is_empty() {
-            match try regex.Matcher.compile(pattern, regex.CompileOptions { budget: .Runtime }) {
-                .Ok(m) => if regex.find(m, v.clone()) is .None { return "$path: does not match pattern" },
-                .Err(_) => {}
-            }
-        }
-    }
-    if got == "number" {
-        let n = value.as_f64() catch { std.json.Bad { .. } => 0.0 }
-        let lo = schema.opt_f64("minimum")? ?? 0.0
-        let hi = schema.opt_f64("maximum")? ?? 0.0
-        if schema.get_field("minimum")? is .Some(_) && n < lo { return "$path: below minimum" }
-        if schema.get_field("maximum")? is .Some(_) && n > hi { return "$path: above maximum" }
-    }
-    if got == "object" {
-        if schema.get_field("required")? is .Some(req) {
-            loop (i: u64 = 0) {
-                let item = try req.index(i)
-                match item {
-                    .Ok(r) => {
-                        let name = r.as_str()?
-                        if value.get_field(name.clone())? is .None { return "$path: missing required $name" }
-                        continue(i + 1)
-                    },
-                    .Err(_) => break,
-                }
-            }
-        }
-        let pat = schema.opt_str("patternHereUnused")? ?? ""
-        let _ = pat
-        if schema.get_field("properties")? is .Some(props) {
-            let cur = props
-            loop (guard: u64 = 0) {
-                if guard > 512 { break }
-                match cur.next_field()? {
-                    .Some(f) => {
-                        let name = std.text.from_utf8_slice(f.key_raw) catch { std.Malformed { .. } => "" }
-                        if value.get_field(name.clone())? is .Some(v) {
-                            let e = check_value(root, f.value, v, "$path.$name")?
-                            if !e.is_empty() { return e }
-                        }
-                        continue(guard + 1)
-                    },
-                    .None => break,
-                }
-            }
-        }
-    }
-    if got == "object" && (schema.opt_bool("additionalProperties")? ?? true) == false {
-        let known: Vec<str> = []
-        if schema.get_field("properties")? is .Some(props) {
-            let pc = props
-            loop (g: u64 = 0) {
-                if g > 512 { break }
-                match pc.next_field()? {
-                    .Some(f) => { known.push(move (std.text.from_utf8_slice(f.key_raw) catch { std.Malformed { .. } => "" }).trim().clone()); continue(g + 1) },
-                    .None => break,
-                }
-            }
-        }
-        let vc = value
-        loop (g: u64 = 0) {
-            if g > 512 { break }
-            match vc.next_field()? {
-                .Some(f) => {
-                    let name = (std.text.from_utf8_slice(f.key_raw) catch { std.Malformed { .. } => "" }).trim().clone()
-                    if !known.contains(name.clone()) { return "$path: unexpected property $name" }
-                    continue(g + 1)
-                },
-                .None => break,
-            }
-        }
-    }
-    if got == "array" {
-        if schema.get_field("items")? is .Some(items) {
-            loop (i: u64 = 0) {
-                let item = try value.index(i)
-                match item {
-                    .Ok(v) => {
-                        let e = check_value(root, items, v, "$path[$i]")?
-                        if !e.is_empty() { return e }
-                        continue(i + 1)
-                    },
-                    .Err(_) => break,
-                }
-            }
-        }
-    }
-    ""
+/// A validation failure: `path` is a JSON Pointer into the value ("" is its
+/// root), `keyword` the schema keyword that failed.
+priv struct Issue {
+    path: str
+    keyword: str
+    message: str
 }
 
-/// Ecma Number(string) acceptance, approximately: trim, then JSON-number-ish
-/// syntax (also 0x; enough for tool args). Returns canonical JSON number text.
-fn canon_number(text: str, integer: bool) -> Option<str> {
-    let t = text.trim().clone()
-    if t.is_empty() { return .None }
-    let i: u64 = 0
-    let neg = false
-    if t.starts_with("-") || t.starts_with("+") { neg = t.starts_with("-"); i = 1 }
-    let digits = false
-    let dot = false
-    let exp = false
-    let int_part = ""
-    let frac_part = ""
-    let exp_neg = false
-    let exp_val: u64 = 0
-    let phase: u64 = 0
-    while i < t.len() {
-        let b = t.byte(i)
-        if b >= 48 && b <= 57 {
-            digits = true
-            if phase == 0 { int_part.push(t[i..i + 1].clone()) } else if phase == 1 { frac_part.push(t[i..i + 1].clone()) } else { exp_val = exp_val * 10 + (b - 48).to_u64() }
-        } else if b == 46 && phase == 0 { dot = true; phase = 1
-        } else if (b == 101 || b == 69) && phase < 2 { exp = true; phase = 2
-        } else if (b == 45 || b == 43) && phase == 2 && exp_val == 0 && !digits { return .None
-        } else if (b == 45 || b == 43) && phase == 2 { exp_neg = b == 45
-        } else { return .None }
+priv struct MemoEntry {
+    path: str
+    issues: Vec<Issue>
+}
+
+/// How a schema is read: as draft 7 or 2020-12, with `format` checked or not,
+/// and whether a `$ref` that names nothing rejects the values at its place
+/// (`reject`) or fails the whole schema. `schemas`: documents a `$ref` may
+/// name, as (URI, JSON text).
+priv struct Options {
+    draft7: bool = false
+    formats: bool = false
+    reject: bool = false
+    schemas: Vec<(str, str)> = []
+}
+
+/// One schema with the values checked against it: the node tree, the
+/// reference index and the caches of one call.
+priv struct Ctx {
+    nodes: Vec<Node>
+    kids: Vec<u64>
+    strs: Vec<str>
+    htab: Vec<u64>
+    draft7: bool
+    formats: bool
+    reject: bool
+    root: u64
+    false_node: u64
+    null_node: u64
+    undef_node: u64
+    m_bare: u64
+    m_ann: u64
+    m_uneval: u64
+    fault: str
+    depth: u64
+    indexed: bool
+    bases: Vec<str>
+    base_ids: Map<str, u64>
+    resources: Map<u64, u64>
+    anchors: Map<str, u64>
+    dyn_anchors: Map<str, u64>
+    reg_uris: Vec<str>
+    reg_texts: Vec<str>
+    targets: Vec<Target>
+    target_ids: Map<u64, u64>
+    find_err: str
+    dynamic: bool
+    dyn_scope: Vec<u64>
+    dyn_kind: Map<u64, u64>
+    dyn_name: Map<u64, u64>
+    dyn_hits: Map<u64, u64>
+    active: Map<u64, u64>
+    res: Vec<Re>
+    re_ids: Map<u64, u64>
+    tags: Map<u64, u64>
+    seen: Map<u64, u64>
+    memo_ids: Map<u64, u64>
+    memo: Vec<MemoEntry>
+    entered: Vec<u64>
+    cuts: u64
+    cmemo: Map<u64, u64>
+}
+
+priv fn bit(k: u64) -> u64 {
+    let one: u64 = 1
+    one << k
+}
+
+priv fn new_ctx(opts: Options) -> Ctx {
+    let neutral = bit(KW_NEUTRAL) | bit(KW_DEFS) | bit(KW_DEFINITIONS) | bit(KW_MINCONTAINS) | bit(KW_MAXCONTAINS)
+    let ann = bit(KW_PROPS) | bit(KW_PATPROPS) | bit(KW_ADDPROPS) | bit(KW_PREFIX) | bit(KW_ITEMS) | bit(KW_ADDITEMS) | bit(KW_CONTAINS) | bit(KW_MINCONTAINS) | bit(KW_MAXCONTAINS) | bit(KW_ALLOF) | bit(KW_ANYOF) | bit(KW_ONEOF) | bit(KW_IF) | bit(KW_THEN) | bit(KW_ELSE) | bit(KW_REF) | bit(KW_DYNREF) | bit(KW_DEPSCH) | bit(KW_UNEVALPROPS) | bit(KW_UNEVALITEMS)
+    let c = Ctx {
+        nodes: [],
+        kids: [],
+        strs: [],
+        htab: [],
+        draft7: opts.draft7,
+        formats: opts.formats,
+        reject: opts.reject,
+        root: NONE,
+        false_node: 0,
+        null_node: 1,
+        undef_node: 2,
+        m_bare: ~(neutral | bit(KW_TYPE)),
+        m_ann: ann,
+        m_uneval: bit(KW_UNEVALPROPS) | bit(KW_UNEVALITEMS),
+        fault: "",
+        depth: 0,
+        indexed: false,
+        bases: [],
+        base_ids: Map.new(),
+        resources: Map.new(),
+        anchors: Map.new(),
+        dyn_anchors: Map.new(),
+        reg_uris: [],
+        reg_texts: [],
+        targets: [],
+        target_ids: Map.new(),
+        find_err: "",
+        dynamic: false,
+        dyn_scope: [],
+        dyn_kind: Map.new(),
+        dyn_name: Map.new(),
+        dyn_hits: Map.new(),
+        active: Map.new(),
+        res: [],
+        re_ids: Map.new(),
+        tags: Map.new(),
+        seen: Map.new(),
+        memo_ids: Map.new(),
+        memo: [],
+        entered: [],
+        cuts: 0,
+        cmemo: Map.new(),
+    }
+    let _f = add_node(mut c, K_FALSE, 0, 0, 0.0)
+    let _n = add_node(mut c, K_NULL, 0, 0, 0.0)
+    let _u = add_node(mut c, K_UNDEF, 0, 0, 0.0)
+    let _b = intern(mut c, DEFAULT_BASE)
+    for entry in opts.schemas {
+        c.reg_uris.push(document_of(resolve_uri(entry.0, DEFAULT_BASE)))
+        c.reg_texts.push(own(entry.1))
+    }
+    c
+}
+
+/// An owned copy of a borrowed text.
+priv fn own(s: str) -> str {
+    s.clone()
+}
+
+/// An owned copy of `s[a..b]`.
+priv fn sub(s: str, a: u64, b: u64) -> str {
+    let out = ""
+    out.push(s[a..b])
+    out
+}
+
+/// An owned copy of the ASCII text `s[a..b]` in lower case.
+priv fn lower_sub(s: str, a: u64, b: u64) -> str {
+    let out = ""
+    let i = a
+    while i < b {
+        let ch = s.byte(i)
+        out.push_scalar(if ch >= 'A' && ch <= 'Z' { ch.to_u32() + 32 } else { ch.to_u32() })
         i += 1
     }
-    if !digits || exp_val > 400 { return .None }
-    if integer && (dot || exp) {
-        // integral-valued decimal forms only ("3.0" -> 3; "1e2" -> 100)
-        let fz = true
-        let fi: u64 = 0
-        while fi < frac_part.len() { if frac_part.byte(fi) != 48 { fz = false }; fi += 1 }
-        if !fz { return .None }
-        let zeros = ""
-        if exp {
-            if exp_neg { return .None }
-            let zi: u64 = 0
-            while zi < exp_val { zeros.push("0"); zi += 1 }
+    out
+}
+
+priv fn set_fault(mut c: Ctx, msg: str) {
+    if c.fault.is_empty() { c.fault = msg.clone() }
+}
+
+priv fn add_node(mut c: Ctx, kind: u8, a: u64, b: u64, num: f64) -> u64 {
+    let id = c.nodes.len()
+    c.nodes.push(Node { kind, a, b, h: NONE, mask: 0, num, base: NONE })
+    id
+}
+
+priv fn add_text(mut c: Ctx, move s: str) -> u64 {
+    let si = c.strs.len()
+    c.strs.push(move s)
+    si
+}
+
+priv fn add_str(mut c: Ctx, move s: str) -> u64 {
+    let si = add_text(mut c, move s)
+    add_node(mut c, K_STR, si, 0, 0.0)
+}
+
+/// A number node; its text is how JavaScript prints it.
+priv fn add_num(mut c: Ctx, x: f64) -> u64 {
+    let si = add_text(mut c, js_num(x))
+    add_node(mut c, K_NUM, si, 0, x)
+}
+
+priv fn add_bool(mut c: Ctx, value: bool) -> u64 {
+    add_node(mut c, if value { K_TRUE } else { K_FALSE }, 0, 0, 0.0)
+}
+
+priv fn make_arr(mut c: Ctx, items: Vec<u64>) -> u64 {
+    let a = c.kids.len()
+    for x in items { c.kids.push(x) }
+    add_node(mut c, K_ARR, a, items.len(), 0.0)
+}
+
+/// The keyword number of an object key in a schema.
+priv fn kw_id(k: str) -> u64 {
+    if k.len() < 2 { return KW_OTHER }
+    if k.byte(0) == 36 {
+        if k == "$$ref" { return KW_REF }
+        if k == "$$dynamicRef" { return KW_DYNREF }
+        if k == "$$id" { return KW_ID }
+        if k == "$$anchor" { return KW_ANCHOR }
+        if k == "$$dynamicAnchor" { return KW_DYNANCHOR }
+        if k == "$$defs" { return KW_DEFS }
+        if k == "$$schema" || k == "$$comment" || k == "$$vocabulary" { return KW_NEUTRAL }
+        return KW_OTHER
+    }
+    match k {
+        "type" => KW_TYPE,
+        "enum" => KW_ENUM,
+        "const" => KW_CONST,
+        "allOf" => KW_ALLOF,
+        "anyOf" => KW_ANYOF,
+        "oneOf" => KW_ONEOF,
+        "not" => KW_NOT,
+        "if" => KW_IF,
+        "then" => KW_THEN,
+        "else" => KW_ELSE,
+        "minLength" => KW_MINLEN,
+        "maxLength" => KW_MAXLEN,
+        "pattern" => KW_PATTERN,
+        "format" => KW_FORMAT,
+        "minimum" => KW_MIN,
+        "maximum" => KW_MAX,
+        "exclusiveMinimum" => KW_XMIN,
+        "exclusiveMaximum" => KW_XMAX,
+        "multipleOf" => KW_MULT,
+        "properties" => KW_PROPS,
+        "required" => KW_REQUIRED,
+        "patternProperties" => KW_PATPROPS,
+        "additionalProperties" => KW_ADDPROPS,
+        "propertyNames" => KW_PROPNAMES,
+        "minProperties" => KW_MINPROPS,
+        "maxProperties" => KW_MAXPROPS,
+        "dependentRequired" => KW_DEPREQ,
+        "dependentSchemas" => KW_DEPSCH,
+        "dependencies" => KW_DEPS,
+        "items" => KW_ITEMS,
+        "prefixItems" => KW_PREFIX,
+        "additionalItems" => KW_ADDITEMS,
+        "minItems" => KW_MINITEMS,
+        "maxItems" => KW_MAXITEMS,
+        "uniqueItems" => KW_UNIQUE,
+        "contains" => KW_CONTAINS,
+        "minContains" => KW_MINCONTAINS,
+        "maxContains" => KW_MAXCONTAINS,
+        "unevaluatedProperties" => KW_UNEVALPROPS,
+        "unevaluatedItems" => KW_UNEVALITEMS,
+        "definitions" => KW_DEFINITIONS,
+        "contentSchema" => KW_CONTENTSCHEMA,
+        "title" | "description" | "default" | "examples" | "deprecated" | "readOnly" | "writeOnly" | "contentEncoding" | "contentMediaType" => KW_NEUTRAL,
+        _ => KW_OTHER,
+    }
+}
+
+/// An object node of the members (`keys[i]`: a text index, `vals[i]`: a node).
+/// A key given twice keeps its first place and its last value, as JSON.parse
+/// does. An object of more than 8 members gets a key table, so a member is
+/// found in constant time whatever the object's size.
+priv fn make_obj(mut c: Ctx, mut keys: Vec<u64>, mut vals: Vec<u64>, schema: bool) -> u64 {
+    let n = keys.len()
+    let kept: u64 = 0
+    let h = NONE
+    if n <= 8 {
+        for i in 0..n {
+            let ki = keys[i]
+            let vi = vals[i]
+            let found = NONE
+            for j in 0..kept {
+                if c.strs[keys[j]] == c.strs[ki] { found = j }
+            }
+            if found == NONE {
+                keys[kept] = ki
+                vals[kept] = vi
+                kept += 1
+            } else {
+                vals[found] = vi
+            }
         }
-        let body = if int_part.is_empty() { "0".clone() } else { int_part.clone() }
-        return .Some(if neg && body != "0" { "-$body$zeros".clone() } else { "$body$zeros".clone() })
+    } else {
+        let size: u64 = 16
+        while size < n * 2 { size *= 2 }
+        h = c.htab.len()
+        c.htab.push(size)
+        for _ in 0..size { c.htab.push(NONE) }
+        for i in 0..n {
+            let ki = keys[i]
+            let vi = vals[i]
+            let slot = std.hash.fnv1a(c.strs[ki]) & (size - 1)
+            loop {
+                let e = c.htab[h + 1 + slot]
+                if e == NONE {
+                    c.htab[h + 1 + slot] = kept
+                    keys[kept] = ki
+                    vals[kept] = vi
+                    kept += 1
+                    break
+                }
+                if c.strs[keys[e]] == c.strs[ki] {
+                    vals[e] = vi
+                    break
+                }
+                slot = (slot + 1) & (size - 1)
+            }
+        }
     }
-    .Some(t)
+    let a = c.kids.len()
+    let mask: u64 = 0
+    for i in 0..kept {
+        let ki = keys[i]
+        let id = if schema { kw_id(c.strs[ki]) } else { KW_OTHER }
+        if schema { mask = mask | bit(id) }
+        c.kids.push(ki)
+        c.kids.push(vals[i])
+        c.kids.push(id)
+    }
+    let node = c.nodes.len()
+    c.nodes.push(Node { kind: K_OBJ, a, b: kept, h, mask, num: 0.0, base: NONE })
+    node
 }
 
-/// Pi coercion pass 3 (coercePrimitive, Ajv-like) for a single typed node;
-/// returns the rewritten JSON text or .None to keep the value.
-fn coerce_primitive(value: std.json.Cursor, type_name: str) -> Option<str> fails { std.json.Bad } {
-    let raw = std.bytes.to_str(std.json.Cursor.raw(value.clone())) catch { _ => "" }
-    match type_name {
-        "number" => coerce_num(value, raw.clone(), false)?,
-        "integer" => coerce_num(value, raw.clone(), true)?,
-        "boolean" => {
-            match value.kind()? {
-                .Null => .Some("false"),
-                .Str => { let v = value.as_str()?; if v == "true" { .Some("true") } else if v == "false" { .Some("false") } else { .None } },
-                .Number => if raw.trim() == "1" { .Some("true") } else if raw.trim() == "0" { .Some("false") } else { .None },
-                _ => .None,
-            }
+priv fn parse_value(mut c: Ctx, mut p: std.json.Pull, kind: std.json.Kind, schema: bool) -> u64 fails { std.json.Bad } {
+    match kind {
+        .Null => {
+            p.read_null()?
+            add_node(mut c, K_NULL, 0, 0, 0.0)
         },
-        "string" => {
-            match value.kind()? {
-                .Null => .Some("\"\""),
-                .Number => .Some("\"${raw.trim()}\""),
-                .Bool => .Some(if value.as_bool()? { "\"true\"" } else { "\"false\"" }),
-                _ => .None,
-            }
+        .Bool => {
+            let value = p.read_bool()?
+            add_bool(mut c, value)
         },
-        "null" => {
-            match value.kind()? {
-                .Str => if value.as_str()? == "" { .Some("null") } else { .None },
-                .Number => if raw.trim() == "0" { .Some("null") } else { .None },
-                .Bool => if value.as_bool()? { .None } else { .Some("null") },
-                _ => .None,
-            }
+        .Number => {
+            let raw = p.read_raw()?
+            let text = std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => "0" }
+            let x = std.num.parse_f64(text) catch { std.Malformed { .. } => 0.0 }
+            let si = add_text(mut c, move text)
+            add_node(mut c, K_NUM, si, 0, x)
         },
-        _ => .None,
+        .Str => {
+            let s = p.read_str()?
+            add_str(mut c, move s)
+        },
+        .Array => {
+            p.enter_array()?
+            let items: Vec<u64> = []
+            loop {
+                let .Some(k) = p.next_elem_kind()? else { break }
+                let child = parse_value(mut c, mut p, k, schema)?
+                items.push(child)
+            }
+            make_arr(mut c, items)
+        },
+        .Object => {
+            p.enter_object()?
+            let keys: Vec<u64> = []
+            let vals: Vec<u64> = []
+            loop {
+                let .Some(raw) = p.next_field_key()? else { break }
+                let key = std.json.key_str(raw)?
+                let k = p.peek_kind()?
+                let value = parse_value(mut c, mut p, k, schema)?
+                let si = add_text(mut c, move key)
+                keys.push(si)
+                vals.push(value)
+            }
+            make_obj(mut c, mut keys, mut vals, schema)
+        },
     }
 }
 
-fn coerce_num(value: std.json.Cursor, raw: str, integer: bool) -> Option<str> fails { std.json.Bad } {
-    match value.kind()? {
-        .Null => .Some("0"),
-        .Bool => .Some(if value.as_bool()? { "1" } else { "0" }),
-        .Str => canon_number(value.as_str()?, integer),
-        _ => .None,
+priv fn parse_top(mut c: Ctx, mut p: std.json.Pull, schema: bool) -> u64 fails { std.json.Bad } {
+    let .Some(kind) = p.next_doc()? else { return NONE }
+    parse_value(mut c, mut p, kind, schema)?
+}
+
+/// The node of a JSON text, NONE when it is not one JSON value.
+priv fn parse_json(mut c: Ctx, text: str, schema: bool) -> u64 {
+    let p = std.json.Pull.new(text)
+    let root = parse_top(mut c, mut p, schema) catch { std.json.Bad { .. } => return NONE }
+    if root != NONE && !p.at_end() { return NONE }
+    root
+}
+
+/// Why a text is not JSON, for the error the model reads.
+priv fn json_problem(text: str) -> str {
+    let p = std.json.Pull.new(text)
+    let kind = p.next_doc() catch { std.json.Bad { at, expected, .. } => return "Expected $expected in JSON at position $at" }
+    if kind is .None { return "Unexpected end of JSON input" }
+    p.skip_value() catch { std.json.Bad { at, expected, .. } => return "Expected $expected in JSON at position $at" }
+    let at = p.offset()
+    while at < text.len() && text.byte(at) <= 32 { at += 1 }
+    "Unexpected non-whitespace character after JSON at position $at"
+}
+
+priv fn kind_of(c: Ctx, id: u64) -> u8 {
+    c.nodes[id].kind
+}
+
+priv fn is_kind(c: Ctx, id: u64, kind: u8) -> bool {
+    id != NONE && c.nodes[id].kind == kind
+}
+
+priv fn len_of(c: Ctx, id: u64) -> u64 {
+    c.nodes[id].b
+}
+
+priv fn item(c: Ctx, arr: u64, i: u64) -> u64 {
+    c.kids[c.nodes[arr].a + i]
+}
+
+priv fn mkey(c: Ctx, obj: u64, i: u64) -> u64 {
+    c.kids[c.nodes[obj].a + i * 3]
+}
+
+priv fn mval(c: Ctx, obj: u64, i: u64) -> u64 {
+    c.kids[c.nodes[obj].a + i * 3 + 1]
+}
+
+/// The index of the member `key` of an object, or NONE.
+priv fn find_member(c: Ctx, obj: u64, key: str) -> u64 {
+    let nd = c.nodes[obj]
+    if nd.h == NONE {
+        for i in 0..nd.b {
+            if c.strs[c.kids[nd.a + i * 3]] == key { return i }
+        }
+        return NONE
+    }
+    let size = c.htab[nd.h]
+    let slot = std.hash.fnv1a(key) & (size - 1)
+    loop {
+        let e = c.htab[nd.h + 1 + slot]
+        if e == NONE { return NONE }
+        if c.strs[c.kids[nd.a + e * 3]] == key { return e }
+        slot = (slot + 1) & (size - 1)
     }
 }
 
-fn matches_type(value: std.json.Cursor, type_name: str) -> bool fails { std.json.Bad } {
-    let got = kind_name(value.kind()?)
-    type_name == got || (type_name == "integer" && got == "number")
+/// The value of the member `key` of an object, or NONE.
+priv fn get(c: Ctx, obj: u64, key: str) -> u64 {
+    let i = find_member(c, obj, key)
+    if i == NONE { NONE } else { mval(c, obj, i) }
 }
 
-fn allows_null(schema: std.json.Cursor) -> bool fails { std.json.Bad } {
-    match schema.get_field("type")? {
-        .Some(tv) => {
-            match tv.kind()? {
-                .Str => if tv.as_str()? == "null" { return true },
-                .Array => { let w = tv.clone(); loop (g: u64 = 0) { if g > 8 { break }; match w.next_elem()? { .Some(e) => if (e.as_str() catch { _ => "" }) == "null" { return true }, .None => break }; continue(g + 1) } },
-                _ => {}
+/// The value of the member whose key is the text `si`, or NONE.
+priv fn get_si(c: Ctx, obj: u64, si: u64) -> u64 {
+    get(c, obj, c.strs[si])
+}
+
+/// The value of a schema keyword, or NONE.
+priv fn kw(c: Ctx, node: u64, k: u64) -> u64 {
+    let nd = c.nodes[node]
+    if nd.kind != K_OBJ || (nd.mask & bit(k)) == 0 { return NONE }
+    for i in 0..nd.b {
+        if c.kids[nd.a + i * 3 + 2] == k { return c.kids[nd.a + i * 3 + 1] }
+    }
+    NONE
+}
+
+/// `kw`, but NONE for the keywords in `skip`.
+priv fn kws(c: Ctx, node: u64, k: u64, skip: u64) -> u64 {
+    if (skip & bit(k)) != 0 { return NONE }
+    kw(c, node, k)
+}
+
+/// A keyword's value when it is of `kind`, else NONE.
+priv fn kw_of(c: Ctx, node: u64, k: u64, skip: u64, kind: u8) -> u64 {
+    let x = kws(c, node, k, skip)
+    if x != NONE && c.nodes[x].kind == kind { x } else { NONE }
+}
+
+priv fn nan() -> f64 {
+    std.f64.from_bits(0x7FF8_0000_0000_0000)
+}
+
+/// A keyword's number; NaN when it is absent or not a number, so that every
+/// comparison with it is false.
+priv fn kw_num(c: Ctx, node: u64, k: u64, skip: u64) -> f64 {
+    let x = kws(c, node, k, skip)
+    if x != NONE && c.nodes[x].kind == K_NUM { c.nodes[x].num } else { nan() }
+}
+
+priv fn is_int(x: f64) -> bool {
+    x.is_finite() && x.trunc() == x
+}
+
+priv fn type_bit(name: str) -> u64 {
+    match name {
+        "string" => 1,
+        "number" => 2,
+        "integer" => 4,
+        "boolean" => 8,
+        "null" => 16,
+        "array" => 32,
+        "object" => 64,
+        "bytes" => 128,
+        "bigint" => 256,
+        "undefined" => 512,
+        _ => 0,
+    }
+}
+
+/// The type bits of a value: an integer has those of `number` and `integer`.
+priv fn type_bits(c: Ctx, v: u64) -> u64 {
+    let nd = c.nodes[v]
+    if nd.kind == K_STR { 1 }
+    else if nd.kind == K_NUM { if is_int(nd.num) { 6 } else if nd.num.is_finite() { 2 } else { 0 } }
+    else if nd.kind == K_TRUE || nd.kind == K_FALSE { 8 }
+    else if nd.kind == K_NULL { 16 }
+    else if nd.kind == K_ARR { 32 }
+    else if nd.kind == K_OBJ { 64 }
+    else if nd.kind == K_BIG { 256 }
+    else { 512 }
+}
+
+/// Whether the value has one of the types of a `type` keyword (a name or a
+/// list of names; unknown names match nothing).
+priv fn type_ok(c: Ctx, t: u64, v: u64) -> bool {
+    let tn = c.nodes[t]
+    let mask: u64 = 0
+    if tn.kind == K_STR {
+        mask = type_bit(c.strs[tn.a])
+    } else if tn.kind == K_ARR {
+        for i in 0..tn.b {
+            let e = c.nodes[c.kids[tn.a + i]]
+            if e.kind == K_STR { mask = mask | type_bit(c.strs[e.a]) }
+        }
+    }
+    (type_bits(c, v) & mask) != 0
+}
+
+/// Whether a `type` keyword is exactly the name `name`.
+priv fn type_is(c: Ctx, t: u64, name: str) -> bool {
+    t != NONE && c.nodes[t].kind == K_STR && c.strs[c.nodes[t].a] == name
+}
+
+/// Whether two primitive values are the same (`===`): never for objects and
+/// arrays, which are the same only as one node.
+priv fn prim_eq(c: Ctx, a: u64, b: u64) -> bool {
+    if a == b { return true }
+    let x = c.nodes[a]
+    let y = c.nodes[b]
+    if x.kind != y.kind || x.kind == K_ARR || x.kind == K_OBJ { return false }
+    if x.kind == K_NUM { return x.num == y.num }
+    if x.kind == K_STR || x.kind == K_BIG { return c.strs[x.a] == c.strs[y.a] }
+    true
+}
+
+/// JSON equality, as `const`, `enum` and `uniqueItems` compare: the same
+/// primitives, arrays with equal items in order, objects with the same keys
+/// and equal values (key order does not matter).
+priv fn deep_eq(c: Ctx, a: u64, b: u64) -> bool {
+    if a == b { return true }
+    let x = c.nodes[a]
+    let y = c.nodes[b]
+    if x.kind != y.kind { return false }
+    if x.kind == K_ARR {
+        if x.b != y.b { return false }
+        for i in 0..x.b {
+            if !deep_eq(c, c.kids[x.a + i], c.kids[y.a + i]) { return false }
+        }
+        return true
+    }
+    if x.kind == K_OBJ {
+        if x.b != y.b { return false }
+        for i in 0..x.b {
+            let other = get_si(c, b, c.kids[x.a + i * 3])
+            if other == NONE || !deep_eq(c, c.kids[x.a + i * 3 + 1], other) { return false }
+        }
+        return true
+    }
+    prim_eq(c, a, b)
+}
+
+/// A hash that equal values (by `deep_eq`) share.
+@overflow(wrap)
+priv fn deep_hash(c: Ctx, v: u64) -> u64 {
+    let nd = c.nodes[v]
+    let h: u64 = nd.kind.to_u64() * 0x9E37_79B9_7F4A_7C15
+    if nd.kind == K_NUM {
+        let x = if nd.num == 0.0 { 0.0 } else { nd.num }
+        return h ^ (x.to_bits() * 0xFF51_AFD7_ED55_8CCD)
+    }
+    if nd.kind == K_STR || nd.kind == K_BIG { return h ^ std.hash.fnv1a(c.strs[nd.a]) }
+    if nd.kind == K_ARR {
+        for i in 0..nd.b { h = (h ^ deep_hash(c, c.kids[nd.a + i])) * 0x0000_0100_0000_01B3 }
+        return h
+    }
+    if nd.kind == K_OBJ {
+        let sum: u64 = 0
+        for i in 0..nd.b {
+            let kh = std.hash.fnv1a(c.strs[c.kids[nd.a + i * 3]])
+            sum += (kh ^ (deep_hash(c, c.kids[nd.a + i * 3 + 1]) * 0xC4CE_B9FE_1A85_EC53)) * 0x0000_0100_0000_01B3
+        }
+        return h ^ sum
+    }
+    h
+}
+
+/// `uniqueItems`: no two items are equal. Equal items share a hash, so a long
+/// list compares only items whose hashes collide.
+priv fn unique(c: Ctx, v: u64) -> bool {
+    let n = len_of(c, v)
+    if n < 2 { return true }
+    if n <= 12 {
+        for i in 1..n {
+            for j in 0..i {
+                if deep_eq(c, item(c, v, i), item(c, v, j)) { return false }
             }
-        },
-        .None => {}
+        }
+        return true
     }
-    match schema.get_field("anyOf")? {
-        .Some(av) => { let w = av.clone(); loop (g: u64 = 0) { if g > 8 { break }; match w.next_elem()? { .Some(e) => if allows_null(e.clone())? { return true }, .None => break }; continue(g + 1) } },
-        .None => {}
+    let first: Map<u64, u64> = Map.new()
+    let next: Vec<u64> = []
+    for i in 0..n {
+        let x = item(c, v, i)
+        let h = deep_hash(c, x)
+        let prev = first.lookup(h) ?? NONE
+        let at = prev
+        loop {
+            if at == NONE { break }
+            if deep_eq(c, item(c, v, at), x) { return false }
+            at = next[at]
+        }
+        next.push(prev)
+        first.insert(h, i)
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Numbers and text
+// ---------------------------------------------------------------------------
+
+/// A finite number as `mantissa * 10^exponent`, from its shortest decimal
+/// spelling; the mantissa has no trailing zero (0 is `(0, 0)`).
+priv fn decimal(x: f64) -> (u64, i64) {
+    let text = ""
+    std.text.push_f64_shortest_compact(mut text, x.abs())
+    let mant: u64 = 0
+    let frac: i64 = 0
+    let exp: i64 = 0
+    let dot = false
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        let ch = text.byte(i)
+        if ch >= '0' && ch <= '9' {
+            mant = mant * 10 + (ch - '0').to_u64()
+            if dot { frac += 1 }
+        } else if ch == '.' {
+            dot = true
+        } else if ch == 'e' || ch == 'E' {
+            let neg = false
+            let j = i + 1
+            if j < n && (text.byte(j) == '-' || text.byte(j) == '+') {
+                neg = text.byte(j) == '-'
+                j += 1
+            }
+            let e: i64 = 0
+            while j < n {
+                e = e * 10 + (text.byte(j) - '0').to_i64()
+                j += 1
+            }
+            exp = if neg { 0 - e } else { e }
+            break
+        }
+        i += 1
+    }
+    exp -= frac
+    if mant == 0 { return (0, 0) }
+    while mant % 10 == 0 {
+        mant /= 10
+        exp += 1
+    }
+    (mant, exp)
+}
+
+priv fn push_zeros(mut s: str, n: i64) {
+    let i: i64 = 0
+    while i < n {
+        s.push("0")
+        i += 1
+    }
+}
+
+/// A number as JavaScript prints it (`String(x)`, and so `JSON.stringify`).
+priv fn js_num(x: f64) -> str {
+    if x.is_nan() { return "NaN" }
+    if x.is_infinite() { return if x > 0.0 { "Infinity" } else { "-Infinity" } }
+    if x == 0.0 { return "0" }
+    let d = decimal(x)
+    let digits = ""
+    digits.push_u64(d.0)
+    let k = digits.len().to_i64()
+    let point = k + d.1
+    let out = if x < 0.0 { "-" } else { "" }
+    if k <= point && point <= 21 {
+        out.push(digits)
+        push_zeros(mut out, point - k)
+    } else if 0 < point && point <= 21 {
+        let cut = point.to_u64()
+        out.push(digits[0..cut])
+        out.push(".")
+        out.push(digits[cut..])
+    } else if 0 - 6 < point && point <= 0 {
+        out.push("0.")
+        push_zeros(mut out, 0 - point)
+        out.push(digits)
+    } else {
+        let e = point - 1
+        out.push(digits[0..1])
+        if k > 1 {
+            out.push(".")
+            out.push(digits[1..])
+        }
+        out.push(if e < 0 { "e-" } else { "e+" })
+        out.push_i64(if e < 0 { 0 - e } else { e })
+    }
+    out
+}
+
+/// `(a * b) % m` for values below 2^62.
+priv fn mul_mod(a: u64, b: u64, m: u64) -> u64 {
+    let result: u64 = 0
+    let x = a % m
+    let y = b
+    while y > 0 {
+        if y % 2 == 1 { result = (result + x) % m }
+        x = (x * 2) % m
+        y /= 2
+    }
+    result
+}
+
+/// Whether `v` is a multiple of `d`, exactly for decimals: 0.0075 / 0.0001 is
+/// 74.99999999999999 in floating point.
+priv fn is_multiple(v: f64, d: f64) -> bool {
+    let q = v / d
+    if is_int(q) { return true }
+    if !q.is_finite() { return std.f64.rem_euclid(v, d) == 0.0 }
+    let a = decimal(v)
+    let b = decimal(d)
+    if b.0 == 0 { return false }
+    if a.1 >= b.1 {
+        // (a.0 * 10^(a.1 - b.1)) % b.0 == 0
+        let r = a.0 % b.0
+        let steps = a.1 - b.1
+        let i: i64 = 0
+        while i < steps && r != 0 {
+            r = mul_mod(r, 10, b.0)
+            i += 1
+        }
+        return r == 0
+    }
+    // a.0 % (b.0 * 10^(b.1 - a.1)) == 0: a divisor past a.0 leaves a.0 itself.
+    let divisor = b.0
+    let steps = b.1 - a.1
+    let i: i64 = 0
+    while i < steps {
+        if divisor > a.0 { return a.0 == 0 }
+        divisor *= 10
+        i += 1
+    }
+    a.0 % divisor == 0
+}
+
+/// Whether the decimal integer `digits` (optionally signed) is a multiple of
+/// the whole number `d`: a bigint's `multipleOf`.
+priv fn big_multiple(digits: str, d: f64) -> bool {
+    if !is_int(d) || d == 0.0 { return false }
+    let m = d.abs()
+    if m >= 9007199254740992.0 { return false }
+    let modulus = m.to_u64()
+    let r: u64 = 0
+    for i in 0..digits.len() {
+        let ch = digits.byte(i)
+        if ch >= '0' && ch <= '9' { r = (r * 10 + (ch - '0').to_u64()) % modulus }
+    }
+    r == 0
+}
+
+priv fn push_json_str(mut out: str, s: str) {
+    out.push("\"")
+    let start: u64 = 0
+    let n = s.len()
+    for i in 0..n {
+        let ch = s.byte(i)
+        if ch == '"' || ch == '\\' || ch < 32 {
+            out.push(s[start..i])
+            start = i + 1
+            if ch == '"' { out.push("\\\"") }
+            else if ch == '\\' { out.push("\\\\") }
+            else if ch == '\n' { out.push("\\n") }
+            else if ch == '\r' { out.push("\\r") }
+            else if ch == '\t' { out.push("\\t") }
+            else if ch == 8 { out.push("\\b") }
+            else if ch == 12 { out.push("\\f") }
+            else {
+                out.push("\\u00")
+                out.push_hex_u64(ch.to_u64(), 2)
+            }
+        }
+    }
+    out.push(s[start..n])
+    out.push("\"")
+}
+
+priv fn push_indent(mut out: str, depth: u64) {
+    out.push("\n")
+    for _ in 0..depth { out.push("  ") }
+}
+
+/// A value as JSON text. `js`: numbers as JavaScript prints them (what
+/// `JSON.stringify` of the parsed value gives), else as they were received.
+/// `pretty`: indented by two spaces. A member set to `undefined` is left out
+/// and an `undefined` item is `null`, as `JSON.stringify` has them.
+priv fn push_json(c: Ctx, v: u64, mut out: str, js: bool, pretty: bool, depth: u64) {
+    let nd = c.nodes[v]
+    if nd.kind == K_NULL || nd.kind == K_UNDEF { out.push("null") }
+    else if nd.kind == K_TRUE { out.push("true") }
+    else if nd.kind == K_FALSE { out.push("false") }
+    else if nd.kind == K_NUM {
+        if !nd.num.is_finite() { out.push("null") }
+        else if js { out.push(js_num(nd.num)) }
+        else { out.push(c.strs[nd.a]) }
+    }
+    else if nd.kind == K_BIG { out.push(c.strs[nd.a]) }
+    else if nd.kind == K_STR { push_json_str(mut out, c.strs[nd.a]) }
+    else if nd.kind == K_ARR {
+        if nd.b == 0 {
+            out.push("[]")
+            return
+        }
+        out.push("[")
+        for i in 0..nd.b {
+            if i > 0 { out.push(",") }
+            if pretty { push_indent(mut out, depth + 1) }
+            push_json(c, c.kids[nd.a + i], mut out, js, pretty, depth + 1)
+        }
+        if pretty { push_indent(mut out, depth) }
+        out.push("]")
+    }
+    else {
+        let shown: u64 = 0
+        out.push("{")
+        for i in 0..nd.b {
+            let x = c.kids[nd.a + i * 3 + 1]
+            if c.nodes[x].kind != K_UNDEF {
+                if shown > 0 { out.push(",") }
+                shown += 1
+                if pretty { push_indent(mut out, depth + 1) }
+                push_json_str(mut out, c.strs[c.kids[nd.a + i * 3]])
+                out.push(if pretty { ": " } else { ":" })
+                push_json(c, x, mut out, js, pretty, depth + 1)
+            }
+        }
+        if pretty && shown > 0 { push_indent(mut out, depth) }
+        out.push("}")
+    }
+}
+
+priv fn to_json(c: Ctx, v: u64, js: bool) -> str {
+    let out = ""
+    push_json(c, v, mut out, js, false, 0)
+    out
+}
+
+priv fn index_of(s: str, ch: u8, from: u64) -> u64 {
+    let i = from
+    while i < s.len() {
+        if s.byte(i) == ch { return i }
+        i += 1
+    }
+    s.len()
+}
+
+// ---------------------------------------------------------------------------
+// URIs and references
+// ---------------------------------------------------------------------------
+
+priv struct Uri {
+    scheme: str
+    has_auth: bool
+    auth: str
+    path: str
+    has_query: bool
+    query: str
+    has_frag: bool
+    frag: str
+}
+
+priv fn parse_uri(s: str) -> Uri {
+    let n = s.len()
+    let i: u64 = 0
+    let scheme = ""
+    if n > 0 && std.text.is_ascii_alpha(s.byte(0)) {
+        let j: u64 = 1
+        while j < n && (std.text.is_ascii_alnum(s.byte(j)) || s.byte(j) == '+' || s.byte(j) == '-' || s.byte(j) == '.') { j += 1 }
+        if j < n && s.byte(j) == ':' {
+            scheme = lower_sub(s, 0, j)
+            i = j + 1
+        }
+    }
+    let has_auth = false
+    let auth = ""
+    if i + 1 < n && s.byte(i) == '/' && s.byte(i + 1) == '/' {
+        has_auth = true
+        let j = i + 2
+        while j < n && s.byte(j) != '/' && s.byte(j) != '?' && s.byte(j) != '#' { j += 1 }
+        auth = sub(s, i + 2, j)
+        i = j
+    }
+    let pe = i
+    while pe < n && s.byte(pe) != '?' && s.byte(pe) != '#' { pe += 1 }
+    let path = sub(s, i, pe)
+    i = pe
+    let has_query = false
+    let query = ""
+    if i < n && s.byte(i) == '?' {
+        has_query = true
+        let j = index_of(s, '#', i)
+        query = sub(s, i + 1, j)
+        i = j
+    }
+    let has_frag = false
+    let frag = ""
+    if i < n && s.byte(i) == '#' {
+        has_frag = true
+        frag = sub(s, i + 1, n)
+    }
+    Uri { scheme, has_auth, auth, path, has_query, query, has_frag, frag }
+}
+
+priv fn is_special(scheme: str) -> bool {
+    scheme == "http" || scheme == "https" || scheme == "ws" || scheme == "wss" || scheme == "ftp" || scheme == "file"
+}
+
+/// A path without its `.` and `..` segments (RFC 3986, 5.2.4).
+priv fn remove_dots(path: str) -> str {
+    if !path.contains(".") { return path.clone() }
+    let n = path.len()
+    let starts: Vec<u64> = []
+    let ends: Vec<u64> = []
+    let i: u64 = 0
+    loop {
+        let j = index_of(path, '/', i)
+        let seg: view str = path[i..j]
+        let last = j >= n
+        let floor: u64 = if path.starts_with("/") { 1 } else { 0 }
+        if seg == "." || seg == ".." {
+            if seg == ".." && starts.len() > floor {
+                let keep = starts.len() - 1
+                starts.truncate(keep)
+                ends.truncate(keep)
+            }
+            if last {
+                starts.push(n)
+                ends.push(n)
+            }
+        } else {
+            starts.push(i)
+            ends.push(j)
+        }
+        if last { break }
+        i = j + 1
+    }
+    let out = ""
+    for k in 0..starts.len() {
+        if k > 0 { out.push("/") }
+        out.push(path[starts[k]..ends[k]])
+    }
+    out
+}
+
+priv fn compose_uri(u: Uri, path: str) -> str {
+    let out = ""
+    out.push(u.scheme)
+    out.push(":")
+    if u.has_auth {
+        out.push("//")
+        out.push(if is_special(u.scheme) { std.text.ascii_lower_str(u.auth) } else { own(u.auth) })
+    }
+    if path.is_empty() && u.has_auth && is_special(u.scheme) { out.push("/") } else { out.push(path) }
+    if u.has_query {
+        out.push("?")
+        out.push(u.query)
+    }
+    if u.has_frag {
+        out.push("#")
+        out.push(u.frag)
+    }
+    out
+}
+
+/// `r` resolved against `base`, as upstream's `new URL(r, base).href` gives
+/// for the references schemas use: RFC 3986 resolution, a lower-case scheme
+/// and host, `/` for the empty path of a web URL. A base that takes no
+/// relative reference (a URN) takes a fragment-only reference.
+priv fn resolve_uri(r: str, base: str) -> str {
+    let rf = parse_uri(r)
+    if !rf.scheme.is_empty() {
+        let hierarchical = rf.has_auth || rf.path.starts_with("/")
+        let path = if hierarchical { remove_dots(rf.path) } else { own(rf.path) }
+        return compose_uri(rf, path)
+    }
+    let b = parse_uri(base)
+    let opaque = !b.has_auth && !b.path.starts_with("/")
+    if b.scheme.is_empty() || opaque {
+        if r.starts_with("#") { return "${document_of(base)}$r" }
+        return r.clone()
+    }
+    let has_auth = b.has_auth
+    let auth = own(b.auth)
+    let path = ""
+    let has_query = rf.has_query
+    let query = own(rf.query)
+    if rf.has_auth {
+        has_auth = true
+        auth = own(rf.auth)
+        path = remove_dots(rf.path)
+    } else if rf.path.is_empty() {
+        path = own(b.path)
+        if !rf.has_query {
+            has_query = b.has_query
+            query = own(b.query)
+        }
+    } else if rf.path.starts_with("/") {
+        path = remove_dots(rf.path)
+    } else {
+        let merged = ""
+        if b.has_auth && b.path.is_empty() {
+            merged.push("/")
+        } else {
+            let cut: u64 = 0
+            for i in 0..b.path.len() {
+                if b.path.byte(i) == '/' { cut = i + 1 }
+            }
+            merged.push(b.path[0..cut])
+        }
+        merged.push(rf.path)
+        path = remove_dots(merged)
+    }
+    let target = Uri { scheme: own(b.scheme), has_auth, auth, path: "", has_query, query, has_frag: rf.has_frag, frag: own(rf.frag) }
+    compose_uri(target, path)
+}
+
+/// `uri` without its fragment.
+priv fn document_of(uri: str) -> str {
+    sub(uri, 0, index_of(uri, '#', 0))
+}
+
+priv fn hex_val(ch: u8) -> u64 {
+    if ch >= '0' && ch <= '9' { (ch - '0').to_u64() }
+    else if ch >= 'a' && ch <= 'f' { (ch - 'a').to_u64() + 10 }
+    else if ch >= 'A' && ch <= 'F' { (ch - 'A').to_u64() + 10 }
+    else { NONE }
+}
+
+/// `decodeURIComponent`: `.None` for a malformed escape or bad UTF-8.
+priv fn percent_decode(s: str) -> Option<str> {
+    if !s.contains("%") { return .Some(sub(s, 0, s.len())) }
+    let out: Vec<u8> = []
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let ch = s.byte(i)
+        if ch == '%' {
+            if i + 2 >= n { return .None }
+            let hi = hex_val(s.byte(i + 1))
+            let lo = hex_val(s.byte(i + 2))
+            if hi == NONE || lo == NONE { return .None }
+            out.push((hi * 16 + lo).to_u8())
+            i += 3
+        } else {
+            out.push(ch)
+            i += 1
+        }
+    }
+    let text = std.text.from_utf8(out) catch { std.Malformed { .. } => return .None }
+    .Some(text)
+}
+
+priv fn intern(mut c: Ctx, s: str) -> u64 {
+    if c.base_ids.lookup_str(s) is .Some(i) { return i }
+    let i = c.bases.len()
+    c.bases.push(s.clone())
+    c.base_ids.insert(s.clone(), i)
+    i
+}
+
+/// The base URI of `node`, whose parent has `base`: its `$id` changes it,
+/// unless draft 7 makes the `$id` inert. Once the schema is indexed, the
+/// indexed base.
+priv fn base_for(mut c: Ctx, node: u64, base: u64) -> u64 {
+    let nb = c.nodes[node].base
+    if nb != NONE { return nb }
+    let idn = kw(c, node, KW_ID)
+    if !is_kind(c, idn, K_STR) { return base }
+    if !c.indexed {
+        ensure_indexed(mut c)
+        let again = c.nodes[node].base
+        if again != NONE { return again }
+    }
+    let si = c.nodes[idn].a
+    if c.draft7 && (is_kind(c, kw(c, node, KW_REF), K_STR) || c.strs[si].starts_with("#")) { return base }
+    let doc = document_of(resolve_uri(c.strs[si], c.bases[base]))
+    intern(mut c, doc)
+}
+
+/// Indexes the root schema: its resources (`$id`) and anchors.
+priv fn ensure_indexed(mut c: Ctx) {
+    if c.indexed { return }
+    c.indexed = true
+    let root = c.root
+    c.resources.insert(0, root)
+    index(mut c, root, 0)
+}
+
+priv fn index_map(mut c: Ctx, node: u64, k: u64, base: u64) {
+    let m = kw_of(c, node, k, 0, K_OBJ)
+    if m == NONE { return }
+    for i in 0..len_of(c, m) {
+        let s = mval(c, m, i)
+        index(mut c, s, base)
+    }
+}
+
+priv fn index_list(mut c: Ctx, node: u64, k: u64, base: u64) {
+    let list = kw_of(c, node, k, 0, K_ARR)
+    if list == NONE { return }
+    for i in 0..len_of(c, list) {
+        let s = item(c, list, i)
+        index(mut c, s, base)
+    }
+}
+
+priv fn index_one(mut c: Ctx, node: u64, k: u64, base: u64) {
+    let s = kw(c, node, k)
+    if s != NONE { index(mut c, s, base) }
+}
+
+// Walks only keywords that hold subschemas: an `$id` inside `enum`, `const`
+// or an unknown keyword names nothing.
+priv fn index(mut c: Ctx, node: u64, base: u64) {
+    let nd = c.nodes[node]
+    if nd.kind != K_OBJ || nd.base != NONE { return }
+    let b = base
+    // In draft 7 a `$ref` makes every sibling keyword, `$id` included, inert.
+    let ref_only = c.draft7 && is_kind(c, kw(c, node, KW_REF), K_STR)
+    let idn = kw(c, node, KW_ID)
+    if !ref_only && is_kind(c, idn, K_STR) {
+        let si = c.nodes[idn].a
+        if c.draft7 && c.strs[si].starts_with("#") {
+            let key = "${c.bases[b]}${c.strs[si]}"
+            c.anchors.insert(move key, node)
+        } else {
+            let uri = resolve_uri(c.strs[si], c.bases[b])
+            let doc = document_of(uri)
+            b = intern(mut c, doc)
+            c.resources.insert(b, node)
+            if uri.len() > doc.len() + 1 { c.anchors.insert(move uri, node) }
+        }
+    }
+    c.nodes[node].base = b
+    if ref_only { return }
+    if !c.draft7 {
+        let an = kw(c, node, KW_ANCHOR)
+        if is_kind(c, an, K_STR) {
+            let key = "${c.bases[b]}#${c.strs[c.nodes[an].a]}"
+            c.anchors.insert(move key, node)
+        }
+        let dn = kw(c, node, KW_DYNANCHOR)
+        if is_kind(c, dn, K_STR) {
+            let key = "${c.bases[b]}#${c.strs[c.nodes[dn].a]}"
+            c.anchors.insert(key.clone(), node)
+            c.dyn_anchors.insert(move key, node)
+        }
+    }
+    index_one(mut c, node, KW_ADDPROPS, b)
+    index_one(mut c, node, KW_PROPNAMES, b)
+    index_one(mut c, node, KW_CONTAINS, b)
+    index_one(mut c, node, KW_NOT, b)
+    index_one(mut c, node, KW_IF, b)
+    index_one(mut c, node, KW_THEN, b)
+    index_one(mut c, node, KW_ELSE, b)
+    index_one(mut c, node, KW_UNEVALPROPS, b)
+    index_one(mut c, node, KW_UNEVALITEMS, b)
+    index_one(mut c, node, KW_ADDITEMS, b)
+    index_one(mut c, node, KW_CONTENTSCHEMA, b)
+    index_one(mut c, node, KW_ITEMS, b)
+    index_map(mut c, node, KW_PROPS, b)
+    index_map(mut c, node, KW_PATPROPS, b)
+    index_map(mut c, node, KW_DEFS, b)
+    index_map(mut c, node, KW_DEFINITIONS, b)
+    index_map(mut c, node, KW_DEPSCH, b)
+    index_map(mut c, node, KW_DEPS, b)
+    index_list(mut c, node, KW_ALLOF, b)
+    index_list(mut c, node, KW_ANYOF, b)
+    index_list(mut c, node, KW_ONEOF, b)
+    index_list(mut c, node, KW_PREFIX, b)
+    index_list(mut c, node, KW_ITEMS, b)
+}
+
+/// The registered document `doc`, parsed and indexed; NONE when there is none.
+priv fn load(mut c: Ctx, doc: u64) -> u64 {
+    let at = NONE
+    for i in 0..c.reg_uris.len() {
+        if at == NONE && c.reg_uris[i] == c.bases[doc] { at = i }
+    }
+    if at == NONE { return NONE }
+    let text = c.reg_texts[at].clone()
+    let root = parse_json(mut c, text, true)
+    if root == NONE { return NONE }
+    c.resources.insert(doc, root)
+    index(mut c, root, doc)
+    root
+}
+
+priv fn array_index(key: str) -> u64 {
+    let n = key.len()
+    if n == 0 || n > 15 || (n > 1 && key.byte(0) == '0') { return NONE }
+    let x: u64 = 0
+    for i in 0..n {
+        let ch = key.byte(i)
+        if ch < '0' || ch > '9' { return NONE }
+        x = x * 10 + (ch - '0').to_u64()
+    }
+    x
+}
+
+/// The JSON Pointer token `s[a..b]` with its `~1` and `~0` unescaped.
+priv fn pointer_token(s: str, a: u64, b: u64) -> str {
+    let out = ""
+    let start = a
+    let i = a
+    while i + 1 < b {
+        let next = s.byte(i + 1)
+        if s.byte(i) == '~' && (next == '0' || next == '1') {
+            out.push(s[start..i])
+            out.push(if next == '1' { "/" } else { "~" })
+            i += 2
+            start = i
+        } else {
+            i += 1
+        }
+    }
+    out.push(s[start..b])
+    out
+}
+
+priv fn missing(base: u64) -> Target {
+    Target { node: NONE, base, missing: true }
+}
+
+/// A JSON Pointer `frag` (starting with `/`) below `root`.
+priv fn pointer(mut c: Ctx, root: u64, doc: u64, frag: str) -> Target {
+    let node = root
+    let b = doc
+    let n = frag.len()
+    let i: u64 = 1
+    loop {
+        let j = index_of(frag, '/', i)
+        let key = pointer_token(frag, i, j)
+        let nd = c.nodes[node]
+        let next = NONE
+        if nd.kind == K_OBJ {
+            next = get(c, node, key)
+        } else if nd.kind == K_ARR {
+            let ix = array_index(key)
+            if ix < nd.b { next = c.kids[nd.a + ix] }
+        }
+        if next == NONE {
+            let msg = "Unresolved $$ref #$frag in ${c.bases[doc]}"
+            c.find_err = msg
+            return missing(doc)
+        }
+        node = next
+        let nb = c.nodes[node].base
+        if nb != NONE { b = nb }
+        if j >= n { break }
+        i = j + 1
+    }
+    Target { node, base: b, missing: false }
+}
+
+priv fn find(mut c: Ctx, r: u64, base: u64) -> Target {
+    let rs = c.nodes[r].a
+    let uri = resolve_uri(c.strs[rs], c.bases[base])
+    let doc = document_of(uri)
+    let frag = ""
+    if uri.len() > doc.len() {
+        let tail = sub(uri, doc.len() + 1, uri.len())
+        let decoded = percent_decode(tail)
+        let .Some(text) = decoded else {
+            let msg = "Unresolved $$ref ${c.strs[rs]} (malformed fragment)"
+            c.find_err = msg
+            return missing(base)
+        }
+        frag = own(text)
+    }
+    let doc_id = intern(mut c, doc)
+    let root = c.resources.lookup(doc_id) ?? NONE
+    if root == NONE { root = load(mut c, doc_id) }
+    if root == NONE {
+        let msg = "Unresolved $$ref ${c.strs[rs]} (no schema registered for $doc)"
+        c.find_err = msg
+        return missing(base)
+    }
+    if frag.is_empty() { return Target { node: root, base: doc_id, missing: false } }
+    if frag.starts_with("/") { return pointer(mut c, root, doc_id, frag) }
+    let key = "$doc#$frag"
+    let hit = c.anchors.lookup_str(key) ?? NONE
+    if hit == NONE {
+        let msg = "Unresolved $$ref ${c.strs[rs]} (no anchor $frag in $doc)"
+        c.find_err = msg
+        return missing(base)
+    }
+    let tb = c.nodes[hit].base
+    Target { node: hit, base: if tb == NONE { doc_id } else { tb }, missing: false }
+}
+
+/// The schema the reference `r` (a string node) names from `base`. One that
+/// names nothing is the `false` schema when such references reject; else it
+/// fails the schema and the target's node is NONE.
+priv fn resolve(mut c: Ctx, r: u64, base: u64) -> Target {
+    ensure_indexed(mut c)
+    let cacheable = base < 1048576
+    let key = r * 1048576 + base
+    if cacheable {
+        if c.target_ids.lookup(key) is .Some(i) { return c.targets[i] }
+    }
+    let t = find(mut c, r, base)
+    if t.node == NONE {
+        if c.reject {
+            t = Target { node: c.false_node, base, missing: true }
+        } else {
+            let msg = c.find_err.clone()
+            set_fault(mut c, msg)
+        }
+    }
+    if cacheable {
+        let i = c.targets.len()
+        c.targets.push(t)
+        c.target_ids.insert(key, i)
+    }
+    t
+}
+
+/// Whether `node` is the root of the schema resource at `base`.
+priv fn is_resource(c: Ctx, node: u64, base: u64) -> bool {
+    (c.resources.lookup(base) ?? NONE) == node
+}
+
+/// The compiled pattern of the text `si` (compiled on first use).
+priv fn re_for(mut c: Ctx, si: u64) -> u64 {
+    if c.re_ids.lookup(si) is .Some(i) { return i }
+    let i = c.res.len()
+    let re = compile_re(c.strs[si])
+    c.res.push(move re)
+    c.re_ids.insert(si, i)
+    i
+}
+
+/// The characters ECMAScript's `\s` names, as the body of a class.
+priv const ECMA_SPACE: str = "\\t\\n\\x0B\\f\\r \\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000\\uFEFF"
+
+/// The body of the class an ECMAScript class escape names.
+priv fn ecma_class(letter: u8) -> str {
+    if letter == 'd' || letter == 'D' { "0-9" } else if letter == 'w' || letter == 'W' { "A-Za-z0-9_" } else { ECMA_SPACE }
+}
+
+/// `pattern` with ECMAScript's meaning of `\d`, `\w` and `\s` spelled out:
+/// ASCII digits, ASCII word characters and ECMAScript's own white space,
+/// where this regex engine reads them as Unicode classes. `[^]` is any
+/// character. A negated escape inside a class is left to the engine.
+priv fn ecma_pattern(pattern: str) -> str {
+    let out = ""
+    let in_class = false
+    let start: u64 = 0
+    let i: u64 = 0
+    let n = pattern.len()
+    while i < n {
+        let ch = pattern.byte(i)
+        if ch == '\\' && i + 1 < n {
+            let next = pattern.byte(i + 1)
+            let lower = next == 'd' || next == 'w' || next == 's'
+            let upper = next == 'D' || next == 'W' || next == 'S'
+            if lower || (upper && !in_class) {
+                out.push(pattern[start..i])
+                if !in_class { out.push(if upper { "[^" } else { "[" }) }
+                out.push(ecma_class(next))
+                if !in_class { out.push("]") }
+                start = i + 2
+            }
+            i += 2
+        } else if ch == '[' && !in_class && i + 2 < n && pattern.byte(i + 1) == '^' && pattern.byte(i + 2) == ']' {
+            out.push(pattern[start..i])
+            out.push("(?s:.)")
+            start = i + 3
+            i += 3
+        } else {
+            if ch == '[' { in_class = true } else if ch == ']' { in_class = false }
+            i += 1
+        }
+    }
+    out.push(pattern[start..n])
+    out
+}
+
+priv fn compile_re(pattern: str) -> Re {
+    if pattern.contains("\\") || pattern.contains("[^]") { return compile_std(ecma_pattern(pattern)) }
+    compile_std(pattern)
+}
+
+priv fn compile_std(pattern: str) -> Re {
+    let m = regex.Matcher.compile(pattern, regex.CompileOptions { budget: .Runtime }) catch { regex.Refused { .. } => return compile_pcre(pattern) }
+    Re.Std(m)
+}
+
+priv fn compile_pcre(pattern: str) -> Re {
+    let m = regex.compile_pcre(pattern) catch { regex.Refused { .. } => return Re.Bad }
+    Re.Pcre(m)
+}
+
+/// Whether the pattern matches somewhere in `text`. A pattern this regex
+/// engine cannot compile matches everything: upstream compiles ECMAScript
+/// patterns, and a tool is not unusable for one this dialect lacks.
+priv fn re_match(c: Ctx, ri: u64, text: str) -> bool {
+    match c.res[ri] {
+        .Std(m) => regex.is_match(m, text),
+        .Pcre(m) => m.is_match(text),
+        .Bad => true,
+    }
+}
+
+priv fn pattern_ok(mut c: Ctx, pattern_si: u64, text_si: u64) -> bool {
+    let ri = re_for(mut c, pattern_si)
+    re_match(c, ri, c.strs[text_si])
+}
+
+// ---------------------------------------------------------------------------
+// Compile: what upstream finds when it builds the checks, before any value
+// ---------------------------------------------------------------------------
+
+priv fn bad_schema(mut c: Ctx, node: u64) -> bool {
+    let msg = "A schema must be an object or a boolean, got ${to_json(c, node, true)}"
+    set_fault(mut c, msg)
+    false
+}
+
+priv fn compile_each(mut c: Ctx, list: u64, base: u64, ann: bool) {
+    for i in 0..len_of(c, list) {
+        let s = item(c, list, i)
+        compile(mut c, s, base, ann)
+    }
+}
+
+priv fn compile_values(mut c: Ctx, map: u64, base: u64, ann: bool, patterns: bool, skip_lists: bool) {
+    for i in 0..len_of(c, map) {
+        let s = mval(c, map, i)
+        if patterns {
+            let ks = mkey(c, map, i)
+            let _r = re_for(mut c, ks)
+        }
+        if !(skip_lists && c.nodes[s].kind == K_ARR) { compile(mut c, s, base, ann) }
+    }
+}
+
+priv fn compile_ref(mut c: Ctx, r: u64, base: u64, ann: bool) {
+    let t = resolve(mut c, r, base)
+    if t.node != NONE { compile(mut c, t.node, t.base, ann) }
+}
+
+/// Whether `$dynamicRef` `r` resolves dynamically: its initial target has a
+/// `$dynamicAnchor` of the reference's name. 2 when it does, else 1.
+priv fn bookended(mut c: Ctx, r: u64, base: u64) -> u64 {
+    if c.dyn_kind.lookup(r) is .Some(k) { return k }
+    let t = resolve(mut c, r, base)
+    let uri = resolve_uri(c.strs[c.nodes[r].a], c.bases[base])
+    let doc_len = index_of(uri, '#', 0)
+    let name = if doc_len < uri.len() { sub(uri, doc_len + 1, uri.len()) } else { "" }
+    let kind: u64 = 1
+    if t.node != NONE && !name.is_empty() && !name.starts_with("/") {
+        let dn = kw(c, t.node, KW_DYNANCHOR)
+        if is_kind(c, dn, K_STR) && c.strs[c.nodes[dn].a] == name { kind = 2 }
+    }
+    if kind == 2 {
+        let si = add_text(mut c, move name)
+        c.dyn_name.insert(r, si)
+    }
+    c.dyn_kind.insert(r, kind)
+    kind
+}
+
+priv fn compile_dyn(mut c: Ctx, r: u64, base: u64, ann: bool) {
+    if bookended(mut c, r, base) == 2 { c.dynamic = true }
+    compile_ref(mut c, r, base, ann)
+}
+
+/// Visits every schema a check of `node` can reach, as upstream compiles them:
+/// a subschema that is no schema, a reference that names nothing and a
+/// `$dynamicRef` that needs the dynamic scope are found before any value.
+priv fn compile(mut c: Ctx, node: u64, base: u64, ann: bool) {
+    if !c.fault.is_empty() { return }
+    let nd = c.nodes[node]
+    if nd.kind == K_TRUE || nd.kind == K_FALSE { return }
+    if nd.kind != K_OBJ {
+        let _b = bad_schema(mut c, node)
+        return
+    }
+    let key = node * 2 + (if ann { 1 } else { 0 })
+    if c.seen.contains(key) { return }
+    c.seen.insert(key, 1)
+    if !ann && (nd.mask & c.m_bare) == 0 { return }
+    let b = base_for(mut c, node, base)
+    if ann {
+        let skip = c.m_ann
+        compile_plain(mut c, node, b, skip)
+        if (nd.mask & skip) != 0 { compile_ann(mut c, node, b) }
+        return
+    }
+    let r = kw_of(c, node, KW_REF, 0, K_STR)
+    if c.draft7 && r != NONE {
+        compile_ref(mut c, r, b, false)
+        return
+    }
+    if !c.draft7 && (nd.mask & c.m_uneval) != 0 {
+        compile(mut c, node, b, true)
+        return
+    }
+    compile_plain(mut c, node, b, 0)
+}
+
+priv fn compile_one(mut c: Ctx, node: u64, k: u64, skip: u64, base: u64, ann: bool, not_true: bool) {
+    let s = kws(c, node, k, skip)
+    if s == NONE { return }
+    if not_true && c.nodes[s].kind == K_TRUE { return }
+    compile(mut c, s, base, ann)
+}
+
+priv fn compile_plain(mut c: Ctx, node: u64, b: u64, skip: u64) {
+    let t = kws(c, node, KW_TYPE, skip)
+    if !type_is(c, t, "bytes") {
+        let p = kw_of(c, node, KW_PATTERN, skip, K_STR)
+        if p != NONE {
+            let ps = c.nodes[p].a
+            let _r = re_for(mut c, ps)
+        }
+        let props = kw_of(c, node, KW_PROPS, skip, K_OBJ)
+        if props != NONE { compile_values(mut c, props, b, false, false, false) }
+        let pats = kw_of(c, node, KW_PATPROPS, skip, K_OBJ)
+        if pats != NONE { compile_values(mut c, pats, b, false, true, false) }
+        compile_one(mut c, node, KW_ADDPROPS, skip, b, false, true)
+        compile_one(mut c, node, KW_PROPNAMES, skip, b, false, false)
+        if !c.draft7 {
+            let ds = kw_of(c, node, KW_DEPSCH, skip, K_OBJ)
+            if ds != NONE { compile_values(mut c, ds, b, false, false, false) }
+        }
+        let deps = kw_of(c, node, KW_DEPS, skip, K_OBJ)
+        if deps != NONE { compile_values(mut c, deps, b, false, false, true) }
+        let items = kws(c, node, KW_ITEMS, skip)
+        if is_kind(c, items, K_ARR) {
+            compile_each(mut c, items, b, false)
+            compile_one(mut c, node, KW_ADDITEMS, skip, b, false, true)
+        } else {
+            let prefix = kw_of(c, node, KW_PREFIX, skip, K_ARR)
+            if !c.draft7 && prefix != NONE { compile_each(mut c, prefix, b, false) }
+            compile_one(mut c, node, KW_ITEMS, skip, b, false, true)
+        }
+        compile_one(mut c, node, KW_CONTAINS, skip, b, false, false)
+    }
+    let all_of = kw_of(c, node, KW_ALLOF, skip, K_ARR)
+    if all_of != NONE { compile_each(mut c, all_of, b, false) }
+    let any_of = kw_of(c, node, KW_ANYOF, skip, K_ARR)
+    if any_of != NONE { compile_each(mut c, any_of, b, false) }
+    let one_of = kw_of(c, node, KW_ONEOF, skip, K_ARR)
+    if one_of != NONE { compile_each(mut c, one_of, b, false) }
+    compile_one(mut c, node, KW_NOT, skip, b, false, false)
+    let cond = kws(c, node, KW_IF, skip)
+    if cond != NONE && (kws(c, node, KW_THEN, skip) != NONE || kws(c, node, KW_ELSE, skip) != NONE) {
+        compile(mut c, cond, b, false)
+        compile_one(mut c, node, KW_THEN, skip, b, false, false)
+        compile_one(mut c, node, KW_ELSE, skip, b, false, false)
+    }
+    let r = kw_of(c, node, KW_REF, skip, K_STR)
+    if r != NONE { compile_ref(mut c, r, b, false) }
+    let dr = kw_of(c, node, KW_DYNREF, skip, K_STR)
+    if !c.draft7 && dr != NONE { compile_dyn(mut c, dr, b, false) }
+}
+
+priv fn compile_ann(mut c: Ctx, node: u64, b: u64) {
+    let props = kw_of(c, node, KW_PROPS, 0, K_OBJ)
+    if props != NONE { compile_values(mut c, props, b, false, false, false) }
+    let pats = kw_of(c, node, KW_PATPROPS, 0, K_OBJ)
+    if pats != NONE { compile_values(mut c, pats, b, false, true, false) }
+    compile_one(mut c, node, KW_ADDPROPS, 0, b, false, false)
+    let items = kw(c, node, KW_ITEMS)
+    let prefix = kw_of(c, node, KW_PREFIX, 0, K_ARR)
+    if prefix != NONE {
+        compile_each(mut c, prefix, b, false)
+    } else if is_kind(c, items, K_ARR) {
+        compile_each(mut c, items, b, false)
+    }
+    if is_kind(c, items, K_ARR) {
+        compile_one(mut c, node, KW_ADDITEMS, 0, b, false, false)
+    } else {
+        compile_one(mut c, node, KW_ITEMS, 0, b, false, false)
+    }
+    compile_one(mut c, node, KW_CONTAINS, 0, b, false, false)
+    let all_of = kw_of(c, node, KW_ALLOF, 0, K_ARR)
+    if all_of != NONE { compile_each(mut c, all_of, b, true) }
+    let any_of = kw_of(c, node, KW_ANYOF, 0, K_ARR)
+    if any_of != NONE { compile_each(mut c, any_of, b, true) }
+    let one_of = kw_of(c, node, KW_ONEOF, 0, K_ARR)
+    if one_of != NONE { compile_each(mut c, one_of, b, true) }
+    if kw(c, node, KW_IF) != NONE {
+        compile_one(mut c, node, KW_IF, 0, b, true, false)
+        compile_one(mut c, node, KW_THEN, 0, b, true, false)
+        compile_one(mut c, node, KW_ELSE, 0, b, true, false)
+    }
+    let r = kw_of(c, node, KW_REF, 0, K_STR)
+    if r != NONE { compile_ref(mut c, r, b, true) }
+    let dr = kw_of(c, node, KW_DYNREF, 0, K_STR)
+    if dr != NONE { compile_dyn(mut c, dr, b, true) }
+    let ds = kw_of(c, node, KW_DEPSCH, 0, K_OBJ)
+    if ds != NONE { compile_values(mut c, ds, b, true, false, false) }
+    compile_one(mut c, node, KW_UNEVALPROPS, 0, b, false, false)
+    compile_one(mut c, node, KW_UNEVALITEMS, 0, b, false, false)
+}
+
+// ---------------------------------------------------------------------------
+// The check
+// ---------------------------------------------------------------------------
+
+/// Whether the value `v` passes the schema `node`, whose parent has `base`.
+priv fn check(mut c: Ctx, node: u64, base: u64, v: u64) -> bool {
+    let nd = c.nodes[node]
+    if nd.kind == K_TRUE { return true }
+    if nd.kind == K_FALSE { return false }
+    if nd.kind != K_OBJ { return bad_schema(mut c, node) }
+    // Only a `type` (and annotations): the most common subschema.
+    if (nd.mask & c.m_bare) == 0 {
+        let t = kw(c, node, KW_TYPE)
+        return t == NONE || type_ok(c, t, v)
+    }
+    if c.depth >= MAX_NEST {
+        set_fault(mut c, "The schema nests too deeply: it references itself without end")
+        return false
+    }
+    let b = base_for(mut c, node, base)
+    c.depth += 1
+    let ok = built(mut c, node, b, v)
+    c.depth -= 1
+    ok
+}
+
+priv fn pop_scope(mut c: Ctx) {
+    let n = c.dyn_scope.len() - 1
+    c.dyn_scope.truncate(n)
+}
+
+priv fn built(mut c: Ctx, node: u64, b: u64, v: u64) -> bool {
+    let nd = c.nodes[node]
+    if c.draft7 {
+        let r = kw_of(c, node, KW_REF, 0, K_STR)
+        if r != NONE { return ref_check(mut c, r, b, v) }
+    } else if (nd.mask & c.m_uneval) != 0 {
+        let a = new_ann()
+        return ann_built(mut c, node, b, v, mut a, true)
+    }
+    let scoped = c.dynamic && is_resource(c, node, b)
+    if scoped { c.dyn_scope.push(b) }
+    let ok = plain(mut c, node, b, v, 0)
+    if scoped { pop_scope(mut c) }
+    ok
+}
+
+/// Marks the pair (schema, value) as being checked through a reference; false
+/// when it already is: the schema references itself without consuming the
+/// value, which no check can finish.
+priv fn enter(mut c: Ctx, node: u64, v: u64) -> bool {
+    let key = node * 4294967296 + v
+    if c.active.contains(key) {
+        set_fault(mut c, "The schema references itself without end")
+        return false
+    }
+    c.active.insert(key, 1)
+    true
+}
+
+priv fn leave(mut c: Ctx, node: u64, v: u64) {
+    let key = node * 4294967296 + v
+    let _gone = c.active.remove(key)
+}
+
+priv fn ref_check(mut c: Ctx, r: u64, b: u64, v: u64) -> bool {
+    let t = resolve(mut c, r, b)
+    if t.node == NONE || !enter(mut c, t.node, v) { return false }
+    let scoped = c.dynamic && t.base != b
+    if scoped { c.dyn_scope.push(t.base) }
+    let ok = check(mut c, t.node, t.base, v)
+    if scoped { pop_scope(mut c) }
+    leave(mut c, t.node, v)
+    ok
+}
+
+/// The schema a dynamic `$dynamicRef` `r` names now: the outermost resource
+/// on the dynamic scope with a `$dynamicAnchor` of its name, else its initial
+/// target.
+priv fn dyn_target(mut c: Ctx, r: u64, base: u64) -> Target {
+    let name = c.dyn_name.lookup(r) ?? NONE
+    if name != NONE {
+        for i in 0..c.dyn_scope.len() {
+            let sb = c.dyn_scope[i]
+            let key = sb * 4294967296 + r
+            let hit = c.dyn_hits.lookup(key) ?? 0
+            if hit == 0 {
+                let uri = "${c.bases[sb]}#${c.strs[name]}"
+                let found = c.dyn_anchors.lookup_str(uri) ?? NONE
+                hit = if found == NONE { 1 } else { found + 2 }
+                c.dyn_hits.insert(key, hit)
+            }
+            if hit >= 2 {
+                let node = hit - 2
+                let nb = c.nodes[node].base
+                return Target { node, base: if nb == NONE { sb } else { nb }, missing: false }
+            }
+        }
+    }
+    resolve(mut c, r, base)
+}
+
+priv fn dyn_check(mut c: Ctx, r: u64, b: u64, v: u64) -> bool {
+    if bookended(mut c, r, b) != 2 { return ref_check(mut c, r, b, v) }
+    let t = dyn_target(mut c, r, b)
+    if t.node == NONE || !enter(mut c, t.node, v) { return false }
+    let ok = check(mut c, t.node, t.base, v)
+    leave(mut c, t.node, v)
+    ok
+}
+
+/// Every keyword of `node` except those in `skip`, not tracking annotations.
+priv fn plain(mut c: Ctx, node: u64, b: u64, v: u64, skip: u64) -> bool {
+    let t = kws(c, node, KW_TYPE, skip)
+    if t != NONE && !type_ok(c, t, v) { return false }
+    let vk = c.nodes[v].kind
+    if vk == K_STR {
+        if !string_ok(mut c, node, v, skip) { return false }
+    } else if vk == K_NUM || vk == K_BIG {
+        if !number_ok(c, node, v, skip) { return false }
+    } else if vk == K_OBJ {
+        if !object_ok(mut c, node, b, v, skip) { return false }
+    } else if vk == K_ARR {
+        if !array_ok(mut c, node, b, v, skip) { return false }
+    }
+    in_place(mut c, node, b, v, skip)
+}
+
+/// The format a schema checks: the text index of its name, or NONE when
+/// formats are off, there is none or its name is unknown.
+priv fn format_of(c: Ctx, node: u64, skip: u64) -> u64 {
+    if !c.formats { return NONE }
+    let f = kw_of(c, node, KW_FORMAT, skip, K_STR)
+    if f == NONE { return NONE }
+    let si = c.nodes[f].a
+    if format_known(c.strs[si]) { si } else { NONE }
+}
+
+priv fn string_ok(mut c: Ctx, node: u64, v: u64, skip: u64) -> bool {
+    let si = c.nodes[v].a
+    let lo = kw_num(c, node, KW_MINLEN, skip)
+    let hi = kw_num(c, node, KW_MAXLEN, skip)
+    if !lo.is_nan() || !hi.is_nan() {
+        // JSON Schema string lengths count code points.
+        let n = c.strs[si].char_count().to_f64()
+        if n < lo || n > hi { return false }
+    }
+    let p = kw_of(c, node, KW_PATTERN, skip, K_STR)
+    if p != NONE {
+        let ps = c.nodes[p].a
+        if !pattern_ok(mut c, ps, si) { return false }
+    }
+    let f = format_of(c, node, skip)
+    f == NONE || format_ok(c.strs[f], c.strs[si])
+}
+
+priv fn number_ok(c: Ctx, node: u64, v: u64, skip: u64) -> bool {
+    let nd = c.nodes[v]
+    let x = nd.num
+    if x < kw_num(c, node, KW_MIN, skip) || x > kw_num(c, node, KW_MAX, skip) { return false }
+    if x <= kw_num(c, node, KW_XMIN, skip) || x >= kw_num(c, node, KW_XMAX, skip) { return false }
+    let m = kw_num(c, node, KW_MULT, skip)
+    if m.is_nan() { return true }
+    if nd.kind == K_BIG { big_multiple(c.strs[nd.a], m) } else { is_multiple(x, m) }
+}
+
+/// Whether the list of names `list` (or NONE) has the text `si`.
+priv fn names(c: Ctx, list: u64, si: u64) -> bool {
+    if list == NONE { return false }
+    for i in 0..len_of(c, list) {
+        let r = item(c, list, i)
+        if c.nodes[r].kind == K_STR && c.strs[c.nodes[r].a] == c.strs[si] { return true }
     }
     false
 }
 
-fn drop_nulls_node(schema: std.json.Cursor, value: std.json.Cursor, depth: u64) -> str fails { std.json.Bad } {
-    if depth > 16 { return std.bytes.to_str(std.json.Cursor.raw(value.clone())) catch { _ => "" } }
-    let vk = value.kind()?
-    if vk is .Object {
-        let props = schema.get_field("properties")?
-        let required: Vec<str> = []
-        match schema.get_field("required")? {
-            .Some(rv) => { let rw = rv.clone(); loop (g: u64 = 0) { if g > 64 { break }; match rw.next_elem()? { .Some(e) => required.push(move e.as_str() catch { _ => "" }), .None => break }; continue(g + 1) } },
-            .None => {}
+/// `dependentRequired` (and the lists of draft 7's `dependencies`): a present
+/// key needs the keys of its list.
+priv fn dep_required_ok(c: Ctx, map: u64, v: u64) -> bool {
+    if map == NONE { return true }
+    for i in 0..len_of(c, map) {
+        let list = mval(c, map, i)
+        if c.nodes[list].kind == K_ARR && get_si(c, v, mkey(c, map, i)) != NONE {
+            for j in 0..len_of(c, list) {
+                let r = item(c, list, j)
+                if c.nodes[r].kind == K_STR && get_si(c, v, c.nodes[r].a) == NONE { return false }
+            }
         }
-        let out = "{"
-        let first = true
-        let w = value.clone()
-        loop (g: u64 = 0) {
-            if g > 256 { break }
-            match w.next_field()? {
-                .Some(f) => {
-                    let name = std.json.Field.key_str(f.clone())?
-                    let subschema: Option<std.json.Cursor> = match props { .Some(pv) => pv.get_field(name.clone())?, .None => .None }
-                    let drop = (f.value.kind()? is .Null) && !required.contains(name.clone()) && (match subschema { .Some(ss) => !allows_null(ss)?, .None => true })
-                    if !drop {
-                        let rendered = match subschema {
-                            .Some(ss) => drop_nulls_node(ss, f.value.clone(), depth + 1)?,
-                            .None => std.bytes.to_str(std.json.Cursor.raw(f.value.clone())) catch { _ => "" },
-                        }
-                        if !first { out.push(",") }
-                        first = false
-                        out.push("\"")
-                        out.push(name.clone())
-                        out.push("\":$rendered")
+    }
+    true
+}
+
+/// `dependentSchemas` (and the schemas of `dependencies`, with `skip_lists`):
+/// a present key applies its schema to the object.
+priv fn dep_schemas_ok(mut c: Ctx, map: u64, b: u64, v: u64, skip_lists: bool) -> bool {
+    if map == NONE { return true }
+    for i in 0..len_of(c, map) {
+        let s = mval(c, map, i)
+        if !(skip_lists && c.nodes[s].kind == K_ARR) && get_si(c, v, mkey(c, map, i)) != NONE {
+            if !check(mut c, s, b, v) { return false }
+        }
+    }
+    true
+}
+
+priv fn object_ok(mut c: Ctx, node: u64, b: u64, v: u64, skip: u64) -> bool {
+    let props = kw_of(c, node, KW_PROPS, skip, K_OBJ)
+    let req = kw_of(c, node, KW_REQUIRED, skip, K_ARR)
+    let pats = kw_of(c, node, KW_PATPROPS, skip, K_OBJ)
+    let add = kws(c, node, KW_ADDPROPS, skip)
+    if is_kind(c, add, K_TRUE) { add = NONE }
+    if req != NONE {
+        for i in 0..len_of(c, req) {
+            let r = item(c, req, i)
+            if c.nodes[r].kind == K_STR && get_si(c, v, c.nodes[r].a) == NONE { return false }
+        }
+    }
+    let n = len_of(c, v)
+    if props != NONE || pats != NONE || add != NONE {
+        for i in 0..n {
+            let ks = mkey(c, v, i)
+            let x = mval(c, v, i)
+            let matched = false
+            if props != NONE {
+                let s = get_si(c, props, ks)
+                if s != NONE {
+                    matched = true
+                    // An optional property set to undefined counts as absent.
+                    let absent = c.nodes[x].kind == K_UNDEF && !names(c, req, ks)
+                    if !absent {
+                        if !check(mut c, s, b, x) { return false }
                     }
-                },
-                .None => break,
-            }
-            continue(g + 1)
-        }
-        out.push("}")
-        return out
-    }
-    if vk is .Array {
-        match schema.get_field("items")? {
-            .Some(items) => {
-                let out = "["
-                let first = true
-                let w = value.clone()
-                loop (g: u64 = 0) {
-                    if g > 1024 { break }
-                    match w.next_elem()? { .Some(e) => { if !first { out.push(",") }; first = false; out.push(drop_nulls_node(items.clone(), e.clone(), depth + 1)?) }, .None => break }
-                    continue(g + 1)
                 }
-                out.push("]")
-                return out
-            },
-            .None => {}
-        }
-    }
-    // Primitive coercion by declared type (Pi pass 3).
-    let types: Vec<str> = []
-    match schema.get_field("type")? {
-        .Some(tv) => {
-            match tv.kind()? {
-                .Str => types.push(move tv.as_str()?),
-                .Array => { let w = tv.clone(); loop (g: u64 = 0) { if g > 8 { break }; match w.next_elem()? { .Some(e) => types.push(move e.as_str() catch { _ => "" }), .None => break }; continue(g + 1) } },
-                _ => {}
             }
-        },
-        .None => {}
-    }
-    let any_match = false
-    for tn in types { if matches_type(value.clone(), tn.clone())? { any_match = true } }
-    if !types.is_empty() && !(types.len() > 1 && any_match) {
-        for tn in types {
-            match coerce_primitive(value.clone(), tn.clone())? { .Some(cj) => return cj, .None => {} }
+            if pats != NONE {
+                for j in 0..len_of(c, pats) {
+                    let pk = mkey(c, pats, j)
+                    if pattern_ok(mut c, pk, ks) {
+                        matched = true
+                        let s = mval(c, pats, j)
+                        if !check(mut c, s, b, x) { return false }
+                    }
+                }
+            }
+            if !matched && add != NONE {
+                if !check(mut c, add, b, x) { return false }
+            }
         }
     }
-    std.bytes.to_str(std.json.Cursor.raw(value.clone())) catch { _ => "" }
-}
-
-/// Pi coercion pass 1: nulls in optional properties whose schema rejects
-/// null are dropped, as if omitted (strict-sampling models send explicit
-/// nulls for omitted optionals). Returns the args JSON, possibly rewritten.
-pub fn drop_optional_nulls(schema_json: str, args_json: str) -> str {
-    try {
-        let schema = std.json.Cursor.new(std.bytes.of_str(schema_json.clone()).view_of())
-        let value = std.json.Cursor.new(std.bytes.of_str(args_json.clone()).view_of())
-        drop_nulls_node(schema, value, 0)?
-    } catch {
-        _ => args_json,
+    let pn = kws(c, node, KW_PROPNAMES, skip)
+    if pn != NONE {
+        for i in 0..n {
+            let ks = mkey(c, v, i)
+            let name = add_node(mut c, K_STR, ks, 0, 0.0)
+            if !check(mut c, pn, b, name) { return false }
+        }
     }
-}
-
-/// Validate `args_json` against a JSON Schema document; "" means valid.
-pub fn validate(schema_json: str, args_json: str) -> str {
-    if schema_json.trim() == "{}" { return "" }
-    let args_json = drop_optional_nulls(schema_json.clone(), args_json.clone())
-    try {
-        let schema = std.json.Cursor.new(std.bytes.of_str(schema_json.clone()).view_of())
-        let value = std.json.Cursor.new(std.bytes.of_str(args_json.clone()).view_of())
-        check_value(schema, schema, value, "args")?
-    } catch {
-        std.json.Bad { .. } => "args: malformed JSON",
+    let count = n.to_f64()
+    if count < kw_num(c, node, KW_MINPROPS, skip) || count > kw_num(c, node, KW_MAXPROPS, skip) { return false }
+    let deps = kw_of(c, node, KW_DEPS, skip, K_OBJ)
+    if !c.draft7 {
+        if !dep_required_ok(c, kw_of(c, node, KW_DEPREQ, skip, K_OBJ), v) { return false }
     }
+    if !dep_required_ok(c, deps, v) { return false }
+    if !c.draft7 {
+        let ds = kw_of(c, node, KW_DEPSCH, skip, K_OBJ)
+        if !dep_schemas_ok(mut c, ds, b, v, false) { return false }
+    }
+    dep_schemas_ok(mut c, deps, b, v, true)
 }
 
-test "schema subset" {
-    assert json_type_of("{\"a\":1}") == "object"
-    assert json_type_of("\"x\"") == "string"
-    assert validate_tool_args("object", "{\"path\":\"/x\"}", ["path"])
-    assert !validate_tool_args("object", "{\"p\":1}", ["path"])
-    let schema = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"minLength\":1},\"n\":{\"type\":\"number\"},\"mode\":{\"enum\":[\"a\",\"b\"]}},\"required\":[\"path\"]}"
-    assert validate(schema, "{\"path\":\"/x\",\"n\":2,\"mode\":\"a\"}") == ""
-    assert validate(schema, "{\"n\":2}").contains("missing required path")
-    assert validate(schema, "{\"path\":\"/x\",\"n\":null}") == ""
-    assert drop_optional_nulls(schema, "{\"path\":\"/x\",\"n\":null}") == "{\"path\":\"/x\"}"
-    assert drop_optional_nulls(schema, "{\"path\":\"/x\",\"n\":\"4.5\"}") == "{\"path\":\"/x\",\"n\":4.5}"
-    assert validate(schema, "{\"path\":\"/x\",\"n\":\"4.5\"}") == ""
-    assert drop_optional_nulls("{\"type\":\"object\",\"properties\":{\"flag\":{\"type\":\"boolean\"},\"count\":{\"type\":\"integer\"}},\"required\":[\"flag\"]}", "{\"flag\":\"true\",\"count\":\"3.0\"}") == "{\"flag\":true,\"count\":3}"
-    assert validate(schema, "{\"path\":3}") == ""
-    assert validate(schema, "{\"path\":{}}").contains("expected string")
-    assert validate(schema, "{\"path\":\"/x\",\"mode\":\"z\"}").contains("enum")
-    assert validate(schema, "{\"path\":\"\"}").contains("minLength")
-    assert validate("{\"type\":\"array\",\"items\":{\"type\":\"string\"}}", "[\"a\",2]") == ""
-    assert validate("{\"type\":\"array\",\"items\":{\"type\":\"number\"}}", "[\"a\",2]").contains("expected number")
-    assert validate("{\"$$defs\":{\"name\":{\"type\":\"string\",\"pattern\":\"^[a-z]+$$\"}},\"type\":\"object\",\"properties\":{\"n\":{\"$$ref\":\"#/$$defs/name\"}}}", "{\"n\":\"ABC\"}").contains("pattern")
-    assert validate("{\"allOf\":[{\"type\":\"string\"},{\"minLength\":2}]}", "\"x\"").contains("minLength")
-    assert validate("{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"number\"}]}", "true").contains("anyOf")
-    assert validate("{\"type\":\"number\",\"minimum\":5}", "3").contains("minimum")
-    assert validate("{\"type\":\"object\",\"properties\":{\"a\":{}},\"additionalProperties\":false}", "{\"b\":1}").contains("unexpected")
-    assert validate("{\"if\":{\"properties\":{\"kind\":{\"enum\":[\"a\"]}}},\"then\":{\"required\":[\"x\"]}}", "{\"kind\":\"a\"}").contains("required")
-    assert validate("{\"if\":{\"properties\":{\"kind\":{\"enum\":[\"a\"]}}},\"then\":{\"required\":[\"x\"]}}", "{\"kind\":\"b\"}") == ""
-    assert validate("{\"type\":\"string\",\"format\":\"email\"}", "\"nope\"").contains("format")
-    assert validate("{\"type\":\"string\",\"format\":\"email\"}", "\"a@b.co\"") == ""
-    assert validate("{\"format\":\"ipv4\"}", "\"127.0.0.1\"") == ""
-    assert !validate("{\"format\":\"ipv4\"}", "\"999.1.1.1\"").is_empty()
-    assert validate("{\"format\":\"date-time\"}", "\"2026-01-02T03:04:05Z\"") == ""
-    assert !validate("{\"format\":\"date-time\"}", "\"2026-01-02 03:04:05\"").is_empty()
-    assert validate("{\"format\":\"duration\"}", "\"P1DT2H\"") == ""
-    assert validate("{\"format\":\"json-pointer\"}", "\"/a/b\"") == ""
-    assert !validate("{\"format\":\"hostname\"}", "\"-bad..host\"").is_empty()
-    // $dynamicAnchor/$dynamicRef + plain $anchor refs (2020-12)
-    let dyn = "{\"$$defs\":{\"node\":{\"$$dynamicAnchor\":\"node\",\"type\":\"object\",\"properties\":{\"v\":{\"type\":\"integer\"}}}},\"$$dynamicRef\":\"#node\"}"
-    assert validate(dyn, "{\"v\":1}") == ""
-    assert !validate(dyn, "{\"v\":\"x\"}").is_empty()
-    let anc = "{\"$$defs\":{\"s\":{\"$$anchor\":\"str\",\"type\":\"string\"}},\"$$ref\":\"#str\"}"
-    assert validate(anc, "\"ok\"") == ""
-    assert !validate(anc, "3").is_empty()
+/// The schemas of an array's items: (the tuple's list or NONE, the schema of
+/// the items after it or NONE).
+priv fn item_schemas(c: Ctx, node: u64, skip: u64) -> (u64, u64) {
+    let items = kws(c, node, KW_ITEMS, skip)
+    if is_kind(c, items, K_ARR) { return (items, kws(c, node, KW_ADDITEMS, skip)) }
+    let prefix = if c.draft7 { NONE } else { kw_of(c, node, KW_PREFIX, skip, K_ARR) }
+    (prefix, items)
+}
+
+priv fn array_ok(mut c: Ctx, node: u64, b: u64, v: u64, skip: u64) -> bool {
+    let n = len_of(c, v)
+    let count = n.to_f64()
+    if count < kw_num(c, node, KW_MINITEMS, skip) || count > kw_num(c, node, KW_MAXITEMS, skip) { return false }
+    let schemas = item_schemas(c, node, skip)
+    let prefix = schemas.0
+    let rest = if is_kind(c, schemas.1, K_TRUE) { NONE } else { schemas.1 }
+    let pn = if prefix == NONE { 0 } else { len_of(c, prefix) }
+    if pn > 0 || rest != NONE {
+        for i in 0..n {
+            let s = if i < pn { item(c, prefix, i) } else { rest }
+            if s == NONE { break }
+            let x = item(c, v, i)
+            if !check(mut c, s, b, x) { return false }
+        }
+    }
+    let cs = kws(c, node, KW_CONTAINS, skip)
+    if cs != NONE {
+        let lo = if c.draft7 { nan() } else { kw_num(c, node, KW_MINCONTAINS, skip) }
+        let hi = if c.draft7 { nan() } else { kw_num(c, node, KW_MAXCONTAINS, skip) }
+        let least = if lo.is_nan() { 1.0 } else { lo }
+        let hits: f64 = 0.0
+        for i in 0..n {
+            let x = item(c, v, i)
+            if check(mut c, cs, b, x) {
+                hits += 1.0
+                if hits > hi { return false }
+            }
+        }
+        if hits < least { return false }
+    }
+    let u = kws(c, node, KW_UNIQUE, skip)
+    if is_kind(c, u, K_TRUE) && !unique(c, v) { return false }
+    true
+}
+
+priv fn in_enum(c: Ctx, list: u64, v: u64) -> bool {
+    for i in 0..len_of(c, list) {
+        if deep_eq(c, item(c, list, i), v) { return true }
+    }
+    false
+}
+
+/// The schema a union branch stands for when a tag is looked for: itself, or
+/// the target of a branch that is only a `$ref`.
+priv fn branch_node(mut c: Ctx, branch: u64, b: u64) -> u64 {
+    if c.nodes[branch].kind != K_OBJ { return NONE }
+    let r = kw_of(c, branch, KW_REF, 0, K_STR)
+    if r == NONE || len_of(c, branch) != 1 { return branch }
+    let bb = base_for(mut c, branch, b)
+    let t = resolve(mut c, r, bb)
+    if t.node == NONE || c.nodes[t.node].kind != K_OBJ { NONE } else { t.node }
+}
+
+/// The tag of a tagged-union branch: a primitive const on the required
+/// property `key` of an object schema. NONE when it has none.
+priv fn tag_of(c: Ctx, s: u64, key: u64) -> u64 {
+    if !type_is(c, kw(c, s, KW_TYPE), "object") { return NONE }
+    if !names(c, kw_of(c, s, KW_REQUIRED, 0, K_ARR), key) { return NONE }
+    let props = kw_of(c, s, KW_PROPS, 0, K_OBJ)
+    if props == NONE { return NONE }
+    let tag = get_si(c, props, key)
+    if !is_kind(c, tag, K_OBJ) { return NONE }
+    let k = kw(c, tag, KW_CONST)
+    if k == NONE || c.nodes[k].kind == K_ARR || c.nodes[k].kind == K_OBJ { NONE } else { k }
+}
+
+/// The key that tags the branches of `anyOf`/`oneOf`: every branch is an
+/// object schema with a distinct required const on it. NONE when none does.
+priv fn find_tag(mut c: Ctx, branches: u64, b: u64) -> u64 {
+    let n = len_of(c, branches)
+    if n < 2 { return NONE }
+    let resolved: Vec<u64> = []
+    for i in 0..n {
+        let branch = item(c, branches, i)
+        let s = branch_node(mut c, branch, b)
+        if s == NONE { return NONE }
+        resolved.push(s)
+    }
+    let first = kw_of(c, resolved[0], KW_PROPS, 0, K_OBJ)
+    if first == NONE { return NONE }
+    for j in 0..len_of(c, first) {
+        let key = mkey(c, first, j)
+        let tags: Vec<u64> = []
+        let ok = true
+        for i in 0..n {
+            let tag = tag_of(c, resolved[i], key)
+            if tag == NONE { ok = false }
+            for k in 0..tags.len() {
+                if tag != NONE && prim_eq(c, tags[k], tag) { ok = false }
+            }
+            if !ok { break }
+            tags.push(tag)
+        }
+        if ok { return key }
+    }
+    NONE
+}
+
+priv fn union_ok(mut c: Ctx, branches: u64, b: u64, v: u64, exactly_one: bool) -> bool {
+    let n = len_of(c, branches)
+    let key = c.tags.lookup(branches) ?? 0
+    if key == 0 {
+        let found = find_tag(mut c, branches, b)
+        key = if found == NONE { 1 } else { found + 2 }
+        c.tags.insert(branches, key)
+    }
+    if key >= 2 {
+        // A tagged union: the tag selects the one branch that can match.
+        if c.nodes[v].kind != K_OBJ { return false }
+        let tag = get_si(c, v, key - 2)
+        if tag == NONE { return false }
+        for i in 0..n {
+            let branch = item(c, branches, i)
+            let s = branch_node(mut c, branch, b)
+            if s != NONE {
+                let want = tag_of(c, s, key - 2)
+                if want != NONE && prim_eq(c, want, tag) { return check(mut c, branch, b, v) }
+            }
+        }
+        return false
+    }
+    let hits: u64 = 0
+    for i in 0..n {
+        let branch = item(c, branches, i)
+        if check(mut c, branch, b, v) {
+            if !exactly_one { return true }
+            hits += 1
+            if hits > 1 { return false }
+        }
+    }
+    hits == 1
+}
+
+// The keywords that apply to the value itself, whatever its type.
+priv fn in_place(mut c: Ctx, node: u64, b: u64, v: u64, skip: u64) -> bool {
+    let e = kw_of(c, node, KW_ENUM, skip, K_ARR)
+    if e != NONE && !in_enum(c, e, v) { return false }
+    let k = kws(c, node, KW_CONST, skip)
+    if k != NONE && !deep_eq(c, k, v) { return false }
+    let all_of = kw_of(c, node, KW_ALLOF, skip, K_ARR)
+    if all_of != NONE {
+        for i in 0..len_of(c, all_of) {
+            let s = item(c, all_of, i)
+            if !check(mut c, s, b, v) { return false }
+        }
+    }
+    let any_of = kw_of(c, node, KW_ANYOF, skip, K_ARR)
+    if any_of != NONE {
+        if !union_ok(mut c, any_of, b, v, false) { return false }
+    }
+    let one_of = kw_of(c, node, KW_ONEOF, skip, K_ARR)
+    if one_of != NONE {
+        if !union_ok(mut c, one_of, b, v, true) { return false }
+    }
+    let neg = kws(c, node, KW_NOT, skip)
+    if neg != NONE {
+        if check(mut c, neg, b, v) { return false }
+    }
+    let cond = kws(c, node, KW_IF, skip)
+    if cond != NONE {
+        let yes = kws(c, node, KW_THEN, skip)
+        let otherwise = kws(c, node, KW_ELSE, skip)
+        if yes != NONE || otherwise != NONE {
+            let branch = if check(mut c, cond, b, v) { yes } else { otherwise }
+            if branch != NONE {
+                if !check(mut c, branch, b, v) { return false }
+            }
+        }
+    }
+    let r = kw_of(c, node, KW_REF, skip, K_STR)
+    if r != NONE {
+        if !ref_check(mut c, r, b, v) { return false }
+    }
+    let dr = kw_of(c, node, KW_DYNREF, skip, K_STR)
+    if !c.draft7 && dr != NONE {
+        if !dyn_check(mut c, dr, b, v) { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Annotation tracking for `unevaluatedProperties` and `unevaluatedItems`
+// ---------------------------------------------------------------------------
+
+/// What a schema evaluated of one value: `marks[i]` for member `i` of an
+/// object or an item matched by `contains`, the evaluated item prefix, and
+/// whether every property or item was evaluated.
+priv struct Ann {
+    marks: Vec<bool>
+    all_props: bool
+    items: u64
+    all_items: bool
+}
+
+priv fn new_ann() -> Ann {
+    Ann { marks: [], all_props: false, items: 0, all_items: false }
+}
+
+priv fn mark(mut a: Ann, n: u64, i: u64) {
+    if a.marks.is_empty() {
+        for _ in 0..n { a.marks.push(false) }
+    }
+    a.marks[i] = true
+}
+
+priv fn marked(a: Ann, i: u64) -> bool {
+    i < a.marks.len() && a.marks[i]
+}
+
+priv fn merge(mut a: Ann, b: Ann) {
+    let n = b.marks.len()
+    for i in 0..n {
+        if b.marks[i] { mark(mut a, n, i) }
+    }
+    if b.all_props { a.all_props = true }
+    if b.items > a.items { a.items = b.items }
+    if b.all_items { a.all_items = true }
+}
+
+/// The annotating check of a schema evaluated in place: `check`, recording
+/// into `a` what it evaluated when it passes.
+priv fn ann_check(mut c: Ctx, node: u64, base: u64, v: u64, mut a: Ann) -> bool {
+    let nd = c.nodes[node]
+    if nd.kind == K_TRUE { return true }
+    if nd.kind == K_FALSE { return false }
+    if nd.kind != K_OBJ { return bad_schema(mut c, node) }
+    if c.depth >= MAX_NEST {
+        set_fault(mut c, "The schema nests too deeply: it references itself without end")
+        return false
+    }
+    let b = base_for(mut c, node, base)
+    c.depth += 1
+    let ok = ann_built(mut c, node, b, v, mut a, true)
+    c.depth -= 1
+    ok
+}
+
+/// `own`: whether the schema's own `unevaluated*` keywords run (the errors
+/// walk reads the annotations without them).
+priv fn ann_built(mut c: Ctx, node: u64, b: u64, v: u64, mut a: Ann, own_keywords: bool) -> bool {
+    let nd = c.nodes[node]
+    let scoped = own_keywords && c.dynamic && is_resource(c, node, b)
+    if scoped { c.dyn_scope.push(b) }
+    let ok = false
+    if own_keywords && (nd.mask & c.m_uneval) != 0 {
+        // unevaluated* sees only the annotations of its own schema, never
+        // those of its siblings in the parent.
+        let mine = new_ann()
+        ok = ann_all(mut c, node, b, v, mut mine, true)
+        if ok { merge(mut a, mine) }
+    } else {
+        ok = ann_all(mut c, node, b, v, mut a, own_keywords)
+    }
+    if scoped { pop_scope(mut c) }
+    ok
+}
+
+priv fn ann_all(mut c: Ctx, node: u64, b: u64, v: u64, mut a: Ann, own_keywords: bool) -> bool {
+    let skip = c.m_ann
+    if !plain(mut c, node, b, v, skip) { return false }
+    if (c.nodes[node].mask & skip) == 0 { return true }
+    ann_parts(mut c, node, b, v, mut a, own_keywords)
+}
+
+priv fn ann_object(mut c: Ctx, node: u64, b: u64, v: u64, mut a: Ann) -> bool {
+    let props = kw_of(c, node, KW_PROPS, 0, K_OBJ)
+    let pats = kw_of(c, node, KW_PATPROPS, 0, K_OBJ)
+    let add = kw(c, node, KW_ADDPROPS)
+    let n = len_of(c, v)
+    let seen: Vec<u64> = []
+    for i in 0..n {
+        let ks = mkey(c, v, i)
+        let x = mval(c, v, i)
+        let matched = false
+        if props != NONE {
+            let s = get_si(c, props, ks)
+            if s != NONE {
+                matched = true
+                if !check(mut c, s, b, x) { return false }
+                seen.push(i)
+            }
+        }
+        if pats != NONE {
+            for j in 0..len_of(c, pats) {
+                let pk = mkey(c, pats, j)
+                if pattern_ok(mut c, pk, ks) {
+                    let s = mval(c, pats, j)
+                    if !check(mut c, s, b, x) { return false }
+                    matched = true
+                    seen.push(i)
+                }
+            }
+        }
+        if !matched && add != NONE {
+            if !check(mut c, add, b, x) { return false }
+            seen.push(i)
+        }
+    }
+    for i in seen { mark(mut a, n, i) }
+    true
+}
+
+priv fn ann_array(mut c: Ctx, node: u64, b: u64, v: u64, mut a: Ann) -> bool {
+    let items = kw(c, node, KW_ITEMS)
+    let prefix = kw_of(c, node, KW_PREFIX, 0, K_ARR)
+    if prefix == NONE && is_kind(c, items, K_ARR) { prefix = items }
+    let rest = if is_kind(c, items, K_ARR) { kw(c, node, KW_ADDITEMS) } else { items }
+    let n = len_of(c, v)
+    let pn = if prefix == NONE { 0 } else { len_of(c, prefix) }
+    let m = if n < pn { n } else { pn }
+    for i in 0..m {
+        let s = item(c, prefix, i)
+        let x = item(c, v, i)
+        if !check(mut c, s, b, x) { return false }
+    }
+    if rest != NONE {
+        let i = pn
+        while i < n {
+            let x = item(c, v, i)
+            if !check(mut c, rest, b, x) { return false }
+            i += 1
+        }
+        a.all_items = true
+    }
+    if m > a.items { a.items = m }
+    let cs = kw(c, node, KW_CONTAINS)
+    if cs != NONE {
+        let lo = kw_num(c, node, KW_MINCONTAINS, 0)
+        let hi = kw_num(c, node, KW_MAXCONTAINS, 0)
+        let least = if lo.is_nan() { 1.0 } else { lo }
+        let hits: f64 = 0.0
+        for i in 0..n {
+            let x = item(c, v, i)
+            if check(mut c, cs, b, x) {
+                hits += 1.0
+                mark(mut a, n, i)
+            }
+        }
+        if hits < least || hits > hi { return false }
+    }
+    true
+}
+
+/// `anyOf` (or `oneOf` when `exactly_one`): every passing branch contributes
+/// its annotations.
+priv fn ann_any(mut c: Ctx, branches: u64, b: u64, v: u64, mut a: Ann, exactly_one: bool) -> bool {
+    let hits: u64 = 0
+    for i in 0..len_of(c, branches) {
+        let s = item(c, branches, i)
+        let mine = new_ann()
+        if ann_check(mut c, s, b, v, mut mine) {
+            hits += 1
+            merge(mut a, mine)
+        }
+    }
+    if exactly_one { hits == 1 } else { hits > 0 }
+}
+
+priv fn ann_ref(mut c: Ctx, r: u64, b: u64, v: u64, mut a: Ann) -> bool {
+    let t = resolve(mut c, r, b)
+    if t.node == NONE || !enter(mut c, t.node, v) { return false }
+    let scoped = c.dynamic && t.base != b
+    if scoped { c.dyn_scope.push(t.base) }
+    let ok = ann_check(mut c, t.node, t.base, v, mut a)
+    if scoped { pop_scope(mut c) }
+    leave(mut c, t.node, v)
+    ok
+}
+
+priv fn ann_dyn(mut c: Ctx, r: u64, b: u64, v: u64, mut a: Ann) -> bool {
+    if bookended(mut c, r, b) != 2 { return ann_ref(mut c, r, b, v, mut a) }
+    let t = dyn_target(mut c, r, b)
+    if t.node == NONE || !enter(mut c, t.node, v) { return false }
+    let ok = ann_check(mut c, t.node, t.base, v, mut a)
+    leave(mut c, t.node, v)
+    ok
+}
+
+priv fn ann_parts(mut c: Ctx, node: u64, b: u64, v: u64, mut a: Ann, own_keywords: bool) -> bool {
+    let nd = c.nodes[node]
+    let vk = c.nodes[v].kind
+    if vk == K_OBJ && (nd.mask & (bit(KW_PROPS) | bit(KW_PATPROPS) | bit(KW_ADDPROPS))) != 0 {
+        if !ann_object(mut c, node, b, v, mut a) { return false }
+    }
+    if vk == K_ARR && (nd.mask & (bit(KW_PREFIX) | bit(KW_ITEMS) | bit(KW_CONTAINS))) != 0 {
+        if !ann_array(mut c, node, b, v, mut a) { return false }
+    }
+    let all_of = kw_of(c, node, KW_ALLOF, 0, K_ARR)
+    if all_of != NONE {
+        for i in 0..len_of(c, all_of) {
+            let s = item(c, all_of, i)
+            if !ann_check(mut c, s, b, v, mut a) { return false }
+        }
+    }
+    let any_of = kw_of(c, node, KW_ANYOF, 0, K_ARR)
+    if any_of != NONE {
+        if !ann_any(mut c, any_of, b, v, mut a, false) { return false }
+    }
+    let one_of = kw_of(c, node, KW_ONEOF, 0, K_ARR)
+    if one_of != NONE {
+        if !ann_any(mut c, one_of, b, v, mut a, true) { return false }
+    }
+    let cond = kw(c, node, KW_IF)
+    if cond != NONE {
+        // A passing `if` contributes its annotations even without `then`.
+        let mine = new_ann()
+        if ann_check(mut c, cond, b, v, mut mine) {
+            merge(mut a, mine)
+            let yes = kw(c, node, KW_THEN)
+            if yes != NONE {
+                if !ann_check(mut c, yes, b, v, mut a) { return false }
+            }
+        } else {
+            let otherwise = kw(c, node, KW_ELSE)
+            if otherwise != NONE {
+                if !ann_check(mut c, otherwise, b, v, mut a) { return false }
+            }
+        }
+    }
+    let r = kw_of(c, node, KW_REF, 0, K_STR)
+    if r != NONE {
+        if !ann_ref(mut c, r, b, v, mut a) { return false }
+    }
+    let dr = kw_of(c, node, KW_DYNREF, 0, K_STR)
+    if dr != NONE {
+        if !ann_dyn(mut c, dr, b, v, mut a) { return false }
+    }
+    let ds = kw_of(c, node, KW_DEPSCH, 0, K_OBJ)
+    if ds != NONE && vk == K_OBJ {
+        for i in 0..len_of(c, ds) {
+            if get_si(c, v, mkey(c, ds, i)) != NONE {
+                let s = mval(c, ds, i)
+                if !ann_check(mut c, s, b, v, mut a) { return false }
+            }
+        }
+    }
+    if !own_keywords { return true }
+    let up = kw(c, node, KW_UNEVALPROPS)
+    if up != NONE && vk == K_OBJ && !a.all_props {
+        for i in 0..len_of(c, v) {
+            if !marked(a, i) {
+                let x = mval(c, v, i)
+                if !check(mut c, up, b, x) { return false }
+            }
+        }
+        a.all_props = true
+    }
+    let ui = kw(c, node, KW_UNEVALITEMS)
+    if ui != NONE && vk == K_ARR && !a.all_items {
+        let i = a.items
+        while i < len_of(c, v) {
+            if !marked(a, i) {
+                let x = item(c, v, i)
+                if !check(mut c, ui, b, x) { return false }
+            }
+            i += 1
+        }
+        a.all_items = true
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Entry points
+// ---------------------------------------------------------------------------
+
+/// A schema read and compiled; `fault` says why when it cannot be used. A
+/// blank schema text is the schema `{}`, which accepts everything.
+priv fn open(schema_json: str, opts: Options) -> Ctx {
+    let c = new_ctx(opts)
+    let root = if schema_json.trim().is_empty() { parse_json(mut c, "{}", true) } else { parse_json(mut c, schema_json, true) }
+    if root == NONE {
+        set_fault(mut c, "The schema is not valid JSON")
+        return c
+    }
+    c.root = root
+    compile(mut c, root, 0, false)
+    c
+}
+
+/// Whether the value passes the root schema.
+priv fn passes_root(mut c: Ctx, v: u64) -> bool {
+    let root = c.root
+    check(mut c, root, 0, v) && c.fault.is_empty()
+}
+
+priv fn one_issue(keyword: str, message: str) -> Vec<Issue> {
+    let out: Vec<Issue> = []
+    add_issue(mut out, "", keyword, message)
+    out
+}
+
+/// The errors of `v` against the root schema: none when it passes.
+priv fn issues_of(mut c: Ctx, v: u64) -> Vec<Issue> {
+    if !c.fault.is_empty() { return one_issue("schema", c.fault) }
+    if passes_root(mut c, v) { return [] }
+    let out: Vec<Issue> = []
+    if c.fault.is_empty() {
+        let root = c.root
+        walk(mut c, root, 0, v, "", mut out)
+        c.memo_ids.clear()
+        c.memo.clear()
+    }
+    if !c.fault.is_empty() { return one_issue("schema", c.fault) }
+    if out.is_empty() { add_issue(mut out, "", "schema", "invalid") }
+    out
+}
+
+/// Whether a JSON value passes a schema.
+priv fn check_json(schema_json: str, value_json: str, opts: Options) -> bool {
+    let c = open(schema_json, opts)
+    if !c.fault.is_empty() { return false }
+    let v = parse_json(mut c, value_json, false)
+    v != NONE && passes_root(mut c, v)
+}
+
+/// The errors of a JSON value against a schema; none when it passes.
+priv fn errors_json(schema_json: str, value_json: str, opts: Options) -> Vec<Issue> {
+    let c = open(schema_json, opts)
+    let v = parse_json(mut c, value_json, false)
+    if v == NONE { return one_issue("json", json_problem(value_json)) }
+    issues_of(mut c, v)
+}
+
+/// Why a schema cannot be used ("" when it can): what upstream's `compile`
+/// throws.
+priv fn schema_fault(schema_json: str, opts: Options) -> str {
+    let c = open(schema_json, opts)
+    c.fault.clone()
+}
+
+/// A JSON value coerced to what a schema most likely meant (the three passes
+/// of upstream's `coerce`), as JSON text: the same text when nothing changes.
+priv fn coerce_json(schema_json: str, value_json: str, opts: Options) -> str {
+    let c = open(schema_json, opts)
+    if !c.fault.is_empty() { return value_json.clone() }
+    let v = parse_json(mut c, value_json, false)
+    if v == NONE { return value_json.clone() }
+    let out = coerce(mut c, v)
+    if out == v { value_json.clone() } else { to_json(c, out, false) }
+}
+
+/// Pass 2 of coercion alone (TypeBox's `Value.Convert`), as JSON text.
+priv fn convert_json(schema_json: str, value_json: str) -> str {
+    let c = open(schema_json, Options {})
+    if !c.fault.is_empty() { return value_json.clone() }
+    let v = parse_json(mut c, value_json, false)
+    if v == NONE { return value_json.clone() }
+    let out = convert_only(mut c, v)
+    if c.nodes[out].kind == K_UNDEF { return "undefined" }
+    to_json(c, out, false)
+}
+
+/// JSON equality of two JSON texts, as `const` and `enum` compare.
+priv fn equal_json(a_json: str, b_json: str) -> bool {
+    let c = new_ctx(Options {})
+    let a = parse_json(mut c, a_json, false)
+    let b = parse_json(mut c, b_json, false)
+    a != NONE && b != NONE && deep_eq(c, a, b)
+}
+
+/// A pi-schema error path (a JSON Pointer) as the dotted path the model sees:
+/// `/edits/0/oldText` -> `edits.0.oldText`, "" -> `root`.
+priv fn dotted_path(pointer_text: str) -> str {
+    if pointer_text.is_empty() { return "root" }
+    let out = ""
+    let n = pointer_text.len()
+    let i: u64 = 1
+    loop {
+        let j = index_of(pointer_text, '/', i)
+        if i > 1 { out.push(".") }
+        out.push(pointer_token(pointer_text, i, j))
+        if j >= n { break }
+        i = j + 1
+    }
+    out
+}
+
+/// Validates the arguments of a call of the tool `name` against its JSON
+/// Schema, as upstream's `validateToolArguments`, and returns the arguments
+/// to run the tool with. They are coerced first: models send `"42"` for a
+/// number, a single value for an array, or `null` for an omitted optional
+/// property (the text received comes back when nothing is coerced). `error`
+/// becomes "" when they are valid, else the message the model reads to repair
+/// its call. `format` is checked, and a `$$ref` that names nothing rejects
+/// only the values at its place.
+pub fn parse_tool_call(name: str, schema_json: str, args_json: str, mut error: str) -> str {
+    error = ""
+    let c = open(schema_json, Options { formats: true, reject: true })
+    if !c.fault.is_empty() {
+        error = "Invalid schema for tool \"$name\": ${c.fault}"
+        return args_json.clone()
+    }
+    let blank = args_json.trim().is_empty()
+    let v = if blank { parse_json(mut c, "{}", false) } else { parse_json(mut c, args_json, false) }
+    if v == NONE {
+        error = "Invalid arguments for tool \"$name\": ${json_problem(args_json)}\n\nReceived arguments:\n$args_json"
+        return args_json.clone()
+    }
+    if c.nodes[v].kind != K_OBJ {
+        error = "Invalid arguments for tool \"$name\": Tool arguments must be a JSON object\n\nReceived arguments:\n$args_json"
+        return args_json.clone()
+    }
+    let coerced = coerce(mut c, v)
+    let issues = issues_of(mut c, coerced)
+    if issues.is_empty() {
+        return if coerced == v && !blank { args_json.clone() } else { to_json(c, coerced, false) }
+    }
+    let message = "Validation failed for tool \"$name\":"
+    for e in issues {
+        message.push("\n  - ")
+        message.push(dotted_path(e.path))
+        message.push(": ")
+        message.push(e.message)
+    }
+    message.push("\n\nReceived arguments:\n")
+    push_json(c, v, mut message, true, true, 0)
+    error = message
+    args_json.clone()
 }

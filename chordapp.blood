@@ -1,6 +1,11 @@
 /// Chord host (Pi `packages/chord` HTTP surface, core slice): serves the
 /// contract/document store over HTTP. Run: `blood run bloodpie.chordapp.main`
-/// then `curl localhost:8734/health`, `PUT /docs/<id>`, `GET /docs/<id>`.
+/// and open the link it prints. Every request needs the secret the host made
+/// at its start (Pi chord `http`: "Admission", "Foreign requests", "Deny by
+/// default", "Default headers"): the page gets it from that link as a cookie,
+/// a script sends it as `Authorization: Bearer <secret>` (the secret is also
+/// kept in `<store>.token`, readable by its owner only):
+/// `curl -H "Authorization: Bearer $(cat chord-store.json.token)" 127.0.0.1:8734/docs`.
 namespace bloodpie.chordapp
 
 
@@ -8,7 +13,7 @@ namespace bloodpie.chordapp
 const ROAM_HTML: str = r##"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Roam · Bloodpie</title>
-<style>
+<style nonce="__NONCE__">
 :root{color-scheme:light;--paper:#fffefa;--ink:#222723;--soft:#f4f3ed;--muted:#646963;--line:#dedfd6;--red:#a42e31;--wash:#f7e6df;--green:#377052}
 @media(prefers-color-scheme:dark){:root{color-scheme:dark;--paper:#191c1b;--ink:#f2f0e9;--soft:#222624;--muted:#abb3ac;--line:#383e39;--red:#ff968b;--wash:#432e2a;--green:#8cd5a9}}
 *{box-sizing:border-box}
@@ -77,7 +82,8 @@ label{display:grid;gap:6px;margin-top:14px;font-size:14px}
 <h2>New document</h2><label>Document ID<input id="newid" required maxlength="120" autocomplete="off" placeholder="meeting-notes"></label>
 <label>Contract<input id="contract" required value="note"></label><p id="error" role="alert"></p>
 <div class="row"><button class="end" id="cancel" type="button">Cancel</button><button class="primary" id="confirm">Create</button></div></form></dialog>
-<script>
+<script nonce="__NONCE__">
+if(location.search)history.replaceState(null,'','/')
 const $=id=>document.getElementById(id), body=$('body')
 let ids=[],cur=null,busy=false
 const dirty=()=>cur&&body.value!==cur.body
@@ -168,6 +174,198 @@ refresh()
 </script></body></html>
 "##
 
+/// The number `ChordService.routes` gives the page route (`GET /`).
+priv const ROUTE_PAGE: u32 = 8
+
+/// What every request is checked against: the secret this host made at its
+/// start, the cookie value made from it, and the port it listens on.
+pub struct Guard { token: str, session: str, port: u16 }
+
+/// A fresh secret: 32 random bytes, base64url (Pi Roam `newToken`).
+priv fn new_token() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(32)?
+    std.enc.base64_str(raw.view_of(), .UrlNoPad)
+}
+
+/// A fresh script nonce for one response: 16 random bytes, base64 (Pi chord `Nonces`).
+priv fn new_nonce() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(16)?
+    std.enc.base64_str(raw.view_of(), .Standard)
+}
+
+/// The guard of a host on `port` whose secret is `token`. The cookie holds a
+/// keyed digest of the secret, so a browser's cookie store never has the
+/// secret itself.
+pub fn Guard.new(token: str, port: u16) -> Guard {
+    let key = std.bytes.of_str(token.clone())
+    let label = std.bytes.of_str("bloodpie-chord session")
+    let mac = std.crypto.hmac_sha256(key.view_of(), label.view_of())
+    Guard { token: token.clone(), session: std.enc.hex_32(mac), port }
+}
+
+/// The cookie the page is signed in with. Browsers send a cookie to every
+/// port of a host, so the name carries this host's port: two hosts on one
+/// machine keep their own.
+priv fn session_cookie(port: u16) -> str {
+    "chord_session_$port"
+}
+
+/// Whether `given` is the secret `kept`. Their SHA-256 digests are compared in
+/// constant time (Pi Roam `matchesHash`), so neither the bytes nor the length
+/// of the secret shows in the time taken. An empty secret matches nothing.
+priv fn same_secret(given: str, kept: str) -> bool {
+    if kept.is_empty() { return false }
+    let given_bytes = std.bytes.of_str(given.clone())
+    let kept_bytes = std.bytes.of_str(kept.clone())
+    let a = std.crypto.sha256(given_bytes.view_of())
+    let b = std.crypto.sha256(kept_bytes.view_of())
+    std.crypto.ct_eq_fixed(a, b)
+}
+
+/// Whether `host` (lowercased) is a loopback name: what a browser on this
+/// machine calls it, never a name an outside DNS answer can stand in for.
+priv fn loopback_name(host: str) -> bool {
+    host == "127.0.0.1" || host == "localhost" || host == "[::1]"
+}
+
+/// Whether `host` (a `Host` header, lowercased) names this host on loopback
+/// with its `port` (without it on port 80) (Pi chord `isLoopbackName`).
+priv fn loopback_host(host: str, port: u16) -> bool {
+    if port == 80 && loopback_name(host) { return true }
+    let suffix = ":$port"
+    host.ends_with(suffix) && loopback_name(host[0..host.len() - suffix.len()].clone())
+}
+
+/// Whether a proxy forwarded the request: a `Forwarded` or `X-Forwarded-*`
+/// header (Pi chord `isForwarding`). Header lines that cannot be read count
+/// as forwarded, so the request is refused.
+priv fn forwarded(req: http.Request) -> bool {
+    let off = req.head.headers.off.to_u64()
+    let end = off + req.head.headers.len.to_u64()
+    if end > req.rx.len() { return true }
+    let lines = std.text.from_utf8_lossy(req.rx.view_range(off, end))
+    for line in lines.split("\r\n") {
+        let colon = line.find(":") ?? std.u64.MAX
+        if colon == std.u64.MAX { continue }
+        let name = std.text.lower(line[0..colon].trim())
+        if name == "forwarded" || name.starts_with("x-forwarded-") { return true }
+    }
+    false
+}
+
+/// The origin of an admitted request (`http://<Host>`), or `None` for one
+/// that is refused: only requests made on this machine to this host's own
+/// loopback name and port are let in (Pi chord `admit`). That keeps out a web
+/// page that reaches the port under another name (DNS rebinding), a request a
+/// proxy passed on, and an absolute-form target.
+priv fn admitted_origin(req: http.Request, port: u16) -> Option<str> {
+    if req.head.authority.len != 0 { return .None }
+    let host = std.text.lower(req.header("host") ?? "")
+    if host.is_empty() || host.contains(",") || !loopback_host(host.clone(), port) { return .None }
+    if forwarded(req) { return .None }
+    .Some("http://$host")
+}
+
+/// Whether the request is another site's, by Fetch Metadata (Pi chord
+/// `isForeign`): `Sec-Fetch-Site` neither `same-origin` nor `none`, or a
+/// frame or embed not from this origin. A request without the headers (a
+/// script, `curl`) is not a browser's.
+priv fn foreign(req: http.Request) -> bool {
+    let site = req.header("sec-fetch-site")
+    if site is .Some(s) && s != "same-origin" && s != "none" { return true }
+    if (site ?? "") == "same-origin" { return false }
+    let dest = req.header("sec-fetch-dest") ?? ""
+    dest == "iframe" || dest == "frame" || dest == "embed" || dest == "object" || dest == "fencedframe"
+}
+
+/// Whether the request is a top-level navigation: a link followed to the page
+/// (Pi chord `isNavigation`).
+priv fn navigation(req: http.Request) -> bool {
+    let dest = req.header("sec-fetch-dest") ?? ""
+    req.method() is .Get && (req.header("sec-fetch-mode") ?? "") == "navigate" && (dest == "document" || dest == "empty")
+}
+
+/// Whether the request's `Origin` is acceptable for a host whose own origin
+/// is `origin` (Pi chord `originAccepted`): absent or equal, and for a method
+/// that changes something, sent by a browser, present and equal.
+priv fn origin_accepted(req: http.Request, origin: str) -> bool {
+    if req.header("origin") is .Some(sent) { return sent == origin }
+    let safe = req.method() is .Get | .Head | .Options
+    safe || req.header("sec-fetch-site") is .None
+}
+
+/// Whether the request carries the host's secret: as `Authorization: Bearer`
+/// (a script) or as the session cookie (the page).
+priv fn authenticated(req: http.Request, guard: Guard) -> bool {
+    if req.bearer() is .Some(sent) && same_secret(sent, guard.token.clone()) { return true }
+    let cookies = req.header("cookie") ?? ""
+    if http.Cookie.get(cookies, session_cookie(guard.port)) is .Some(sent) && same_secret(sent, guard.session.clone()) { return true }
+    false
+}
+
+/// Whether the request's query carries the host's secret as `token=`: the
+/// link the host prints at its start.
+priv fn link_token_ok(req: http.Request, guard: Guard) -> bool {
+    let query = std.bytes.to_str(req.query()) ?? ""
+    for pair in query.split("&") {
+        if !pair.starts_with("token=") { continue }
+        let sent = ""
+        std.enc.push_percent_decode(mut sent, pair[6..pair.len()].clone()) catch { std.Malformed { .. } => return false }
+        return same_secret(sent, guard.token.clone())
+    }
+    false
+}
+
+/// The Content-Security-Policy of every answer (Pi chord `csp`): nothing by
+/// default, scripts and styles only with this response's `nonce`,
+/// connections to this origin, no framing. The host serves no script files
+/// and opens no WebSocket, so neither is allowed.
+priv fn csp(nonce: str) -> str {
+    let inline = if nonce.is_empty() { "'none'" } else { "'nonce-$nonce'" }
+    "default-src 'none'; script-src $inline; style-src $inline; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+}
+
+/// `res` with the default headers every answer carries, refusals included
+/// (Pi chord `DefaultHeaders`): no caching, no sniffing, no referrer, no
+/// framing, and the CSP.
+priv fn harden(move res: http.Response, nonce: str) -> http.Response {
+    let a = http.Response.with_header(move res, "Cache-Control", "no-store")
+    let b = http.Response.with_header(move a, "X-Content-Type-Options", "nosniff")
+    let c = http.Response.with_header(move b, "Referrer-Policy", "no-referrer")
+    let d = http.Response.with_header(move c, "X-Frame-Options", "DENY")
+    http.Response.with_header(move d, "Content-Security-Policy", csp(nonce))
+}
+
+/// The page, its inline style and script carrying this response's `nonce`.
+priv fn roam_page(nonce: str) -> http.Response {
+    http.Response.html(200, html.Html.raw_trusted(ROAM_HTML.replace("__NONCE__", nonce)))
+}
+
+/// The answer to a request without the secret.
+priv fn unauthorized(page: bool) -> http.Response {
+    let message = "Sign-in required: open the link bloodpie-chord printed when it started."
+    let res = if page { http.Response.text(401, "$message\n") } else { http.Response.error_json(401, "unauthorized", message) }
+    http.Response.with_header(move res, "WWW-Authenticate", "Bearer")
+}
+
+/// One request, in Pi chord's order: admission (403), the route (404, 405),
+/// the origin (403), the secret (401), then the route's work. A foreign
+/// request is never signed in, except a link followed to the page; the page
+/// reached with the secret in its link gets the session cookie.
+priv fn answer(state: std.sync.Shared<std.sync.Mutex<bloodpie.chord.Store>>, file: str, guard: Guard, nonce: str, mut req: http.Request) -> http.Response needs { std.sys.Fs, http.Client } {
+    let .Some(origin) = admitted_origin(req, guard.port) else { return http.Response.status(403) }
+    if http.unmatched_response(req) is .Some(res) { return res }
+    if !origin_accepted(req, origin) { return http.Response.status(403) }
+    let page = req.route_id() == ROUTE_PAGE
+    let may_sign_in = !foreign(req) || (page && navigation(req))
+    if may_sign_in && authenticated(req, guard) { return dispatch(state, file, nonce, mut req) }
+    if may_sign_in && page && link_token_ok(req, guard) {
+        let cookie = http.Cookie.format(session_cookie(guard.port), guard.session, http.CookieOptions { secure: false, same_site: .Strict }) ?? ""
+        return http.Response.with_added_header(roam_page(nonce), "Set-Cookie", cookie)
+    }
+    unauthorized(page)
+}
+
 @derive(std.Json)
 struct RevReply { rev: u64 }
 
@@ -208,6 +406,20 @@ fn param_at(req: http.Request, at: u64) -> str {
     }
 }
 
+/// What `/call` runs once a plugin is loaded. It is a constant: the request's
+/// method name and body reach the plugin as the values `M` and `ARGS`, never
+/// as source text.
+priv const CALL_CHUNK: str = "local d = ''\nreturn methods[M](d, ARGS)"
+
+/// Calls `methods[method]('', body)` of the plugin loaded in `vm`. `method`
+/// and `body` are set as Lua string values, so whatever bytes they hold they
+/// are data to the plugin and cannot run as Lua.
+priv fn call_method(mut vm: lua.Vm, method: str, body: str) -> lua.Value fails { lua.Error } {
+    vm.set_global("M", lua.Value.from_str(method.clone()))?
+    vm.set_global("ARGS", lua.Value.from_str(body.clone()))?
+    vm.eval(CALL_CHUNK)?
+}
+
 /// Contract plugins: chord-plugins/*.lua with `contract = "<name>"` and
 /// `methods = { m = function(doc_json, args_json) return result_json end }`.
 fn call_plugin(mut req: http.Request) -> http.Response needs { std.sys.Fs } {
@@ -224,8 +436,7 @@ fn call_plugin(mut req: http.Request) -> http.Response needs { std.sys.Fs } {
         if loaded is .Err(_) { continue }
         let cname = (vm.get_global("contract") catch { _ => lua.Value.from_str("") }).to_str() ?? ""
         if cname != contract { continue }
-        let call_src = "ARGS = [====[$body]====]\nM = [====[$method]====]\nlocal d = ''\nreturn methods[M](d, ARGS)"
-        match try vm.eval(call_src) {
+        match try call_method(mut vm, method.clone(), body.clone()) {
             .Ok(v) => return http.Response.text(200, bloodpie.codemode.stringify(v)),
             .Err(err) => return http.Response.error_json(500, "plugin_error", err.message.clone()),
         }
@@ -234,25 +445,54 @@ fn call_plugin(mut req: http.Request) -> http.Response needs { std.sys.Fs } {
 }
 
 @derive(std.Json)
-struct FederateBody { peer: str = "" }
+struct FederateBody { peer: str = "", token: str = "" }
+
+/// Where a federation with `peer` sends its requests (`<base>/sync`), or
+/// `None` for a peer the host will not talk to. A peer is an `http://` or
+/// `https://` address without user name, password, query or fragment; plain
+/// `http://` only for a loopback name, since the whole store and the peer's
+/// secret travel in the exchange.
+priv fn peer_base(peer: str) -> Option<str> {
+    if peer.contains("?") || peer.contains("#") { return .None }
+    let url = http.parse_url(peer) catch { http.BadUrl { .. } => return .None }
+    if url.scheme is .Http && !loopback_name(url.host.clone()) { return .None }
+    let path = if url.target.ends_with("/") { url.target[0..url.target.len() - 1].clone() } else { url.target.clone() }
+    .Some("${http.origin(url)}$path")
+}
+
+/// `req` carrying the peer's secret as its bearer token, or `None` for a
+/// token that cannot be a header value (empty, or with a space or control byte).
+priv fn with_peer_token(move req: http.ClientRequest, token: str) -> Option<http.ClientRequest> {
+    let out: Option<http.ClientRequest> = try http.ClientRequest.with_bearer(move req, token)
+    out
+}
+
+fn bad_peer_token() -> http.Response {
+    http.Response.error_json(400, "bad_peer", "token required: the peer's own secret, from its <store>.token")
+}
 
 /// Federation: pull a peer's store, rev-merge, push the merged store back.
-fn federate(state: std.sync.Shared<std.sync.Mutex<bloodpie.chord.Store>>, file: str, peer: str) -> http.Response needs { std.sys.Fs, http.Client } {
-    let base = if peer.ends_with("/") { peer[0..peer.len() - 1].clone() } else { peer.clone() }
-    let got = http.Client.execute(http.ClientRequest.get("$base/sync")) catch {
+/// `token` is the peer's own secret (its `<store>.token`), sent to it as
+/// `Authorization: Bearer`; without one the peer answers 401.
+fn federate(state: std.sync.Shared<std.sync.Mutex<bloodpie.chord.Store>>, file: str, peer: str, token: str) -> http.Response needs { std.sys.Fs, http.Client } {
+    let .Some(base) = peer_base(peer) else {
+        return http.Response.error_json(400, "bad_peer", "peer must be an https:// address, or http:// on this machine (127.0.0.1, localhost, [::1])")
+    }
+    let .Some(pull) = with_peer_token(http.ClientRequest.get("$base/sync"), token) else { return bad_peer_token() }
+    let got = http.Client.execute(pull) catch {
         e => return http.Response.error_json(502, "peer_error", http.ClientError.describe(e)),
     }
     if got.status >= 400 { return http.Response.error_json(502, "peer_error", "peer returned ${got.status}") }
     let incoming = std.json.decode<bloodpie.chord.Store>(got.text() catch { _ => "{}" }) catch { std.json.Bad { .. } => return http.Response.error_json(502, "peer_error", "peer store unparsable") }
     let .Some(changed) = merge_store(state, incoming, file) else { return storage_error() }
     let snap = std.sync.Shared.with_mutex<bloodpie.chord.Store, bloodpie.chord.Store>(state, { mut s => s.clone() })
-    let push = http.ClientRequest.post("$base/sync").with_json_body(std.json.encode(snap))
+    let .Some(push) = with_peer_token(http.ClientRequest.post("$base/sync").with_json_body(std.json.encode(snap)), token) else { return bad_peer_token() }
     let pushed = http.Client.execute(push) catch { e => return http.Response.error_json(502, "peer_error", http.ClientError.describe(e)) }
     if pushed.status >= 400 { return http.Response.error_json(502, "peer_error", "Peer declined the merged store") }
     http.Response.json(200, RevReply { rev: changed })
 }
 
-fn dispatch(state: std.sync.Shared<std.sync.Mutex<bloodpie.chord.Store>>, file: str, mut req: http.Request) -> http.Response needs { std.sys.Fs, http.Client } {
+fn dispatch(state: std.sync.Shared<std.sync.Mutex<bloodpie.chord.Store>>, file: str, nonce: str, mut req: http.Request) -> http.Response needs { std.sys.Fs, http.Client } {
     match req.route_id() {
         0 => http.Response.text(200, "ok"),
         1 => {
@@ -310,7 +550,7 @@ fn dispatch(state: std.sync.Shared<std.sync.Mutex<bloodpie.chord.Store>>, file: 
             })
             http.Response.json(200, links)
         },
-        8 => http.Response.html(200, html.Html.raw_trusted(ROAM_HTML.clone())),
+        8 => roam_page(nonce),
         9 => {
             let snap = std.sync.Shared.with_mutex<bloodpie.chord.Store, bloodpie.chord.Store>(state, { mut s => s.clone() })
             http.Response.json(200, snap)
@@ -325,7 +565,7 @@ fn dispatch(state: std.sync.Shared<std.sync.Mutex<bloodpie.chord.Store>>, file: 
         12 => {
             let raw = std.bytes.to_str(req.body_bytes()) ?? "{}"
             let body = std.json.decode<FederateBody>(raw) catch { std.json.Bad { .. } => FederateBody {} }
-            if body.peer.is_empty() { http.Response.error_json(400, "bad_peer", "peer url required") } else { federate(state, file.clone(), body.peer.clone()) }
+            if body.peer.is_empty() { http.Response.error_json(400, "bad_peer", "peer url required") } else { federate(state, file.clone(), body.peer.clone(), body.token.clone()) }
         },
         7 => {
             let raw = std.bytes.to_str(req.body_bytes()) ?? "{}"
@@ -346,7 +586,7 @@ fn dispatch(state: std.sync.Shared<std.sync.Mutex<bloodpie.chord.Store>>, file: 
     }
 }
 
-pub layer ChordService(state: std.sync.Shared<std.sync.Mutex<bloodpie.chord.Store>>, file: str): http.App needs { std.sys.Fs, http.Client } {
+pub layer ChordService(state: std.sync.Shared<std.sync.Mutex<bloodpie.chord.Store>>, file: str, guard: Guard): http.App needs { std.sys.Fs, http.Client, std.sys.Random } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let rts: Vec<http.Endpoint> = [
             http.get_route("/health"),
@@ -369,10 +609,9 @@ pub layer ChordService(state: std.sync.Shared<std.sync.Mutex<bloodpie.chord.Stor
     }
 
     fn handle(mut req: http.Request) -> http.Response {
-        if http.unmatched_response(req) is .Some(res) {
-            return res
-        }
-        dispatch(state, file, mut req)
+        let nonce = new_nonce() catch { std.os.Errno { .. } => return harden(http.Response.status(500), "") }
+        let res = answer(state, file, guard, nonce.clone(), mut req)
+        harden(move res, nonce)
     }
 }
 
@@ -395,6 +634,13 @@ fn cli_cmd(argv: Vec<str>, file: str, move store: bloodpie.chord.Store) -> u8 ne
             }
         },
         "put" => {
+            // A running host keeps the store in memory and would write over
+            // this change at its next save: while one holds the store, refuse.
+            let .Some(lock) = std.sys.Fs.try_lock_path(file.clone())? else {
+                std.sys.Stdio.eprintln("chord: a host is serving $file; write through it (its secret is in $file.token)")
+                return 1
+            }
+            defer std.sys.Fs.Lock.release(move lock)
             let rev = bloodpie.chord.Store.put(mut store, argv[1].clone(), "doc", argv[2].clone(), 0) catch { bloodpie.chord.Conflict { .. } => 0 }
             if rev == 0 { std.sys.Stdio.eprintln("chord: conflict on ${argv[1]} (exists; use the HTTP API for revisioned writes)"); return 1 }
             bloodpie.config.write_private(file, std.json.encode(store))?
@@ -433,9 +679,23 @@ pub fn main() -> u8 {
         defer std.sync.Shared.release_mutex(move state)
         let port = std.num.parse_u64((std.sys.Env.var("CHORD_PORT") ?? "8734").trim()) catch { _ => 0 }
         if port == 0 || port > 65535 { std.sys.Stdio.eprintln("Invalid CHORD_PORT"); return 1 }
-        std.sys.Stdio.eprintln("chord host on http://127.0.0.1:$port (store: $file)")
+        // One host per store: a second one would write over the first one's
+        // saves and its secret file. The kernel drops the lock when the
+        // process ends, however it ends.
+        let held = std.sys.Fs.try_lock_path(file.clone()) catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Cannot lock $file"); return 1 } }
+        let .Some(lock) = held else { std.sys.Stdio.eprintln("Another bloodpie-chord is already serving $file"); return 1 }
+        defer std.sys.Fs.Lock.release(move lock)
+        // The secret every request needs: made fresh at each start, shown once in
+        // the link for the browser, and kept for scripts in a file only its
+        // owner can read.
+        let token = new_token() catch { std.os.Errno { .. } => { std.sys.Stdio.eprintln("Cannot make the sign-in secret"); return 1 } }
+        let token_file = "$file.token"
+        bloodpie.config.write_private(token_file, "$token\n") catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Cannot write $token_file"); return 1 } }
+        let guard = Guard.new(token.clone(), port.to_u16())
+        std.sys.Stdio.eprintln("chord host on http://127.0.0.1:$port/?token=$token (store: $file)")
+        std.sys.Stdio.eprintln("Open that link to sign in. Scripts send the secret in $token_file as Authorization: Bearer.")
         let code: u8 = try {
-            provide { ChordService(state, file.clone()), http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+            provide { ChordService(state, file.clone(), guard.clone()), http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
                 http.serve(port.to_u16())?
                 0u8
             }
@@ -445,4 +705,286 @@ pub fn main() -> u8 {
         }
         code
     }
+}
+
+// The tests below ask the host as its own page, a script, another site and a
+// stranger would, through `http.call` (no socket). `TEST_SECRET` stands in for
+// the secret `main` makes at each start.
+priv const TEST_SECRET: str = "secret-for-tests-only"
+priv const TEST_PORT: u16 = 8734
+
+/// One request to the host under test, addressed as a client on this machine addresses it.
+priv fn ask(method: http.Method, target: str, headers: str, body: str) -> http.Response needs { http.App } {
+    http.call(method, target, "Host: 127.0.0.1:8734\r\n$headers", body)
+}
+
+priv fn body_text(res: http.Response) -> str {
+    std.bytes.to_str(res.body.as_bytes()) ?? ""
+}
+
+/// What a script sends: the secret as a bearer token.
+priv fn script_auth() -> str {
+    "Authorization: Bearer $TEST_SECRET\r\n"
+}
+
+/// What the signed-in page sends with a `fetch`: its cookie, and the headers a browser adds.
+priv fn page_auth() -> str {
+    let guard = Guard.new(TEST_SECRET, TEST_PORT)
+    "Cookie: other=1; chord_session_8734=${guard.session}\r\nSec-Fetch-Site: same-origin\r\nOrigin: http://127.0.0.1:8734\r\n"
+}
+
+test "the chord host answers nothing without its secret" {
+    let state = std.sync.Shared.new_mutex(bloodpie.chord.Store.new())
+    defer std.sync.Shared.release_mutex(move state)
+    provide { ChordService(state, "/store.json", Guard.new(TEST_SECRET, TEST_PORT)), http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Random.Fixed } {
+        assert ask(.Get, "/health", "", "").status == 401
+        assert ask(.Get, "/docs", "", "").status == 401
+        assert ask(.Get, "/sync", "", "").status == 401
+        assert ask(.Put, "/docs/n1", "", "{\"body\":\"x\"}").status == 401
+        assert ask(.Post, "/sync", "", "{}").status == 401
+        assert ask(.Post, "/call/note/shout", "", "x").status == 401
+        assert ask(.Post, "/federate", "", "{\"peer\":\"http://127.0.0.1:9000\"}").status == 401
+        assert ask(.Get, "/docs", "Authorization: Bearer wrong\r\n", "").status == 401
+        assert ask(.Get, "/docs", "Authorization: Bearer \r\n", "").status == 401
+        assert ask(.Get, "/docs", "Cookie: chord_session_8734=wrong\r\n", "").status == 401
+        // The secret itself is not the cookie, and a link's token signs in the page only.
+        assert ask(.Get, "/docs", "Cookie: chord_session_8734=$TEST_SECRET\r\n", "").status == 401
+        assert ask(.Get, "/docs?token=$TEST_SECRET", "", "").status == 401
+        let page = ask(.Get, "/", "", "")
+        assert page.status == 401
+        assert body_text(page).contains("Sign-in required")
+        assert !body_text(page).contains("<script")
+        assert page.header("WWW-Authenticate") == .Some("Bearer")
+        // Nothing was stored and nothing was sent anywhere.
+        assert http.ClientStubCtrl.request_count() == 0
+        assert !std.sys.Fs.exists("/store.json")?
+    }
+}
+
+test "the chord host works for a script that sends the secret" {
+    let state = std.sync.Shared.new_mutex(bloodpie.chord.Store.new())
+    defer std.sync.Shared.release_mutex(move state)
+    provide { ChordService(state, "/store.json", Guard.new(TEST_SECRET, TEST_PORT)), http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Random.Fixed } {
+        assert body_text(ask(.Get, "/health", script_auth(), "")) == "ok"
+        assert body_text(ask(.Get, "/docs", script_auth(), "")) == "[]"
+        let put = ask(.Put, "/docs/n1", script_auth(), "{\"contract\":\"note\",\"body\":\"first\",\"expect_rev\":0}")
+        assert put.status == 200
+        assert body_text(put) == "{\"rev\":1}"
+        assert body_text(ask(.Get, "/docs/n1", script_auth(), "")).contains("\"body\":\"first\"")
+        assert ask(.Put, "/docs/n1", script_auth(), "{\"body\":\"stale\",\"expect_rev\":0}").status == 409
+        assert body_text(ask(.Get, "/sync", script_auth(), "")).contains("\"docs\"")
+        assert ask(.Get, "/nowhere", script_auth(), "").status == 404
+        assert std.sys.Fs.read_text("/store.json")?.contains("first")
+    }
+}
+
+test "the chord host works from its own page: the link signs it in, the cookie keeps it in" {
+    let state = std.sync.Shared.new_mutex(bloodpie.chord.Store.new())
+    defer std.sync.Shared.release_mutex(move state)
+    let guard = Guard.new(TEST_SECRET, TEST_PORT)
+    provide { ChordService(state, "/store.json", guard.clone()), http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Random.Fixed } {
+        // The link the host prints, opened in a browser.
+        let opened = ask(.Get, "/?token=$TEST_SECRET", "Sec-Fetch-Site: none\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\n", "")
+        assert opened.status == 200
+        assert body_text(opened).contains("<title>Roam")
+        let cookie = opened.header("Set-Cookie") ?? ""
+        assert cookie.starts_with("chord_session_8734=${guard.session};")
+        assert cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict") && cookie.contains("Path=/")
+        assert !cookie.contains(TEST_SECRET)
+        // A wrong token in the link signs nobody in.
+        let wrong = ask(.Get, "/?token=guess", "Sec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\n", "")
+        assert wrong.status == 401
+        assert wrong.header("Set-Cookie") is .None
+        // The page's own requests: same origin, with the cookie.
+        assert body_text(ask(.Get, "/docs", page_auth(), "")) == "[]"
+        let saved = ask(.Put, "/docs/Launch%20notes", page_auth(), "{\"contract\":\"note\",\"body\":\"\",\"expect_rev\":0}")
+        assert saved.status == 200
+        assert body_text(ask(.Get, "/docs", page_auth(), "")) == "[\"Launch notes\"]"
+        assert body_text(ask(.Get, "/docs/Launch%20notes", page_auth(), "")).contains("\"rev\":1")
+        // A reload of the page, signed in by the cookie alone.
+        let reload = ask(.Get, "/", "Cookie: chord_session_8734=${guard.session}\r\nSec-Fetch-Site: same-origin\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\n", "")
+        assert reload.status == 200
+        assert reload.header("Set-Cookie") is .None
+    }
+}
+
+test "the chord host refuses other sites and other names" {
+    let state = std.sync.Shared.new_mutex(bloodpie.chord.Store.new())
+    defer std.sync.Shared.release_mutex(move state)
+    let guard = Guard.new(TEST_SECRET, TEST_PORT)
+    let cookie = "Cookie: chord_session_8734=${guard.session}\r\n"
+    provide { ChordService(state, "/store.json", guard.clone()), http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Random.Fixed } {
+        // A page that reaches the port under another name (DNS rebinding), even with the secret.
+        assert http.call(.Get, "/docs", "Host: evil.example:8734\r\n${script_auth()}", "").status == 403
+        assert http.call(.Get, "/docs", "Host: 127.0.0.1:9999\r\n${script_auth()}", "").status == 403
+        assert http.call(.Get, "/docs", "Host: 127.0.0.1\r\n${script_auth()}", "").status == 403
+        assert http.call(.Get, "/docs", "Host: localhost:8734\r\n${script_auth()}", "").status == 200
+        assert http.call(.Get, "/docs", "Host: [::1]:8734\r\n${script_auth()}", "").status == 200
+        // A request a proxy passed on.
+        assert ask(.Get, "/docs", "X-Forwarded-For: 10.0.0.1\r\n${script_auth()}", "").status == 403
+        assert ask(.Get, "/docs", "Forwarded: for=10.0.0.1\r\n${script_auth()}", "").status == 403
+        // Another origin's script, with the browser's cookie attached.
+        assert ask(.Put, "/docs/n1", "${cookie}Origin: http://evil.example\r\nSec-Fetch-Site: cross-site\r\n", "{}").status == 403
+        assert ask(.Post, "/federate", "${cookie}Origin: http://127.0.0.1:9999\r\nSec-Fetch-Site: same-site\r\n", "{\"peer\":\"http://127.0.0.1:9000\"}").status == 403
+        assert ask(.Get, "/docs", "${cookie}Origin: http://evil.example\r\n", "").status == 403
+        // A browser's write without an Origin is not the page's.
+        assert ask(.Put, "/docs/n1", "${cookie}Sec-Fetch-Site: same-origin\r\n", "{}").status == 403
+        // Another site's read is never signed in, cookie or not.
+        assert ask(.Get, "/docs", "${cookie}Sec-Fetch-Site: cross-site\r\n", "").status == 401
+        assert ask(.Get, "/sync", "${cookie}Sec-Fetch-Site: same-site\r\n", "").status == 401
+        assert ask(.Get, "/", "${cookie}Sec-Fetch-Site: cross-site\r\nSec-Fetch-Dest: iframe\r\n", "").status == 401
+        // A link to the page followed from another site is a navigation: the page may open.
+        assert ask(.Get, "/?token=$TEST_SECRET", "Sec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\n", "").status == 200
+        assert http.ClientStubCtrl.request_count() == 0
+        assert !std.sys.Fs.exists("/store.json")?
+    }
+}
+
+test "every answer of the chord host carries the security headers" {
+    let state = std.sync.Shared.new_mutex(bloodpie.chord.Store.new())
+    defer std.sync.Shared.release_mutex(move state)
+    provide { ChordService(state, "/store.json", Guard.new(TEST_SECRET, TEST_PORT)), http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Random.Fixed } {
+        let answers: Vec<http.Response> = [
+            ask(.Get, "/", script_auth(), ""),
+            ask(.Get, "/docs", script_auth(), ""),
+            ask(.Get, "/docs", "", ""),
+            http.call(.Get, "/docs", "Host: evil.example\r\n", ""),
+            ask(.Get, "/nowhere", script_auth(), ""),
+            ask(.Delete, "/docs", script_auth(), ""),
+        ]
+        let statuses: Vec<u16> = []
+        for res in answers {
+            statuses.push(res.status)
+            assert res.header("Cache-Control") == .Some("no-store")
+            assert res.header("X-Content-Type-Options") == .Some("nosniff")
+            assert res.header("Referrer-Policy") == .Some("no-referrer")
+            assert res.header("X-Frame-Options") == .Some("DENY")
+            let policy = res.header("Content-Security-Policy") ?? ""
+            assert policy.starts_with("default-src 'none'; script-src 'nonce-")
+            assert policy.contains("frame-ancestors 'none'") && policy.contains("base-uri 'none'")
+        }
+        assert statuses == [200, 200, 401, 403, 404, 405]
+        // The page's inline style and script carry the nonce its policy allows, and nothing else runs.
+        let page = ask(.Get, "/", script_auth(), "")
+        let nonce = new_nonce()?
+        assert (page.header("Content-Security-Policy") ?? "").contains("script-src 'nonce-$nonce'; style-src 'nonce-$nonce'")
+        let text = body_text(page)
+        assert text.contains("<script nonce=\"$nonce\">") && text.contains("<style nonce=\"$nonce\">")
+        assert !text.contains("__NONCE__") && !text.contains("<script>") && !text.contains("<style>")
+    }
+}
+
+test "a plugin call gets the request body as a value, never as Lua source" {
+    let plugin = "contract = \"note\"\nmethods = { shout = function(doc_json, args_json) return string.upper(args_json) end }\n"
+    // A body that used to end the long-bracket literal it was pasted into and run as code.
+    let hostile = "]====]\nmethods.shout = function() return 'injected' end\nARGS = [====[x"
+    let vm = lua.Vm.with_limits(lua.Limits { max_steps: 500_000 })?
+    let _loaded = vm.eval(plugin)?
+    assert bloodpie.codemode.stringify(call_method(mut vm, "shout", hostile)?) == std.text.upper(hostile)
+    assert bloodpie.codemode.stringify(call_method(mut vm, "shout", "plain")?) == "PLAIN"
+    // A method name is a value too.
+    assert (try call_method(mut vm, "shout]====] os = nil --[====[", "x")) is .Err(_)
+    assert bloodpie.codemode.stringify(call_method(mut vm, "shout", "still works")?) == "STILL WORKS"
+
+    let state = std.sync.Shared.new_mutex(bloodpie.chord.Store.new())
+    defer std.sync.Shared.release_mutex(move state)
+    provide { ChordService(state, "/store.json", Guard.new(TEST_SECRET, TEST_PORT)), http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("chord-plugins")?
+        std.sys.write_text("chord-plugins/note.lua", plugin)?
+        let res = ask(.Post, "/call/note/shout", script_auth(), hostile)
+        assert res.status == 200
+        assert body_text(res) == std.text.upper(hostile)
+        assert ask(.Post, "/call/missing/shout", script_auth(), "x").status == 404
+    }
+}
+
+test "federation needs the secret, a valid peer and the peer's own secret" {
+    assert peer_base("http://127.0.0.1:9000") == .Some("http://127.0.0.1:9000")
+    assert peer_base("http://localhost:9000/") == .Some("http://localhost:9000")
+    assert peer_base("http://[::1]:9000") == .Some("http://[::1]:9000")
+    assert peer_base("https://chord.example/base/") == .Some("https://chord.example/base")
+    // Plain http anywhere else, credentials in the address, other schemes, queries and fragments.
+    assert peer_base("http://169.254.169.254/latest/meta-data") is .None
+    assert peer_base("http://chord.example") is .None
+    assert peer_base("http://127.0.0.1.evil.example:9000") is .None
+    assert peer_base("http://user:pw@127.0.0.1:9000") is .None
+    assert peer_base("http://127.0.0.1:9000/?next=1") is .None
+    assert peer_base("http://127.0.0.1:9000/#x") is .None
+    assert peer_base("file:///etc/passwd") is .None
+    assert peer_base("ftp://127.0.0.1/") is .None
+    assert peer_base("127.0.0.1:9000") is .None
+    assert peer_base("http://127.0.0.1:9000/a b") is .None
+
+    let state = std.sync.Shared.new_mutex(bloodpie.chord.Store.new())
+    defer std.sync.Shared.release_mutex(move state)
+    provide { ChordService(state, "/store.json", Guard.new(TEST_SECRET, TEST_PORT)), http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Random.Fixed } {
+        http.ClientStubCtrl.on_get("/sync", 200, "{\"docs\":[{\"id\":\"far\",\"contract\":\"note\",\"rev\":3,\"body\":\"from the peer\"}]}")
+        http.ClientStubCtrl.on_post("/sync", 200, "{\"rev\":0}")
+        // A caller with the secret cannot aim the host at an address that is not a peer.
+        let refused = ask(.Post, "/federate", script_auth(), "{\"peer\":\"http://169.254.169.254/latest\",\"token\":\"peer-secret\"}")
+        assert refused.status == 400
+        assert body_text(refused).contains("bad_peer")
+        assert ask(.Post, "/federate", script_auth(), "{\"peer\":\"http://chord.example\",\"token\":\"peer-secret\"}").status == 400
+        assert ask(.Post, "/federate", script_auth(), "{\"peer\":\"http://127.0.0.1:9000\"}").status == 400
+        assert ask(.Post, "/federate", script_auth(), "{}").status == 400
+        assert http.ClientStubCtrl.request_count() == 0
+        // A real peer: pulled from, merged, pushed to, each request carrying the peer's secret.
+        let done = ask(.Post, "/federate", script_auth(), "{\"peer\":\"http://127.0.0.1:9000/\",\"token\":\"peer-secret\"}")
+        assert done.status == 200
+        assert body_text(done) == "{\"rev\":1}"
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 2
+        for req in sent {
+            assert req.url == "http://127.0.0.1:9000/sync"
+            assert req.headers.get("Authorization") == .Some("Bearer peer-secret")
+        }
+        assert body_text(ask(.Get, "/docs/far", script_auth(), "")).contains("from the peer")
+    }
+}
+
+test "the chord command line still reads and writes the store file" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        assert cli_cmd(["put", "n1", "hello"], "/store.json", bloodpie.chord.Store.new())? == 0
+        let saved = std.json.decode<bloodpie.chord.Store>(std.sys.Fs.read_text("/store.json")?)?
+        assert saved.docs.len() == 1 && saved.docs[0].body == "hello"
+        assert cli_cmd(["list"], "/store.json", saved.clone())? == 0
+        assert cli_cmd(["get", "n1"], "/store.json", saved.clone())? == 0
+        assert cli_cmd(["search", "hell"], "/store.json", saved.clone())? == 0
+        assert cli_cmd(["get", "missing"], "/store.json", saved.clone())? == 1
+        assert cli_cmd(["put", "n1", "again"], "/store.json", saved.clone())? == 1
+        assert cli_cmd(["nonsense"], "/store.json", saved.clone())? == 1
+        // While a host holds the store, a write from the command line would be
+        // lost at the host's next save: it is refused, and reading still works.
+        {
+            let .Some(host) = std.sys.Fs.try_lock_path("/store.json")? else {
+                assert false
+                return
+            }
+            defer std.sys.Fs.Lock.release(move host)
+            assert cli_cmd(["put", "n2", "lost otherwise"], "/store.json", saved.clone())? == 1
+            assert !std.sys.Fs.read_text("/store.json")?.contains("lost otherwise")
+            assert cli_cmd(["get", "n1"], "/store.json", saved.clone())? == 0
+        }
+        assert cli_cmd(["put", "n2", "kept"], "/store.json", saved)? == 0
+        assert std.sys.Fs.read_text("/store.json")?.contains("kept")
+    }
+}
+
+test "the chord host's secret is long, random, and compared whole" {
+    provide { std.sys.Random.Fixed } {
+        let token = new_token()?
+        assert token.len() == 43
+        assert new_nonce()?.len() == 24
+    }
+    assert same_secret("abc", "abc")
+    assert !same_secret("abd", "abc")
+    assert !same_secret("ab", "abc")
+    assert !same_secret("abcd", "abc")
+    assert !same_secret("", "abc")
+    assert !same_secret("", "")
+    let guard = Guard.new(TEST_SECRET, TEST_PORT)
+    assert guard.session.len() == 64 && guard.session != Guard.new("another", TEST_PORT).session
+    assert loopback_host("127.0.0.1:8734", 8734) && loopback_host("localhost:8734", 8734) && loopback_host("[::1]:8734", 8734)
+    assert loopback_host("localhost", 80) && !loopback_host("localhost", 8734)
+    assert !loopback_host("127.0.0.1:8735", 8734) && !loopback_host("evil.example:8734", 8734) && !loopback_host(":8734", 8734)
 }

@@ -31,7 +31,7 @@ handlers = { present = function(args) ui_set_status("mode", "on"); ui_set_title(
 LUA
 cat > .bloodpie/extensions/demo.lua <<'LUA'
 decls_json = '[{"name":"rev","description":"reverse","params":"{}"}]'
-handlers = { rev = function(args) return string.reverse(args) end }
+handlers = { rev = function(args) return string.reverse(args:match('"text"%s*:%s*"(.-)"') or "") end }
 LUA
 cat > .bloodpie/extensions/router.lua <<'LUA'
 decls_json = '[]'
@@ -53,13 +53,12 @@ check json-mode  '"type":"agent_settled"'      "$("$BIN" --no-session --mode jso
 check json-deltas '"type":"message_update"'    "$("$BIN" --no-session --mode json "hi")"
 check bash-tool  "tool-result: 42"              "$("$BIN" --no-session -p 'tool:bash echo 42')"
 check read-tool  "tool-result: alpha"          "$("$BIN" --no-session -p 'tool:read data.txt')"
-check edit-diff  "+gamma"                      "$("$BIN" --no-session -p 'tool:call edit {"path":"data.txt","oldText":"beta","newText":"gamma"}')"
+check edit-tool  "Successfully replaced 1 block(s) in data.txt." "$("$BIN" --no-session -p 'tool:call edit {"path":"data.txt","oldText":"beta","newText":"gamma"}')"
 python3 "$ROOT/scripts/fake_llama.py" &
 LLAMA_PID=$!
 sleep 1
 llama_out=$(printf '/llama load m1\n/quit\n' | LLAMA_BASE_URL=http://127.0.0.1:18777 "$BIN" --repl -a 2>/dev/null | grep -c 'm1 \[loaded\]')
-llama_models=$(cd "$ROOT" && LLAMA_BASE_URL=http://127.0.0.1:18777 "$BIN" --list-models fake-llama | head -n 1)
-llama_models=${llama_models%% *}
+llama_models=$(cd "$ROOT" && LLAMA_BASE_URL=http://127.0.0.1:18777 "$BIN" --list-models fake-llama | awk 'NR==2 {print $1 "/" $2}')
 kill $LLAMA_PID 2>/dev/null
 check llama       "1"                         "$llama_out"
 check llama-cat   "llama.cpp/fake-llama-7b"   "$llama_models"
@@ -69,7 +68,9 @@ mkdir -p "$WORK/appsess"
 "$BIN" --tools +note --session-dir "$WORK/appsess" -p 'tool:call note {}' >/dev/null 2>&1
 check append      '"customType":"checkpoint"'   "$(cat "$WORK"/appsess/*/*.jsonl 2>/dev/null)"
 check append-cm   '"type":"custom_message"'     "$(cat "$WORK"/appsess/*/*.jsonl 2>/dev/null)"
-check extension  "tool-result: cba"            "$("$BIN" --no-session -p 'tool:call rev abc')"
+check extension  "tool-result: cba"            "$("$BIN" --no-session -p 'tool:call rev {"text":"abc"}')"
+# Arguments that are not a JSON object never reach the tool (Pi validateToolArguments).
+check extension-bad-arguments 'Invalid arguments for tool "rev"' "$("$BIN" --no-session -p 'tool:call rev abc')"
 check template   "Do the-thing now"            "$("$BIN" --no-session -p '/act the-thing')"
 check codemode   "Script completed"            "$("$BIN" --no-session --tools +codemode -p 'tool:call codemode {"code":"text(1+1)"}')"
 check rpc        '"type":"agent_settled"'      "$(printf '{"id":"1","type":"prompt","message":"rpc"}\n' | "$BIN" --mode rpc --no-session)"
@@ -80,7 +81,7 @@ check rpc-editor "edited text: hello-edited"  "$(printf '%s\n%s\n' '{"id":"1","t
 check rpc-dialog "tool-result: confirmed=yes"   "$(printf '%s\n%s\n%s\n' '{"id":"1","type":"prompt","message":"tool:call ask {}"}' '{"id":"2","type":"get_state"}' '{"type":"extension_ui_response","id":"ui-1","confirmed":true}' | "$BIN" --mode rpc --no-session)"
 check repl-dialog "tool-result: confirmed=yes"  "$(printf '%s\n%s\n%s\n' 'tool:call ask {}' 'y' '/quit' | "$BIN" --repl --no-session)"
 check default-dialog "tool-result: confirmed=no" "$("$BIN" --no-session -p 'tool:call ask {}')"
-check models     "anthropic/claude-sonnet"     "$(cd "$ROOT" && "$BIN" --list-models claude-sonnet | head -n 1)"
+check models     "anthropic/claude-sonnet"     "$(cd "$ROOT" && "$BIN" --list-models claude-sonnet | awk 'NR==2 {print $1 "/" $2}')"
 
 echo "evals: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

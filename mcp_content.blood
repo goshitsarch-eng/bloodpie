@@ -1,0 +1,606 @@
+/// What the model sees of an MCP server (Pi `packages/mcp`: naming.ts,
+/// input-schema.ts, protocol/content.ts, model-content.ts, output-limit.ts,
+/// result-schema.ts): tool names, parameter schemas, converted results and the
+/// limit on their size.
+namespace bloodpie.mcp
+
+/// The most text one MCP result gives the model (Pi MCP_OUTPUT_MAX_BYTES).
+const OUTPUT_MAX_BYTES: u64 = 20480
+
+priv fn name_char_ok(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+/// Every character a provider refuses in a tool name becomes `_`.
+priv fn safe_name(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        // One `_` for each character, not for each of its bytes.
+        if c >= 128 && c < 192 { continue }
+        if name_char_ok(c) { out.push_byte(c) } else { out.push_byte('_') }
+    }
+    out.to_str() ?? ""
+}
+
+/// The name the model calls an MCP tool by (Pi createMcpToolName): at most 64
+/// safe characters. A name that is too long, or that `taken` already holds,
+/// ends in a hash of the real server and tool names.
+pub fn create_tool_name(server: str, tool: str, taken: Vec<str>) -> str {
+    let name = safe_name("mcp__${server}__${tool}")
+    if name.len() <= 64 && !taken.contains(name) { return name }
+    let seed = std.bytes.Bytes.new()
+    seed.push_str(server)
+    seed.push_byte(0)
+    seed.push_str(tool)
+    let hex = std.enc.hex_32(std.crypto.sha256(seed.view_of()))
+    let hash = hex[0..8].clone()
+    let keep: u64 = if name.len() < 55 { name.len() } else { 55 }
+    "${name[0..keep]}_$hash"
+}
+
+/// The line that says what a server is for (Pi mcpServerSummary): the first
+/// line of its configured description, or of the instructions it sent, that
+/// is not a heading.
+pub fn server_summary(description: str, instructions: str) -> str {
+    let source = if description.trim().is_empty() { instructions.trim() } else { description.trim() }
+    let first = ""
+    let seen = false
+    for line in source.split("\n") {
+        let t = line.trim()
+        if !seen {
+            first = t.clone()
+            seen = true
+        }
+        if !t.is_empty() && !t.ends_with(":") { return t.clone() }
+    }
+    first
+}
+
+/// An MCP input schema as a tool declaration needs it (Pi
+/// normalizeMcpInputSchema): an object schema that has `properties`.
+pub fn normalize_input_schema(raw: str) -> str {
+    let t = raw.trim()
+    let facts: Option<(bool, bool, bool)> = try {
+        let root = std.json.Cursor.new(std.bytes.of_str(t.clone()).view_of())
+        let is_obj = root.kind()? == .Object
+        let has_type = if is_obj {
+            match root.get_field("type")? {
+                .Some(v) => !(v.kind()? == .Null),
+                .None => false,
+            }
+        } else { false }
+        let has_props = if is_obj { root.get_field("properties")? is .Some(_) } else { false }
+        (is_obj, has_type, has_props)
+    }
+    let known = facts ?? (false, false, false)
+    if !known.0 { return "{\"type\":\"object\",\"properties\":{}}" }
+    if known.1 && known.2 { return t.clone() }
+    let add = ""
+    if !known.1 { add.push("\"type\":\"object\"") }
+    if !known.2 {
+        if !add.is_empty() { add.push(",") }
+        add.push("\"properties\":{}")
+    }
+    let inner = t[1..t.len()].trim()
+    if inner == "}" { "{$add}" } else { "{$add,$inner" }
+}
+
+priv fn prop_name_ok(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !(name_char_ok(c) || c == '.' || c == '-') { return false }
+    }
+    true
+}
+
+priv fn schema_names_ok(v: std.json.Cursor, depth: u64) -> bool fails { std.json.Bad } {
+    if depth > 64 { return true }
+    let kind = v.kind()?
+    if kind == .Array {
+        let items = v
+        loop (i: u64 = 0) {
+            match items.next_elem()? {
+                .Some(item) => {
+                    if !schema_names_ok(item, depth + 1)? { return false }
+                    continue(i + 1)
+                },
+                .None => break,
+            }
+        }
+        return true
+    }
+    if !(kind == .Object) { return true }
+    let cur = v
+    loop (i: u64 = 0) {
+        match cur.next_field()? {
+            .Some(f) => {
+                let key = f.key_str()?
+                // Data, not schemas: a value in there may hold any key.
+                let data = key == "const" || key == "enum" || key == "default" || key == "examples"
+                if !data {
+                    if key == "properties" && f.value.kind()? == .Object {
+                        let props = f.value
+                        loop (j: u64 = 0) {
+                            match props.next_field()? {
+                                .Some(p) => {
+                                    if !prop_name_ok(p.key_str()?) { return false }
+                                    if !schema_names_ok(p.value, depth + 1)? { return false }
+                                    continue(j + 1)
+                                },
+                                .None => break,
+                            }
+                        }
+                    } else if !schema_names_ok(f.value, depth + 1)? {
+                        return false
+                    }
+                }
+                continue(i + 1)
+            },
+            .None => break,
+        }
+    }
+    true
+}
+
+/// Whether providers accept a tool with this parameter schema (Pi
+/// isMcpInputSchemaDeclarable): every property name, at any depth, is 1 to 64
+/// of letters, digits, `_`, `.` and `-`.
+pub fn input_schema_declarable(schema_json: str) -> bool {
+    let ok: Option<bool> = try schema_names_ok(std.json.Cursor.new(std.bytes.of_str(schema_json.clone()).view_of()), 0)
+    ok ?? false
+}
+
+priv fn relocate_schema(v: std.json.Cursor, pointer: str, mut out: str, depth: u64) fails { std.json.Bad } {
+    let kind = v.kind()?
+    if depth > 64 || !(kind == .Array || kind == .Object) {
+        let raw = v.raw()?
+        out.push(std.bytes.to_str(raw) ?? "null")
+        return
+    }
+    if kind == .Array {
+        out.push("[")
+        let items = v
+        loop (i: u64 = 0) {
+            match items.next_elem()? {
+                .Some(item) => {
+                    if i > 0 { out.push(",") }
+                    relocate_schema(item, pointer, mut out, depth + 1)?
+                    continue(i + 1)
+                },
+                .None => break,
+            }
+        }
+        out.push("]")
+        return
+    }
+    out.push("{")
+    let cur = v
+    loop (i: u64 = 0) {
+        match cur.next_field()? {
+            .Some(f) => {
+                if i > 0 { out.push(",") }
+                let key = f.key_str()?
+                out.push("\"${bloodpie.rpc.esc(key.clone())}\":")
+                let value_kind = f.value.kind()?
+                let data = key == "const" || key == "enum" || key == "default" || key == "examples"
+                let map = key == "properties" || key == "patternProperties" || key == "dependentSchemas" || key == "dependencies" || key == "$$defs" || key == "definitions"
+                if key == "$$ref" && value_kind == .Str {
+                    let target = f.value.as_str()?
+                    if target == "#" || target.starts_with("#/") {
+                        out.push("\"${bloodpie.rpc.esc("$pointer${target[1..target.len()]}")}\"")
+                    } else {
+                        out.push("\"${bloodpie.rpc.esc(target)}\"")
+                    }
+                } else if data {
+                    let raw = f.value.raw()?
+                    out.push(std.bytes.to_str(raw) ?? "null")
+                } else if map && value_kind == .Object {
+                    // The names in such a map are the server's own, not keywords.
+                    out.push("{")
+                    let subs = f.value
+                    loop (j: u64 = 0) {
+                        match subs.next_field()? {
+                            .Some(s) => {
+                                if j > 0 { out.push(",") }
+                                out.push("\"${bloodpie.rpc.esc(s.key_str()?)}\":")
+                                relocate_schema(s.value, pointer, mut out, depth + 1)?
+                                continue(j + 1)
+                            },
+                            .None => break,
+                        }
+                    }
+                    out.push("}")
+                } else {
+                    relocate_schema(f.value, pointer, mut out, depth + 1)?
+                }
+                continue(i + 1)
+            },
+            .None => break,
+        }
+    }
+    out.push("}")
+}
+
+/// The schema of a whole tool result, given the schema the server declares
+/// for its structured part (Pi createMcpResultSchema). References inside that
+/// schema are moved to where it now sits.
+priv fn result_schema(output_schema_json: str) -> str {
+    let structured = "{}"
+    if !output_schema_json.trim().is_empty() {
+        let moved = ""
+        let done: Option<()> = try relocate_schema(std.json.Cursor.new(std.bytes.of_str(output_schema_json.clone()).view_of()), "#/properties/structuredContent", mut moved, 0)
+        if done is .Some(_) { structured = moved }
+    }
+    "{\"type\":\"object\",\"properties\":{\"content\":{\"type\":\"array\",\"items\":{\"title\":\"McpContent\",\"type\":\"object\",\"properties\":{\"type\":{\"enum\":[\"text\",\"image\",\"audio\",\"resource_link\",\"resource\"]},\"text\":{\"type\":\"string\"},\"data\":{\"type\":\"string\"},\"mimeType\":{\"type\":\"string\"}},\"required\":[\"type\"],\"additionalProperties\":true}},\"structuredContent\":$structured,\"isError\":{\"type\":\"boolean\"}},\"required\":[\"content\"],\"additionalProperties\":true}"
+}
+
+/// A byte count as Pi shows sizes: `512B`, `2.0KB`, `1.5MB`.
+pub fn format_size(bytes: u64) -> str {
+    if bytes < 1024 { return "${bytes}B" }
+    let unit: u64 = if bytes < 1048576 { 1024 } else { 1048576 }
+    let tenths = (bytes * 10 + unit / 2) / unit
+    let name = if unit == 1024 { "KB" } else { "MB" }
+    "${tenths / 10}.${tenths % 10}$name"
+}
+
+/// Whether a blob of this type is shown to the model as text.
+priv fn text_mime(mime: str) -> bool {
+    if mime.is_empty() { return false }
+    let parts = mime.split(";")
+    let kind = (parts.get_cloned(0) ?? "").trim().lower()
+    kind.starts_with("text/") || kind == "application/json" || kind.ends_with("+json") || kind.ends_with("+xml")
+}
+
+/// The file extension a saved binary resource gets: the one its URI ends in,
+/// else `.bin`.
+priv fn extension_of(uri: str) -> str {
+    let no_frag = uri.split("#").get_cloned(0) ?? ""
+    let path = no_frag.split("?").get_cloned(0) ?? ""
+    let dot = path.rfind(".") ?? std.u64.MAX
+    if dot == std.u64.MAX { return ".bin" }
+    let ext = path[dot..path.len()].clone()
+    if ext.len() < 2 || ext.len() > 9 { return ".bin" }
+    for i in 1..ext.len() {
+        let c = ext.byte(i)
+        if !(name_char_ok(c) && c != '_') { return ".bin" }
+    }
+    ext
+}
+
+priv fn opt_text(v: std.json.Cursor, key: str) -> Option<str> {
+    let got: Option<Option<str>> = try v.opt_str(key)
+    got ?? .None
+}
+
+priv fn text_of(v: std.json.Cursor, key: str) -> str {
+    opt_text(v, key) ?? ""
+}
+
+/// Text and images for the model, in the order the server gave them.
+pub struct ModelContent { texts: Vec<str> = [], images: Vec<(str, str)> = [] }
+
+/// Writes `data` under `dir` in a file named after its content; the path.
+priv fn save_output(dir: str, data: Vec<u8>, ext: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let digest = std.crypto.sha256(data.view_of())
+    let path = "$dir/bloodpie-mcp-${std.enc.base64_str(digest, .UrlNoPad)[0..12]}$ext"
+    std.sys.Fs.write(path.clone(), data)?
+    path
+}
+
+/// One content block as the model reads it (Pi toLlmContent and blockToContent).
+priv fn block_content(server: str, b: std.json.Cursor, mut out: ModelContent, dir: str) needs { std.sys.Fs } {
+    let kind = text_of(b, "type")
+    if kind == "text" {
+        out.texts.push(move text_of(b, "text"))
+    } else if kind == "image" {
+        out.images.push(move (text_of(b, "data"), text_of(b, "mimeType")))
+    } else if kind == "audio" {
+        out.texts.push(move "[audio ${text_of(b, "mimeType")} omitted]".clone())
+    } else if kind == "resource_link" {
+        let details: Vec<str> = []
+        let mime = text_of(b, "mimeType")
+        if !mime.is_empty() { details.push(move mime) }
+        let size: Option<Option<u64>> = try b.opt_u64("size")
+        if (size ?? .None) is .Some(n) { details.push(move format_size(n)) }
+        let shown = if details.is_empty() { "" } else { " (${std.text.join(details, ", ")})".clone() }
+        let label = opt_text(b, "title") ?? text_of(b, "name")
+        let description = text_of(b, "description")
+        let about = if description.is_empty() { "" } else { ": $description".clone() }
+        out.texts.push(move "[Resource ${text_of(b, "uri")} \"$label\"$shown$about. Read it with read_mcp_resource (server \"$server\")]".clone())
+    } else if kind == "resource" {
+        let inner: Option<Option<std.json.Cursor>> = try b.get_field("resource")
+        let .Some(res) = (inner ?? .None) else {
+            out.texts.push(move "[unsupported MCP content resource]")
+            return
+        }
+        let uri = text_of(res, "uri")
+        let mime = text_of(res, "mimeType")
+        if opt_text(res, "text") is .Some(text) {
+            out.texts.push(move text)
+            return
+        }
+        let .Some(blob) = opt_text(res, "blob") else {
+            out.texts.push(move "[unsupported MCP content resource]")
+            return
+        }
+        if mime.starts_with("image/") {
+            out.images.push(move (blob, mime))
+            return
+        }
+        let bytes = std.enc.base64_decode_vec(std.bytes.of_str(blob).view_of(), .Standard) ?? []
+        if text_mime(mime.clone()) {
+            out.texts.push(move std.text.from_utf8_lossy(bytes.view_of()))
+            return
+        }
+        let about = "${if mime.is_empty() { "unknown type" } else { mime.clone() }}, ${format_size(bytes.len())}"
+        match try save_output(dir, bytes, extension_of(uri.clone())) {
+            .Ok(path) => out.texts.push(move "[Binary resource $uri ($about) saved to $path]".clone()),
+            .Err(e) => out.texts.push(move "[Binary resource $uri ($about) could not be saved: ${e.kind.message()}]".clone()),
+        }
+    } else {
+        out.texts.push(move "[unsupported MCP content $kind]".clone())
+    }
+}
+
+/// The `result` of a tools/call or of one content list as the model reads it.
+/// `.None` when it is not a tool result at all.
+priv fn result_content(server: str, result: std.json.Cursor, dir: str) -> Option<ModelContent> needs { std.sys.Fs } {
+    let out = ModelContent {}
+    let blocks: Option<Option<std.json.Cursor>> = try result.get_field("content")
+    let count: u64 = 0
+    if (blocks ?? .None) is .Some(list) {
+        let is_list: Option<bool> = try { list.kind()? == .Array }
+        if !(is_list ?? false) { return .None }
+        loop (i: u64 = 0) {
+            match try list.index(i) {
+                .Ok(b) => {
+                    block_content(server, b, mut out, dir)
+                    count = i + 1
+                    continue(i + 1)
+                },
+                .Err(_) => break,
+            }
+        }
+    }
+    if count == 0 {
+        // A result without content blocks is shown as its structured content.
+        let structured: Option<Option<std.json.Cursor>> = try result.get_field("structuredContent")
+        if (structured ?? .None) is .Some(sc) {
+            let raw: Option<str> = try {
+                let bytes = sc.raw()?
+                std.bytes.to_str(bytes)?
+            }
+            if raw is .Some(text) {
+                out.texts.push(move (std.json.format_pretty(text.clone()) ?? text.clone()))
+            }
+        }
+    }
+    .Some(out)
+}
+
+priv fn is_boundary(text: str, at: u64) -> bool {
+    at >= text.len() || (text.byte(at) & 192) != 128
+}
+
+/// Cuts text over the limit in the middle (Pi limitMcpContent): the model
+/// gets the start and the end, and the whole text is saved under `dir` in a
+/// file the result names. Answers (text, was it cut, path of the saved file).
+pub fn limit_output(text: str, dir: str = "/tmp") -> (str, bool, str) needs { std.sys.Fs } {
+    let total = text.len()
+    if total <= OUTPUT_MAX_BYTES { return (text.clone(), false, "") }
+    let half = OUTPUT_MAX_BYTES / 2
+    let head_end: u64 = half
+    while head_end > 0 && !is_boundary(text, head_end) { head_end -= 1 }
+    let tail_start: u64 = total - (OUTPUT_MAX_BYTES - half)
+    while tail_start < total && !is_boundary(text, tail_start) { tail_start += 1 }
+    let removed = std.text.char_count(text[head_end..tail_start])
+    let lines = text.split("\n").len() - (if text.ends_with("\n") { 1 } else { 0 })
+    let path = ""
+    let where = match try save_output(dir, std.bytes.of_str(text.clone()), ".txt") {
+        .Ok(saved) => {
+            path = saved.clone()
+            "\n\n[Full output: $saved (read it with offset/limit)]".clone()
+        },
+        .Err(e) => "\n\n[Could not save the full output: ${e.kind.message()}]".clone(),
+    }
+    let tokens = (total + 3) / 4
+    ("Warning: truncated output (original token count: $tokens)\nTotal output lines: $lines\n\n${text[0..head_end]}…$removed chars truncated…${text[tail_start..total]}$where".clone(), true, path)
+}
+
+/// The reply to a tools/call as the agent's tool result (Pi convertMcpResult):
+/// text, images, embedded resources and resource links converted, the error
+/// flag read from the result itself, and the text held to the output limit.
+pub fn convert_call_result(server: str, tool: str, response_json: str, dir: str = "/tmp") -> bloodpie.tools.Result needs { std.sys.Fs } {
+    let root = std.json.Cursor.new(std.bytes.of_str(response_json.clone()).view_of())
+    let failure: Option<Option<std.json.Cursor>> = try root.get_field("error")
+    if (failure ?? .None) is .Some(err) {
+        let said = text_of(err, "message")
+        return bloodpie.tools.Result { text: if said.is_empty() { "MCP request failed" } else { said }, is_error: true }
+    }
+    let found: Option<Option<std.json.Cursor>> = try root.get_field("result")
+    let .Some(result) = (found ?? .None) else {
+        return bloodpie.tools.Result { text: "Invalid MCP tools/call result", is_error: true }
+    }
+    let .Some(content) = result_content(server, result, dir) else {
+        return bloodpie.tools.Result { text: "Invalid MCP tools/call result", is_error: true }
+    }
+    let flagged: Option<Option<bool>> = try result.opt_bool("isError")
+    let is_error = (flagged ?? .None) ?? false
+    let texts = content.texts.clone()
+    let said_something = false
+    for t in texts { if !t.trim().is_empty() { said_something = true } }
+    if is_error && !said_something { texts.push(move "MCP tool $server/$tool returned an error".clone()) }
+    let limited = limit_output(std.text.join(texts, "\n"), dir)
+    // A program gets the server's whole result, never cut (Pi scriptResult).
+    bloodpie.tools.Result { text: limited.0.clone(), is_error, images: content.images.clone(), truncated: limited.1, full_output_path: limited.2.clone(), structured: script_result(response_json) }
+}
+
+/// The reply to a resources/read as text and images for the model (Pi
+/// resources.ts): several contents are each labelled with their URI.
+pub fn convert_resource_contents(server: str, uri: str, response_json: str, dir: str = "/tmp") -> bloodpie.tools.Result needs { std.sys.Fs } {
+    let root = std.json.Cursor.new(std.bytes.of_str(response_json.clone()).view_of())
+    let failure: Option<Option<std.json.Cursor>> = try root.get_field("error")
+    if (failure ?? .None) is .Some(err) {
+        let said = text_of(err, "message")
+        return bloodpie.tools.Result { text: if said.is_empty() { "MCP request failed" } else { said }, is_error: true }
+    }
+    let list: Option<std.json.Cursor> = try { root.field("result")?.field("contents")? }
+    let .Some(items) = list else {
+        return bloodpie.tools.Result { text: "Invalid MCP resources/read result", is_error: true }
+    }
+    let out = ModelContent {}
+    let parts: Vec<(str, ModelContent)> = []
+    loop (i: u64 = 0) {
+        match try items.index(i) {
+            .Ok(item) => {
+                let one = ModelContent {}
+                // A resource's contents have the shape of an embedded resource.
+                let item_uri = text_of(item, "uri")
+                if opt_text(item, "text") is .Some(text) {
+                    one.texts.push(move text)
+                } else if opt_text(item, "blob") is .Some(blob) {
+                    let mime = text_of(item, "mimeType")
+                    if mime.starts_with("image/") {
+                        one.images.push(move (blob, mime))
+                    } else {
+                        let bytes = std.enc.base64_decode_vec(std.bytes.of_str(blob).view_of(), .Standard) ?? []
+                        if text_mime(mime.clone()) {
+                            one.texts.push(move std.text.from_utf8_lossy(bytes.view_of()))
+                        } else {
+                            let about = "${if mime.is_empty() { "unknown type" } else { mime.clone() }}, ${format_size(bytes.len())}"
+                            match try save_output(dir, bytes, extension_of(item_uri.clone())) {
+                                .Ok(path) => one.texts.push(move "[Binary resource $item_uri ($about) saved to $path]".clone()),
+                                .Err(e) => one.texts.push(move "[Binary resource $item_uri ($about) could not be saved: ${e.kind.message()}]".clone()),
+                            }
+                        }
+                    }
+                }
+                parts.push(move (item_uri, one))
+                continue(i + 1)
+            },
+            .Err(_) => break,
+        }
+    }
+    let labelled = parts.len() > 1
+    for p in parts {
+        for t in p.1.texts { out.texts.push(move (if labelled { "${p.0}:\n$t".clone() } else { t.clone() })) }
+        for im in p.1.images { out.images.push(move im.clone()) }
+    }
+    if out.texts.is_empty() && out.images.is_empty() { out.texts.push(move "Resource $uri is empty.".clone()) }
+    let limited = limit_output(std.text.join(out.texts, "\n"), dir)
+    let _ = server
+    bloodpie.tools.Result { text: limited.0.clone(), images: out.images.clone(), truncated: limited.1, full_output_path: limited.2.clone() }
+}
+
+test "tool names are safe, at most 64 characters, and unique" {
+    assert create_tool_name("dev-radius", "search", []) == "mcp__dev_radius__search"
+    assert create_tool_name("docs", "get.page/v2", []) == "mcp__docs__get_page_v2"
+    // sha256("docs\0search") starts 0x…; the suffix is its first eight hex digits.
+    let clash = create_tool_name("docs", "search", ["mcp__docs__search"])
+    assert clash.starts_with("mcp__docs__search_") && clash.len() == "mcp__docs__search_".len() + 8
+    assert clash == create_tool_name("docs", "search", ["mcp__docs__search"])
+    let long = create_tool_name("server", "a_tool_with_a_name_that_is_far_longer_than_any_provider_allows_for_tools", [])
+    assert long.len() == 64 && long.starts_with("mcp__server__a_tool_with_a_name_that_is_far_longer_than")
+    assert long != create_tool_name("server", "a_tool_with_a_name_that_is_far_longer_than_any_provider_allows_for_tools2", [])
+}
+
+test "a server is summarised by its description, else by its instructions" {
+    assert server_summary("Search the docs", "ignored") == "Search the docs"
+    assert server_summary("  ", "Usage:\n  Ask about releases.\nMore") == "Ask about releases."
+    assert server_summary("", "Heading:") == "Heading:"
+    assert server_summary("", "") == ""
+}
+
+test "input schemas are made object schemas, and odd parameter names are noticed" {
+    assert normalize_input_schema("{}") == "{\"type\":\"object\",\"properties\":{}}"
+    assert normalize_input_schema("{\"properties\":{\"q\":{\"type\":\"string\"}}}") == "{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\"}}}"
+    assert normalize_input_schema("{\"type\":\"object\"}") == "{\"properties\":{},\"type\":\"object\"}"
+    assert normalize_input_schema("{\"type\":\"object\",\"properties\":{}}") == "{\"type\":\"object\",\"properties\":{}}"
+    assert normalize_input_schema("not json") == "{\"type\":\"object\",\"properties\":{}}"
+    assert input_schema_declarable("{\"type\":\"object\",\"properties\":{\"q.name-1\":{\"type\":\"string\"}}}")
+    assert !input_schema_declarable("{\"type\":\"object\",\"properties\":{\"bad name\":{\"type\":\"string\"}}}")
+    assert !input_schema_declarable("{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"object\",\"properties\":{\"x$$y\":{}}}}}")
+    // Values under const, enum, default and examples are data, not schemas.
+    assert input_schema_declarable("{\"type\":\"object\",\"properties\":{\"a\":{\"default\":{\"properties\":{\"bad name\":1}}}}}")
+}
+
+test "a result schema wraps the server's schema and moves its references" {
+    let plain = result_schema("")
+    assert plain.contains("\"structuredContent\":{}") && plain.contains("\"title\":\"McpContent\"") && plain.contains("\"required\":[\"content\"]")
+    let moved = result_schema("{\"type\":\"object\",\"properties\":{\"next\":{\"$$ref\":\"#\"},\"item\":{\"$$ref\":\"#/$$defs/item\"},\"ext\":{\"$$ref\":\"https://x/y\"}},\"$$defs\":{\"item\":{\"const\":{\"$$ref\":\"#/kept\"}}}}")
+    assert moved.contains("\"next\":{\"$$ref\":\"#/properties/structuredContent\"}")
+    assert moved.contains("\"item\":{\"$$ref\":\"#/properties/structuredContent/$$defs/item\"}")
+    assert moved.contains("\"ext\":{\"$$ref\":\"https://x/y\"}")
+    assert moved.contains("\"const\":{\"$$ref\":\"#/kept\"}")
+}
+
+test "sizes read as Pi shows them" {
+    assert format_size(512) == "512B"
+    assert format_size(2048) == "2.0KB"
+    assert format_size(1572864) == "1.5MB"
+}
+
+test "a tool result keeps its images, resources and error flag" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/out")?
+        let reply = "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"chart follows\"},{\"type\":\"image\",\"data\":\"aGVsbG8=\",\"mimeType\":\"image/png\"},{\"type\":\"audio\",\"data\":\"AAAA\",\"mimeType\":\"audio/wav\"},{\"type\":\"resource_link\",\"uri\":\"file:///a.txt\",\"name\":\"a.txt\",\"title\":\"Notes\",\"mimeType\":\"text/plain\",\"size\":2048,\"description\":\"the notes\"},{\"type\":\"resource\",\"resource\":{\"uri\":\"mem://t\",\"text\":\"embedded text\"}},{\"type\":\"resource\",\"resource\":{\"uri\":\"mem://pic\",\"mimeType\":\"image/jpeg\",\"blob\":\"/9j/\"}},{\"type\":\"resource\",\"resource\":{\"uri\":\"mem://data.json\",\"mimeType\":\"application/json\",\"blob\":\"eyJhIjoxfQ==\"}},{\"type\":\"resource\",\"resource\":{\"uri\":\"mem://archive.zip\",\"mimeType\":\"application/zip\",\"blob\":\"UEsDBA==\"}},{\"type\":\"video\"}],\"isError\":false}}"
+        let r = convert_call_result("docs", "chart", reply, "/out")
+        assert !r.is_error && !r.truncated
+        assert r.images.len() == 2
+        assert r.images[0].0 == "aGVsbG8=" && r.images[0].1 == "image/png"
+        assert r.images[1].0 == "/9j/" && r.images[1].1 == "image/jpeg"
+        let lines = r.text.split("\n")
+        assert lines[0] == "chart follows"
+        assert lines[1] == "[audio audio/wav omitted]"
+        assert lines[2] == "[Resource file:///a.txt \"Notes\" (text/plain, 2.0KB): the notes. Read it with read_mcp_resource (server \"docs\")]"
+        assert lines[3] == "embedded text"
+        assert lines[4] == "{\"a\":1}"
+        assert lines[5].starts_with("[Binary resource mem://archive.zip (application/zip, 4B) saved to /out/bloodpie-mcp-") && lines[5].ends_with(".zip]")
+        assert lines[6] == "[unsupported MCP content video]"
+        // The error flag is read from the result, not searched for in its text.
+        let quoted = convert_call_result("docs", "echo", "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"the field \\\"isError\\\":true means failure\"}]}}", "/out")
+        assert !quoted.is_error
+        let failed = convert_call_result("docs", "boom", "{\"result\":{\"content\":[],\"isError\":true}}", "/out")
+        assert failed.is_error && failed.text == "MCP tool docs/boom returned an error"
+        let structured = convert_call_result("docs", "data", "{\"result\":{\"content\":[],\"structuredContent\":{\"n\":1}}}", "/out")
+        assert structured.text.contains("\"n\": 1")
+        let refused = convert_call_result("docs", "x", "{\"error\":{\"code\":-32602,\"message\":\"Unknown tool: x\"}}", "/out")
+        assert refused.is_error && refused.text == "Unknown tool: x"
+        assert convert_call_result("docs", "x", "{\"result\":{\"content\":7}}", "/out").text == "Invalid MCP tools/call result"
+    }
+}
+
+test "a result over 20 KB is cut in the middle and saved whole" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/out")?
+        let small = limit_output("short\n", "/out")
+        assert small.0 == "short\n" && !small.1 && small.2 == ""
+        let big = ""
+        let n: u64 = 3000
+        for i in 0..n { big.push("line $i of the output\n") }
+        let cut = limit_output(big.clone(), "/out")
+        assert cut.1 && cut.2.starts_with("/out/bloodpie-mcp-") && cut.2.ends_with(".txt")
+        assert std.sys.Fs.read_text(cut.2.clone())? == big
+        assert cut.0.starts_with("Warning: truncated output (original token count: ${(big.len() + 3) / 4})\nTotal output lines: 3000\n\nline 0 of the output\n")
+        assert cut.0.contains("…${big.len() - 20480} chars truncated…")
+        assert cut.0.ends_with("line 2999 of the output\n\n\n[Full output: ${cut.2} (read it with offset/limit)]")
+        assert cut.0.len() < 21000
+        let r = convert_call_result("docs", "dump", "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"${std.text.repeat("x", 30000)}\"},{\"type\":\"image\",\"data\":\"aGk=\",\"mimeType\":\"image/png\"}]}}", "/out")
+        assert r.truncated && r.full_output_path.starts_with("/out/bloodpie-mcp-") && r.images.len() == 1
+        assert r.text.contains("…9520 chars truncated…")
+    }
+}
+
+test "a resource read labels several contents and reports an empty one" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/out")?
+        let one = convert_resource_contents("docs", "mem://a", "{\"result\":{\"contents\":[{\"uri\":\"mem://a\",\"text\":\"alpha\"}]}}", "/out")
+        assert one.text == "alpha" && !one.is_error
+        let two = convert_resource_contents("docs", "mem://a", "{\"result\":{\"contents\":[{\"uri\":\"mem://a\",\"text\":\"alpha\"},{\"uri\":\"mem://b\",\"mimeType\":\"image/png\",\"blob\":\"aGk=\"},{\"uri\":\"mem://c\",\"text\":\"gamma\"}]}}", "/out")
+        assert two.text == "mem://a:\nalpha\nmem://c:\ngamma" && two.images.len() == 1
+        assert convert_resource_contents("docs", "mem://none", "{\"result\":{\"contents\":[]}}", "/out").text == "Resource mem://none is empty."
+        assert convert_resource_contents("docs", "mem://x", "{\"error\":{\"code\":-32002,\"message\":\"Resource not found\"}}", "/out").is_error
+    }
+}

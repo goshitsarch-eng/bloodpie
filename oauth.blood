@@ -32,15 +32,45 @@ pub fn code_from(text: str) -> str {
     query_param(url, "code")
 }
 
+/// Equality that takes the same time wherever two secrets differ, for the
+/// OAuth state and other values an attacker may try to guess.
+pub fn same_secret(a: str, b: str) -> bool {
+    std.crypto.ct_eq(std.bytes.of_str(a).view_of(), std.bytes.of_str(b).view_of())
+}
+
+/// The value of one header in a request head ("" when absent).
+pub fn request_header(head: str, name: str) -> str {
+    let want = "${name.lower()}:"
+    let first = true
+    for line in head.split("\r\n") {
+        if first { first = false; continue }
+        if line.is_empty() { break }
+        if line.lower().starts_with(want) { return line[want.len()..line.len()].trim().clone() }
+    }
+    ""
+}
+
+/// Whether a callback request was addressed to this listener by name: its
+/// Host header is a loopback name with the listening port. A web page that
+/// points a name of its own at 127.0.0.1 is refused by this.
+pub fn loopback_host(head: str, port: u16) -> bool {
+    let host = request_header(head, "host").lower()
+    host == "localhost:$port" || host == "127.0.0.1:$port" || host == "[::1]:$port"
+}
+
 pub fn checked_code(url: str, redirect: str, state: str) -> str {
-    if !url.starts_with("$redirect?") || state.is_empty() || query_param(url, "state") != state { return "" }
+    if !url.starts_with("$redirect?") || state.is_empty() || !same_secret(query_param(url, "state"), state) { return "" }
     query_param(url, "code")
 }
 
 /// One-shot loopback redirect listener (Pi auth callback server): waits up to
-/// `timeout_s` for `GET /callback?code=...` on 127.0.0.1:`port`, replies with a
-/// small HTML page, and returns the code ("" on timeout). Bind failure raises.
-pub fn wait_for_code(port: u16, timeout_s: u64, state: str = "", path: str = "", cancel: Option<std.tasks.CancelToken> = .None) -> str needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { OAuthError } {
+/// `timeout_s` for `GET <path>?code=...&state=<state>` on 127.0.0.1:`port`,
+/// replies with a small HTML page, and returns the code ("" on timeout).
+/// Bind failure raises. A request counts only when its Host header names
+/// this listener, its path is `path` and its state equals `state`; there is
+/// no mode that takes a code without those checks.
+pub fn wait_for_code(port: u16, timeout_s: u64, state: str, path: str, cancel: Option<std.tasks.CancelToken> = .None) -> str needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { OAuthError } {
+    if state.is_empty() || path.is_empty() { fail OAuthError { message: "oauth: the callback listener needs a state and a path" } }
     let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001 }, port }
     let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {}) catch {
         std.sys.IoError { .. } => fail OAuthError { message: "oauth: cannot listen on 127.0.0.1:$port" },
@@ -64,14 +94,16 @@ pub fn wait_for_code(port: u16, timeout_s: u64, state: str = "", path: str = "",
                         _ => break,
                     }
                     req = std.bytes.to_str(buf.view_of()) catch { std.Malformed { .. } => "" }
-                    if n == 0 || req.contains("\r\n") || buf.len() >= 8192 { break }
+                    if n == 0 || req.contains("\r\n\r\n") || buf.len() >= 8192 { break }
                 }
-                let target = if req.starts_with("GET ") { req.split(" ").get_cloned(1) ?? "" } else { "" }
-                let found = if state.is_empty() { code_from(target) } else { checked_code(target, path, state) }
+                let line = req[0..(req.find("\r\n") ?? req.len())].clone()
+                let target = if line.starts_with("GET ") { line.split(" ").get_cloned(1) ?? "" } else { "" }
+                let ours = loopback_host(req.clone(), port)
+                let found = if ours { checked_code(target, path, state) } else { "" }
                 if found.is_empty() {
                     let _sent = try std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\nInvalid or cancelled sign-in. Please return to Bloodpie.").view_of())
                     std.sys.Net.close_quiet(move fd)
-                    if !state.is_empty() && query_param(target, "state") == state && !query_param(target, "error").is_empty() {
+                    if ours && same_secret(query_param(target, "state"), state) && !query_param(target, "error").is_empty() {
                         fail OAuthError { message: "Sign-in denied or cancelled" }
                     }
                     continue
@@ -231,17 +263,6 @@ pub fn parse_copilot_token(body: Vec<u8>) -> str fails { std.json.Bad } {
     std.json.Cursor.new(body.view_of()).opt_str("token")? ?? ""
 }
 
-/// Exchange a GitHub OAuth token for a short-lived Copilot API token.
-pub fn copilot_token(github_token: str) -> str needs { http.Client } fails { OAuthError } {
-    let req = http.ClientRequest.get("https://api.github.com/copilot_internal/v2/token")
-    req = req.with_bearer(github_token) catch { _ => fail OAuthError { message: "oauth: bad header" } }
-    let resp = http.Client.execute(req) catch { e => fail OAuthError { message: "copilot token: ${http.ClientError.describe(e)}" } }
-    if resp.status >= 400 { fail OAuthError { message: "copilot token: HTTP ${resp.status}" } }
-    let t = parse_copilot_token(resp.body.clone()) catch { std.json.Bad { .. } => fail OAuthError { message: "copilot token: bad response" } }
-    if t.is_empty() { fail OAuthError { message: "copilot token: empty" } }
-    t
-}
-
 test "oauth parsers" {
     let dc = parse_device_code(std.bytes.of_str("{\"device_code\":\"d1\",\"user_code\":\"ABCD-1234\",\"verification_uri\":\"https://github.com/login/device\",\"expires_in\":900,\"interval\":5}"))?
     assert dc.user_code == "ABCD-1234"
@@ -376,15 +397,59 @@ fn dpop_run(args: Vec<str>) -> str needs { std.sys.Process } {
     o.stdout.clone()
 }
 
+/// Run a program with `input` on its standard input and return what it
+/// printed, or "" when it failed or took over twenty seconds. This is how a
+/// private key reaches openssl: on a pipe, never in a file, an argument or
+/// the environment.
+pub fn run_fed(program: str, args: Vec<str>, input: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    match try child.write_all(std.bytes.of_str(input).view_of()) {
+        .Err(e) => { std.sys.IoChild.abort(move child); fail e },
+        .Ok(_) => {},
+    }
+    child.close_stdin()
+    loop (waited: u64 = 0) {
+        let status = child.wait_within(50_000_000) catch {
+            std.sys.IoError { .. } => { std.sys.IoChild.abort(move child); return "" },
+        }
+        if status is .Some(_) { break }
+        if waited >= 400 { std.sys.IoChild.abort(move child); return "" }
+        continue(waited + 1)
+    }
+    let o = std.sys.IoChild.close(move child)?
+    match o.status { .Code(c) => if c == 0 { o.stdout.clone() } else { "" }, _ => "" }
+}
+
+/// The shell line behind `openssl_sign`. It takes the text to sign as the
+/// first line of its input and leaves the rest, the key, unread: openssl
+/// then reads the key from that same pipe as descriptor 3 and the text from
+/// its own standard input.
+const SIGN_SCRIPT: str = "IFS= read -r text || exit 9; exec 3<&0; printf '%s' \"$$text\" | openssl dgst -sha256 -hex -sign /dev/fd/3"
+
+/// The SHA-256 signature openssl makes over `input` with a PEM private key,
+/// as bytes (empty when it failed). Blood has no RSA or P-256 signing, so
+/// the system openssl does it; the key and the text go to it on a pipe.
+/// Nothing is written to disk, and nothing appears in an argument.
+pub fn openssl_sign(input: str, pem: str) -> Vec<u8> needs { std.sys.Process } fails { std.sys.IoError } {
+    if input.is_empty() || input.contains("\n") || pem.trim().is_empty() { return [] }
+    let printed = run_fed("sh", ["-c", SIGN_SCRIPT.clone()], "$input\n$pem\n")?
+    // openssl prints `NAME(stdin)= <hex>`.
+    let at = printed.rfind("= ") ?? std.u64.MAX
+    let hex = (if at == std.u64.MAX { printed.clone() } else { printed[at + 2..printed.len()].clone() }).trim().clone()
+    if hex.is_empty() { return [] }
+    for b in std.bytes.of_str(hex.clone()) { if !is_hex(b) { return [] } }
+    hex_bytes(hex)
+}
+
 /// Create a P-256 DPoP key pair via openssl (Blood has no EC signing;
-/// same system-openssl approach as Vertex RS256).
-pub fn dpop_create_key() -> DpopKey needs { std.sys.Fs, std.sys.Process } fails { OAuthError, std.sys.IoError } {
-    let key_path = ".bloodpie-dpop-key.pem"
-    let _gen = dpop_run(["genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", key_path.clone()])
-    let pem = std.sys.Fs.read_text(key_path.clone()) catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
-    let text = dpop_run(["ec", "-in", key_path.clone(), "-text", "-noout"])
-    let _rm = try std.sys.Fs.remove(key_path)
-    if pem.is_empty() || text.is_empty() { fail OAuthError { message: "oauth: openssl DPoP key generation failed" } }
+/// same system-openssl approach as Vertex RS256). The key is read from
+/// openssl's standard output and is never written to a file.
+pub fn dpop_create_key() -> DpopKey needs { std.sys.Process } fails { OAuthError, std.sys.IoError } {
+    let pem = dpop_run(["genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256"])
+    let text = if pem.trim().is_empty() { "" } else { run_fed("openssl", ["ec", "-text", "-noout"], pem.clone())? }
+    if pem.trim().is_empty() || text.is_empty() { fail OAuthError { message: "oauth: openssl DPoP key generation failed" } }
     let priv_at = text.find("priv:") ?? 0
     let pub_at = text.find("pub:") ?? 0
     let asn_at = text.find("ASN1 OID:") ?? text.len()
@@ -432,19 +497,11 @@ pub fn dpop_signing_input(k: DpopKey, jti: str, nonce: str, iat: u64) -> str {
     "${std.enc.base64_str(std.bytes.of_str(header).view_of(), .UrlNoPad)}.${std.enc.base64_str(std.bytes.of_str(payload).view_of(), .UrlNoPad)}"
 }
 
-/// Signed DPoP proof JWT via openssl ES256.
-pub fn dpop_proof(k: DpopKey, jti: str, nonce: str, iat: u64) -> str needs { std.sys.Fs, std.sys.Process } fails { OAuthError, std.sys.IoError } {
+/// Signed DPoP proof JWT via openssl ES256. The key goes to openssl on a
+/// pipe (`openssl_sign`); no file is written.
+pub fn dpop_proof(k: DpopKey, jti: str, nonce: str, iat: u64) -> str needs { std.sys.Process } fails { OAuthError, std.sys.IoError } {
     let input = dpop_signing_input(k.clone(), jti, nonce, iat)
-    let key_path = ".bloodpie-dpop-sign.pem"
-    let in_path = ".bloodpie-dpop-input"
-    let sig_path = ".bloodpie-dpop-sig"
-    std.sys.write_text(key_path, k.pem.clone())?
-    std.sys.write_text(in_path, input.clone())?
-    let _run = dpop_run(["dgst", "-sha256", "-sign", key_path.clone(), "-out", sig_path.clone(), in_path.clone()])
-    let der = std.sys.Fs.read(sig_path.clone()) catch { std.sys.IoError { .. } => std.bytes.of_str("") }
-    let _a = try std.sys.Fs.remove(key_path)
-    let _b = try std.sys.Fs.remove(in_path)
-    let _c = try std.sys.Fs.remove(sig_path)
+    let der = openssl_sign(input.clone(), k.pem.clone())?
     let raw = der_to_raw_es256(der)
     if raw.len() != 64 { fail OAuthError { message: "oauth: DPoP signing failed (openssl)" } }
     "${input.clone()}.${std.enc.base64_str(raw.view_of(), .UrlNoPad)}"
@@ -539,7 +596,7 @@ pub fn ultra_authorize_url(client_id: str, redirect: str, challenge: str, state:
 
 /// Exchange the Ultra authorization code. The DPoP proof jti is the
 /// base64url SHA-256 of the code (Pi: a random jti burns the code).
-pub fn ultra_exchange(client_id: str, client_secret: str, code: str, verifier: str, redirect: str, key: DpopKey, nonce: str) -> UltraTokens needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { OAuthError, std.sys.IoError } {
+pub fn ultra_exchange(client_id: str, client_secret: str, code: str, verifier: str, redirect: str, key: DpopKey, nonce: str) -> UltraTokens needs { http.Client, std.sys.Process, std.sys.Clock } fails { OAuthError, std.sys.IoError } {
     let jti = std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(code.clone()).view_of()), .UrlNoPad)
     let iat = (std.sys.Clock.wall().ns / 1000000000).to_u64()
     let proof = dpop_proof(key.clone(), jti, "", iat)?
@@ -560,14 +617,30 @@ pub fn ultra_exchange(client_id: str, client_secret: str, code: str, verifier: s
 
 /// Refresh Ultra tokens with DPoP, retrying once on a stale nonce and
 /// once with the server clock (Pi google-ai-ultra refresh).
-pub fn ultra_refresh(client_id: str, client_secret: str, refresh: str, key: DpopKey, saved_nonce: str) -> UltraTokens needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { OAuthError, std.sys.IoError, std.os.Errno } {
+pub fn ultra_refresh(client_id: str, client_secret: str, refresh: str, key: DpopKey, saved_nonce: str) -> UltraTokens needs { http.Client, std.sys.Process, std.sys.Clock, std.sys.Random } fails { OAuthError, std.sys.IoError, std.os.Errno } {
+    ultra_refresh_with(client_id, client_secret, refresh, key, saved_nonce, [new_verifier()?, new_verifier()?, new_verifier()?])?
+}
+
+/// The same for a caller without randomness (the HTTP transport, which
+/// renews during a session): each proof id is a hash of the time, the
+/// attempt and the refresh token, so it is unique and cannot be guessed
+/// without the token.
+pub fn ultra_refresh_clocked(client_id: str, client_secret: str, refresh: str, key: DpopKey, saved_nonce: str) -> UltraTokens needs { http.Client, std.sys.Process, std.sys.Clock } fails { OAuthError, std.sys.IoError } {
+    let ns = std.sys.Clock.wall().ns
+    let ids: Vec<str> = []
+    for attempt in 0..3 { ids.push(move pkce_challenge("$ns|$attempt|$refresh")) }
+    ultra_refresh_with(client_id, client_secret, refresh, key, saved_nonce, ids)?
+}
+
+/// One proof id per attempt: a nonce or a clock correction asks for a second and a third.
+fn ultra_refresh_with(client_id: str, client_secret: str, refresh: str, key: DpopKey, saved_nonce: str, proof_ids: Vec<str>) -> UltraTokens needs { http.Client, std.sys.Process, std.sys.Clock } fails { OAuthError, std.sys.IoError } {
     let nonce = saved_nonce.clone()
     let iat_override: u64 = 0
     loop (attempt: u64 = 0) {
         let iat = if iat_override > 0 { iat_override } else { (std.sys.Clock.wall().ns / 1000000000).to_u64() }
-        let jti = new_verifier()?
-        let proof = dpop_proof(key.clone(), jti, nonce.clone(), iat)?
-        let res = ultra_post_token(client_id.clone(), client_secret.clone(), "grant_type=refresh_token&refresh_token=$refresh", proof)?
+        let jti = proof_ids.get_cloned(attempt) ?? ""
+        let proof = dpop_proof(key, jti, nonce.clone(), iat)?
+        let res = ultra_post_token(client_id, client_secret, "grant_type=refresh_token&refresh_token=$refresh", proof)?
         let tokens = parse_ultra_tokens(res.1.clone(), res.2.clone())
         if res.0 == 200 && !tokens.access.is_empty() {
             break UltraTokens { access: tokens.access.clone(), refresh: tokens.refresh.clone(), expires_in: tokens.expires_in, scope: tokens.scope.clone(), id_token: tokens.id_token.clone(), nonce: if !tokens.nonce.is_empty() { tokens.nonce.clone() } else { nonce.clone() } }
@@ -609,15 +682,47 @@ test "dpop pure parts" {
     assert !check_id_token(jwt, "other", "cid-1", 1755558400)
 }
 
+priv fn scratch_names() -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let entries = std.sys.Fs.list(".") catch { std.sys.IoError { .. } => return out }
+    for e in entries { if e.name.starts_with(".bloodpie-") { out.push(move e.name.clone()) } }
+    out
+}
+
 test "dpop proof via openssl" {
     provide { std.sys.Host } {
         let key = dpop_create_key()?
-        assert key.x.len() == 43 && key.y.len() == 43 && key.d.len() == 43
-        let proof = dpop_proof(key, "jti-test", "", 1755558400)?
+        assert key.x.len() == 43 && key.y.len() == 43 && key.d.len() == 43 && key.pem.contains("PRIVATE KEY")
+        let proof = dpop_proof(key.clone(), "jti-test", "", 1755558400)?
         let parts = proof.split(".")
         assert parts.len() == 3
         let sig = std.enc.base64_decode_vec(std.bytes.of_str(parts[2].clone()).view_of(), .UrlNoPad)?
         assert sig.len() == 64
+        // The key never touches the disk: these functions hold no file-system
+        // capability at all, and the working directory gains no scratch file.
+        assert scratch_names().is_empty()
+        // A text with a line break, or no key, is refused and nothing runs.
+        assert openssl_sign("two\nlines", key.pem.clone())?.is_empty() && openssl_sign("text", "")?.is_empty()
+        // A key that is not one signs nothing, and still leaves nothing behind.
+        assert openssl_sign("text", "-----BEGIN PRIVATE KEY-----\nnot a key\n-----END PRIVATE KEY-----")?.is_empty()
+        assert scratch_names().is_empty()
+    }
+}
+
+test "the callback listener checks the host, the path and the state, in constant time" {
+    assert same_secret("abc", "abc") && !same_secret("abc", "abd") && !same_secret("abc", "abcd") && !same_secret("", "x") && same_secret("", "")
+    let head = "GET /auth/callback?code=c&state=s HTTP/1.1\r\nUser-Agent: x\r\nhOsT:  LocalHost:1455 \r\nAccept: */*\r\n\r\nHost: evil.example"
+    assert request_header(head, "Host") == "LocalHost:1455" && request_header(head, "accept") == "*/*" && request_header(head, "cookie").is_empty()
+    assert loopback_host(head, 1455) && !loopback_host(head, 1456)
+    assert loopback_host("GET / HTTP/1.1\r\nHost: 127.0.0.1:53692\r\n\r\n", 53692) && loopback_host("GET / HTTP/1.1\r\nHost: [::1]:53692\r\n\r\n", 53692)
+    // Another site's name pointed at this machine, a missing header, a missing port: all refused.
+    assert !loopback_host("GET / HTTP/1.1\r\nHost: attacker.example:1455\r\n\r\n", 1455) && !loopback_host("GET / HTTP/1.1\r\n\r\n", 1455) && !loopback_host("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n", 1455)
+    assert !loopback_host("GET /?x=Host: localhost:1455 HTTP/1.1\r\nHost: localhost.attacker.example:1455\r\n\r\n", 1455)
+    // The listener has no unchecked mode: without a state or a path it refuses to start.
+    provide { std.sys.Net.Live, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let no_state = match try wait_for_code(1, 1, "", "/callback") { .Ok(_) => "", .Err(e) => e.message.clone() }
+        let no_path = match try wait_for_code(1, 1, "state", "") { .Ok(_) => "", .Err(e) => e.message.clone() }
+        assert no_state == "oauth: the callback listener needs a state and a path" && no_path == no_state
     }
 }
 

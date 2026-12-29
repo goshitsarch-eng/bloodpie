@@ -46,15 +46,41 @@ pub struct Options {
     pub height: f32 = 760.0,
     /// The screen to open on: "" for the conversation, "projects" or a settings tab.
     pub view: str = "",
+    /// Everything else on the command line, read as `bloodpie` reads it:
+    /// model, tools, extensions, system prompt, trust, session, messages and @files.
+    pub launch: bloodpie.cli.Args = bloodpie.cli.Args {},
 }
 
-priv const USAGE: str = "usage: bloodpie-desktop [--project DIR] [--prompt TEXT | --draft TEXT] [--view NAME] [--size WxH] [--screenshot FILE.png]"
+priv const USAGE: str = "usage: bloodpie-desktop [--project DIR] [--prompt TEXT | --draft TEXT] [--view NAME] [--size WxH] [--screenshot FILE.png] [bloodpie options] [@files...] [messages...]\nbloodpie options are those of the terminal app (bloodpie --help): --model, --tools, -e, --api-key, --approve, --system-prompt, --continue, --session and the rest."
+
+/// The window's own flags, each with a value.
+priv fn own_flag(flag: str) -> bool {
+    flag == "--screenshot" || flag == "--project" || flag == "--draft" || flag == "--prompt" || flag == "--view" || flag == "--size"
+}
+
+/// Why the window cannot do what `launch` asks, or "". One-shot output and
+/// protocol modes belong to `bloodpie`.
+pub fn refused(launch: bloodpie.cli.Args) -> str {
+    if launch.print_ || launch.repl || launch.mode == .Json || launch.mode == .Rpc || launch.list_models || !launch.export.is_empty() || launch.version {
+        return "bloodpie-desktop opens a window; use bloodpie for --print, --mode, --repl, --export, --list-models and --version"
+    }
+    ""
+}
 
 pub fn parse_args(argv: Vec<str>) -> Option<desktop.Options> {
     let options = desktop.Options {}
+    // What is not the window's own goes to the parser the terminal app uses.
+    let rest: Vec<str> = []
     let i: u64 = 0
     while i < argv.len() {
         let flag = argv[i].clone()
+        if !desktop.own_flag(flag) {
+            // After `--` everything is a message, the window's flag names included.
+            if flag == "--" { while i < argv.len() { rest.push(move argv[i].clone()); i += 1 }; break }
+            rest.push(move flag)
+            i += 1
+            continue
+        }
         if i + 1 >= argv.len() { return .None }
         let value = argv[i + 1].clone()
         if flag == "--screenshot" { options.screenshot = value }
@@ -76,7 +102,29 @@ pub fn parse_args(argv: Vec<str>) -> Option<desktop.Options> {
         } else { return .None }
         i += 2
     }
+    options.launch = bloodpie.cli.parse_args(rest)
+    if options.launch.help { return .None }
     .Some(options)
+}
+
+test "the window takes bloodpie's options beside its own" {
+    let parsed = desktop.parse_args(["--project", "/work", "--tools", "read,grep", "-e", "./x.lua", "--approve", "--size", "800x600", "--model", "anthropic/claude-sonnet-4-5", "@notes.md", "explain this", "then that"])
+    assert parsed is .Some(_)
+    let options = parsed ?? desktop.Options {}
+    assert options.project == "/work" && options.width == 800.0
+    let launch = options.launch.clone()
+    assert launch.only_tools.len() == 2 && launch.extensions.len() == 1 && launch.approve == 1 && launch.model == "anthropic/claude-sonnet-4-5"
+    assert launch.files.len() == 1 && launch.messages.len() == 2 && launch.messages[1] == "then that" && launch.problems.is_empty()
+    assert desktop.refused(launch).is_empty()
+    // After `--` the window's own flag names are message text.
+    let literal = desktop.parse_args(["--", "--project", "x"]) ?? desktop.Options { project: "unparsed" }
+    assert literal.project.is_empty() && literal.launch.messages.len() == 2
+    // A value flag without its value is still a usage error; a mistake in a bloodpie option is reported in Pi's words.
+    assert desktop.parse_args(["--project"]) is .None
+    let wrong = desktop.parse_args(["--thinking", "loud", "--provider", "openai"]) ?? desktop.Options {}
+    assert wrong.launch.warnings.len() == 1 && wrong.launch.problems.len() == 1
+    let one_shot = desktop.parse_args(["-p", "hi"]) ?? desktop.Options {}
+    assert !desktop.refused(one_shot.launch).is_empty()
 }
 
 /// The settings tab a `--view` name stands for.
@@ -119,9 +167,13 @@ pub fn main() -> u8 {
             std.sys.Stdio.eprintln(USAGE)
             return 2
         }
+        if bloodpie.cli.report_diagnostics(options.launch) { return 1 }
+        let unfit = desktop.refused(options.launch)
+        if !unfit.is_empty() { std.sys.Stdio.eprintln(unfit); return 2 }
         let patch = std.sys.EnvPatch.new()
         // Started from a menu, with no folder named.
         let home = std.sys.Env.var("HOME") ?? ""
+        if !options.launch.agent_dir.is_empty() { options.launch.agent_dir = bloodpie.cli.absolute_path(options.launch.agent_dir, bloodpie.config.work_dir(), home) }
         if options.project.is_empty() && options.screenshot.is_empty() && !std.sys.Stdio.is_tty(0) && !home.is_empty() && bloodpie.config.work_dir() == home {
             options.project = last_folder(home)
             if options.project.is_empty() && options.view.is_empty() { options.view = "projects" }
@@ -133,7 +185,18 @@ pub fn main() -> u8 {
             }
             patch = entered
         }
-        provide { std.sys.Env.Overlay(move patch) } {
+        // The agent markers, the offline pair and the agent folder, for this
+        // program and for every program it starts; then where sessions are kept.
+        let kept = bloodpie.cli.session_folder(options.launch)
+        let wanted = bloodpie.env.process_env(options.launch.offline || bloodpie.cli.truthy(std.sys.Env.var("PI_OFFLINE") ?? ""), options.launch.agent_dir)
+        if !kept.0.is_empty() { wanted.push(move ("BLOODPIE_CODING_AGENT_SESSION_DIR", kept.0.clone())) }
+        for pair in wanted {
+            let name = c_string(pair.0)
+            let value = c_string(pair.1)
+            let _set = DesktopSys.setenv(name[0..name.len()], value[0..value.len()], 1)
+            patch = patch.set(pair.0, pair.1) catch { std.Malformed { .. } => std.sys.EnvPatch.new() }
+        }
+        let code = provide { std.sys.Env.Overlay(move patch) } {
             let wake = terminal.WakeChannel.open()
             defer terminal.WakeChannel.close(move wake)
             let waker = wake.waker()
@@ -146,6 +209,9 @@ pub fn main() -> u8 {
             std.sync.Shared.release_mutex_with(move inbox_sink) { move sk => std.sync.Sink.release(move sk) }
             result
         }
+        // --no-session kept its sessions in a folder of its own.
+        if kept.1 { let _gone: Option<()> = try std.sys.Fs.remove_tree(kept.0) }
+        code
     }
 }
 
@@ -153,7 +219,7 @@ pub fn main() -> u8 {
 priv fn serve(options: desktop.Options, wake: terminal.WakeChannel, inbox: std.sync.Channel<bloodpie.tuiapp.Msg>, inbox_sink: std.sync.Shared<std.sync.Mutex<std.sync.Sink<bloodpie.tuiapp.Msg>>>) -> u8 needs { DesktopSys, ui.WindowHost, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Random, bloodpie.ai.Deltas, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns } {
     let home = std.sys.Env.var("HOME") ?? ""
     let root = bloodpie.config.agent_root(home)
-    let offline = (std.sys.Env.var("BLOODPIE_HTTP") ?? "") == "0"
+    let offline = options.launch.echo || (std.sys.Env.var("BLOODPIE_HTTP") ?? "") == "0"
     let settings = bloodpie.config.load_settings(home)
     let keys: Vec<(str, str)> = []
     if !offline {
@@ -169,7 +235,23 @@ priv fn serve(options: desktop.Options, wake: terminal.WakeChannel, inbox: std.s
 
 priv fn session(options: desktop.Options, wake: terminal.WakeChannel, inbox: std.sync.Channel<bloodpie.tuiapp.Msg>, inbox_sink: std.sync.Shared<std.sync.Mutex<std.sync.Sink<bloodpie.tuiapp.Msg>>>) -> u8 needs { DesktopSys, ui.WindowHost, bloodpie.ai.Classifier, bloodpie.ai.ImageGen, bloodpie.ai.Transport, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Fs, std.sys.Process, http.Client, std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Random, bloodpie.ai.Deltas, std.sys.Stdio } {
     let home = std.sys.Env.var("HOME") ?? ""
-    let settings = bloodpie.config.load_settings(home)
+    let settings = bloodpie.cli.launch_settings(bloodpie.config.load_settings(home), options.launch)
+    // Before anything that must be closed again: a refused option ends the program here.
+    let core = bloodpie.tuiapp.boot_state(settings, "", [], "", bloodpie.config.agent_root(home), false, options.launch.clone())
+    if !core.start_errors.is_empty() {
+        for problem in core.start_errors { std.sys.Stdio.eprintln("Error: $problem") }
+        return 1
+    }
+    // The session, model, name and first message, as the terminal app applies
+    // them. The window lists the sessions itself, so --resume opens nothing more.
+    let asked = options.launch.clone()
+    asked.resume = false
+    let unmet = bloodpie.tuiapp.apply_start(mut core, asked)
+    if unmet == bloodpie.cli.QUIT { return 0 }
+    if !unmet.is_empty() { std.sys.Stdio.eprintln("Error: $unmet"); return 1 }
+    // A message from the command line opens the conversation unless --prompt names one.
+    let first_message = core.input.text().clone()
+    core.input.clear()
     let pair = try std.os.unix_pair_nonblocking()
     let .Ok((reader, writer)) = move pair else {
         std.sys.Stdio.eprintln("bloodpie-desktop: cannot create the wake socket")
@@ -186,12 +268,11 @@ priv fn session(options: desktop.Options, wake: terminal.WakeChannel, inbox: std
     let cancel_box = std.sync.Shared.new_mutex(std.tasks.CancelSource.new())
     let steer_box = std.sync.Shared.new_mutex<Vec<str>>([])
     let ui_box = bloodpie.codemode.ui_new("tui")
-    let core = bloodpie.tuiapp.boot_state(settings, "", [], "", bloodpie.config.agent_root(home), false)
     core.windowed = true
     let prefs = desktop.load_prefs(core.agent_root)
     core.expand_tools = prefs.expand_tools
     let app = desktop.App {
-        core: move core, opening_prompt: options.prompt.clone(), light: settings.theme == "light",
+        core: move core, opening_prompt: if options.prompt.is_empty() { first_message } else { options.prompt.clone() }, light: settings.theme == "light",
         cfg: settings.clone(), sidebar: prefs.sidebar, prefs: move prefs,
     }
     if options.view == "projects" { app.opening_page = "projects" }
@@ -207,9 +288,10 @@ priv fn session(options: desktop.Options, wake: terminal.WakeChannel, inbox: std
     let work_sink = work.sink()
     // Stream events the core has no message for wait here for the window.
     let tap = std.sync.Shared.new_mutex<Vec<str>>([])
+    let launch = app.core.launch.clone()
     let status = scope {
         let task = fork {
-            provide { desktop.StreamTap(tap, writer_raw) } { bloodpie.tuiapp.worker(work, inbox_sink, worker_waker, 1000) }
+            provide { desktop.StreamTap(tap, writer_raw) } { bloodpie.tuiapp.worker(work, inbox_sink, worker_waker, 1000, launch.clone()) }
         }
         let bridge = fork {
             loop {

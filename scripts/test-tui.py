@@ -27,6 +27,19 @@ def wait_for(fd, marker, timeout=15):
     return output
 
 
+def wait_exit(fd, proc, timeout=10):
+    # A terminal keeps reading: at exit the app prints the conversation into
+    # the terminal's history, which would block on a full pseudo-terminal.
+    deadline = time.monotonic() + timeout
+    while proc.poll() is None and time.monotonic() < deadline:
+        if select.select([fd], [], [], .05)[0]:
+            try:
+                os.read(fd, 65536)
+            except OSError:
+                break
+    return proc.wait(timeout=5)
+
+
 def mouse_tracking_enabled(data):
     # DECSET can enable several modes in one escape sequence. 1006 alone
     # selects the reporting format, not whether the terminal intercepts clicks.
@@ -55,6 +68,14 @@ def wait_for_reply(fd, sessions, suffix):
     raise AssertionError(f"Missing saved response ending in {suffix!r}")
 
 
+def compact_when_idle(fd):
+    # The reply is saved a moment before the turn is marked finished. /compact
+    # typed in that moment is not refused: as in Pi it stops what is still
+    # running and compacts once that has reported back, so one send is enough.
+    os.write(fd, b"/compact\r")
+    wait_for(fd, b"(compacted ")
+
+
 def run(binary, home, count, track_mouse=False):
     settings = Path(home, ".bloodpie/agent/settings.json")
     settings.parent.mkdir(parents=True)
@@ -63,8 +84,10 @@ def run(binary, home, count, track_mouse=False):
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 16, 72, 0, 0))
     env = dict(HOME=home, PWD=home, PATH=os.environ["PATH"], TERM="xterm-256color",
                BLOODPIE_HTTP="0", PI_OFFLINE="1")
-    if track_mouse:
-        env['BLOODPIE_MOUSE'] = '1'
+    # Fullscreen takes the mouse by default, as Pi does; BLOODPIE_MOUSE=0
+    # leaves it to the terminal.
+    if not track_mouse:
+        env['BLOODPIE_MOUSE'] = '0'
     proc = subprocess.Popen([binary], cwd=home, env=env, stdin=slave, stdout=slave,
                             stderr=slave, start_new_session=True)
     os.close(slave)
@@ -74,7 +97,7 @@ def run(binary, home, count, track_mouse=False):
         assert mouse_tracking_enabled(startup) == track_mouse, 'unexpected terminal mouse capture'
         if track_mouse:
             os.write(master, b"\x04")
-            assert proc.wait(timeout=5) == 0
+            assert wait_exit(master, proc) == 0
             return
         # Exceed the 64-message inbox in one turn, then submit another prompt.
         os.write(master, b"\x1b[200~" + b"word " * 500 + b"end-of-stream\x1b[201~\r")
@@ -88,8 +111,7 @@ def run(binary, home, count, track_mouse=False):
         wait_for(master, "↓".encode())
         os.write(master, b"\x1b[6~")
         wait_for(master, b"faux/faux-1")
-        os.write(master, b"/compact\r")
-        wait_for(master, b"(compacted ")
+        compact_when_idle(master)
         os.write(master, b"after checkpoint\r")
         wait_for_reply(master, sessions, b'faux(faux-1): after checkpoint"')
         path, = Path(home, ".bloodpie/agent/sessions").glob("*/*.jsonl")
@@ -133,19 +155,23 @@ def run(binary, home, count, track_mouse=False):
         assert [m["output"].strip() for m in ran] == ["shell-42"], ran
         assert not any('faux(faux-1): !sleep' in line for line in copies())
         # Escape stops a running command instead of waiting it out.
-        os.write(master, b"!sleep 41.25; echo outlived-escape\r")
+        # The length is this run's own, so the search below cannot find
+        # another run of this test on the same machine.
+        nap = f"41.{os.getpid():07d}"
+        os.write(master, f"!sleep {nap}; echo outlived-escape\r".encode())
         for _ in range(100):
             if select.select([master], [], [], .01)[0]:
                 os.read(master, 65536)
         os.write(master, b"\x1b")
-        wait_for_reply(master, sessions, b'bash: cancelled')
+        # Pi's mark for a command that was stopped: "(cancelled)" under what it printed.
+        wait_for_reply(master, sessions, b'(cancelled)')
         # The programs the shell started go with it.
-        left = subprocess.run(["pgrep", "-f", "sleep 41[.]25"], capture_output=True, text=True).stdout.split()
+        left = subprocess.run(["pgrep", "-f", "sleep " + nap.replace(".", "[.]")], capture_output=True, text=True).stdout.split()
         assert not left, f"still running after Escape: {left}"
         os.write(master, b"after escape\r")
         wait_for_reply(master, sessions, b'faux(faux-1): after escape"')
         os.write(master, b"\x04")
-        assert proc.wait(timeout=5) == 0
+        assert wait_exit(master, proc) == 0
     finally:
         os.close(master)
         if proc.poll() is None:
@@ -202,7 +228,7 @@ def stalled_request(binary, home):
         wait_for(master, b"SECOND-REPLY", timeout=8)
         assert len(requests) == 2, f"the stopped request was retried: {len(requests)} requests"
         os.write(master, b"\x04")
-        assert proc.wait(timeout=5) == 0
+        assert wait_exit(master, proc) == 0
     finally:
         os.close(master)
         if proc.poll() is None:
@@ -228,7 +254,7 @@ def continued_session(binary, home):
             wait_for_reply(master, Path(home, ".bloodpie/agent/sessions"),
                            f'faux(faux-1): {prompt}"'.encode())
             os.write(master, b"\x04")
-            assert proc.wait(timeout=5) == 0
+            assert wait_exit(master, proc) == 0
             return screen
         finally:
             os.close(master)
