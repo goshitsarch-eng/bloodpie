@@ -55,6 +55,26 @@ def wait_for_reply(fd, sessions, suffix):
     raise AssertionError(f"Missing saved response ending in {suffix!r}")
 
 
+def compact_when_idle(fd):
+    # The reply is saved a moment before the turn is marked finished, and the
+    # app refuses /compact during a turn. On a loaded machine the command can
+    # arrive in that moment: send it again, as a person would, until the app
+    # takes it. Compaction itself must still happen within the time allowed.
+    deadline = time.monotonic() + 15
+    refused = b"(busy; try after this turn)"
+    while True:
+        os.write(fd, b"/compact\r")
+        output = bytearray()
+        while b"(compacted " not in output and refused not in output:
+            left = deadline - time.monotonic()
+            if left <= 0 or not select.select([fd], [], [], left)[0]:
+                raise AssertionError((b"(compacted ", output[-500:]))
+            output.extend(os.read(fd, 65536))
+        if b"(compacted " in output:
+            return
+        time.sleep(.05)
+
+
 def run(binary, home, count, track_mouse=False):
     settings = Path(home, ".bloodpie/agent/settings.json")
     settings.parent.mkdir(parents=True)
@@ -88,8 +108,7 @@ def run(binary, home, count, track_mouse=False):
         wait_for(master, "↓".encode())
         os.write(master, b"\x1b[6~")
         wait_for(master, b"faux/faux-1")
-        os.write(master, b"/compact\r")
-        wait_for(master, b"(compacted ")
+        compact_when_idle(master)
         os.write(master, b"after checkpoint\r")
         wait_for_reply(master, sessions, b'faux(faux-1): after checkpoint"')
         path, = Path(home, ".bloodpie/agent/sessions").glob("*/*.jsonl")
