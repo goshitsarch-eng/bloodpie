@@ -23,11 +23,13 @@ pub struct RpcView {
     /// Every tool of the session, and the names of those declared to the model.
     tools_json: str = "[]",
     active_tools: Vec<str> = [],
+    /// Current branch leaf id ("" means the newest entry).
+    leaf: str = "",
 }
 
-/// The id of the newest entry as JSON, `null` for a session with no entries.
-fn rpc_leaf_json(entries: Vec<bloodpie.session.Entry>) -> str {
-    let leaf_now = bloodpie.session.leaf_id(entries)
+/// The id of the active leaf as JSON, `null` for a session with no entries.
+fn rpc_leaf_json(entries: Vec<bloodpie.session.Entry>, leaf: str = "") -> str {
+    let leaf_now = bloodpie.session.leaf_id(entries, leaf)
     if leaf_now.is_empty() { "null" } else { "\"${bloodpie.rpc.esc(leaf_now)}\"".clone() }
 }
 
@@ -58,9 +60,9 @@ pub fn rpc_read_reply(view: RpcView, line: str, cmd: str, id: str, busy: bool, c
                 parts.push(move bloodpie.session.entry_to_pi_json(e.clone()))
             }
             if !seen { return bloodpie.rpc.response_json(id, cmd, false, "Entry not found: $since") }
-            bloodpie.rpc.response_data(id, cmd, "{\"entries\":[${std.text.join(parts, ",")}],\"leafId\":${rpc_leaf_json(view.entries.clone())}}")
+            bloodpie.rpc.response_data(id, cmd, "{\"entries\":[${std.text.join(parts, ",")}],\"leafId\":${rpc_leaf_json(view.entries.clone(), view.leaf.clone())}}")
         },
-        "get_tree" => bloodpie.rpc.response_data(id, cmd, "{\"tree\":${bloodpie.session.tree_json(view.entries.clone())},\"leafId\":${rpc_leaf_json(view.entries.clone())}}"),
+        "get_tree" => bloodpie.rpc.response_data(id, cmd, "{\"tree\":${bloodpie.session.tree_json(view.entries.clone())},\"leafId\":${rpc_leaf_json(view.entries.clone(), view.leaf.clone())}}"),
         // What Pi's SDK reads as `session.systemPrompt`, `getAllTools()` and
         // `getActiveToolNames()`.
         "get_system_prompt" => bloodpie.rpc.response_data(id, cmd, "{\"systemPrompt\":\"${bloodpie.rpc.esc(view.system.clone())}\"}"),
@@ -133,6 +135,8 @@ fn live_command(mut st: bloodpie.codemode.UiState, raw: str, cmd: str, fields: s
     // Pi `reload` refuses while the agent answers or compacts.
     if cmd == "reload" && operation == "prompt" { return bloodpie.rpc.response_json(id, cmd, false, "Wait for the current response to finish before reloading.") }
     if cmd == "reload" && operation == "compact" { return bloodpie.rpc.response_json(id, cmd, false, "Wait for compaction to finish before reloading.") }
+    if cmd == "navigate_tree" && operation == "prompt" { return bloodpie.rpc.response_json(id, cmd, false, "Wait for the current response to finish before navigating the tree.") }
+    if cmd == "navigate_tree" && operation == "compact" { return bloodpie.rpc.response_json(id, cmd, false, "Wait for compaction to finish before navigating the tree.") }
     if cmd != "prompt" && cmd != "steer" && cmd != "follow_up" { return "" }
     if view is .Some(seen) && bloodpie.extcmd.find(seen.extension_commands.clone(), bloodpie.rpc.str_field(raw, "message")) is .Some(hit) {
         // An extension's command runs, it cannot wait in a queue (Pi). Sent
@@ -218,6 +222,59 @@ fn watch_controls(move ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiSt
         } else { std.sys.Clock.sleep(std.time.millis(5)) }
         continue
     }
+}
+
+/// Computes the incremental delta between two cumulative `bash_execution_update`
+/// snapshots and advances `prev` to `next`.
+fn bash_chunk_delta(mut prev: str, next: str) -> str {
+    if next.is_empty() || next == prev { return "" }
+    if next.starts_with(prev) {
+        let delta = next[prev.len()..next.len()].clone()
+        prev = next.clone()
+        return delta
+    }
+    prev = next.clone()
+    next.clone()
+}
+
+/// Forwards cumulative `bash_execution_update` events from `user_bash_live` as
+/// incremental RPC JSONL events on stdout while passing every other event on.
+layer RpcBashDeltas(id: str, seen: std.sync.Shared<std.sync.Mutex<str>>): bloodpie.ai.Deltas needs { bloodpie.ai.Deltas, std.sys.Stdio } {
+    fn delta(text: str) { bloodpie.ai.Deltas.delta(text) }
+    fn event(kind: str, text: str) {
+        if kind == "bash_execution_update" {
+            let chunk = std.sync.Shared.with_mutex<str, str>(seen, { mut prev => bash_chunk_delta(mut prev, text) })
+            if !id.is_empty() && !chunk.is_empty() {
+                let sent: Option<()> = try std.sys.Stdio.write_out("{\"type\":\"bash_execution_update\",\"id\":\"${bloodpie.rpc.esc(id.clone())}\",\"delta\":\"${bloodpie.rpc.esc(chunk)}\"}\n")
+                if sent is .None { std.sys.Stdio.eprintln("bloodpie: RPC bash update write failed") }
+            }
+            return
+        }
+        bloodpie.ai.Deltas.event(kind, text)
+    }
+}
+
+/// Runs an RPC `!` shell command with live chunked `bash_execution_update`
+/// streaming, keeping `rpc_loop` small.
+fn run_user_bash_rpc(ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>, exts: Vec<bloodpie.ext.Extension>, command: str, exclude_ctx: bool, cwd: str, id: str, fields: str, view: RpcView, signal_fd: i32) -> (Result<(str, bloodpie.tools.Result), std.sys.IoError>, str, str) needs { std.os.Libc, std.tasks.Tasks, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, bloodpie.ai.Deltas } {
+    let seen = std.sync.Shared.new_mutex<str>("")
+    defer std.sync.Shared.release_mutex(move seen)
+    rpc_done(ui, false)
+    let shell_result: Result<(str, bloodpie.tools.Result), std.sys.IoError> = .Ok(("", bloodpie.tools.Result { text: "" }))
+    scope {
+        let control = std.tasks.scope_token()
+        scope {
+            let watcher = fork { watch_controls(ui.share(), control, "bash", fields, .Some(view.clone()), signal_fd) }
+            shell_result = provide { RpcBashDeltas(id.clone(), seen) } {
+                try run_user_bash(exts, command, exclude_ctx, cwd, .Some(ui.share()), !id.is_empty())
+            }
+            rpc_done(ui, true, false, false, true)
+            std.tasks.Task.join_ok(move watcher); ()
+        }
+    }
+    let ack = std.sync.Shared.with_mutex<bloodpie.codemode.UiState, str>(ui, { mut st => st.rpc_ack.clone() })
+    let emitted = std.sync.Shared.with_mutex<str, str>(seen, { mut prev => prev.clone() })
+    (shell_result, ack, emitted)
 }
 
 /// Runs an extension's command. The watcher reads the client's lines
@@ -332,16 +389,59 @@ fn name_rpc_session(root: str, workspace: str, mut path: str, mut entries: Vec<b
 }
 
 /// Writes the conversation to its session file, which is created at the first
-/// save. `revision` and `saved` track what that file already holds.
-fn persist_rpc(root: str, workspace: str, mut path: str, mut entries: Vec<bloodpie.session.Entry>, mut revision: str, mut saved: u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+/// save. `revision` and `saved` track what that file already holds; `leaf`
+/// anchors the first new entry after tree navigation.
+fn persist_rpc(root: str, workspace: str, mut path: str, mut entries: Vec<bloodpie.session.Entry>, mut revision: str, mut saved: u64, mut leaf: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     name_rpc_session(root, workspace, mut path, mut entries)
-    let no_leaf = ""
-    if !save_repl_entries(path, mut entries, mut revision, mut saved, mut no_leaf) {
+    if !save_repl_entries(path, mut entries, mut revision, mut saved, mut leaf) {
         // Clients read the protocol, not stderr. A failed write of this
         // notice has nowhere left to be reported.
         let told = try std.sys.Stdio.write_out("{\"type\":\"session_save_failed\",\"sessionFile\":\"${bloodpie.rpc.esc(path.clone())}\"}\n")
         if told is .Err(_) { std.sys.Stdio.eprintln("bloodpie: could not report the failed save") }
     }
+}
+
+/// Runs RPC `navigate_tree` (Pi `navigateTree`), keeping `rpc_loop` small.
+fn rpc_navigate_tree(line: str, id: str, mut rpc_entries: Vec<bloodpie.session.Entry>, mut rpc_leaf: str, mut history: Vec<bloodpie.ai.Message>, mut rpc_vstate: str, current: bloodpie.ai.Model, think_live: bloodpie.ai.ThinkingLevel, budgets: Option<bloodpie.ai.ThinkingBudgets>, home: str, api_key: str, mut session_file_live: str, no_session: bool, rpc_sessions: str, rpc_cwd: str, mut rpc_revision: str, mut rpc_saved: u64, mut rpc_entry_seq: u64, rpc_exts: Vec<bloodpie.ext.Extension>, ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) -> str needs { std.tasks.Tasks, bloodpie.ai.Transport, bloodpie.ai.Deltas, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env } {
+    let target = bloodpie.rpc.str_field(line.clone(), "targetId")
+    let summarize = bloodpie.rpc.bool_field(line.clone(), "summarize") ?? false
+    let instructions = bloodpie.rpc.str_field(line.clone(), "customInstructions")
+    let replace = bloodpie.rpc.bool_field(line.clone(), "replaceInstructions") ?? false
+    let label = bloodpie.rpc.str_field(line.clone(), "label")
+    let plan = plan_navigation(rpc_entries, rpc_leaf, target)
+    if !plan.found {
+        return bloodpie.rpc.response_json(id, "navigate_tree", false, "Entry $target not found")
+    }
+    if plan.same {
+        return bloodpie.rpc.response_data(id, "navigate_tree", "{\"cancelled\":false,\"editorText\":\"${bloodpie.rpc.esc(plan.editor_text.clone())}\"}")
+    }
+    let nav_cfg = bloodpie.config.load_settings(home)
+    let left = bloodpie.agent.leave_branch(current, plan.abandoned, target, plan.old_leaf, plan.shared, summarize, instructions, replace, label, nav_cfg.branch_reserve_tokens, bloodpie.ai.Options { thinking: think_live, api_key: api_key.clone(), thinking_budgets: budgets, session_id: session_header_id(rpc_entries), user_agent: nav_cfg.client_user_agent.clone(), attribution: nav_cfg.client_attribution }, rpc_exts, rpc_cwd, ui)
+    if left.aborted {
+        return bloodpie.rpc.response_data(id, "navigate_tree", "{\"cancelled\":true,\"aborted\":true}")
+    }
+    if left.cancelled {
+        return bloodpie.rpc.response_data(id, "navigate_tree", "{\"cancelled\":true}")
+    }
+    if !left.error.is_empty() {
+        return bloodpie.rpc.response_json(id, "navigate_tree", false, left.error)
+    }
+    let had = rpc_entries.len()
+    let attached = apply_navigation(mut rpc_entries, mut rpc_leaf, plan, target, left.summary, left.details, left.usage.input, left.usage.output, left.label, now_ms(), left.from_hook)
+    if rpc_entries.len() > had {
+        rpc_entry_seq = rpc_last_seq(rpc_entries)
+        if !no_session && !session_file_live.is_empty() {
+            persist_rpc(rpc_sessions, rpc_workspace(rpc_cwd), mut session_file_live, mut rpc_entries, mut rpc_revision, mut rpc_saved, mut rpc_leaf)
+        }
+    }
+    let branch_now = bloodpie.session.branch(rpc_entries, rpc_leaf)
+    let rebuilt = resume_context(branch_now.clone()).0
+    history.clear()
+    for m in rebuilt { history.push(move m.clone()) }
+    rpc_vstate = latest_virtual_state(branch_now)
+    bloodpie.agent.tree_changed(rpc_exts, rpc_cwd, ui, target, bloodpie.session.leaf_id(rpc_entries, rpc_leaf), plan.old_leaf, attached, left.from_hook)
+    let summ_j = if left.summary.is_empty() { "" } else { ",\"summary\":\"${bloodpie.rpc.esc(left.summary.clone())}\"".clone() }
+    bloodpie.rpc.response_data(id, "navigate_tree", "{\"cancelled\":false,\"editorText\":\"${bloodpie.rpc.esc(plan.editor_text.clone())}\"$summ_j}")
 }
 
 /// Whether a command only reads the session, so it can be answered during a run.
@@ -602,6 +702,7 @@ pub fn rpc_loop(model: bloodpie.ai.Model, thinking: bloodpie.ai.ThinkingLevel, o
         return 1
     }
     let rpc_cwd = if resolved.0 == workspace { "." } else { resolved.0.clone() }
+    let rpc_leaf = ""
     let rpc_entry_seq: u64 = rpc_last_seq(rpc_entries)
     let compact_live = bloodpie.config.load_settings(home.clone()).compaction_enabled
     let auto_retry_live = bloodpie.config.load_settings(home.clone()).agent_retry_enabled
@@ -688,7 +789,7 @@ pub fn rpc_loop(model: bloodpie.ai.Model, thinking: bloodpie.ai.ThinkingLevel, o
                     continue
                 }
                 let fields = rpc_state_fields(current.clone(), think_live, steering_mode_live.clone(), followup_mode_live.clone(), session_file_live.clone(), session_name.clone(), compact_live, history.len(), session_header_id(rpc_entries.clone()))
-                let live_view = RpcView { fields: fields.clone(), model: current.clone(), entries: rpc_entries.clone(), session_file: session_file_live.clone(), context_tokens: bloodpie.providers.estimate_context_tokens(system, history, []), models_json: rpc_models_json(all_models, rpc_http, rpc_available), commands_json: rpc_commands_live.clone(), extension_commands: rpc_ext_commands.clone(), system: system.clone(), tools_json: rpc_tools_live.clone(), active_tools: rpc_active_live.clone() }
+                let live_view = RpcView { fields: fields.clone(), model: current.clone(), entries: rpc_entries.clone(), session_file: session_file_live.clone(), context_tokens: bloodpie.providers.estimate_context_tokens(system, history, []), models_json: rpc_models_json(all_models, rpc_http, rpc_available), commands_json: rpc_commands_live.clone(), extension_commands: rpc_ext_commands.clone(), system: system.clone(), tools_json: rpc_tools_live.clone(), active_tools: rpc_active_live.clone(), leaf: rpc_leaf.clone() }
                 let drafted = run_command_watched(ui, rpc_exts, hit.0.clone(), hit.1.clone(), rpc_cwd, fields, live_view, signal_fd)
                 let stopped = std.sync.Shared.with_mutex<bloodpie.codemode.UiState, str>(ui, { mut st => st.rpc_ack.clone() })
                 if !stopped.is_empty() { std.sys.Stdio.write_out("$stopped\n")? }
@@ -696,7 +797,7 @@ pub fn rpc_loop(model: bloodpie.ai.Model, thinking: bloodpie.ai.ThinkingLevel, o
                 for draft in drafted { if bloodpie.session.entry_from_draft(draft.clone()) is .Some(entry) { drafted_entries.push(move entry) } }
                 if !drafted_entries.is_empty() {
                     rpc_entry_seq = append_drafts(mut rpc_entries, drafted_entries, rpc_entry_seq + 1, "e", all_models.clone()) - 1
-                    if !no_session && !session_file_live.is_empty() { persist_rpc(rpc_sessions, rpc_workspace(rpc_cwd), mut session_file_live, mut rpc_entries, mut rpc_revision, mut rpc_saved) }
+                    if !no_session && !session_file_live.is_empty() { persist_rpc(rpc_sessions, rpc_workspace(rpc_cwd), mut session_file_live, mut rpc_entries, mut rpc_revision, mut rpc_saved, mut rpc_leaf) }
                 }
                 std.sys.Stdio.write_out("${bloodpie.rpc.response_data(id.clone(), cmd.clone(), "{\"disposition\":\"handled\"}")}\n")?
                 continue
@@ -737,9 +838,9 @@ pub fn rpc_loop(model: bloodpie.ai.Model, thinking: bloodpie.ai.ThinkingLevel, o
             // The run writes each message to the session file when it has finished,
             // so the file has its name before the run starts.
             if !no_session { name_rpc_session(rpc_sessions, rpc_workspace(rpc_cwd), mut session_file_live, mut rpc_entries) }
-            journal_start(ui, !no_session, session_file_live, rpc_entries, rpc_revision, rpc_saved, "", message, bloodpie.session.blocks_json(user_content), history.len(), "${current.provider}/${current.id}", true, "e", rpc_entry_seq)
+            journal_start(ui, !no_session, session_file_live, rpc_entries, rpc_revision, rpc_saved, rpc_leaf, message, bloodpie.session.blocks_json(user_content), history.len(), "${current.provider}/${current.id}", true, "e", rpc_entry_seq)
             let fields = rpc_state_fields(current.clone(), think_live, steering_mode_live.clone(), followup_mode_live.clone(), session_file_live.clone(), session_name.clone(), compact_live, history.len(), session_header_id(rpc_entries.clone()))
-            let live_view = RpcView { fields: fields.clone(), model: current.clone(), entries: rpc_entries.clone(), session_file: session_file_live.clone(), context_tokens: bloodpie.providers.estimate_context_tokens(system, history, []), models_json: rpc_models_json(all_models, rpc_http, rpc_available), commands_json: rpc_commands_live.clone(), extension_commands: rpc_ext_commands.clone(), system: system.clone(), tools_json: rpc_tools_live.clone(), active_tools: rpc_active_live.clone() }
+            let live_view = RpcView { fields: fields.clone(), model: current.clone(), entries: rpc_entries.clone(), session_file: session_file_live.clone(), context_tokens: bloodpie.providers.estimate_context_tokens(system, history, []), models_json: rpc_models_json(all_models, rpc_http, rpc_available), commands_json: rpc_commands_live.clone(), extension_commands: rpc_ext_commands.clone(), system: system.clone(), tools_json: rpc_tools_live.clone(), active_tools: rpc_active_live.clone(), leaf: rpc_leaf.clone() }
             rpc_done(ui, false, followup_mode_live == "all")
             let turn_result: Option<bloodpie.agent.Turn> = .None
             // Set when the run was stopped: by `abort`, by a `compact` that
@@ -757,7 +858,8 @@ pub fn rpc_loop(model: bloodpie.ai.Model, thinking: bloodpie.ai.ThinkingLevel, o
                         api_key: options.api_key.clone(), virtual_state: rpc_vstate.clone(),
                         session_id: session_header_id(rpc_entries), session_file: session_file_live.clone(),
                         retry: auto_retry_live, compact: compact_live, steering: steering_mode_live.clone(),
-                        entry_ids: resume_context(rpc_entries).1,
+                        entry_ids: resume_context(bloodpie.session.branch(rpc_entries, rpc_leaf)).1,
+                        tmp_dir: std.sys.temp_dir(),
                     }
                     turn_result = try { .Some(bloodpie.turn.run(request, turn_cfg, current, system, history,
                         mut mcp_clients, rpc_exts, only_tools_eff, all_models, prompt_images, .Some(ui.share()), .Some(control), .None)?) } catch {
@@ -774,23 +876,22 @@ pub fn rpc_loop(model: bloodpie.ai.Model, thinking: bloodpie.ai.ThinkingLevel, o
             }
             let outcome = (turn_result, std.sync.Shared.with_mutex<bloodpie.codemode.UiState, str>(ui, { mut st => st.rpc_ack.clone() }))
             // A run that was stopped or failed keeps in the session what it had written.
-            let turn_leaf = ""
             if !outcome.1.is_empty() {
-                journal_failed(ui, mut rpc_entries, mut rpc_revision, mut rpc_saved, mut turn_leaf, mut rpc_entry_seq, mut history)
+                journal_failed(ui, mut rpc_entries, mut rpc_revision, mut rpc_saved, mut rpc_leaf, mut rpc_entry_seq, mut history)
                 std.sys.Stdio.write_out("${outcome.1}\n${settled_json(true)}\n")?
                 continue
             }
             // Stopped with no answer to give here: the stopped response keeps
             // what it had written, and what stopped it comes next.
             if run_stopped {
-                journal_failed(ui, mut rpc_entries, mut rpc_revision, mut rpc_saved, mut turn_leaf, mut rpc_entry_seq, mut history)
+                journal_failed(ui, mut rpc_entries, mut rpc_revision, mut rpc_saved, mut rpc_leaf, mut rpc_entry_seq, mut history)
                 std.sys.Stdio.write_out("${settled_json(true)}\n")?
                 continue
             }
             let turn_rpc = match outcome.0 {
                 .Some(t) => t,
                 .None => {
-                    journal_failed(ui, mut rpc_entries, mut rpc_revision, mut rpc_saved, mut turn_leaf, mut rpc_entry_seq, mut history)
+                    journal_failed(ui, mut rpc_entries, mut rpc_revision, mut rpc_saved, mut rpc_leaf, mut rpc_entry_seq, mut history)
                     std.sys.Stdio.write_out("${settled_json(false)}\n")?
                     continue
                 },
@@ -800,7 +901,7 @@ pub fn rpc_loop(model: bloodpie.ai.Model, thinking: bloodpie.ai.ThinkingLevel, o
             history.push(move bloodpie.ai.Message { role: .User, content: user_content.clone() })
             if turn_rpc.transcript.is_empty() { history.push(move reply.clone()) } else { for tm in turn_rpc.transcript { history.push(move tm.clone()) } }
             settle_history(mut history, turn_rpc)
-            journal_settle(ui, turn_rpc, mut rpc_entries, mut rpc_revision, mut rpc_saved, mut turn_leaf, mut rpc_entry_seq)
+            journal_settle(ui, turn_rpc, mut rpc_entries, mut rpc_revision, mut rpc_saved, mut rpc_leaf, mut rpc_entry_seq)
             announce_context_edits(rpc_entries, before_turn)
             if !turn_rpc.virtual_state.is_empty() && turn_rpc.virtual_state != rpc_vstate {
                 rpc_vstate = turn_rpc.virtual_state.clone()
@@ -809,7 +910,7 @@ pub fn rpc_loop(model: bloodpie.ai.Model, thinking: bloodpie.ai.ThinkingLevel, o
             rpc_entry_seq = append_drafts(mut rpc_entries, turn_rpc.appended_entries.clone(), rpc_entry_seq + 1, "e", all_models.clone()) - 1
             for de in turn_rpc.appended_entries { match de { .CustomMessage { text, blocks, .. } => history.push(move bloodpie.session.entry_message("user", text.clone(), blocks.clone(), "", "", false)), _ => {} } }
             rpc_entry_seq = append_warm_usages(warm_state, mut rpc_entries, last_entry_id(rpc_entries.clone()), rpc_entry_seq, all_models.clone())
-            if !no_session { persist_rpc(rpc_sessions, rpc_workspace(rpc_cwd), mut session_file_live, mut rpc_entries, mut rpc_revision, mut rpc_saved) }
+            if !no_session { persist_rpc(rpc_sessions, rpc_workspace(rpc_cwd), mut session_file_live, mut rpc_entries, mut rpc_revision, mut rpc_saved, mut rpc_leaf) }
             std.sys.Stdio.write_out("{\"type\":\"agent_settled\",\"aborted\":false}\n")?
             let warm_tokens = reply.usage.input + reply.usage.cache_read + reply.usage.cache_write
             if bloodpie.warming.plan(warm_state, warm_mode.clone(), current.clone(), system.clone(), warm_ctx, bloodpie.warming.snapshot_tools(rpc_exts.clone(), mcp_clients, only_tools_eff.clone()), think_live, options.api_key.clone(), budgets, warm_tokens, rpc_exts.clone(), ".", warm_retention.clone()) {
@@ -819,7 +920,7 @@ pub fn rpc_loop(model: bloodpie.ai.Model, thinking: bloodpie.ai.ThinkingLevel, o
         }
         if rpc_reads(cmd.clone()) {
             let pending = std.sync.Shared.with_mutex<bloodpie.codemode.UiState, u64>(ui, { mut st => st.rpc_steering.len() + st.rpc_follow.len() })
-            let view = RpcView { fields: rpc_state_fields(current.clone(), think_live, steering_mode_live.clone(), followup_mode_live.clone(), session_file_live.clone(), session_name.clone(), compact_live, history.len(), session_header_id(rpc_entries.clone())), model: current.clone(), entries: rpc_entries.clone(), session_file: session_file_live.clone(), context_tokens: bloodpie.providers.estimate_context_tokens(system, history, []), models_json: rpc_models_json(all_models, rpc_http, rpc_available), commands_json: rpc_commands_live.clone(), extension_commands: rpc_ext_commands.clone(), system: system.clone(), tools_json: rpc_tools_live.clone(), active_tools: rpc_active_live.clone() }
+            let view = RpcView { fields: rpc_state_fields(current.clone(), think_live, steering_mode_live.clone(), followup_mode_live.clone(), session_file_live.clone(), session_name.clone(), compact_live, history.len(), session_header_id(rpc_entries.clone())), model: current.clone(), entries: rpc_entries.clone(), session_file: session_file_live.clone(), context_tokens: bloodpie.providers.estimate_context_tokens(system, history, []), models_json: rpc_models_json(all_models, rpc_http, rpc_available), commands_json: rpc_commands_live.clone(), extension_commands: rpc_ext_commands.clone(), system: system.clone(), tools_json: rpc_tools_live.clone(), active_tools: rpc_active_live.clone(), leaf: rpc_leaf.clone() }
             std.sys.Stdio.write_out("${rpc_read_reply(view, line.clone(), cmd.clone(), id.clone(), false, false, pending)}\n")?
             continue
         }
@@ -836,6 +937,7 @@ pub fn rpc_loop(model: bloodpie.ai.Model, thinking: bloodpie.ai.ThinkingLevel, o
                 rpc_entries.push(move bloodpie.session.Entry.Header { id: fresh_session_id() catch { std.os.Errno { .. } => return 1 }, cwd: ".", timestamp: now_ms(), parent: bloodpie.rpc.str_field(line.clone(), "parentSession") })
                 push_selection(mut rpc_entries, current, think_live, now_ms())
                 rpc_entry_seq = 0
+                rpc_leaf = ""
                 session_name = ""
                 rpc_cwd = "."
                 rpc_vstate = ""
@@ -867,7 +969,7 @@ pub fn rpc_loop(model: bloodpie.ai.Model, thinking: bloodpie.ai.ThinkingLevel, o
                             push_thinking_change(mut rpc_entries, think_live, now_ms() + 1)
                             bloodpie.ai.Deltas.event("thinking_level_changed", "{\"level\":\"${bloodpie.rpc.thinking_name(think_live)}\"}")
                         }
-                        if !no_session { persist_rpc(rpc_sessions, rpc_workspace(rpc_cwd), mut session_file_live, mut rpc_entries, mut rpc_revision, mut rpc_saved) }
+                        if !no_session { persist_rpc(rpc_sessions, rpc_workspace(rpc_cwd), mut session_file_live, mut rpc_entries, mut rpc_revision, mut rpc_saved, mut rpc_leaf) }
                         bloodpie.ext.emit(rpc_exts, "model_select", "{\"model\":\"${m.provider}/${m.id}\",\"previousModel\":\"$prev\",\"source\":\"set\"}", rpc_cwd, .Some(ui.share()))
                         std.sys.Stdio.write_out("${bloodpie.rpc.response_data(id, "set_model", bloodpie.rpc.model_json(m.clone()))}\n")?
                     },
@@ -892,7 +994,7 @@ pub fn rpc_loop(model: bloodpie.ai.Model, thinking: bloodpie.ai.ThinkingLevel, o
                             push_thinking_change(mut rpc_entries, think_live, now_ms() + 1)
                             bloodpie.ai.Deltas.event("thinking_level_changed", "{\"level\":\"${bloodpie.rpc.thinking_name(think_live)}\"}")
                         }
-                        if !no_session { persist_rpc(rpc_sessions, rpc_workspace(rpc_cwd), mut session_file_live, mut rpc_entries, mut rpc_revision, mut rpc_saved) }
+                        if !no_session { persist_rpc(rpc_sessions, rpc_workspace(rpc_cwd), mut session_file_live, mut rpc_entries, mut rpc_revision, mut rpc_saved, mut rpc_leaf) }
                         bloodpie.ext.emit(rpc_exts, "model_select", "{\"model\":\"${m.provider}/${m.id}\",\"previousModel\":\"$prev\",\"source\":\"cycle\"}", rpc_cwd, .Some(ui.share()))
                         std.sys.Stdio.write_out("${bloodpie.rpc.response_data(id, "cycle_model", "{\"model\":${bloodpie.rpc.model_json(m.clone())},\"thinkingLevel\":\"${bloodpie.rpc.thinking_name(think_live)}\",\"isScoped\":${cycle.1}}")}\n")?
                     },
@@ -909,7 +1011,7 @@ pub fn rpc_loop(model: bloodpie.ai.Model, thinking: bloodpie.ai.ThinkingLevel, o
                         think_live = bloodpie.ai.clamp_thinking(current, asked)
                         if think_live != ran_at {
                             push_thinking_change(mut rpc_entries, think_live, now_ms())
-                            if !no_session { persist_rpc(rpc_sessions, rpc_workspace(rpc_cwd), mut session_file_live, mut rpc_entries, mut rpc_revision, mut rpc_saved) }
+                            if !no_session { persist_rpc(rpc_sessions, rpc_workspace(rpc_cwd), mut session_file_live, mut rpc_entries, mut rpc_revision, mut rpc_saved, mut rpc_leaf) }
                             bloodpie.ext.emit(rpc_exts, "thinking_level_select", "{\"level\":\"${bloodpie.rpc.thinking_name(think_live)}\",\"previousLevel\":\"$prev\"}", rpc_cwd, .Some(ui.share()))
                             bloodpie.ai.Deltas.event("thinking_level_changed", "{\"level\":\"${bloodpie.rpc.thinking_name(think_live)}\"}")
                         }
@@ -928,7 +1030,7 @@ pub fn rpc_loop(model: bloodpie.ai.Model, thinking: bloodpie.ai.ThinkingLevel, o
                 rpc_entry_seq += 1
                 rpc_entries.push(move bloodpie.session.Entry.Custom { id: "e$rpc_entry_seq", parent: last_entry_id(rpc_entries.clone()), kind: "session_name", data: session_name.clone(), timestamp: now_ms() })
                 // A conversation with no file yet keeps the name for its first save.
-                if !no_session && !session_file_live.is_empty() { persist_rpc(rpc_sessions, rpc_workspace(rpc_cwd), mut session_file_live, mut rpc_entries, mut rpc_revision, mut rpc_saved) }
+                if !no_session && !session_file_live.is_empty() { persist_rpc(rpc_sessions, rpc_workspace(rpc_cwd), mut session_file_live, mut rpc_entries, mut rpc_revision, mut rpc_saved, mut rpc_leaf) }
                 bloodpie.ext.emit(rpc_exts.clone(), "session_info_changed", "{\"name\":\"${bloodpie.rpc.esc(session_name.clone())}\"}", rpc_cwd.clone(), .Some(ui.share()))
                 bloodpie.ai.Deltas.event("session_info_changed", "{\"name\":\"${bloodpie.rpc.esc(session_name.clone())}\"}")
                 std.sys.Stdio.write_out("${bloodpie.rpc.response_json(id, "set_session_name", true, "")}\n")?
@@ -937,19 +1039,8 @@ pub fn rpc_loop(model: bloodpie.ai.Model, thinking: bloodpie.ai.ThinkingLevel, o
                 let command = bloodpie.rpc.str_field(line.clone(), "command")
                 let exclude_ctx = bloodpie.tools.json_bool(line.clone(), "excludeFromContext")
                 let fields = rpc_state_fields(current.clone(), think_live, steering_mode_live.clone(), followup_mode_live.clone(), session_file_live.clone(), session_name.clone(), compact_live, history.len(), session_header_id(rpc_entries.clone()))
-                let live_view = RpcView { fields: fields.clone(), model: current.clone(), entries: rpc_entries.clone(), session_file: session_file_live.clone(), context_tokens: bloodpie.providers.estimate_context_tokens(system, history, []), models_json: rpc_models_json(all_models, rpc_http, rpc_available), commands_json: rpc_commands_live.clone(), extension_commands: rpc_ext_commands.clone(), system: system.clone(), tools_json: rpc_tools_live.clone(), active_tools: rpc_active_live.clone() }
-                rpc_done(ui, false)
-                let shell_result: Result<(str, bloodpie.tools.Result), std.sys.IoError> = .Ok(("", bloodpie.tools.Result { text: "" }))
-                scope {
-                    let control = std.tasks.scope_token()
-                    scope {
-                        let watcher = fork { watch_controls(ui.share(), control, "bash", fields, .Some(live_view.clone()), signal_fd) }
-                        shell_result = try run_user_bash(rpc_exts.clone(), command.clone(), exclude_ctx, rpc_cwd.clone(), .Some(ui.share()))
-                        rpc_done(ui, true, false, false, true)
-                        std.tasks.Task.join_ok(move watcher); ()
-                    }
-                }
-                let execution = (shell_result, std.sync.Shared.with_mutex<bloodpie.codemode.UiState, str>(ui, { mut st => st.rpc_ack.clone() }))
+                let live_view = RpcView { fields: fields.clone(), model: current.clone(), entries: rpc_entries.clone(), session_file: session_file_live.clone(), context_tokens: bloodpie.providers.estimate_context_tokens(system, history, []), models_json: rpc_models_json(all_models, rpc_http, rpc_available), commands_json: rpc_commands_live.clone(), extension_commands: rpc_ext_commands.clone(), system: system.clone(), tools_json: rpc_tools_live.clone(), active_tools: rpc_active_live.clone(), leaf: rpc_leaf.clone() }
+                let execution = run_user_bash_rpc(ui, rpc_exts.clone(), command.clone(), exclude_ctx, rpc_cwd.clone(), id.clone(), fields, live_view, signal_fd)
                 if !execution.1.is_empty() {
                     std.sys.Stdio.write_out("${execution.1}\n${bloodpie.rpc.response_data(id, "bash", "{\"output\":\"\",\"exitCode\":-1,\"cancelled\":true,\"truncated\":false}")}\n")?
                     continue
@@ -957,11 +1048,13 @@ pub fn rpc_loop(model: bloodpie.ai.Model, thinking: bloodpie.ai.ThinkingLevel, o
                 let (_ub_cmd, r) = match execution.0 { .Ok(v) => v, .Err(e) => fail e }
                 let command = _ub_cmd
                 let bout = if r.raw.is_empty() { r.text.clone() } else { r.raw.clone() }
-                if !id.is_empty() { std.sys.Stdio.write_out("{\"type\":\"bash_execution_update\",\"id\":\"${bloodpie.rpc.esc(id.clone())}\",\"delta\":\"${bloodpie.rpc.esc(bout.clone())}\"}\n")? }
+                let emitted = execution.2.clone()
+                let tail = bash_chunk_delta(mut emitted, bout.clone())
+                if !id.is_empty() && !tail.is_empty() { std.sys.Stdio.write_out("{\"type\":\"bash_execution_update\",\"id\":\"${bloodpie.rpc.esc(id.clone())}\",\"delta\":\"${bloodpie.rpc.esc(tail)}\"}\n")? }
                 rpc_entry_seq += 1
                 rpc_entries.push(move bloodpie.session.Entry.BashExecution { id: "e$rpc_entry_seq", parent: last_entry_id(rpc_entries.clone()), command: command.clone(), output: if r.raw.is_empty() { r.text.clone() } else { r.raw.clone() }, exit_code: r.exit_code, cancelled: r.cancelled, truncated: r.truncated, full_output_path: r.full_output_path.clone(), excluded: exclude_ctx })
                 if !exclude_ctx { history.push(move bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text(bloodpie.session.bash_execution_text(command.clone(), if r.raw.is_empty() { r.text.clone() } else { r.raw.clone() }, r.exit_code, r.cancelled, r.truncated, r.full_output_path.clone()))] }) }
-                if !no_session { persist_rpc(rpc_sessions, rpc_workspace(rpc_cwd), mut session_file_live, mut rpc_entries, mut rpc_revision, mut rpc_saved) }
+                if !no_session { persist_rpc(rpc_sessions, rpc_workspace(rpc_cwd), mut session_file_live, mut rpc_entries, mut rpc_revision, mut rpc_saved, mut rpc_leaf) }
                 let fop_j = if r.full_output_path.is_empty() { "".clone() } else { ",\"fullOutputPath\":\"${bloodpie.rpc.esc(r.full_output_path.clone())}\"".clone() }
                 std.sys.Stdio.write_out("${bloodpie.rpc.response_data(id, "bash", "{\"output\":\"${bloodpie.rpc.esc(bout.clone())}\",\"exitCode\":${r.exit_code},\"cancelled\":${r.cancelled},\"truncated\":${r.truncated}$fop_j}")}\n")?
             },
@@ -999,7 +1092,7 @@ pub fn rpc_loop(model: bloodpie.ai.Model, thinking: bloodpie.ai.ThinkingLevel, o
                 if made.0.ok {
                     rpc_entry_seq += 1
                     rpc_entries.push(move compaction_entry(made.0.clone(), "e$rpc_entry_seq", last_entry_id(rpc_entries.clone()), made.1.clone()))
-                    if !no_session { persist_rpc(rpc_sessions, rpc_workspace(rpc_cwd), mut session_file_live, mut rpc_entries, mut rpc_revision, mut rpc_saved) }
+                    if !no_session { persist_rpc(rpc_sessions, rpc_workspace(rpc_cwd), mut session_file_live, mut rpc_entries, mut rpc_revision, mut rpc_saved, mut rpc_leaf) }
                     compaction_finished(made.0.clone(), "e$rpc_entry_seq", made.1.clone(), made.2, rpc_exts, rpc_cwd.clone(), ui)
                     std.sys.Stdio.write_out("${bloodpie.rpc.response_data(id, "compact", bloodpie.agent.compaction_result_json(made.0.clone(), made.1.clone(), made.2))}\n")?
                 } else {
@@ -1018,7 +1111,7 @@ pub fn rpc_loop(model: bloodpie.ai.Model, thinking: bloodpie.ai.ThinkingLevel, o
                     let next_name = levels.get_cloned(if at + 1 < levels.len() { at + 1 } else { 0 }) ?? "off"
                     think_live = bloodpie.ai.parse_thinking(next_name.clone()) ?? bloodpie.ai.ThinkingLevel.Off
                     push_thinking_change(mut rpc_entries, think_live, now_ms())
-                    if !no_session { persist_rpc(rpc_sessions, rpc_workspace(rpc_cwd), mut session_file_live, mut rpc_entries, mut rpc_revision, mut rpc_saved) }
+                    if !no_session { persist_rpc(rpc_sessions, rpc_workspace(rpc_cwd), mut session_file_live, mut rpc_entries, mut rpc_revision, mut rpc_saved, mut rpc_leaf) }
                     bloodpie.ai.Deltas.event("thinking_level_changed", "{\"level\":\"${bloodpie.rpc.esc(next_name.clone())}\"}")
                     std.sys.Stdio.write_out("${bloodpie.rpc.response_data(id, "cycle_thinking_level", "{\"level\":\"${bloodpie.rpc.esc(next_name)}\"}")}\n")?
                 }
@@ -1070,11 +1163,14 @@ pub fn rpc_loop(model: bloodpie.ai.Model, thinking: bloodpie.ai.ThinkingLevel, o
                 match bloodpie.session.label_entry(rpc_entries, "", bloodpie.session.fresh_id(rpc_entries, now_ms()), target, bloodpie.tools.json_str(line, "label")) {
                     .Some(labelled) => {
                         rpc_entries.push(move labelled)
-                        if !no_session { persist_rpc(rpc_sessions, rpc_workspace(rpc_cwd), mut session_file_live, mut rpc_entries, mut rpc_revision, mut rpc_saved) }
+                        if !no_session { persist_rpc(rpc_sessions, rpc_workspace(rpc_cwd), mut session_file_live, mut rpc_entries, mut rpc_revision, mut rpc_saved, mut rpc_leaf) }
                         std.sys.Stdio.write_out("${bloodpie.rpc.response_json(id, "set_label", true, "")}\n")?
                     },
                     .None => std.sys.Stdio.write_out("${bloodpie.rpc.response_json(id, "set_label", false, "Entry $target not found")}\n")?,
                 }
+            },
+            "navigate_tree" => {
+                std.sys.Stdio.write_out("${rpc_navigate_tree(line, id, mut rpc_entries, mut rpc_leaf, mut history, mut rpc_vstate, current, think_live, budgets, home, options.api_key.clone(), mut session_file_live, no_session, rpc_sessions, rpc_cwd, mut rpc_revision, mut rpc_saved, mut rpc_entry_seq, rpc_exts, ui)}\n")?
             },
             "fork" | "clone" => {
                 // Pi: both make a new session from the current branch. A fork
@@ -1082,7 +1178,7 @@ pub fn rpc_loop(model: bloodpie.ai.Model, thinking: bloodpie.ai.ThinkingLevel, o
                 // clone ends at the leaf. Without --no-session the new session
                 // gets its own file and the original is left as it is.
                 let cloning = cmd == "clone"
-                let target = if cloning { bloodpie.session.leaf_id(rpc_entries) } else { bloodpie.tools.json_str(line, "entryId") }
+                let target = if cloning { bloodpie.session.leaf_id(rpc_entries, rpc_leaf) } else { bloodpie.tools.json_str(line, "entryId") }
                 if cloning && target.is_empty() {
                     std.sys.Stdio.write_out("${bloodpie.rpc.response_json(id, "clone", false, "Cannot clone session: no current entry selected")}\n")?
                     continue
@@ -1100,7 +1196,7 @@ pub fn rpc_loop(model: bloodpie.ai.Model, thinking: bloodpie.ai.ThinkingLevel, o
                 let workspace = rpc_workspace(rpc_cwd)
                 let stamp = now_ms()
                 let header = bloodpie.session.Entry.Header { id: next_id.clone(), cwd: workspace.clone(), timestamp: stamp, parent: if no_session { "" } else { session_file_live.clone() } }
-                let made = if cloning { clone_entries(rpc_entries, "", header, stamp) } else { fork_entries(rpc_entries, target, header, stamp) }
+                let made = if cloning { clone_entries(rpc_entries, rpc_leaf, header, stamp) } else { fork_entries(rpc_entries, target, header, stamp) }
                 if !made.error.is_empty() {
                     std.sys.Stdio.write_out("${bloodpie.rpc.response_json(id, cmd, false, made.error)}\n")?
                     continue
@@ -1124,6 +1220,7 @@ pub fn rpc_loop(model: bloodpie.ai.Model, thinking: bloodpie.ai.ThinkingLevel, o
                 rpc_revision = next_revision
                 rpc_saved = next_saved
                 rpc_entry_seq = rpc_last_seq(rpc_entries)
+                rpc_leaf = ""
                 rpc_vstate = latest_virtual_state(rpc_entries)
                 let rebuilt = resume_context(rpc_entries).0
                 history.clear()
@@ -1185,6 +1282,7 @@ pub fn rpc_loop(model: bloodpie.ai.Model, thinking: bloodpie.ai.ThinkingLevel, o
                     rpc_entries.clear()
                     for e in loaded { rpc_entries.push(move e.clone()) }
                     rpc_entry_seq = rpc_last_seq(rpc_entries.clone())
+                    rpc_leaf = ""
                     rpc_vstate = latest_virtual_state(rpc_entries.clone())
                     // The session that is opened goes on with the model and thinking level its branch records (Pi).
                     if restored_model(rpc_entries, "", usable_models(all_models, rpc_available, rpc_http)) is .Some(recorded) {
@@ -1280,7 +1378,7 @@ pub fn rpc_loop(model: bloodpie.ai.Model, thinking: bloodpie.ai.ThinkingLevel, o
                 for draft in bloodpie.ext.bus_deliver(rpc_exts.clone(), rpc_cwd.clone(), ui) { if bloodpie.session.entry_from_draft(draft.clone()) is .Some(entry) { heard.push(move entry) } }
                 if !heard.is_empty() {
                     rpc_entry_seq = append_drafts(mut rpc_entries, heard, rpc_entry_seq + 1, "e", all_models.clone()) - 1
-                    if !no_session && !session_file_live.is_empty() { persist_rpc(rpc_sessions, rpc_workspace(rpc_cwd), mut session_file_live, mut rpc_entries, mut rpc_revision, mut rpc_saved) }
+                    if !no_session && !session_file_live.is_empty() { persist_rpc(rpc_sessions, rpc_workspace(rpc_cwd), mut session_file_live, mut rpc_entries, mut rpc_revision, mut rpc_saved, mut rpc_leaf) }
                 }
                 std.sys.Stdio.write_out("${bloodpie.rpc.response_json(id, cmd.clone(), true, "")}\n")?
             },
@@ -1561,5 +1659,52 @@ test "an imported session gets a free name in the session folder, and a listing 
         assert rpc_absolute("/a/b.jsonl", "/h") == "/a/b.jsonl" && rpc_absolute("~/b.jsonl", "/h") == "/h/b.jsonl" && rpc_absolute("~", "/h") == "/h" && rpc_absolute("", "/h").is_empty()
         // A file cannot be written where a file is in the way.
         assert !rpc_write_file("$dir/chat.jsonl/inside.jsonl", "x")
+    }
+}
+
+test "bash_chunk_delta turns cumulative live snapshots into incremental deltas" {
+    let seen = ""
+    assert bash_chunk_delta(mut seen, "") == ""
+    assert bash_chunk_delta(mut seen, "one\n") == "one\n" && seen == "one\n"
+    assert bash_chunk_delta(mut seen, "one\n") == ""
+    assert bash_chunk_delta(mut seen, "one\ntwo\n") == "two\n" && seen == "one\ntwo\n"
+    // Tail truncation resets the prefix cleanly instead of dropping output.
+    assert bash_chunk_delta(mut seen, "two\nthree\n") == "two\nthree\n" && seen == "two\nthree\n"
+}
+
+test "navigate_tree rejects while running and moves the RPC leaf with labels" {
+    let st = bloodpie.codemode.UiState { mode: "rpc", rpc_done: false }
+    let fields = rpc_test_view().fields.clone()
+    let busy = live_command(mut st, "{\"id\":\"n1\",\"type\":\"navigate_tree\",\"targetId\":\"e1\"}", "navigate_tree", fields.clone(), "prompt")
+    assert rpc_whole_json(busy.clone()) && busy.contains("\"success\":false") && busy.contains("Wait for the current response to finish before navigating the tree.")
+    assert live_command(mut st, "{\"type\":\"navigate_tree\",\"targetId\":\"e1\"}", "navigate_tree", fields, "compact").contains("Wait for compaction to finish before navigating the tree.")
+    assert bloodpie.rpc.commands().contains("navigate_tree")
+
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Process.Test, bloodpie.ai.Faux, bloodpie.ai.NoDeltas, std.tasks.PoolTasks } {
+        let ui = bloodpie.codemode.ui_new("rpc")
+        defer std.sync.Shared.release_mutex(move ui)
+        let entries: Vec<bloodpie.session.Entry> = [
+            bloodpie.session.Entry.Header { id: "s-1", cwd: "/w", timestamp: 1 },
+            bloodpie.session.Entry.Message { id: "e1", parent: "s-1", role: "user", text: "first", timestamp: 2 },
+            bloodpie.session.Entry.Message { id: "e2", parent: "e1", role: "assistant", text: "one", timestamp: 3, stop_reason: "stop" },
+            bloodpie.session.Entry.Message { id: "e3", parent: "e2", role: "user", text: "second", timestamp: 4 },
+            bloodpie.session.Entry.Message { id: "e4", parent: "e3", role: "assistant", text: "two", timestamp: 5, stop_reason: "stop" },
+        ]
+        let leaf = ""
+        let history = resume_context(entries.clone()).0
+        let vstate = ""
+        let file = ""
+        let rev = ""
+        let saved: u64 = 0
+        let seq: u64 = 4
+        let missing = rpc_navigate_tree("{\"id\":\"m1\",\"type\":\"navigate_tree\",\"targetId\":\"nope\"}", "m1", mut entries, mut leaf, mut history, mut vstate, rpc_test_model(), .Off, .None, "/h", "", mut file, true, "/s", ".", mut rev, mut saved, mut seq, [], ui)
+        assert rpc_whole_json(missing.clone()) && missing.contains("Entry nope not found")
+        let moved = rpc_navigate_tree("{\"id\":\"m2\",\"type\":\"navigate_tree\",\"targetId\":\"e2\"}", "m2", mut entries, mut leaf, mut history, mut vstate, rpc_test_model(), .Off, .None, "/h", "", mut file, true, "/s", ".", mut rev, mut saved, mut seq, [], ui)
+        assert rpc_whole_json(moved.clone()) && moved.contains("\"cancelled\":false") && leaf == "e2" && history.len() == 2
+        let view = rpc_test_view()
+        view.entries = entries.clone()
+        view.leaf = leaf.clone()
+        let tree = rpc_read_reply(view, "{}", "get_tree", "t1", false, false, 0)
+        assert (std.json.Cursor.new(std.bytes.of_str(tree).view_of()).field("data")?.opt_str("leafId")? ?? "") == "e2"
     }
 }
