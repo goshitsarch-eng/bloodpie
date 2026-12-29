@@ -596,6 +596,11 @@ handlers = { probe = function(args) return "fixture-ran" end }
         forked, = self.session_files() - {original}
         for expected in ('first-turn', 'forked-turn', 'side-branch'):
             self.assertIn(expected, forked.read_text())
+        # Naming the same session again must not reuse an entry id.
+        for name in ('one', 'two'):
+            self.rpc(dict(type='prompt', message=name), flags=('--session', original, '--name', name))
+        ids = [json.loads(line)['id'] for line in original.read_text().splitlines()]
+        self.assertEqual(len(ids), len(set(ids)))
 
     def test_rpc_resume_keeps_commands_and_tool_calls(self):
         bodies, common = self.capture_provider()
