@@ -1,0 +1,1444 @@
+/// Stateful daemon operations (EN-2..EN-5, EN-8..EN-16, EN-21, EN-44):
+/// command execution with argv/cwd/env/inheritEnv/shellPath/timeout/spill/
+/// process-group isolation, Node-semantic filesystem operations, handle table,
+/// staged atomic writes, positional binary reads, line scans, and paged dirs.
+namespace bloodpie.env
+
+priv const MAX_TIMEOUT_MS: u64 = 2_147_483_647
+priv const EXEC_SLICE_NS: u64 = 20_000_000
+priv const EXIT_GRACE_NS: u64 = 100_000_000
+
+// ---- Handle table and state ----
+
+priv struct FileHandleEntry {
+    path: str,
+    offset: u64 = 0,
+    append_mode: bool = false,
+    is_write: bool = false,
+    no_follow: bool = false,
+    read_any: bool = false,
+    inode: u64 = 0,
+    inode_hi: u64 = 0,
+    dev: u64 = 0,
+    failed: bool = false,
+}
+
+priv struct StagedEntry {
+    path: str,
+    parents: bool = true,
+    size: u64,
+    bytes: Vec<u8>,
+    ranges: Vec<(u64, u64)> = [],
+    received: u64 = 0,
+}
+
+priv struct DirHandleEntry {
+    path: str,
+    names: Vec<str>,
+    cursor: u64 = 0,
+}
+
+/// Persistent state for one daemon session (EN-11, EN-12, EN-16, EN-18, EN-27).
+pub struct DaemonState {
+    next_handle: u64 = 1,
+    files: Vec<(u64, FileHandleEntry)> = [],
+    staged: Vec<(u64, StagedEntry)> = [],
+    dirs: Vec<(u64, DirHandleEntry)> = [],
+    searches: Vec<(u64, SearchIndex)> = [],
+    tmpdir: str = "/tmp",
+    cwd: str = ".",
+    home: str = "",
+}
+
+pub fn DaemonState.new(tmpdir: str = "/tmp", cwd: str = ".", home: str = "") -> DaemonState {
+    let clean_tmp = if tmpdir.is_empty() { "/tmp" } else if tmpdir.len() > 1 && tmpdir.ends_with("/") { tmpdir[0..tmpdir.len() - 1].clone() } else { tmpdir.clone() }
+    DaemonState { tmpdir: clean_tmp, cwd: if cwd.is_empty() { "." } else { cwd.clone() }, home: home.clone() }
+}
+
+/// Clears all handle tables for the session.
+pub fn DaemonState.close_all(mut st: DaemonState) {
+    st.files.clear()
+    st.staged.clear()
+    st.dirs.clear()
+    st.searches.clear()
+}
+
+priv fn total_handles(st: DaemonState) -> u64 {
+    st.files.len() + st.staged.len() + st.dirs.len() + st.searches.len()
+}
+
+priv fn alloc_handle(mut st: DaemonState, path: str) -> u64 fails { DaemonError } {
+    if total_handles(st) >= MAX_HANDLES {
+        fail DaemonError { code: "EMFILE", message: "EMFILE: too many open files", path: path.clone() }
+    }
+    let id = st.next_handle
+    st.next_handle += 1
+    id
+}
+
+priv fn find_file_idx(st: DaemonState, handle: u64) -> Option<u64> {
+    for i in 0..st.files.len() {
+        if st.files[i].0 == handle { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_staged_idx(st: DaemonState, handle: u64) -> Option<u64> {
+    for i in 0..st.staged.len() {
+        if st.staged[i].0 == handle { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_dir_idx(st: DaemonState, handle: u64) -> Option<u64> {
+    for i in 0..st.dirs.len() {
+        if st.dirs[i].0 == handle { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_search_idx(st: DaemonState, handle: u64) -> Option<u64> {
+    for i in 0..st.searches.len() {
+        if st.searches[i].0 == handle { return .Some(i) }
+    }
+    .None
+}
+
+// ---- JSON field helpers ----
+
+priv fn req_opt_str(line: str, key: str) -> Option<str> {
+    let cur = std.json.Cursor.new(std.bytes.of_str(line).view_of())
+    cur.opt_str(key) catch { std.json.Bad { .. } => .None }
+}
+
+priv fn req_str(line: str, key: str) -> str fails { DaemonError } {
+    match req_opt_str(line, key.clone()) {
+        .Some(v) => v,
+        .None => fail DaemonError { code: "EINVAL", message: "missing field $key" },
+    }
+}
+
+priv fn req_opt_u64(line: str, key: str) -> Option<u64> {
+    let cur = std.json.Cursor.new(std.bytes.of_str(line).view_of())
+    cur.opt_u64(key) catch { std.json.Bad { .. } => .None }
+}
+
+priv fn req_u64(line: str, key: str) -> u64 fails { DaemonError } {
+    match req_opt_u64(line, key.clone()) {
+        .Some(v) => v,
+        .None => fail DaemonError { code: "EINVAL", message: "missing or invalid field $key" },
+    }
+}
+
+priv fn req_opt_f64(line: str, key: str) -> Option<f64> {
+    let cur = std.json.Cursor.new(std.bytes.of_str(line).view_of())
+    cur.opt_f64(key) catch { std.json.Bad { .. } => .None }
+}
+
+priv fn req_bool(line: str, key: str, default: bool) -> bool {
+    let cur = std.json.Cursor.new(std.bytes.of_str(line).view_of())
+    (cur.opt_bool(key) catch { std.json.Bad { .. } => .None }) ?? default
+}
+
+priv fn req_has_field_inner(line: str, key: str) -> bool fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(std.bytes.of_str(line).view_of())
+    cur.get_field(key)? is .Some(_)
+}
+
+priv fn req_has_field(line: str, key: str) -> bool {
+    req_has_field_inner(line, key) catch { std.json.Bad { .. } => false }
+}
+
+priv fn req_str_list_inner(line: str, key: str) -> Option<Vec<str>> fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(std.bytes.of_str(line).view_of())
+    let .Some(arr) = cur.get_field(key)? else { return .None }
+    let walk = arr
+    let out: Vec<str> = []
+    loop {
+        let .Some(item) = walk.next_elem()? else { break }
+        out.push(move item.as_str()?)
+    }
+    .Some(out)
+}
+
+priv fn req_str_list(line: str, key: str) -> Option<Vec<str>> {
+    req_str_list_inner(line, key) catch { std.json.Bad { .. } => .None }
+}
+
+priv fn req_str_map_inner(line: str, key: str) -> Vec<(str, str)> fails { std.json.Bad } {
+    let out: Vec<(str, str)> = []
+    let cur = std.json.Cursor.new(std.bytes.of_str(line).view_of())
+    let .Some(obj) = cur.get_field(key)? else { return out }
+    let walk = obj
+    loop {
+        let .Some(member) = walk.next_field()? else { break }
+        let k = member.key_str()?
+        let v = member.value.as_str()?
+        out.push(move (k, v))
+    }
+    out
+}
+
+priv fn req_str_map(line: str, key: str) -> Vec<(str, str)> {
+    req_str_map_inner(line, key) catch { std.json.Bad { .. } => [] }
+}
+
+priv fn req_nested_u64_inner(line: str, obj_key: str, field_key: str) -> Option<u64> fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(std.bytes.of_str(line).view_of())
+    let .Some(sub) = cur.get_field(obj_key)? else { return .None }
+    sub.opt_u64(field_key)?
+}
+
+priv fn req_nested_u64(line: str, obj_key: str, field_key: str) -> Option<u64> {
+    req_nested_u64_inner(line, obj_key, field_key) catch { std.json.Bad { .. } => .None }
+}
+
+priv fn req_payload_bytes(line: str) -> Vec<u8> fails { DaemonError } {
+    if req_opt_str(line.clone(), "encoding") == .Some("base64") {
+        let b64 = req_opt_str(line, "data") ?? ""
+        let decoded = std.enc.base64_decode_vec(std.bytes.of_str(b64).view_of(), .Standard) catch {
+            std.Malformed { .. } => fail DaemonError { code: "EINVAL", message: "invalid base64 payload" },
+        }
+        return decoded
+    }
+    if req_has_field(line.clone(), "data") {
+        let b64 = req_opt_str(line, "data") ?? ""
+        let decoded = std.enc.base64_decode_vec(std.bytes.of_str(b64).view_of(), .Standard) catch {
+            std.Malformed { .. } => fail DaemonError { code: "EINVAL", message: "invalid base64 payload" },
+        }
+        return decoded
+    }
+    std.bytes.of_str(req_opt_str(line, "content") ?? "")
+}
+
+// ---- Exec with argv, cwd, env, inheritEnv, shellPath, timeout, spill (EN-2..5, EN-8, EN-9) ----
+
+/// Options for daemon command execution (EN-3, EN-4, EN-5, EN-8).
+pub struct ExecOpts {
+    command: str = "",
+    has_command: bool = false,
+    argv: Vec<str> = [],
+    has_argv: bool = false,
+    cwd: str = "",
+    env: Vec<(str, str)> = [],
+    shell_env: Vec<(str, str)> = [],
+    inherit_env: bool = true,
+    shell_path: str = "",
+    timeout_ms: u64 = 0,
+    has_timeout: bool = false,
+    spill_after_bytes: u64 = 0,
+    spill_after_lines: u64 = 0,
+    has_spill: bool = false,
+}
+
+/// Validates timeout in milliseconds (EN-5: finite, positive, max 2,147,483.647 s).
+pub fn validate_timeout_ms(raw_ms: f64) -> u64 fails { DaemonError } {
+    if !std.f64.is_finite(raw_ms) || raw_ms <= 0.0 {
+        fail DaemonError { code: "timeout", message: "Invalid timeout: must be a finite positive number" }
+    }
+    if raw_ms > MAX_TIMEOUT_MS.to_f64() {
+        fail DaemonError { code: "timeout", message: "Invalid timeout: maximum is 2147483.647 seconds" }
+    }
+    let rounded = raw_ms.to_u64()
+    if rounded == 0 { 1 } else { rounded }
+}
+
+/// Resolves the shell binary for string commands (EN-4): configured `shell_path`
+/// must exist (else `shell_unavailable`); otherwise `/bin/bash`, then `sh`.
+pub fn resolve_shell_path(configured: str) -> str needs { std.sys.Fs } fails { DaemonError } {
+    if !configured.is_empty() {
+        let ok = std.sys.Fs.exists(configured.clone()) catch { std.sys.IoError { .. } => false }
+        if !ok {
+            fail DaemonError { code: "shell_unavailable", message: "Configured shell not found: $configured", path: configured.clone() }
+        }
+        return configured.clone()
+    }
+    if (std.sys.Fs.exists("/bin/bash") catch { std.sys.IoError { .. } => false }) {
+        return "/bin/bash"
+    }
+    "sh"
+}
+
+/// Builds the child environment array (EN-4): with `inherit_env`, base env +
+/// `shell_env` + `extra_env`; without it, only `extra_env`.
+pub fn build_exec_env(base_env: Vec<(str, str)>, shell_env: Vec<(str, str)>, extra_env: Vec<(str, str)>, inherit_env: bool) -> Vec<str> {
+    let merged: Vec<(str, str)> = []
+    if inherit_env {
+        for pair in base_env { set_env_pair(mut merged, pair.0, pair.1) }
+        for pair in shell_env { set_env_pair(mut merged, pair.0, pair.1) }
+    }
+    for pair in extra_env { set_env_pair(mut merged, pair.0, pair.1) }
+    let out: Vec<str> = []
+    for pair in merged { out.push("${pair.0}=${pair.1}") }
+    out
+}
+
+priv fn set_env_pair(mut pairs: Vec<(str, str)>, key: str, value: str) {
+    if key.is_empty() { return }
+    for i in 0..pairs.len() {
+        if pairs[i].0 == key {
+            pairs[i] = (key.clone(), value.clone())
+            return
+        }
+    }
+    pairs.push((key.clone(), value.clone()))
+}
+
+priv fn exit_code_of(status: std.sys.Exit) -> i64 {
+    match status {
+        .Code(c) => c.to_i64(),
+        .Signal(n) => 128 + n.to_i64(),
+        _ => -1,
+    }
+}
+
+priv fn count_newlines(bytes: [u8]) -> u64 {
+    let n: u64 = 0
+    for b in bytes {
+        if b == 10 { n += 1 }
+    }
+    n
+}
+
+priv fn write_spill_file(tmpdir: str, raw: [u8]) -> str needs { std.sys.Fs } fails { DaemonError } {
+    let base = if tmpdir.is_empty() { "/tmp" } else { tmpdir.clone() }
+    for attempt in 0..8 {
+        let seed = std.sys.Fs.temp_seed("pi-output")
+        let digest = std.crypto.sha256(std.bytes.of_str("${seed.0}:${seed.1}:${std.sync.next_unique_id()}:$attempt").view_of())
+        let hex = std.enc.hex_32(digest)
+        let dir = "$base/tmp-${hex[0..12]}"
+        std.sys.Fs.create_dir_mode(dir.clone(), 448) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .Exists { continue }
+                fail DaemonError { code: "unknown", message: "Failed to preserve complete shell output: ${io_error_code(kind)}", path: dir }
+            },
+        }
+        let file = "$dir/pi-output-${hex[0..8]}-${hex[8..12]}-4${hex[13..16]}-8${hex[17..20]}-${hex[20..32]}.log"
+        std.sys.Fs.write_atomic(file.clone(), raw) catch {
+            std.sys.IoError { kind, .. } => fail DaemonError { code: "unknown", message: "Failed to preserve complete shell output: ${io_error_code(kind)}", path: file },
+        }
+        return file
+    }
+    fail DaemonError { code: "unknown", message: "Failed to create spill directory under $base" }
+}
+
+/// Runs a command or argv array with cwd/env/inheritEnv/shellPath/timeout/spill
+/// and per-command process-group isolation (EN-2, EN-3, EN-4, EN-5, EN-8, EN-9).
+pub fn exec_with_opts(opts: ExecOpts, tmpdir: str, inherited_env: Vec<(str, str)>) -> ExecOutcome needs { std.sys.Fs, std.sys.Process } fails { DaemonError } {
+    if !opts.has_command && !opts.has_argv {
+        fail DaemonError { code: "EINVAL", message: "exec needs command or argv" }
+    }
+    let cwd = if opts.cwd.is_empty() { "." } else { opts.cwd.clone() }
+    if cwd != "." && !(std.sys.Fs.exists(cwd.clone()) catch { std.sys.IoError { .. } => false }) {
+        fail DaemonError { code: "spawn_error", message: "Working directory does not exist: $cwd\nCannot execute bash commands.", path: cwd }
+    }
+    let cmd = if opts.has_argv {
+        if opts.argv.is_empty() {
+            fail DaemonError { code: "spawn_error", message: "Empty argv: no program to run" }
+        }
+        let c = std.sys.command(opts.argv[0].clone())
+        let rest: Vec<str> = []
+        for i in 1..opts.argv.len() { rest.push(opts.argv[i].clone()) }
+        c.args = rest
+        c
+    } else {
+        let shell = resolve_shell_path(opts.shell_path)?
+        let c = std.sys.command(shell)
+        c.args = ["-c", opts.command.clone()]
+        c
+    }
+    if cwd != "." { cmd.cwd = cwd }
+    if !opts.inherit_env || !opts.env.is_empty() || !opts.shell_env.is_empty() {
+        cmd.env = .Some(build_exec_env(inherited_env, opts.shell_env, opts.env, opts.inherit_env))
+    }
+    let deadline_ns = opts.timeout_ms * 1_000_000
+    if opts.has_timeout {
+        cmd.timeout_ns = deadline_ns + 2_000_000_000
+    }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }) catch {
+        std.sys.IoError { kind, .. } => fail DaemonError { code: "spawn_error", message: io_failure(kind, "spawn", if opts.has_argv { opts.argv[0] } else { opts.shell_path }).message },
+    }
+    let out_buf = std.bytes.Bytes.new()
+    let err_buf = std.bytes.Bytes.new()
+    let raw_all = std.bytes.Bytes.new()
+    let tmp = std.bytes.Bytes.new()
+    let out_open = true
+    let err_open = true
+    let exited = false
+    let exit_status: std.sys.Exit = .Code(0)
+    let waited_ns: u64 = 0
+    let quiet_ns: u64 = 0
+    let timed_out = false
+    loop {
+        if opts.has_timeout && waited_ns >= deadline_ns {
+            timed_out = true
+            break
+        }
+        if exited && ((!out_open && !err_open) || waited_ns - quiet_ns >= EXIT_GRACE_NS) {
+            break
+        }
+        let got_any = false
+        if out_open {
+            tmp.clear()
+            let ran_out = false
+            let n = child.read_stdout_within(mut tmp, EXEC_SLICE_NS) catch {
+                std.sys.IoError { kind, .. } => {
+                    if kind is .TimedOut { ran_out = true } else { out_open = false }
+                    0
+                },
+            }
+            if n > 0 {
+                out_buf.push_bytes(tmp.view_of())
+                raw_all.push_bytes(tmp.view_of())
+                quiet_ns = waited_ns
+                got_any = true
+            } else if !ran_out {
+                out_open = false
+            }
+        }
+        if err_open {
+            tmp.clear()
+            let ran_out = false
+            let n = child.read_stderr_within(mut tmp, EXEC_SLICE_NS) catch {
+                std.sys.IoError { kind, .. } => {
+                    if kind is .TimedOut { ran_out = true } else { err_open = false }
+                    0
+                },
+            }
+            if n > 0 {
+                err_buf.push_bytes(tmp.view_of())
+                raw_all.push_bytes(tmp.view_of())
+                quiet_ns = waited_ns
+                got_any = true
+            } else if !ran_out {
+                err_open = false
+            }
+        }
+        if !exited {
+            let st_opt: Option<std.sys.Exit> = child.try_wait() catch {
+                std.sys.IoError { .. } => {
+                    exited = true
+                    exit_status = .Code(1)
+                    .None
+                },
+            }
+            if st_opt is .Some(st) {
+                exited = true
+                exit_status = st
+                quiet_ns = waited_ns
+            }
+        }
+        if !got_any {
+            waited_ns += EXEC_SLICE_NS
+        }
+    }
+    let exit_code: i64 = -1
+    if timed_out {
+        if exited { exit_code = exit_code_of(exit_status) }
+        std.sys.IoChild.abort(move child)
+    } else {
+        let final_out = std.sys.IoChild.close(move child) catch {
+            std.sys.IoError { .. } => std.sys.Output { status: exit_status, stdout: "", stderr: "" },
+        }
+        exit_code = if exited { exit_code_of(exit_status) } else { exit_code_of(final_out.status) }
+    }
+    let stdout = strip_leading_bom(std.text.from_utf8_lossy(out_buf.view_of()))
+    let stderr = strip_leading_bom(std.text.from_utf8_lossy(err_buf.view_of()))
+    let spill_path = ""
+    if opts.has_spill {
+        let total_bytes = raw_all.len()
+        let newlines = count_newlines(raw_all.view_of())
+        let ends_nl = total_bytes > 0 && raw_all.view_of()[total_bytes - 1] == 10
+        let lines = newlines + (if total_bytes > 0 && !ends_nl { 1 } else { 0 })
+        if total_bytes > opts.spill_after_bytes || lines > opts.spill_after_lines {
+            spill_path = write_spill_file(tmpdir, raw_all.view_of())?
+        }
+    }
+    if timed_out {
+        let extra = ""
+        if !spill_path.is_empty() {
+            extra.push("\"spillPath\":\"${bloodpie.rpc.esc(spill_path)}\"")
+        }
+        if exited {
+            if !extra.is_empty() { extra.push(",") }
+            extra.push("\"exitCode\":$exit_code")
+        }
+        fail DaemonError { code: "timeout", message: "timeout", extra_json: extra }
+    }
+    ExecOutcome { exit_code, stdout, stderr, is_error: exit_code != 0, spill_path }
+}
+
+priv fn strip_leading_bom(s: str) -> str {
+    let bom = std.text.from_scalar(65279)
+    if s.starts_with(bom.clone()) { s[bom.len()..s.len()].clone() } else { s }
+}
+
+// ---- Node-semantic file operations (EN-10..EN-16, EN-21) ----
+
+priv fn stat_info_json(path: str, st: std.sys.Stat) -> str {
+    let kind = match st.kind {
+        .File => "file",
+        .Dir => "directory",
+        .Symlink => "symlink",
+        .Other => "other",
+    }
+    let name = basename_of(path)
+    let sec = st.modified.ns / 1_000_000_000
+    let nsec = st.modified.ns % 1_000_000_000
+    "{\"name\":\"${bloodpie.rpc.esc(name)}\",\"kind\":\"$kind\",\"size\":${st.len},\"mtimeSec\":$sec,\"mtimeNsec\":$nsec,\"dev\":${st.dev},\"ino\":${st.inode}}"
+}
+
+priv fn basename_of(path: str) -> str {
+    let trimmed = if path.len() > 1 && path.ends_with("/") { path[0..path.len() - 1].clone() } else { path.clone() }
+    let slash = trimmed.rfind("/") ?? std.u64.MAX
+    if slash == std.u64.MAX { trimmed } else { trimmed[slash + 1..trimmed.len()].clone() }
+}
+
+priv fn parent_of(path: str) -> str {
+    let trimmed = if path.len() > 1 && path.ends_with("/") { path[0..path.len() - 1].clone() } else { path.clone() }
+    let slash = trimmed.rfind("/") ?? std.u64.MAX
+    if slash == std.u64.MAX { return "" }
+    if slash == 0 { "/" } else { trimmed[0..slash].clone() }
+}
+
+/// Node's recursive `mkdir` (EN-14): existing directory succeeds, existing file
+/// fails with `EEXIST`, file in the way of a parent fails with `ENOTDIR`.
+pub fn mkdir_recursive_node(path: str) needs { std.sys.Fs } fails { DaemonError } {
+    let mk: Result<(), std.sys.IoError> = try std.sys.Fs.create_dir(path.clone())
+    let err_opt: Option<std.sys.IoError> = match mk {
+        .Ok(_) => return,
+        .Err(e) => .Some(e),
+    }
+    let .Some(err) = err_opt else { return }
+    match err.kind {
+        .Exists => {
+            let st = std.sys.Fs.lstat(path.clone()) catch {
+                std.sys.IoError { .. } => fail io_failure(.Exists, "mkdir", path),
+            }
+            if st.kind is .Dir { return }
+            fail io_failure(.Exists, "mkdir", path)
+        },
+        .NotFound => {
+            let par = parent_of(path.clone())
+            if par.is_empty() || par == path {
+                fail io_failure(.NotFound, "mkdir", path)
+            }
+            mkdir_recursive_node(par.clone()) catch {
+                e => {
+                    if e.code == "EEXIST" { fail io_failure(.NotDir, "mkdir", path) }
+                    fail e
+                },
+            }
+            std.sys.Fs.create_dir(path.clone()) catch {
+                std.sys.IoError { kind, .. } => {
+                    if kind is .Exists {
+                        let st = std.sys.Fs.lstat(path.clone()) catch {
+                            std.sys.IoError { .. } => fail io_failure(.Exists, "mkdir", path),
+                        }
+                        if st.kind is .Dir { return }
+                    }
+                    fail io_failure(kind, "mkdir", path)
+                },
+            }
+        },
+        k => fail io_failure(k, "mkdir", path),
+    }
+}
+
+priv fn fs_hello(st: DaemonState) -> str {
+    let feats: Vec<str> = []
+    for f in daemon_features() { feats.push("\"$f\"") }
+    let os_name = match std.os.target() {
+        .Linux => "linux",
+        .MacOs => "macos",
+        .Windows => "windows",
+        _ => "unknown",
+    }
+    let sep = if os_name == "windows" { "\\\\" } else { "/" }
+    let extra = "\"protocol\":$ENV_PROTOCOL_VERSION,\"version\":\"$ENV_DAEMON_VERSION\",\"os\":\"$os_name\",\"arch\":\"unknown\",\"home\":\"${bloodpie.rpc.esc(st.home)}\",\"separator\":\"$sep\",\"tmpdir\":\"${bloodpie.rpc.esc(st.tmpdir)}\",\"cwd\":\"${bloodpie.rpc.esc(st.cwd)}\",\"driveCwds\":{},\"pid\":0,\"features\":[${std.text.join(feats, ",")}]"
+    extra
+}
+
+priv fn fs_read_op(line: str) -> (str, str) needs { std.sys.Fs } fails { DaemonError } {
+    let path = req_str(line.clone(), "path")?
+    let max_bytes = req_opt_u64(line.clone(), "maxBytes") ?? MAX_FRAME_PAYLOAD
+    let binary = req_opt_str(line, "encoding") == .Some("base64")
+    let st = std.sys.Fs.lstat(path.clone()) catch {
+        std.sys.IoError { kind, .. } => fail io_failure(kind, "open", path),
+    }
+    if st.kind is .Dir {
+        fail io_failure(.IsDir, "read", path)
+    }
+    let bytes = std.sys.Fs.read_regular_bounded(path.clone(), max_bytes) catch {
+        std.sys.IoError { kind, .. } => fail io_failure(kind, "read", path),
+    }
+    if binary {
+        let b64 = std.enc.base64_str(bytes.view_of(), .Standard)
+        ("", "\"encoding\":\"base64\",\"data\":\"$b64\",\"size\":${bytes.len()}")
+    } else {
+        let text = std.text.from_utf8_lossy(bytes.view_of())
+        (text, "\"size\":${bytes.len()}")
+    }
+}
+
+priv fn fs_write_op(mut st: DaemonState, line: str) -> (str, str) needs { std.sys.Fs } fails { DaemonError } {
+    let path = req_str(line.clone(), "path")?
+    let parents = req_bool(line.clone(), "parents", true)
+    let payload = req_payload_bytes(line.clone())?
+    let is_stage = req_bool(line.clone(), "stage", false)
+    if is_stage {
+        let size = req_u64(line, "size")?
+        if size > MAX_FRAME_PAYLOAD {
+            fail DaemonError { code: "ENOMEM", message: "ENOMEM: staged write too large for this machine", path }
+        }
+        let handle = alloc_handle(mut st, path.clone())?
+        let buf: Vec<u8> = Vec.filled<u8>(size, 0)
+        let entry = StagedEntry { path: path.clone(), parents, size, bytes: buf }
+        if payload.len() > 0 {
+            stage_put(mut entry, 0, payload.view_of())?
+        }
+        st.staged.push(move (handle, entry))
+        return ("", "\"handle\":$handle")
+    }
+    let append = req_bool(line.clone(), "append", false)
+    let keep = req_bool(line, "keep", false)
+    if parents {
+        let par = parent_of(path.clone())
+        if !par.is_empty() { mkdir_recursive_node(par)? }
+    }
+    if keep {
+        let handle = alloc_handle(mut st, path.clone())?
+        let how = if append { std.sys.OpenHow.Append } else { std.sys.OpenHow.Truncate }
+        let fd = std.sys.Fs.open_os(std.path.OsPath.from_str(path.clone()), how) catch {
+            std.sys.IoError { kind, .. } => fail io_failure(kind, "open", path),
+        }
+        if payload.len() > 0 {
+            std.sys.Fs.write_all(fd, payload.view_of()) catch {
+                std.sys.IoError { kind, .. } => {
+                    std.sys.Fs.close_quiet(move fd)
+                    fail io_failure(kind, "write", path)
+                },
+            }
+        }
+        let meta_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_fd(fd)
+        std.sys.Fs.close_quiet(move fd)
+        let (inode, inode_hi, dev): (u64, u64, u64) = match meta_res {
+            .Ok(m) => (m.inode, m.inode_hi, m.dev),
+            .Err(_) => (0, 0, 0),
+        }
+        let offset = payload.len()
+        st.files.push(move (handle, FileHandleEntry { path, offset, append_mode: append, is_write: true, inode, inode_hi, dev }))
+        return ("", "\"handle\":$handle")
+    }
+    if append {
+        let fd = std.sys.Fs.open_os(std.path.OsPath.from_str(path.clone()), .Append) catch {
+            std.sys.IoError { kind, .. } => fail io_failure(kind, "open", path),
+        }
+        let wr: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, payload.view_of())
+        let write_err: Option<DaemonError> = match wr {
+            .Ok(_) => .None,
+            .Err(e) => .Some(io_failure(e.kind, "write", path.clone())),
+        }
+        std.sys.Fs.close_quiet(move fd)
+        if write_err is .Some(de) { fail de }
+    } else {
+        std.sys.Fs.write_atomic(path.clone(), payload.view_of()) catch {
+            std.sys.IoError { kind, .. } => fail io_failure(kind, "write", path),
+        }
+    }
+    ("wrote $path", "")
+}
+
+priv fn stage_put(mut entry: StagedEntry, offset: u64, chunk: [u8]) fails { DaemonError } {
+    let path = entry.path.clone()
+    if offset > entry.size || chunk.len() > entry.size - offset {
+        fail DaemonError { code: "EINVAL", message: "chunk outside the staged size or over another", path }
+    }
+    let end = offset + chunk.len()
+    if chunk.len() == 0 { return }
+    for r in entry.ranges {
+        if offset < r.1 && r.0 < end {
+            fail DaemonError { code: "EINVAL", message: "chunk outside the staged size or over another", path }
+        }
+    }
+    for i in 0..chunk.len() {
+        entry.bytes[offset + i] = chunk[i]
+    }
+    entry.ranges.push((offset, end))
+    entry.received += chunk.len()
+}
+
+priv fn fs_stage_chunk(mut st: DaemonState, line: str) fails { DaemonError } {
+    let handle = req_u64(line.clone(), "handle")?
+    let offset = req_u64(line.clone(), "offset")?
+    let payload = req_payload_bytes(line)?
+    let .Some(idx) = find_staged_idx(st, handle) else {
+        fail DaemonError { code: "EBADF", message: "not a staged write handle" }
+    }
+    stage_put(mut st.staged[idx].1, offset, payload.view_of())?
+}
+
+priv fn fs_stage_commit(mut st: DaemonState, line: str) -> str needs { std.sys.Fs } fails { DaemonError } {
+    let handle = req_u64(line, "handle")?
+    let .Some(idx) = find_staged_idx(st, handle) else {
+        fail DaemonError { code: "EBADF", message: "not a staged write handle" }
+    }
+    let entry = st.staged[idx].1.clone()
+    let last = st.staged.len() - 1
+    st.staged[idx] = st.staged[last].clone()
+    st.staged.truncate(last)
+    if entry.received != entry.size {
+        fail DaemonError { code: "EINVAL", message: "staged write is incomplete", path: entry.path }
+    }
+    if entry.parents {
+        let par = parent_of(entry.path.clone())
+        if !par.is_empty() { mkdir_recursive_node(par)? }
+    }
+    std.sys.Fs.write_atomic(entry.path.clone(), entry.bytes.view_of()) catch {
+        std.sys.IoError { kind, .. } => fail io_failure(kind, "write", entry.path),
+    }
+    "wrote ${entry.path}"
+}
+
+priv fn reopen_file_handle(h: FileHandleEntry, write_access: bool) -> std.os.Fd needs { std.sys.Fs } fails { DaemonError } {
+    let how = if write_access {
+        if h.append_mode { std.sys.OpenHow.Append } else { std.sys.OpenHow.ReadWrite }
+    } else if h.no_follow {
+        std.sys.OpenHow.ReadNonBlockNoFollow
+    } else if h.read_any {
+        std.sys.OpenHow.Read
+    } else {
+        std.sys.OpenHow.ReadNonBlock
+    }
+    let fd = std.sys.Fs.open_os(std.path.OsPath.from_str(h.path.clone()), how) catch {
+        std.sys.IoError { kind, .. } => {
+            if h.no_follow && (kind is .Invalid || kind is .NotPermitted) {
+                fail DaemonError { code: "SYMLINK", message: "Refusing to follow a symbolic link", path: h.path.clone() }
+            }
+            fail io_failure(kind, "open", h.path.clone())
+        },
+    }
+    if h.inode != 0 || h.inode_hi != 0 || h.dev != 0 {
+        let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_fd(fd)
+        if st_res is .Ok(m) {
+            if m.inode != h.inode || m.inode_hi != h.inode_hi || m.dev != h.dev {
+                std.sys.Fs.close_quiet(move fd)
+                fail DaemonError { code: "ENOENT", message: "ENOENT: file replaced since open, '${h.path}'", path: h.path.clone() }
+            }
+        }
+    }
+    fd
+}
+
+priv fn fs_write_chunk(mut st: DaemonState, line: str) needs { std.sys.Fs } fails { DaemonError } {
+    let handle = req_u64(line.clone(), "handle")?
+    let payload = req_payload_bytes(line)?
+    let .Some(idx) = find_file_idx(st, handle) else {
+        fail DaemonError { code: "EBADF", message: "not a file handle" }
+    }
+    if st.files[idx].1.failed || !st.files[idx].1.is_write {
+        fail DaemonError { code: "EBADF", message: "an earlier write failed or handle is read-only", path: st.files[idx].1.path.clone() }
+    }
+    let h = st.files[idx].1.clone()
+    if payload.len() > 0 {
+        let fd = reopen_file_handle(h.clone(), true) catch {
+            e => {
+                st.files[idx].1.failed = true
+                fail e
+            },
+        }
+        let w_err: Option<std.sys.IoError> = if h.append_mode {
+            let wr: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, payload.view_of())
+            match wr { .Ok(_) => .None, .Err(e) => .Some(e) }
+        } else {
+            let wr: Result<u64, std.sys.IoError> = try std.sys.Fs.write_at(fd, h.offset, payload.view_of())
+            match wr { .Ok(_) => .None, .Err(e) => .Some(e) }
+        }
+        std.sys.Fs.close_quiet(move fd)
+        if w_err is .Some(e) {
+            st.files[idx].1.failed = true
+            fail io_failure(e.kind, "write", h.path)
+        }
+        st.files[idx].1.offset += payload.len()
+    }
+}
+
+priv fn fs_truncate(line: str) needs { std.sys.Fs } fails { DaemonError } {
+    let path = req_str(line.clone(), "path")?
+    let size = req_u64(line, "size")?
+    let fd = std.sys.Fs.open_os(std.path.OsPath.from_str(path.clone()), .ReadWrite) catch {
+        std.sys.IoError { kind, .. } => fail io_failure(kind, "open", path),
+    }
+    let tr: Result<(), std.sys.IoError> = try std.sys.Fs.truncate(fd, size)
+    let err_opt: Option<DaemonError> = match tr {
+        .Ok(_) => .None,
+        .Err(e) => .Some(io_failure(e.kind, "ftruncate", path)),
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if err_opt is .Some(de) { fail de }
+}
+
+priv fn fs_fsync(line: str) needs { std.sys.Fs } fails { DaemonError } {
+    let path = req_str(line, "path")?
+    let st = std.sys.Fs.lstat(path.clone()) catch {
+        std.sys.IoError { kind, .. } => fail io_failure(kind, "open", path),
+    }
+    if st.kind is .Dir {
+        fail io_failure(.IsDir, "open", path)
+    }
+    let bytes = std.sys.Fs.read(path.clone()) catch {
+        std.sys.IoError { kind, .. } => fail io_failure(kind, "open", path),
+    }
+    std.sys.Fs.write_durable(path.clone(), bytes.view_of(), .Stable) catch {
+        std.sys.IoError { kind, .. } => fail io_failure(kind, "fsync", path),
+    }
+}
+
+priv fn fs_fsyncdir(line: str) needs { std.sys.Fs } fails { DaemonError } {
+    let path = req_str(line, "path")?
+    let st = std.sys.Fs.lstat(path.clone()) catch {
+        std.sys.IoError { kind, .. } => fail io_failure(kind, "open", path),
+    }
+    if !(st.kind is .Dir) {
+        fail io_failure(.NotDir, "open", path)
+    }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(path.clone())) catch {
+        std.sys.IoError { kind, .. } => fail io_failure(kind, "fsync", path),
+    }
+}
+
+priv fn fs_rm(line: str) needs { std.sys.Fs } fails { DaemonError } {
+    let path = req_str(line.clone(), "path")?
+    let recursive = req_bool(line.clone(), "recursive", false)
+    let force = req_bool(line, "force", false)
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(path.clone())
+    let st_opt: Option<std.sys.Stat> = match st_res {
+        .Ok(s) => .Some(s),
+        .Err(e) => {
+            if force && e.kind is .NotFound { return }
+            fail io_failure(e.kind, "lstat", path)
+        },
+    }
+    let .Some(st) = st_opt else { return }
+    if st.kind is .Dir {
+        if !recursive {
+            fail DaemonError { code: "ERR_FS_EISDIR", message: "Path is a directory: rm returned EISDIR (is a directory) $path", path }
+        }
+        std.sys.Fs.remove_tree(path.clone()) catch {
+            std.sys.IoError { kind, .. } => fail io_failure(kind, "rm", path),
+        }
+    } else {
+        std.sys.Fs.remove(path.clone()) catch {
+            std.sys.IoError { kind, .. } => fail io_failure(kind, "rm", path),
+        }
+    }
+}
+
+priv fn fs_mkdtemp(st: DaemonState, line: str) -> str needs { std.sys.Fs } fails { DaemonError } {
+    let prefix_arg = req_opt_str(line, "path") ?? ""
+    let prefix = if prefix_arg.is_empty() { "${st.tmpdir}/tmp-" } else { prefix_arg }
+    for attempt in 0..16 {
+        let seed = std.sys.Fs.temp_seed("mkdtemp")
+        let digest = std.crypto.sha256(std.bytes.of_str("${seed.0}:${seed.1}:${std.sync.next_unique_id()}:$attempt").view_of())
+        let suffix = std.enc.hex_32(digest)[0..6]
+        let candidate = "$prefix$suffix"
+        let res: Result<(), std.sys.IoError> = try std.sys.Fs.create_dir_mode(candidate.clone(), 448)
+        if res is .Ok(_) { return candidate }
+        if res is .Err(e) {
+            if e.kind is .Exists { continue }
+            fail io_failure(e.kind, "mkdtemp", "${prefix}XXXXXX")
+        }
+    }
+    fail DaemonError { code: "EEXIST", message: "EEXIST: file already exists, mkdtemp '${prefix}XXXXXX'" }
+}
+
+priv fn fs_ls_op(line: str) -> (str, str) needs { std.sys.Fs } fails { DaemonError } {
+    let raw_path = req_opt_str(line, "path") ?? "."
+    let path = if raw_path.is_empty() { "." } else { raw_path }
+    let entries = std.sys.Fs.list(path.clone()) catch {
+        std.sys.IoError { kind, .. } => fail io_failure(kind, "scandir", path),
+    }
+    entries.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    let names: Vec<str> = []
+    let json_items: Vec<str> = []
+    for e in entries {
+        let full = env_join_child(path, e.name)
+        let st = std.sys.Fs.lstat(full.clone()) catch {
+            std.sys.IoError { kind, .. } => fail io_failure(kind, "lstat", full),
+        }
+        names.push(e.name.clone())
+        json_items.push("{\"name\":\"${bloodpie.rpc.esc(e.name)}\",\"info\":${stat_info_json(full, st)}}")
+    }
+    (std.text.join(names, "\n"), "\"entries\":[${std.text.join(json_items, ",")}]")
+}
+
+priv fn fs_open_op(mut st: DaemonState, line: str) -> str needs { std.sys.Fs } fails { DaemonError } {
+    let path = req_str(line.clone(), "path")?
+    let no_follow = req_bool(line.clone(), "noFollow", false)
+    let mode = req_opt_str(line, "mode") ?? ""
+    let handle = alloc_handle(mut st, path.clone())?
+    let how = if no_follow { std.sys.OpenHow.ReadNonBlockNoFollow } else if mode == "read" { std.sys.OpenHow.Read } else { std.sys.OpenHow.ReadNonBlock }
+    let fd = std.sys.Fs.open_os(std.path.OsPath.from_str(path.clone()), how) catch {
+        std.sys.IoError { kind, .. } => {
+            if no_follow && (kind is .Invalid || kind is .NotPermitted) {
+                fail DaemonError { code: "SYMLINK", message: "Refusing to follow a symbolic link", path }
+            }
+            fail io_failure(kind, "open", path)
+        },
+    }
+    let meta_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_fd(fd)
+    std.sys.Fs.close_quiet(move fd)
+    let meta = match meta_res {
+        .Ok(m) => m,
+        .Err(e) => {
+            if mode == "read" {
+                st.files.push(move (handle, FileHandleEntry { path: path.clone(), no_follow, read_any: true }))
+                return "\"handle\":$handle,\"statError\":${daemon_error_json(io_failure(e.kind, "fstat", path))}"
+            }
+            fail io_failure(e.kind, "fstat", path)
+        },
+    }
+    if mode != "read" {
+        if meta.kind is .Dir {
+            fail DaemonError { code: "EISDIR", message: "EISDIR: illegal operation on a directory, read", path }
+        }
+        if !(meta.kind is .File) {
+            fail DaemonError { code: "NOT_REGULAR", message: "Not a regular file", path }
+        }
+    }
+    let info = stat_info_json(path.clone(), meta)
+    st.files.push(move (handle, FileHandleEntry { path, no_follow, read_any: mode == "read", inode: meta.inode, inode_hi: meta.inode_hi, dev: meta.dev }))
+    if mode == "read" {
+        "\"handle\":$handle,\"stat\":$info"
+    } else {
+        "\"handle\":$handle,\"info\":$info"
+    }
+}
+
+priv fn fs_pread_op(mut st: DaemonState, line: str) -> (str, str) needs { std.sys.Fs } fails { DaemonError } {
+    let handle = req_u64(line.clone(), "handle")?
+    let length_raw = req_u64(line.clone(), "length")?
+    let length = if length_raw > MAX_FRAME_PAYLOAD { MAX_FRAME_PAYLOAD } else { length_raw }
+    let has_off = req_has_field(line.clone(), "offset")
+    let off = if has_off { req_u64(line, "offset")? } else { 0 }
+    let .Some(idx) = find_file_idx(st, handle) else {
+        fail DaemonError { code: "EBADF", message: "not a file handle" }
+    }
+    let h = st.files[idx].1.clone()
+    let at = if has_off { off } else { h.offset }
+    let fd = reopen_file_handle(h.clone(), false)?
+    let buf = std.bytes.Bytes.new()
+    let read_res: Result<u64, std.sys.IoError> = try std.sys.Fs.read_at(fd, at, length, mut buf)
+    std.sys.Fs.close_quiet(move fd)
+    let n = match read_res {
+        .Ok(got) => got,
+        .Err(e) => fail io_failure(e.kind, "read", h.path),
+    }
+    if !has_off {
+        st.files[idx].1.offset = at + n
+    }
+    let b64 = std.enc.base64_str(buf.view_of(), .Standard)
+    ("", "\"encoding\":\"base64\",\"data\":\"$b64\",\"bytesRead\":$n")
+}
+
+priv fn fs_fstat_op(st: DaemonState, line: str) -> str needs { std.sys.Fs } fails { DaemonError } {
+    let handle = req_u64(line, "handle")?
+    let .Some(idx) = find_file_idx(st, handle) else {
+        fail DaemonError { code: "EBADF", message: "not a file handle" }
+    }
+    let h = st.files[idx].1.clone()
+    let fd = reopen_file_handle(h.clone(), false)?
+    let meta_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_fd(fd)
+    std.sys.Fs.close_quiet(move fd)
+    let meta = match meta_res {
+        .Ok(m) => m,
+        .Err(e) => fail io_failure(e.kind, "fstat", h.path),
+    }
+    stat_info_json(h.path, meta)
+}
+
+priv fn fs_scan_lines_op(st: DaemonState, line: str) -> str needs { std.sys.Fs } fails { DaemonError } {
+    let handle = req_u64(line.clone(), "handle")?
+    let start_line = req_u64(line.clone(), "startLine")?
+    let has_end = req_has_field(line.clone(), "endLine")
+    let end_line = if has_end { req_u64(line, "endLine")? } else { 0 }
+    if has_end && end_line <= start_line {
+        fail DaemonError { code: "EINVAL", message: "Invalid line range" }
+    }
+    let .Some(idx) = find_file_idx(st, handle) else {
+        fail DaemonError { code: "EBADF", message: "not a file handle" }
+    }
+    let h = st.files[idx].1.clone()
+    let fd = reopen_file_handle(h.clone(), false)?
+    let size_res: Result<u64, std.sys.IoError> = try std.sys.Fs.size(fd)
+    let size = match size_res {
+        .Ok(s) => s,
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail io_failure(e.kind, "fstat", h.path)
+        },
+    }
+    let all = std.bytes.Bytes.new()
+    if size > 0 {
+        let rd: Result<u64, std.sys.IoError> = try std.sys.Fs.read_at(fd, 0, size, mut all)
+        if rd is .Err(e) {
+            std.sys.Fs.close_quiet(move fd)
+            fail io_failure(e.kind, "read", h.path)
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    let data = all.view_of()
+    let line_no: u64 = 1
+    let line_start: u64 = 0
+    let start_byte: u64 = 0
+    let found_start = false
+    let end_byte: u64 = data.len()
+    let total_lines: u64 = 0
+    let lines_out: Vec<str> = []
+    let i: u64 = 0
+    while i < data.len() {
+        if data[i] == 10 {
+            total_lines += 1
+            if line_no == start_line {
+                start_byte = line_start
+                found_start = true
+            }
+            if line_no >= start_line && (!has_end || line_no < end_line) {
+                let seg_end = if i > line_start && data[i - 1] == 13 { i - 1 } else { i }
+                let text = std.text.from_utf8_lossy(data[line_start..seg_end])
+                lines_out.push("\"${bloodpie.rpc.esc(text)}\"")
+                end_byte = i + 1
+            }
+            line_no += 1
+            line_start = i + 1
+        }
+        i += 1
+    }
+    if line_start < data.len() {
+        total_lines += 1
+        if line_no == start_line {
+            start_byte = line_start
+            found_start = true
+        }
+        if line_no >= start_line && (!has_end || line_no < end_line) {
+            let text = std.text.from_utf8_lossy(data[line_start..data.len()])
+            lines_out.push("\"${bloodpie.rpc.esc(text)}\"")
+            end_byte = data.len()
+        }
+    }
+    if !found_start {
+        start_byte = data.len()
+        end_byte = data.len()
+    }
+    "\"lines\":[${std.text.join(lines_out, ",")}],\"totalLines\":$total_lines,\"startByte\":$start_byte,\"endByte\":$end_byte,\"eof\":${!has_end || end_line > total_lines}"
+}
+
+priv fn fs_opendir_op(mut st: DaemonState, line: str) -> str needs { std.sys.Fs } fails { DaemonError } {
+    let path = req_str(line, "path")?
+    let entries = std.sys.Fs.list(path.clone()) catch {
+        std.sys.IoError { kind, .. } => fail io_failure(kind, "opendir", path),
+    }
+    let names: Vec<str> = []
+    for e in entries { names.push(e.name.clone()) }
+    let handle = alloc_handle(mut st, path.clone())?
+    st.dirs.push(move (handle, DirHandleEntry { path, names }))
+    "\"handle\":$handle"
+}
+
+priv fn fs_readdir_op(mut st: DaemonState, line: str) -> str needs { std.sys.Fs } fails { DaemonError } {
+    let handle = req_u64(line.clone(), "handle")?
+    let max_raw = req_u64(line, "max")?
+    let max_n = if max_raw == 0 { 1 } else { max_raw }
+    let .Some(idx) = find_dir_idx(st, handle) else {
+        fail DaemonError { code: "EBADF", message: "not a directory handle" }
+    }
+    let out: Vec<str> = []
+    let done = false
+    while out.len() < max_n {
+        if st.dirs[idx].1.cursor >= st.dirs[idx].1.names.len() {
+            done = true
+            break
+        }
+        let name = st.dirs[idx].1.names[st.dirs[idx].1.cursor].clone()
+        st.dirs[idx].1.cursor += 1
+        let full = env_join_child(st.dirs[idx].1.path.clone(), name.clone())
+        let meta_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(full.clone())
+        let item = match meta_res {
+            .Ok(meta) => "{\"name\":\"${bloodpie.rpc.esc(name)}\",\"info\":${stat_info_json(full, meta)}}",
+            .Err(e) => "{\"name\":\"${bloodpie.rpc.esc(name)}\",\"error\":${daemon_error_json(io_failure(e.kind, "lstat", full))}}",
+        }
+        out.push(move item)
+    }
+    "\"entries\":[${std.text.join(out, ",")}],\"done\":$done"
+}
+
+priv fn fs_close_op(mut st: DaemonState, line: str) fails { DaemonError } {
+    let handle = req_u64(line, "handle")?
+    if find_file_idx(st, handle) is .Some(idx) {
+        let last = st.files.len() - 1
+        if idx != last { st.files[idx] = st.files[last].clone() }
+        st.files.truncate(last)
+        return
+    }
+    if find_staged_idx(st, handle) is .Some(idx) {
+        let last = st.staged.len() - 1
+        if idx != last { st.staged[idx] = st.staged[last].clone() }
+        st.staged.truncate(last)
+        return
+    }
+    if find_dir_idx(st, handle) is .Some(idx) {
+        let last = st.dirs.len() - 1
+        if idx != last { st.dirs[idx] = st.dirs[last].clone() }
+        st.dirs.truncate(last)
+        return
+    }
+    if find_search_idx(st, handle) is .Some(idx) {
+        let last = st.searches.len() - 1
+        if idx != last { st.searches[idx] = st.searches[last].clone() }
+        st.searches.truncate(last)
+        return
+    }
+}
+
+priv fn env_snapshot_pairs() -> Vec<(str, str)> needs { std.sys.Env } {
+    let out: Vec<(str, str)> = []
+    for k in ["PATH", "HOME", "USER", "SHELL", "TMPDIR", "LANG", "TERM"] {
+        if std.sys.Env.var(k) is .Some(v) { out.push((k.clone(), v)) }
+    }
+    out
+}
+
+/// Dispatches one JSON request line against persistent `DaemonState` (EN-44).
+pub fn daemon_handle_with(mut st: DaemonState, line: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let id = daemon_id(line.clone())
+    let method = req_opt_str(line.clone(), "method") ?? ""
+    if method.is_empty() {
+        method = req_opt_str(line.clone(), "op") ?? ""
+    }
+    match method {
+        "hello" => daemon_ok_line(id, "", fs_hello(st)),
+        "exec" => {
+            let has_cmd = req_has_field(line.clone(), "command")
+            let has_argv = req_has_field(line.clone(), "argv")
+            let argv = if has_argv {
+                match req_str_list(line.clone(), "argv") {
+                    .Some(xs) => xs,
+                    .None => return daemon_err_line(id, DaemonError { code: "EINVAL", message: "argv must be a non-empty array of strings" }),
+                }
+            } else { [] }
+            let timeout_ms: u64 = 0
+            let has_timeout = false
+            if req_has_field(line.clone(), "timeoutMs") {
+                let raw = req_opt_f64(line.clone(), "timeoutMs") ?? -1.0
+                timeout_ms = validate_timeout_ms(raw) catch { e => return daemon_err_line(id, e) }
+                has_timeout = true
+            }
+            let spill_bytes = req_nested_u64(line.clone(), "spill", "afterBytes") ?? 0
+            let spill_lines = req_nested_u64(line.clone(), "spill", "afterLines") ?? 0
+            let has_spill = req_has_field(line.clone(), "spill") && (spill_bytes > 0 || spill_lines > 0)
+            let opts = ExecOpts {
+                command: req_opt_str(line.clone(), "command") ?? "",
+                has_command: has_cmd,
+                argv,
+                has_argv,
+                cwd: req_opt_str(line.clone(), "cwd") ?? "",
+                env: req_str_map(line.clone(), "env"),
+                shell_env: req_str_map(line.clone(), "shellEnv"),
+                inherit_env: req_bool(line.clone(), "inheritEnv", true),
+                shell_path: req_opt_str(line, "shellPath") ?? "",
+                timeout_ms,
+                has_timeout,
+                spill_after_bytes: spill_bytes,
+                spill_after_lines: spill_lines,
+                has_spill,
+            }
+            let outcome = exec_with_opts(opts, st.tmpdir.clone(), env_snapshot_pairs()) catch { e => return daemon_err_line(id, e) }
+            let combined = outcome.stdout.clone()
+            combined.push(outcome.stderr.clone())
+            let extra = "\"exitCode\":${outcome.exit_code},\"stdout\":\"${bloodpie.rpc.esc(outcome.stdout)}\",\"stderr\":\"${bloodpie.rpc.esc(outcome.stderr)}\""
+            if !outcome.spill_path.is_empty() {
+                extra.push(",\"spillPath\":\"${bloodpie.rpc.esc(outcome.spill_path)}\"")
+            }
+            if outcome.is_error {
+                "{\"id\":$id,\"ok\":false,\"output\":\"${bloodpie.rpc.esc(combined)}\",$extra}"
+            } else {
+                daemon_ok_line(id, combined, extra)
+            }
+        },
+        "read" => {
+            let pair = fs_read_op(line) catch { e => return daemon_err_line(id, e) }
+            daemon_ok_line(id, pair.0, pair.1)
+        },
+        "write" => {
+            let pair = fs_write_op(mut st, line) catch { e => return daemon_err_line(id, e) }
+            daemon_ok_line(id, pair.0, pair.1)
+        },
+        "writeChunk" => {
+            fs_write_chunk(mut st, line) catch { e => return daemon_err_line(id, e) }
+            daemon_ok_line(id, "")
+        },
+        "stageChunk" => {
+            fs_stage_chunk(mut st, line) catch { e => return daemon_err_line(id, e) }
+            daemon_ok_line(id, "")
+        },
+        "commit" => {
+            let msg = fs_stage_commit(mut st, line) catch { e => return daemon_err_line(id, e) }
+            daemon_ok_line(id, msg)
+        },
+        "truncate" => {
+            fs_truncate(line) catch { e => return daemon_err_line(id, e) }
+            daemon_ok_line(id, "")
+        },
+        "fsync" => {
+            fs_fsync(line) catch { e => return daemon_err_line(id, e) }
+            daemon_ok_line(id, "")
+        },
+        "fsyncdir" => {
+            fs_fsyncdir(line) catch { e => return daemon_err_line(id, e) }
+            daemon_ok_line(id, "")
+        },
+        "rename" => {
+            let from = req_str(line.clone(), "path") catch { e => return daemon_err_line(id, e) }
+            let to = req_str(line, "to") catch { e => return daemon_err_line(id, e) }
+            std.sys.Fs.rename(from.clone(), to.clone()) catch {
+                std.sys.IoError { kind, .. } => return daemon_err_line(id, io_failure(kind, "rename", from, to)),
+            }
+            daemon_ok_line(id, "")
+        },
+        "mkdir" => {
+            let path = req_str(line.clone(), "path") catch { e => return daemon_err_line(id, e) }
+            let recursive = req_bool(line, "recursive", false)
+            if recursive {
+                mkdir_recursive_node(path) catch { e => return daemon_err_line(id, e) }
+            } else {
+                std.sys.Fs.create_dir(path.clone()) catch {
+                    std.sys.IoError { kind, .. } => return daemon_err_line(id, io_failure(kind, "mkdir", path)),
+                }
+            }
+            daemon_ok_line(id, "")
+        },
+        "rm" => {
+            fs_rm(line) catch { e => return daemon_err_line(id, e) }
+            daemon_ok_line(id, "")
+        },
+        "mkdtemp" => {
+            let created = fs_mkdtemp(st, line) catch { e => return daemon_err_line(id, e) }
+            daemon_ok_line(id, created.clone(), "\"path\":\"${bloodpie.rpc.esc(created)}\"")
+        },
+        "lstat" => {
+            let path = req_str(line, "path") catch { e => return daemon_err_line(id, e) }
+            let meta = std.sys.Fs.lstat(path.clone()) catch {
+                std.sys.IoError { kind, .. } => return daemon_err_line(id, io_failure(kind, "lstat", path)),
+            }
+            let info = stat_info_json(path, meta)
+            daemon_ok_line(id, info.clone(), "\"info\":$info")
+        },
+        "exists" => {
+            let path = req_str(line, "path") catch { e => return daemon_err_line(id, e) }
+            let ex = std.sys.Fs.exists(path.clone()) catch {
+                std.sys.IoError { kind, .. } => return daemon_err_line(id, io_failure(kind, "lstat", path)),
+            }
+            daemon_ok_line(id, if ex { "true" } else { "false" }, "\"exists\":$ex")
+        },
+        "realpath" => {
+            let path = req_str(line, "path") catch { e => return daemon_err_line(id, e) }
+            let real = std.sys.Fs.resolve(path.clone()) catch {
+                std.sys.IoError { kind, .. } => return daemon_err_line(id, io_failure(kind, "realpath", path)),
+            }
+            daemon_ok_line(id, real.clone(), "\"path\":\"${bloodpie.rpc.esc(real)}\"")
+        },
+        "ls" => {
+            let pair = fs_ls_op(line) catch { e => return daemon_err_line(id, e) }
+            daemon_ok_line(id, pair.0, pair.1)
+        },
+        "open" => {
+            let extra = fs_open_op(mut st, line) catch { e => return daemon_err_line(id, e) }
+            daemon_ok_line(id, "", extra)
+        },
+        "pread" => {
+            let pair = fs_pread_op(mut st, line) catch { e => return daemon_err_line(id, e) }
+            daemon_ok_line(id, pair.0, pair.1)
+        },
+        "fstat" => {
+            let info = fs_fstat_op(st, line) catch { e => return daemon_err_line(id, e) }
+            daemon_ok_line(id, info.clone(), "\"info\":$info")
+        },
+        "scanLines" => {
+            let extra = fs_scan_lines_op(st, line) catch { e => return daemon_err_line(id, e) }
+            daemon_ok_line(id, "", extra)
+        },
+        "opendir" => {
+            let extra = fs_opendir_op(mut st, line) catch { e => return daemon_err_line(id, e) }
+            daemon_ok_line(id, "", extra)
+        },
+        "readdir" => {
+            let extra = fs_readdir_op(mut st, line) catch { e => return daemon_err_line(id, e) }
+            daemon_ok_line(id, "", extra)
+        },
+        "close" => {
+            fs_close_op(mut st, line) catch { e => return daemon_err_line(id, e) }
+            daemon_ok_line(id, "")
+        },
+        "listFiles" => {
+            let path = req_str(line.clone(), "path") catch { e => return daemon_err_line(id, e) }
+            let opts = ListFilesOpts {
+                path,
+                hidden: req_bool(line.clone(), "hidden", true),
+                gitignore: req_bool(line.clone(), "gitignore", true),
+                exclude: req_str_list(line.clone(), "exclude") ?? [],
+                max_entries: req_opt_u64(line.clone(), "maxEntries") ?? LIST_DEFAULT_MAX_ENTRIES,
+                max_bytes: req_opt_u64(line, "maxBytes") ?? LIST_DEFAULT_MAX_BYTES,
+            }
+            let listing = list_files_tree(opts, st.home.clone()) catch { e => return daemon_err_line(id, e) }
+            let lines: Vec<str> = []
+            for e in listing.entries { lines.push("${e.kind} ${e.path}") }
+            daemon_ok_line(id, std.text.join(lines, "\n"), file_listing_json(listing))
+        },
+        "searchOpen" => {
+            let path = req_str(line.clone(), "path") catch { e => return daemon_err_line(id, e) }
+            let handle = alloc_handle(mut st, path.clone()) catch { e => return daemon_err_line(id, e) }
+            let idx = search_open_index(
+                path,
+                req_bool(line.clone(), "gitignore", true),
+                req_str_list(line.clone(), "exclude") ?? [],
+                req_str_list(line.clone(), "defer") ?? [],
+                req_opt_u64(line, "maxEntries") ?? SEARCH_DEFAULT_MAX_ENTRIES,
+                st.home.clone(),
+            ) catch { e => return daemon_err_line(id, e) }
+            st.searches.push(move (handle, idx))
+            daemon_ok_line(id, "", "\"handle\":$handle")
+        },
+        "searchQuery" => {
+            let handle = req_u64(line.clone(), "handle") catch { e => return daemon_err_line(id, e) }
+            let query = req_opt_str(line.clone(), "query") ?? ""
+            let limit = req_opt_u64(line, "limit") ?? SEARCH_DEFAULT_LIMIT
+            let .Some(sidx) = find_search_idx(st, handle) else {
+                return daemon_err_line(id, DaemonError { code: "EBADF", message: "not a search handle" })
+            }
+            let resp = search_query(mut st.searches[sidx].1, query, limit)
+            let out_lines: Vec<str> = []
+            for m in resp.matches { out_lines.push(if m.dir { "${m.path}/" } else { m.path.clone() }) }
+            daemon_ok_line(id, std.text.join(out_lines, "\n"), search_response_json(resp))
+        },
+        "grep" => {
+            let pat = req_opt_str(line.clone(), "pattern") ?? ""
+            let path = req_opt_str(line, "path") ?? ""
+            let r = bloodpie.tools.execute("grep", "{\"pattern\":\"${bloodpie.rpc.esc(pat)}\",\"path\":\"${bloodpie.rpc.esc(path)}\"}", ".") catch {
+                std.sys.IoError { .. } => return daemon_err_line(id, DaemonError { code: "EIO", message: "grep failed" }),
+            }
+            if r.is_error { daemon_err_line(id, DaemonError { code: "EIO", message: r.text }) } else { daemon_ok_line(id, r.text) }
+        },
+        "find" => {
+            let pat = req_opt_str(line.clone(), "pattern") ?? ""
+            let path = req_opt_str(line, "path") ?? ""
+            let r = bloodpie.tools.execute("find", "{\"pattern\":\"${bloodpie.rpc.esc(pat)}\",\"path\":\"${bloodpie.rpc.esc(path)}\"}", ".") catch {
+                std.sys.IoError { .. } => return daemon_err_line(id, DaemonError { code: "EIO", message: "find failed" }),
+            }
+            if r.is_error { daemon_err_line(id, DaemonError { code: "EIO", message: r.text }) } else { daemon_ok_line(id, r.text) }
+        },
+        "complete" => {
+            let prefix = req_opt_str(line.clone(), "prefix") ?? ""
+            let base = req_opt_str(line.clone(), "path") ?? ""
+            let limit = req_opt_u64(line, "limit") ?? 50
+            let root = if base.is_empty() { "." } else { base }
+            let idx = search_open_index(root, true, [], [], 20_000, st.home.clone()) catch {
+                e => return daemon_err_line(id, e),
+            }
+            let resp = search_query(mut idx, prefix, limit)
+            let hits: Vec<str> = []
+            for m in resp.matches { hits.push(if m.dir { "${m.path}/" } else { m.path.clone() }) }
+            daemon_ok_line(id, std.text.join(hits, "\n"), search_response_json(resp))
+        },
+        _ => daemon_err_line(id, DaemonError { code: "EINVAL", message: "unknown method: $method" }),
+    }
+}
+
+// ---- Tests ----
+
+test "exec timeout validation, shell resolution, and env merge rules" {
+    assert validate_timeout_ms(100.0)? == 100
+    assert validate_timeout_ms(0.5)? == 1
+    assert (try validate_timeout_ms(0.0)) is .Err(e) && e.code == "timeout"
+    assert (try validate_timeout_ms(-5.0)) is .Err(e) && e.code == "timeout"
+    assert (try validate_timeout_ms(2_200_000_000.0)) is .Err(e) && e.code == "timeout"
+    let merged = build_exec_env([("A", "1"), ("B", "2")], [("B", "20"), ("C", "3")], [("C", "30")], true)
+    assert merged == ["A=1", "B=20", "C=30"]
+    let isolated = build_exec_env([("A", "1")], [("B", "2")], [("C", "3")], false)
+    assert isolated == ["C=3"]
+    provide { std.sys.MemFs } {
+        assert (try resolve_shell_path("/no/such/shell")) is .Err(e) && e.code == "shell_unavailable"
+        assert resolve_shell_path("")? == "sh"
+    }
+}
+
+test "daemon handles file ops, staged atomic writes, handles, scanLines, and paged readdir" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty } {
+        let st = DaemonState.new("/tmp", "/work", "/home/u")
+        // hello advertises only implemented features.
+        let hello = daemon_handle_with(mut st, "{\"id\":1,\"method\":\"hello\",\"protocol\":1}")
+        assert hello.contains("\"ok\":true") && hello.contains("\"listFiles\"") && hello.contains("\"stagedWrite\"") && !hello.contains("\"pty\"")
+        // mkdir recursive rules.
+        assert daemon_handle_with(mut st, "{\"id\":2,\"method\":\"mkdir\",\"path\":\"/work/a/b\",\"recursive\":true}").contains("\"ok\":true")
+        assert daemon_handle_with(mut st, "{\"id\":3,\"method\":\"mkdir\",\"path\":\"/work/a/b\",\"recursive\":true}").contains("\"ok\":true")
+        // Binary write & read round-trip (0x00, 0x01, 0xff).
+        let raw_bin: Vec<u8> = [0, 1, 255]
+        let b64 = std.enc.base64_str(raw_bin.view_of(), .Standard)
+        assert daemon_handle_with(mut st, "{\"id\":4,\"method\":\"write\",\"path\":\"/work/a/b/bin\",\"encoding\":\"base64\",\"data\":\"$b64\"}").contains("\"ok\":true")
+        let read_bin = daemon_handle_with(mut st, "{\"id\":5,\"method\":\"read\",\"path\":\"/work/a/b/bin\",\"encoding\":\"base64\"}")
+        assert read_bin.contains("\"data\":\"$b64\"") && read_bin.contains("\"size\":3")
+        // mkdir over file fails EEXIST; under file fails ENOTDIR.
+        assert daemon_handle_with(mut st, "{\"id\":6,\"method\":\"mkdir\",\"path\":\"/work/a/b/bin\",\"recursive\":true}").contains("\"code\":\"EEXIST\"")
+        assert daemon_handle_with(mut st, "{\"id\":7,\"method\":\"mkdir\",\"path\":\"/work/a/b/bin/sub\",\"recursive\":true}").contains("\"code\":\"ENOTDIR\"")
+        // Staged atomic write: target untouched until commit; overlap rejected.
+        assert daemon_handle_with(mut st, "{\"id\":8,\"method\":\"write\",\"path\":\"/work/a/target\",\"content\":\"old\"}").contains("\"ok\":true")
+        let st_open = daemon_handle_with(mut st, "{\"id\":9,\"method\":\"write\",\"path\":\"/work/a/target\",\"stage\":true,\"size\":9,\"content\":\"abc\"}")
+        assert st_open.contains("\"ok\":true")
+        let sh = req_u64(st_open, "handle")?
+        assert daemon_handle_with(mut st, "{\"id\":10,\"method\":\"stageChunk\",\"handle\":$sh,\"offset\":6,\"content\":\"ghi\"}").contains("\"ok\":true")
+        assert daemon_handle_with(mut st, "{\"id\":11,\"method\":\"stageChunk\",\"handle\":$sh,\"offset\":5,\"content\":\"xy\"}").contains("\"code\":\"EINVAL\"")
+        assert std.sys.Fs.read_text("/work/a/target")? == "old"
+        assert daemon_handle_with(mut st, "{\"id\":12,\"method\":\"stageChunk\",\"handle\":$sh,\"offset\":3,\"content\":\"def\"}").contains("\"ok\":true")
+        assert daemon_handle_with(mut st, "{\"id\":13,\"method\":\"commit\",\"handle\":$sh}").contains("\"ok\":true")
+        assert std.sys.Fs.read_text("/work/a/target")? == "abcdefghi"
+        // lstat, exists, realpath, rename, ls.
+        assert daemon_handle_with(mut st, "{\"id\":14,\"method\":\"lstat\",\"path\":\"/work/a/target\"}").contains("\"kind\":\"file\"")
+        assert daemon_handle_with(mut st, "{\"id\":15,\"method\":\"exists\",\"path\":\"/work/a/target\"}").contains("\"exists\":true")
+        assert daemon_handle_with(mut st, "{\"id\":16,\"method\":\"rename\",\"path\":\"/work/a/target\",\"to\":\"/work/a/moved\"}").contains("\"ok\":true")
+        assert daemon_handle_with(mut st, "{\"id\":17,\"method\":\"ls\",\"path\":\"/work/a\"}").contains("\"name\":\"moved\"")
+        // rm rules: directory without recursive fails ERR_FS_EISDIR.
+        assert daemon_handle_with(mut st, "{\"id\":18,\"method\":\"rm\",\"path\":\"/work/a/b\"}").contains("\"code\":\"ERR_FS_EISDIR\"")
+        assert daemon_handle_with(mut st, "{\"id\":19,\"method\":\"rm\",\"path\":\"/work/nope\",\"force\":true}").contains("\"ok\":true")
+        assert daemon_handle_with(mut st, "{\"id\":20,\"method\":\"rm\",\"path\":\"/work/nope\"}").contains("\"code\":\"ENOENT\"")
+        // mkdtemp.
+        let tmp = daemon_handle_with(mut st, "{\"id\":21,\"method\":\"mkdtemp\",\"path\":\"/work/t-\"}")
+        assert tmp.contains("\"ok\":true") && tmp.contains("/work/t-")
+        // open/pread/fstat/scanLines/close.
+        assert daemon_handle_with(mut st, "{\"id\":22,\"method\":\"write\",\"path\":\"/work/lines.txt\",\"content\":\"one\\ntwo\\nthree\\n\"}").contains("\"ok\":true")
+        let opened = daemon_handle_with(mut st, "{\"id\":23,\"method\":\"open\",\"path\":\"/work/lines.txt\"}")
+        let fh = req_u64(opened, "handle")?
+        assert daemon_handle_with(mut st, "{\"id\":24,\"method\":\"fstat\",\"handle\":$fh}").contains("\"kind\":\"file\"")
+        let scan = daemon_handle_with(mut st, "{\"id\":25,\"method\":\"scanLines\",\"handle\":$fh,\"startLine\":2,\"endLine\":3}")
+        assert scan.contains("\"lines\":[\"two\"]") && scan.contains("\"totalLines\":3")
+        let pr = daemon_handle_with(mut st, "{\"id\":26,\"method\":\"pread\",\"handle\":$fh,\"offset\":4,\"length\":3}")
+        assert pr.contains("\"bytesRead\":3") && pr.contains("\"data\":\"dHdv\"")
+        assert daemon_handle_with(mut st, "{\"id\":27,\"method\":\"close\",\"handle\":$fh}").contains("\"ok\":true")
+        assert daemon_handle_with(mut st, "{\"id\":28,\"method\":\"fstat\",\"handle\":$fh}").contains("\"code\":\"EBADF\"")
+        // Paged opendir/readdir.
+        let od = daemon_handle_with(mut st, "{\"id\":29,\"method\":\"opendir\",\"path\":\"/work/a\"}")
+        let dh = req_u64(od, "handle")?
+        let p1 = daemon_handle_with(mut st, "{\"id\":30,\"method\":\"readdir\",\"handle\":$dh,\"max\":1}")
+        assert p1.contains("\"done\":false")
+        let p2 = daemon_handle_with(mut st, "{\"id\":31,\"method\":\"readdir\",\"handle\":$dh,\"max\":10}")
+        assert p2.contains("\"done\":true")
+        assert daemon_handle_with(mut st, "{\"id\":32,\"method\":\"close\",\"handle\":$dh}").contains("\"ok\":true")
+        // searchOpen/searchQuery and fuzzy complete.
+        let so = daemon_handle_with(mut st, "{\"id\":33,\"method\":\"searchOpen\",\"path\":\"/work\"}")
+        let srh = req_u64(so, "handle")?
+        let sq = daemon_handle_with(mut st, "{\"id\":34,\"method\":\"searchQuery\",\"handle\":$srh,\"query\":\"ln\"}")
+        assert sq.contains("lines.txt") && sq.contains("\"marks\"")
+        assert daemon_handle_with(mut st, "{\"id\":35,\"method\":\"close\",\"handle\":$srh}").contains("\"ok\":true")
+        // Unknown method returns EINVAL error code.
+        assert daemon_handle_with(mut st, "{\"id\":36,\"method\":\"bogus\"}").contains("\"code\":\"EINVAL\"")
+        st.close_all()
+    }
+}
