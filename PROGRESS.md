@@ -59,6 +59,12 @@ A native window over the same core as the terminal UI. Clicks and keys become te
 
 `--mode rpc` wrote a session only for `clone`: everything else was lost on exit. It now saves after each command, opens the session named by the usual flags, and resumes with tool calls and command output intact. One existing contract (`test_clone_creates_distinct_snapshots`) assumed turns after a clone were not saved; it now expects them in the clone, which is what Pi does, and still checks that a later clone leaves an earlier file alone.
 
+## Long conversations
+
+- After an automatic compaction the REPL and RPC modes kept the whole conversation, so **every later turn paid for another summary**. Print mode did the same on `--continue`. All modes now resume through `resume_context` (cli.blood), which drops what a checkpoint summarised.
+- RPC ignored `compaction.enabled = false`.
+- With compaction off, 1,000 RPC turns of 1.8 KB take 5.9 s, peak 50 MB, and leave a 4.0 MB session.
+
 ## Next
 
 1. TUI and CLI improvements.
