@@ -189,6 +189,29 @@ priv fn image_result(move bytes: Vec<u8>, sniffed: str, shown: str, ctx: Ctx) ->
     Result { text: note, image_data: std.enc.base64_str(data.view_of(), .Standard), image_mime: mime, details }
 }
 
+/// The most bytes of one image that are ever held. An image is the one thing `read` takes
+/// whole, so it needs a bound, and Pi has none. 256 MiB is far above any picture a model can
+/// be sent: an uncompressed 9000 by 9000 bitmap is smaller, as is every camera file, and the
+/// providers take a few megabytes. A sparse or runaway file with an image's first bytes is
+/// what the bound is for.
+const IMAGE_MAX_BYTES: u64 = 268435456
+
+/// Reads the rest of an image whose first bytes are in `head`. A file larger than `max` is not
+/// read on, whatever `size` said of it: the answer is a note in the form of Pi's other notes
+/// for an image it could not send.
+priv fn read_image(fd: std.os.Fd, move head: std.bytes.Bytes, size: u64, max: u64, mime: str, shown: str, ctx: Ctx) -> Result needs { std.sys.Fs } {
+    let too_large = "Read image file $shown [$mime]\n[Image omitted: file is larger than ${format_size(max)}.]"
+    if size > max || head.len() > max { return Result { text: too_large } }
+    loop {
+        let got = std.sys.Fs.read_some(fd, mut head) catch { std.sys.IoError { kind, .. } => return fail_text(node_error(kind, "read", "")) }
+        if got == 0 { break }
+        // The size can be unknown, as for a pipe, or grow under the read.
+        if head.len() > max { return Result { text: too_large } }
+        if std.tasks.scope_cancelled() { return fail_text("Operation aborted") }
+    }
+    image_result(move std.bytes.Bytes.into_vec(move head), mime, shown, ctx)
+}
+
 /// Pi `read`: a text file from `offset` for `limit` lines, cut at 2000 lines or 50KB with a
 /// notice that says how to go on; an image as an attachment. A read that worked also carries
 /// Pi's value for programs (`toReadOutput`): the text, or the image with the text as its note.
@@ -219,12 +242,8 @@ priv fn read_file(args: str, ctx: Ctx) -> Result needs { std.sys.Fs } {
     }
     let mime = sniff_image_mime(head.view_of())
     if !mime.is_empty() {
-        loop {
-            let got = std.sys.Fs.read_some(fd, mut head) catch { std.sys.IoError { kind, .. } => return fail_text(node_error(kind, "read", "")) }
-            if got == 0 { break }
-            if std.tasks.scope_cancelled() { return fail_text("Operation aborted") }
-        }
-        return image_result(move std.bytes.Bytes.into_vec(move head), mime, found.shown.clone(), ctx)
+        let size = std.sys.Fs.size(fd) catch { std.sys.IoError { .. } => 0 }
+        return read_image(fd, move head, size, IMAGE_MAX_BYTES, mime, found.shown.clone(), ctx)
     }
     let offset = arg_num(args.clone(), "offset")
     let limit = arg_num(args, "limit")
@@ -351,5 +370,34 @@ test "read: an image is known by its bytes, converted and shrunk like Pi" {
         assert wide.text.ends_with("]\n[Image: original 3000x2, displayed at 2000x1. Multiply coordinates by 1.50 to map to original image.]")
         assert sniff_image_mime(b"GIF89a") == "image/gif" && sniff_image_mime(b"RIFF\x00\x00\x00\x00WEBP") == "image/webp"
         assert sniff_image_mime(b"\xff\xd8\xff\xe0") == "image/jpeg" && sniff_image_mime(b"\xff\xd8\xff\xf7").is_empty()
+    }
+}
+
+test "read: no more of an image is held than the bound allows" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        // The first bytes of a PNG, then nothing but zeros: what a sparse file of that name holds.
+        let png: Vec<u8> = [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82]
+        std.Vec.resize_u8(mut png, 20000, 0)
+        assert sniff_image_mime(png.view_of()) == "image/png"
+        std.sys.Fs.write("/vast.png", png)?
+        let ctx = Ctx { cwd: "/" }
+        let note = "Read image file vast.png [image/png]\n[Image omitted: file is larger than 4.9KB.]"
+        // The size says it is too large: nothing more is read.
+        let fd = std.sys.Fs.open("/vast.png", .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let known = read_image(fd, move std.bytes.Bytes.new(), 20000, 5000, "image/png", "vast.png", ctx)
+        assert !known.is_error && known.text == note && known.image_data.is_empty()
+        // The size is not known, as for a pipe: the read stops once the bound is passed.
+        let unknown = read_image(fd, move std.bytes.Bytes.new(), 0, 5000, "image/png", "vast.png", ctx)
+        assert unknown.text == note && unknown.image_data.is_empty()
+        assert std.sys.Fs.size(fd)? == 20000
+        // Under the bound the file is read whole and handed on as an image.
+        let dot = image.Image { w: 2, h: 2, pixels: [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 9, 9, 9, 255] }
+        std.sys.Fs.write("/dot.png", image.png_encode(dot)?)?
+        let small = std.sys.Fs.open("/dot.png", .Read)?
+        defer std.sys.Fs.close_quiet(move small)
+        let whole = read_image(small, move std.bytes.Bytes.new(), 0, 5000, "image/png", "dot.png", ctx)
+        assert whole.text == "Read image file dot.png [image/png]" && !whole.image_data.is_empty()
+        assert format_size(IMAGE_MAX_BYTES) == "256.0MB"
     }
 }

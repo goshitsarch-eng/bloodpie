@@ -249,8 +249,12 @@ priv fn IgnoreFile.verdict(f: IgnoreFile, parts: Vec<str>, is_dir: bool) -> u8 {
     0
 }
 
+/// Ignore files and git's config are read whole, so only up to this size. A larger one, or
+/// one that is not a plain file, is not honoured.
+const IGNORE_FILE_MAX: u64 = 4194304
+
 priv fn read_ignore(path: str, above: Vec<str>, depth: u64) -> IgnoreFile needs { std.sys.Fs } {
-    let bytes = std.sys.Fs.read(path.clone()) catch { std.sys.IoError { .. } => return IgnoreFile {} }
+    let bytes = std.sys.Fs.read_regular_bounded(path.clone(), IGNORE_FILE_MAX) catch { std.sys.IoError { .. } => return IgnoreFile {} }
     parse_ignore(std.text.from_utf8_lossy(bytes.view_of()), above, depth)
 }
 
@@ -292,7 +296,7 @@ priv fn excludes_file(config: str, home: str) -> str {
 priv fn global_gitignore(home: str) -> IgnoreFile needs { std.sys.Fs } {
     if home.is_empty() { return IgnoreFile {} }
     for config in ["$home/.gitconfig", "$home/.config/git/config"] {
-        let bytes = std.sys.Fs.read(config.clone()) catch { std.sys.IoError { .. } => continue }
+        let bytes = std.sys.Fs.read_regular_bounded(config.clone(), IGNORE_FILE_MAX) catch { std.sys.IoError { .. } => continue }
         let named = excludes_file(std.text.from_utf8_lossy(bytes.view_of()), home)
         if !named.is_empty() { return read_ignore(named, [], 0) }
     }
@@ -336,6 +340,9 @@ priv struct Search {
     window_end: u64 = 0,
     last_file: str = "",
     cut_lines: bool = false,
+    /// The bounds on what one file's scan may hold; a test makes them small.
+    line_hold: u64 = GREP_LINE_HOLD,
+    before_room: u64 = GREP_BEFORE_BYTES,
 }
 
 /// Whether the walk leaves an entry out and, for a folder, everything in it. The order is
@@ -532,49 +539,256 @@ priv fn Search.report(mut s: Search, file: str, number: u64, text: str, is_match
     if s.limit_reached && !(in_window && number < s.window_end) { s.done = true }
 }
 
-/// Where a file's scan stands: the line number, the lines held back as context for a match
-/// that may follow, and how many lines after the last match are still owed.
-priv struct Scan { line: u64 = 0, before: Vec<(u64, str)> = [], after: u64 = 0 }
+/// ripgrep's read buffer. A file is looked over for NUL bytes a block at a time, as it is read.
+const GREP_BLOCK: u64 = 65536
+/// The most of one line that is held in memory. A longer line is searched a piece at a time.
+const GREP_LINE_HOLD: u64 = 4194304
+/// What of a line can ever be shown: Pi cuts a line at 500 UTF-16 units, at most 2000 bytes.
+const GREP_SHOW_BYTES: u64 = 2048
+/// The most memory given to the lines kept as context for a match that may follow.
+const GREP_BEFORE_BYTES: u64 = 16777216
+/// What one kept line costs beyond its text.
+const GREP_HELD_COST: u64 = 48
+/// How much of a piece of a long line is searched again with the next piece, so that a match
+/// lying across the two is found.
+const GREP_OVERLAP: u64 = 1024
 
-/// `grep`: one line of a file. Answers whether to stop reading the file.
-priv fn Search.scan_line(mut s: Search, mut scan: Scan, file: str, line: [u8], named: bool) -> bool {
-    scan.line += 1
-    let n = line.len()
-    // ripgrep gives up on a file it found by walking at its first NUL byte: it is not text.
-    if !named && std.bytes.find_byte(line, 0, n, 0) < n { return true }
-    let hit = if s.plain {
-        let needle: [u8] = s.needle
-        needle.len() == 0 || std.bytes.find(line, 0, n, needle) < n
-    } else {
-        regex.is_match_bytes(s.matcher, line)
+/// Whether the pattern is found in `piece`.
+priv fn Search.hits(s: Search, piece: [u8]) -> bool {
+    if !s.plain { return regex.is_match_bytes(s.matcher, piece) }
+    let needle: [u8] = s.needle
+    needle.len() == 0 || std.bytes.find(piece, 0, piece.len(), needle) < piece.len()
+}
+
+/// What of a line can be shown. Its start is enough, because Pi cuts a line at 500
+/// characters, so a long line is never turned into text whole.
+priv fn shown_text(line: [u8]) -> str {
+    if line.len() > GREP_SHOW_BYTES { return std.text.from_utf8_lossy(line[0..GREP_SHOW_BYTES]) }
+    line_text(line)
+}
+
+/// A line held back as context for a match that may follow: its number and what can be shown.
+priv struct Held { number: u64, text: str }
+
+/// Where a file's scan stands. Nothing in it grows with the size of the file.
+priv struct Scan {
+    line: u64 = 0,
+    before: std.VecDeque<Held>,
+    before_bytes: u64 = 0,
+    /// Lines after the last match that are still owed.
+    after: u64 = 0,
+    /// A line longer than is held: its start, for showing, and whether a piece of it matched.
+    long: bool = false,
+    long_hit: bool = false,
+    long_show: str = "",
+    /// Whether a NUL byte was seen, and where the first one is.
+    binary: bool = false,
+    nul_at: u64 = 0,
+    /// Matches of this file that were printed.
+    printed: u64 = 0,
+}
+
+/// Keeps a line as context for a match that may follow. The oldest lines are let go when
+/// there are more than the context asked for, or more than the memory set aside for them.
+priv fn Scan.hold(mut scan: Scan, context: u64, room: u64, move text: str) {
+    scan.before_bytes += text.len() + GREP_HELD_COST
+    scan.before.push_back(move Held { number: scan.line, text })
+    while scan.before.len() > context || scan.before_bytes > room {
+        let .Some(old) = scan.before.pop_front() else { break }
+        scan.before_bytes -= old.text.len() + GREP_HELD_COST
     }
+}
+
+/// Forgets what was noted about a long line, once the line has ended.
+priv fn Scan.end_line(mut scan: Scan) {
+    scan.long = false
+    scan.long_hit = false
+    scan.long_show = ""
+}
+
+/// `grep`: the end of a line of text. `line` is the line, or the last piece of a long one.
+/// Answers whether to stop reading the file.
+priv fn Search.scan_line(mut s: Search, mut scan: Scan, file: str, line: [u8]) -> bool {
+    scan.line += 1
+    let hit = scan.long_hit || s.hits(line)
+    // Most lines are neither a match nor context, and are never turned into text.
+    let wanted = hit || scan.after > 0 || s.context > 0
+    let text = if !wanted { "" } else if scan.long { scan.long_show.clone() } else { shown_text(line) }
+    scan.end_line()
     if hit {
-        for i in 0..scan.before.len() { s.report(file, scan.before[i].0, scan.before[i].1, false) }
-        scan.before.clear()
-        s.report(file, scan.line, line_text(line), true)
+        loop {
+            let .Some(held) = scan.before.pop_front() else { break }
+            s.report(file, held.number, held.text, false)
+        }
+        scan.before_bytes = 0
+        if !s.limit_hit && !s.done { scan.printed += 1 }
+        s.report(file, scan.line, text, true)
         scan.after = s.context
     } else if scan.after > 0 {
-        s.report(file, scan.line, line_text(line), false)
+        s.report(file, scan.line, text, false)
         scan.after -= 1
     } else if s.context > 0 {
-        if scan.before.len() >= s.context { let _old = try scan.before.remove(0) }
-        scan.before.push((scan.line, line_text(line)))
+        scan.hold(s.context, s.before_room, move text)
     }
     s.done
 }
 
-/// `grep`: reads one file a block at a time, so its size does not matter. `named` says the
-/// caller pointed at this very file, which is then searched even if it holds NUL bytes.
+/// A copy of the last `keep` bytes of `piece`.
+priv fn end_of(piece: [u8], keep: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(piece[piece.len() - keep..piece.len()])
+    out
+}
+
+/// `grep`: adds bytes to the line being gathered in `rest`. No more than `line_hold` bytes of
+/// one line are ever held. When a line is longer, the piece gathered so far is searched and
+/// let go but for its end, which is searched again with the next piece; the line matches if
+/// any piece does. So in such a line a match longer than the part searched twice can be
+/// missed where two pieces meet, and `^` and `$` also hold at the ends of a piece.
+priv fn Search.gather(s: Search, mut scan: Scan, mut rest: std.bytes.Bytes, bytes: [u8]) {
+    let hold = if s.line_hold < 2 { 2 } else { s.line_hold }
+    let n = bytes.len()
+    let at: u64 = 0
+    while at < n {
+        if rest.len() >= hold {
+            if !scan.long {
+                scan.long = true
+                scan.long_show = shown_text(rest.view_of())
+            }
+            if !scan.long_hit { scan.long_hit = s.hits(rest.view_of()) }
+            let tail = end_of(rest.view_of(), if hold / 2 < GREP_OVERLAP { hold / 2 } else { GREP_OVERLAP })
+            rest.clear()
+            rest.push_bytes(tail.view_of())
+        }
+        let room = hold - rest.len()
+        let take = if n - at < room { n - at } else { room }
+        rest.push_bytes(bytes[at..at + take])
+        at += take
+    }
+}
+
+/// `grep`: a block of text. Answers whether to stop reading the file.
+priv fn Search.scan_text(mut s: Search, mut scan: Scan, mut rest: std.bytes.Bytes, file: str, bytes: [u8]) -> bool {
+    let n = bytes.len()
+    let at: u64 = 0
+    while at < n {
+        let nl = std.bytes.find_byte(bytes, at, n, '\n')
+        if nl == n {
+            s.gather(mut scan, mut rest, bytes[at..n])
+            break
+        }
+        let stop = false
+        if rest.len() == 0 && !scan.long && nl - at <= s.line_hold {
+            stop = s.scan_line(mut scan, file, bytes[at..nl])
+        } else {
+            s.gather(mut scan, mut rest, bytes[at..nl])
+            stop = s.scan_line(mut scan, file, rest.view_of())
+            rest.clear()
+        }
+        if stop { return true }
+        at = nl + 1
+    }
+    false
+}
+
+/// `grep`: the end of a text file, whose last line may have no newline.
+priv fn Search.end_text(mut s: Search, mut scan: Scan, mut rest: std.bytes.Bytes, file: str) {
+    if rest.len() == 0 && !scan.long { return }
+    let _stop = s.scan_line(mut scan, file, rest.view_of())
+    rest.clear()
+}
+
+/// `grep`: the end of a line of a file with NUL bytes. Answers whether it matched.
+priv fn Search.binary_line(s: Search, mut scan: Scan, line: [u8]) -> bool {
+    let hit = scan.long_hit || s.hits(line)
+    scan.end_line()
+    hit
+}
+
+/// `grep`: says, in ripgrep's words, that a file with NUL bytes matches. It is one more match.
+priv fn Search.binary_match(mut s: Search, file: str, nul_at: u64) {
+    if s.done { return }
+    if s.limit_hit {
+        s.limit_reached = true
+        s.done = true
+        return
+    }
+    s.keep("$file: binary file matches (found \"\\0\" byte around offset $nul_at)")
+    s.match_count += 1
+}
+
+/// `grep`: a block of a file that holds NUL bytes and that the caller named. ripgrep reads
+/// such a file with every NUL taken for a line end, which keeps its lines short, prints none
+/// of them, and at the first match says that a binary file matches. `zeros` is a block of
+/// NUL bytes, to measure a run of them at once. Answers whether to stop reading the file.
+priv fn Search.scan_binary(mut s: Search, mut scan: Scan, mut rest: std.bytes.Bytes, file: str, bytes: [u8], zeros: [u8]) -> bool {
+    let n = bytes.len()
+    let at: u64 = 0
+    while at < n {
+        if bytes[at] == 0 {
+            // The first NUL of a run ends the line gathered so far; the others are empty lines.
+            let span = if n - at < zeros.len() { n - at } else { zeros.len() }
+            let run = std.bytes.common_prefix_len(bytes[at..at + span], zeros[0..span])
+            let pending = rest.len() > 0 || scan.long
+            let hit = pending && s.binary_line(mut scan, rest.view_of())
+            rest.clear()
+            if !hit && (!pending || run > 1) { hit = s.hits(zeros[0..0]) }
+            if hit {
+                s.binary_match(file, scan.nul_at)
+                return true
+            }
+            at += run
+            continue
+        }
+        let nul = std.bytes.find_byte(bytes, at, n, 0)
+        while at < nul {
+            let nl = std.bytes.find_byte(bytes, at, nul, '\n')
+            if nl == nul {
+                s.gather(mut scan, mut rest, bytes[at..nul])
+                at = nul
+                break
+            }
+            let hit = false
+            if rest.len() == 0 && !scan.long && nl - at <= s.line_hold {
+                hit = s.binary_line(mut scan, bytes[at..nl])
+            } else {
+                s.gather(mut scan, mut rest, bytes[at..nl])
+                hit = s.binary_line(mut scan, rest.view_of())
+                rest.clear()
+            }
+            if hit {
+                s.binary_match(file, scan.nul_at)
+                return true
+            }
+            at = nl + 1
+        }
+    }
+    false
+}
+
+/// `grep`: reads one file a block at a time, so that neither its size nor the length of its
+/// lines decides how much memory the search takes. `named` says the caller pointed at this
+/// very file. Binary files are handled as ripgrep handles them. One found by walking is
+/// given up at its first NUL byte; if lines of it were already printed, ripgrep's warning
+/// follows them. One that was named is read to its end or to its first match.
 priv fn Search.grep_file(mut s: Search, path: str, shown: str, named: bool) needs { std.sys.Fs } {
     let fd = std.sys.Fs.open(path.clone(), .Read) catch { std.sys.IoError { .. } => return }
     defer std.sys.Fs.close_quiet(move fd)
-    let scan = Scan {}
+    let scan = Scan { before: std.VecDeque.new() }
     let block = std.bytes.Bytes.new()
     let rest = std.bytes.Bytes.new()
+    let zeros: Vec<u8> = []
+    let offset: u64 = 0
     loop {
         block.clear()
-        let got = std.sys.Fs.read_some(fd, mut block) catch { std.sys.IoError { .. } => 0 }
-        if got == 0 { break }
+        let ended = false
+        while block.len() < GREP_BLOCK {
+            let got = std.sys.Fs.read_some(fd, mut block) catch { std.sys.IoError { .. } => 0 }
+            if got == 0 {
+                ended = true
+                break
+            }
+        }
         if std.tasks.scope_cancelled() {
             s.aborted = true
             s.done = true
@@ -582,26 +796,40 @@ priv fn Search.grep_file(mut s: Search, path: str, shown: str, named: bool) need
         }
         let bytes = block.view_of()
         let n = bytes.len()
-        let at: u64 = 0
-        while at < n {
-            let nl = std.bytes.find_byte(bytes, at, n, '\n')
-            if nl == n {
-                rest.push_bytes(bytes[at..n])
-                break
+        if !scan.binary {
+            let nul = std.bytes.find_byte(bytes, 0, n, 0)
+            if nul < n {
+                scan.binary = true
+                scan.nul_at = offset + nul
+                if !named {
+                    if s.scan_text(mut scan, mut rest, shown, bytes[0..nul]) { return }
+                    s.end_text(mut scan, mut rest, shown)
+                    if scan.printed > 0 && !s.done {
+                        s.keep("$shown: WARNING: stopped searching binary file after match (found \"\\0\" byte around offset ${scan.nul_at})")
+                    }
+                    return
+                }
+                // From here on nothing of this file is printed but the word that it matches.
+                scan.after = 0
+                scan.before.clear()
+                scan.before_bytes = 0
+                zeros = std.Vec.zeroed_u8(GREP_BLOCK)
             }
-            let stop = false
-            if rest.len() > 0 {
-                rest.push_bytes(bytes[at..nl])
-                stop = s.scan_line(mut scan, shown, rest.view_of(), named)
-                rest.clear()
-            } else {
-                stop = s.scan_line(mut scan, shown, bytes[at..nl], named)
-            }
-            if stop { return }
-            at = nl + 1
         }
+        let stop = if scan.binary {
+            s.scan_binary(mut scan, mut rest, shown, bytes, zeros.view_of())
+        } else {
+            s.scan_text(mut scan, mut rest, shown, bytes)
+        }
+        if stop { return }
+        if ended { break }
+        offset += n
     }
-    if rest.len() > 0 { let _stop = s.scan_line(mut scan, shown, rest.view_of(), named) }
+    if !scan.binary {
+        s.end_text(mut scan, mut rest, shown)
+    } else if (rest.len() > 0 || scan.long) && s.binary_line(mut scan, rest.view_of()) {
+        s.binary_match(shown, scan.nul_at)
+    }
 }
 
 /// Whether a character means something to a regex.
@@ -872,10 +1100,79 @@ test "grep: paths, context, options and limits as Pi prints them" {
         let wide = execute("grep", "{\"pattern\":\"needle\",\"path\":\"wide.txt\"}", "/p")?
         assert wide.text.ends_with("... [truncated]\n\n[Some lines truncated to 500 chars. Use read tool to see full lines]")
         assert wide.details == "{\"linesTruncated\":true}"
-        // A file with NUL bytes is not text: skipped in a walk, searched when named.
-        std.sys.Fs.write("/p/blob.bin", [0, 1, 2, 110, 101, 101, 100, 108, 101, 10])?
-        assert execute("grep", "{\"pattern\":\"needle\",\"glob\":\"*.bin\"}", "/p")?.text == "No matches found"
-        assert execute("grep", "{\"pattern\":\"needle\",\"path\":\"blob.bin\"}", "/p")?.text.starts_with("blob.bin:1: ")
+    }
+}
+
+test "grep: a file with NUL bytes is binary, as ripgrep has it" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/b")?
+        // Found by walking: given up at the first NUL byte, and nothing is said.
+        std.sys.Fs.write("/b/blob.bin", [0, 1, 2, 110, 101, 101, 100, 108, 101, 10])?
+        assert execute("grep", "{\"pattern\":\"needle\"}", "/b")?.text == "No matches found"
+        // Named: read on, and at a match ripgrep says that it matches and where the NUL was.
+        let named = execute("grep", "{\"pattern\":\"needle\",\"path\":\"blob.bin\"}", "/b")?
+        assert !named.is_error && named.text == "blob.bin: binary file matches (found \"\\0\" byte around offset 0)"
+        assert execute("grep", "{\"pattern\":\"absent\",\"path\":\"blob.bin\"}", "/b")?.text == "No matches found"
+        // Every NUL counts as a line end, so an empty line is found among them.
+        std.sys.Fs.write("/b/zeros.bin", [0, 0, 0, 0])?
+        assert execute("grep", "{\"pattern\":\"^$$\",\"path\":\"zeros.bin\"}", "/b")?.text == "zeros.bin: binary file matches (found \"\\0\" byte around offset 0)"
+        assert execute("grep", "{\"pattern\":\"x\",\"path\":\"zeros.bin\"}", "/b")?.text == "No matches found"
+        // Found by walking, with text before the NUL: that text is searched, to the very byte,
+        // and ripgrep's warning follows the lines it printed.
+        std.sys.write_text("/b/mixed.dat", "needle first\nmore needle\u{0}needle after\n")?
+        let mixed = execute("grep", "{\"pattern\":\"needle\",\"glob\":\"mixed.dat\"}", "/b")?
+        assert mixed.text == "mixed.dat:1: needle first\nmixed.dat:2: more needle\nmixed.dat: WARNING: stopped searching binary file after match (found \"\\0\" byte around offset 24)"
+        // Named, with the NUL beyond the first block: lines before it are printed as text.
+        let late = "needle top\n"
+        for _ in 0..10000 { late.push("filler\n") }
+        late.push("\u{0}needle\n")
+        std.sys.write_text("/b/late.dat", late)?
+        let split = execute("grep", "{\"pattern\":\"needle\",\"path\":\"late.dat\"}", "/b")?
+        assert split.text == "late.dat:1: needle top\nlate.dat: binary file matches (found \"\\0\" byte around offset 70011)"
+    }
+}
+
+/// One file searched with the bounds a test asks for; the rows that were kept.
+priv fn grep_bounded(path: str, pattern: str, context: u64, line_hold: u64, before_room: u64) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let matcher = regex.Matcher.compile(pattern, regex.CompileOptions { budget: .Runtime }) catch {
+        regex.Refused { .. } => fail std.sys.io(std.sys.IoKind.Invalid, "pattern"),
+    }
+    let s = Search { listing: false, limit: 100, matcher, context, line_hold, before_room }
+    s.grep_file(path, "f", true)
+    s.rows.clone()
+}
+
+test "grep: no more of a file is held than the bounds allow" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/l")?
+        // A line longer than is held is searched a piece at a time, and shown by its start.
+        std.sys.write_text("/l/long.txt", "${std.text.repeat("a", 40)}needle tail\nshort\nneedle\n")?
+        let pieces = grep_bounded("/l/long.txt", "needle", 0, 16, 1000)?
+        assert pieces.len() == 2 && pieces[0] == "f:1: aaaaaaaaaaaaaaaa" && pieces[1] == "f:3: needle"
+        // The end of a piece is searched again with the next one: a match across two is found.
+        std.sys.write_text("/l/across.txt", "${std.text.repeat("b", 13)}needle${std.text.repeat("b", 30)}\nneedle\n")?
+        let across = grep_bounded("/l/across.txt", "needle", 0, 16, 1000)?
+        assert across.len() == 2 && across[0] == "f:1: bbbbbbbbbbbbbnee" && across[1] == "f:2: needle"
+        let none = grep_bounded("/l/across.txt", "absent", 0, 16, 1000)?
+        assert none.is_empty()
+        // With all the room a real file needs, the line is searched and shown whole.
+        assert execute("grep", "{\"pattern\":\"needle tail$$\",\"path\":\"long.txt\"}", "/l")?.text == "long.txt:1: ${std.text.repeat("a", 40)}needle tail"
+        // The lines kept as context before a match are let go, oldest first, when they take
+        // more than the memory set aside for them.
+        let body = ""
+        for i in 1..21 { body.push("line $i\n") }
+        body.push("needle\n")
+        std.sys.write_text("/l/ctx.txt", body)?
+        let few = grep_bounded("/l/ctx.txt", "needle", 100, 4096, 170)?
+        assert few.len() == 4 && few[0] == "f-18- line 18" && few[3] == "f:21: needle"
+        let all = execute("grep", "{\"pattern\":\"needle\",\"path\":\"ctx.txt\",\"context\":100}", "/l")?
+        assert all.text.starts_with("ctx.txt-1- line 1\nctx.txt-2- line 2\n") && all.text.ends_with("ctx.txt-20- line 20\nctx.txt:21: needle")
+        // An ignore file is read whole, so only up to 4 MiB: a larger one is not honoured.
+        std.sys.Fs.make_dir_all("/l/.git")?
+        std.sys.write_text("/l/.gitignore", "ctx.txt\n")?
+        assert execute("find", "{\"pattern\":\"ctx*\"}", "/l")?.text == "No files found matching pattern"
+        std.sys.write_text("/l/.gitignore", "ctx.txt\n#${std.text.repeat("#", 4194304)}\n")?
+        assert execute("find", "{\"pattern\":\"ctx*\"}", "/l")?.text == "ctx.txt"
     }
 }
 

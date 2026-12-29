@@ -5,10 +5,17 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 
 
 BINARY = Path(sys.argv[1] if len(sys.argv) > 1 else './bloodpie').resolve()
+# How far above a trivial call a tool may take the program's peak memory, whatever the size
+# of the file it is given: the files in these checks are 200 MB to 1 GiB. A file read a block
+# at a time adds well under a megabyte. grep with a context keeps the lines before a possible
+# match, up to 16 MiB of them, which measures about 20 MB.
+GROWTH = 16 << 20
+CONTEXT_GROWTH = 48 << 20
 
 
 class Contracts(unittest.TestCase):
@@ -24,6 +31,32 @@ class Contracts(unittest.TestCase):
             env={'HOME': str(self.home), 'PWD': str(cwd), 'PATH': '/usr/bin:/bin',
                  'PI_OFFLINE': '1', 'BLOODPIE_HTTP': '0'},
             timeout=15, capture_output=True, text=True, check=check)
+
+    def measure(self, *args):
+        """Runs the program to its end. Answers its output and its peak resident memory in bytes."""
+        with tempfile.TemporaryFile() as out:
+            proc = subprocess.Popen(
+                [BINARY, '--echo', *args], cwd=self.home, stdin=subprocess.DEVNULL, stdout=out,
+                stderr=subprocess.DEVNULL,
+                env={'HOME': str(self.home), 'PWD': str(self.home), 'PATH': '/usr/bin:/bin',
+                     'PI_OFFLINE': '1', 'BLOODPIE_HTTP': '0'})
+            watchdog = threading.Timer(120, proc.kill)
+            watchdog.start()
+            try:
+                _, status, usage = os.wait4(proc.pid, 0)
+            finally:
+                watchdog.cancel()
+            proc.returncode = os.WEXITSTATUS(status) if os.WIFEXITED(status) else -os.WTERMSIG(status)
+            self.assertEqual(proc.returncode, 0)
+            out.seek(0)
+            text = out.read().decode()
+        # Linux reports kilobytes, macOS bytes.
+        return text, usage.ru_maxrss * (1 if sys.platform == 'darwin' else 1024)
+
+    def baseline(self):
+        """The peak memory of a call that reads six bytes, measured the same way."""
+        (self.home / 'small.txt').write_text('small\n')
+        return self.measure('--no-session', '-p', 'tool:read small.txt')[1]
 
     def rpc(self, *commands, flags=()):
         stdin = ''.join(json.dumps(cmd) + '\n' for cmd in commands)
@@ -302,25 +335,82 @@ class Contracts(unittest.TestCase):
             self.assertEqual(saved[provider]['key'], 'fixture-' + provider)
 
     def test_read_large_sparse_file_is_bounded(self):
+        base = self.baseline()
         with (self.home / 'huge.txt').open('wb') as f:
-            f.truncate(64 * 1024 * 1024)
-        r = self.invoke('--no-session', '-p', 'tool:read huge.txt')
-        self.assertIn('4 MiB', r.stdout)
+            f.truncate(1 << 30)
+        out, peak = self.measure('--no-session', '-p', 'tool:read huge.txt')
+        # Pi's words for a first line too long to show; the file is read through, not held.
+        self.assertIn("[Line 1 is 1024.0MB, exceeds 50.0KB limit. "
+                      "Use bash: sed -n '1p' huge.txt | head -c 51200]", out)
+        self.assertLess(peak - base, GROWTH)
 
     def test_large_image_and_grep_limits(self):
-        for name in ('large.png', 'large.txt'):
-            with (self.home / name).open('wb') as f:
-                f.truncate(64 << 20)
-        image = self.invoke('--no-session', '-p', 'tool:read large.png')
-        self.assertIn('8 MiB', image.stdout)
-        args = dict(pattern='needle', path='large.txt')
-        result = self.invoke('--no-session', '--tools', '+grep', '-p', 'tool:call grep ' + json.dumps(args))
-        self.assertIn('skipped 1', result.stdout)
+        base = self.baseline()
+        # A file that begins as a PNG does and is larger than one image may be: not read on.
+        with (self.home / 'large.png').open('wb') as f:
+            f.write(b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR')
+            f.truncate(1 << 30)
+        out, peak = self.measure('--no-session', '-p', 'tool:read large.png')
+        self.assertIn('Read image file large.png [image/png]\n'
+                      '[Image omitted: file is larger than 256.0MB.]', out)
+        self.assertLess(peak - base, GROWTH)
+
+        def grep(**args):
+            return self.measure('--no-session', '--tools', '+grep', '-p', 'tool:call grep ' + json.dumps(args))
+
+        # A named file of NUL bytes is searched to its end without being held.
+        with (self.home / 'large.txt').open('wb') as f:
+            f.truncate(1 << 30)
+        out, peak = grep(pattern='needle', path='large.txt')
+        self.assertIn('No matches found', out)
+        self.assertLess(peak - base, GROWTH)
+        # A match in it: ripgrep's words for a binary file that matches.
+        with (self.home / 'large.txt').open('r+b') as f:
+            f.seek((1 << 30) - 7)
+            f.write(b'needle\n')
+        out, peak = grep(pattern='needle', path='large.txt')
+        self.assertIn('large.txt: binary file matches (found "\\0" byte around offset 0)', out)
+        self.assertLess(peak - base, GROWTH)
+        # Found by walking, such a file is given up at its first NUL byte.
+        out, peak = grep(pattern='needle')
+        self.assertIn('No matches found', out)
+        self.assertLess(peak - base, GROWTH)
+        # A long file of text with a context that asks for all of it: the lines kept
+        # before a match are bounded too. Written a block at a time, so that this
+        # process stays small and its own size does not show in the measurement.
+        block = (b'x' * 47 + b'\n') * 16384
+        with (self.home / 'lines.txt').open('wb') as f:
+            for _ in range(256):
+                f.write(block)
+            f.write(b'needle\n')
+        out, peak = grep(pattern='needle', path='lines.txt', literal=True, context=1000000000)
+        self.assertIn('tool-result: lines.txt-', out)
+        self.assertIn('\n\n[50.0KB limit reached]', out)
+        self.assertLess(len(out), 60000)
+        self.assertLess(peak - base, CONTEXT_GROWTH)
+        # Without a context nothing is kept, and the match on the last line is found.
+        out, peak = grep(pattern='needle', path='lines.txt')
+        self.assertIn('tool-result: lines.txt:4194305: needle\n', out)
+        self.assertLess(peak - base, GROWTH)
+        # One line of 128 MiB with the match at its very end: searched a piece at a time.
+        (self.home / 'lines.txt').unlink()
+        block = b'y' * (1 << 20)
+        with (self.home / 'oneline.txt').open('wb') as f:
+            for _ in range(128):
+                f.write(block)
+            f.write(b'needle')
+        out, peak = grep(pattern='needle$', path='oneline.txt')
+        self.assertIn('tool-result: oneline.txt:1: yyyyyyyy', out)
+        self.assertIn('... [truncated]\n\n[Some lines truncated to 500 chars. Use read tool to see full lines]', out)
+        self.assertLess(peak - base, GROWTH)
+        (self.home / 'oneline.txt').unlink()
+        # More output than fits: Pi's notices, and no more than Pi's 50KB of rows.
         (self.home / 'large.txt').write_text(('needle' + 'z' * 2048 + '\n') * 150)
-        args['context'] = 100000
-        result = self.invoke('--no-session', '--tools', '+grep', '-p', 'tool:call grep ' + json.dumps(args))
-        self.assertIn('grep truncated', result.stdout)
-        self.assertLess(len(result.stdout), 270000)
+        out, peak = grep(pattern='needle', path='large.txt', context=100000)
+        self.assertIn('[100 matches limit reached. Use limit=200 for more, or refine pattern. '
+                      '50.0KB limit reached. '
+                      'Some lines truncated to 500 chars. Use read tool to see full lines]', out)
+        self.assertLess(len(out), 60000)
 
     def test_no_mcp_prevents_server_startup(self):
         root = self.home / '.bloodpie/agent'
