@@ -138,7 +138,8 @@ def run(binary, home, count, track_mouse=False):
             if select.select([master], [], [], .01)[0]:
                 os.read(master, 65536)
         os.write(master, b"\x1b")
-        wait_for_reply(master, sessions, b'bash: cancelled')
+        # Pi's mark for a command that was stopped: "(cancelled)" under what it printed.
+        wait_for_reply(master, sessions, b'(cancelled)')
         # The programs the shell started go with it.
         left = subprocess.run(["pgrep", "-f", "sleep 41[.]25"], capture_output=True, text=True).stdout.split()
         assert not left, f"still running after Escape: {left}"

@@ -619,7 +619,7 @@ priv fn run_bash(args: str, ctx: Ctx) -> Result needs { std.sys.Fs, std.sys.Proc
     let cut = out.snapshot(true)
     if !end.failed.is_empty() { return fail_text(end.failed.clone()) }
     if end.aborted {
-        return Result { text: with_status(out.answer(cut, "").0, "Command aborted"), is_error: true, exit_code: -1, truncated: cut.truncated, full_output_path: out.saved.path.clone() }
+        return Result { text: with_status(out.answer(cut, "").0, "Command aborted"), is_error: true, exit_code: -1, truncated: cut.truncated, full_output_path: out.saved.path.clone(), cancelled: true }
     }
     if end.timed_out {
         let status = "Command timed out after ${js_seconds(timeout ?? 0.0)} seconds"
@@ -682,7 +682,7 @@ priv fn run_user_bash(command: str, ctx: Ctx) -> Result needs { std.sys.Fs, std.
         if !text.is_empty() && !text.ends_with("\n") { text.push("\n") }
         text.push(note)
     }
-    Result { text, raw: output, is_error: end.aborted || end.code != 0, exit_code: if end.aborted { -1 } else { end.code }, truncated, full_output_path: out.saved.path.clone() }
+    Result { text, raw: output, is_error: end.aborted || end.code != 0, exit_code: if end.aborted { -1 } else { end.code }, truncated, full_output_path: out.saved.path.clone(), cancelled: end.aborted }
 }
 
 /// Collects events, for tests.
@@ -739,6 +739,70 @@ test "bash: timeouts, and a background program that is neither waited for nor ki
         assert noisy.is_error && noisy.text.contains("started\n") && noisy.text.contains("tick\n")
         assert noisy.text.contains("\n\nCommand timed out after 0.5 seconds. The shell exited with code 0 after ")
         assert noisy.text.ends_with(" seconds, but background processes it started kept writing output until the timeout.")
+    }
+}
+
+test "bash: a cancelled command is killed and says so" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, bloodpie.ai.NoDeltas } {
+        let dir = std.test.TempDir.with_prefix("bloodpie-bash")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let ctx = Ctx { cwd: dir.path(), tmp_dir: dir.path() }
+        let began = std.sys.Clock.now()
+        let text = ""
+        scope {
+            let control = std.tasks.scope_token()
+            scope {
+                // A second command waits until the first has begun; then the turn is cancelled.
+                let watcher = fork {
+                    let _seen = run("bash", "{\"command\":\"while [ ! -e begun ]; do sleep 0.05; done\"}", ctx) catch { std.sys.IoError { .. } => fail_text("io") }
+                    control.cancel()
+                }
+                let r = run("bash", "{\"command\":\"echo begun; touch begun; sleep 30; echo never\"}", ctx) catch { std.sys.IoError { .. } => fail_text("io") }
+                text = if r.cancelled && r.is_error { r.text.clone() } else { "not cancelled: ${r.text}" }
+                std.tasks.Task.join_ok(move watcher); ()
+            }
+        }
+        assert text == "begun\n\n\nCommand aborted"
+        let shown = ""
+        scope {
+            let control = std.tasks.scope_token()
+            scope {
+                let watcher = fork {
+                    let _seen = run("bash", "{\"command\":\"while [ ! -e begun2 ]; do sleep 0.05; done\"}", ctx) catch { std.sys.IoError { .. } => fail_text("io") }
+                    control.cancel()
+                }
+                let u = user_bash("echo begun; touch begun2; sleep 30; echo never", dir.path(), "sh")
+                shown = if u.cancelled && u.exit_code == -1 { u.text.clone() } else { "not cancelled: ${u.text}" }
+                std.tasks.Task.join_ok(move watcher); ()
+            }
+        }
+        assert shown == "begun\n(cancelled)"
+        // Neither command was waited for.
+        assert std.sys.Clock.now() - began < 20_000_000_000
+    }
+}
+
+test "bash: the agent's bin folder is on the PATH of every command" {
+    assert bin_path_line("").is_empty()
+    assert bin_path_line("/a/it's") == "case \":$$PATH:\" in *':/a/it'\\''s/bin:'*) ;; *) PATH='/a/it'\\''s/bin'$${PATH:+:$$PATH}; export PATH ;; esac"
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, bloodpie.ai.NoDeltas } {
+        let dir = std.test.TempDir.with_prefix("bloodpie-bash")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = "${dir.path()}/agent root"
+        std.sys.Fs.make_dir_all("$root/bin")?
+        std.sys.write_text("$root/settings.json", "{\"shellCommandPrefix\":\"export GREETING=hello\"}")?
+        std.sys.write_text("$root/bin/helper", "#!/bin/sh\necho from-bin $$GREETING\n")?
+        let prefix = shell_prefix_in(root)
+        assert prefix == "${bin_path_line(root)}\nexport GREETING=hello"
+        let ctx = Ctx { cwd: dir.path(), cmd_prefix: prefix.clone() }
+        // The helper is found by name alone, and the configured prefix still applies.
+        let found = run("bash", "{\"command\":\"chmod +x 'agent root/bin/helper' && helper\"}", ctx)?
+        assert found.text == "from-bin hello\n"
+        // A folder that is on the PATH already is not put there twice.
+        let once = run("bash", "{\"command\":\"echo $$PATH\"}", Ctx { cwd: dir.path(), cmd_prefix: "${bin_path_line(root)}\n${bin_path_line(root)}" })?
+        assert std.text.count(once.text, "$root/bin") == 1 && once.text.starts_with("$root/bin:")
+        let shown = user_bash("helper", dir.path(), "sh", prefix)
+        assert shown.raw == "from-bin hello\n"
     }
 }
 
