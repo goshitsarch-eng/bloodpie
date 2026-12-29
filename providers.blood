@@ -1136,12 +1136,13 @@ fn url_encode(v: str) -> str {
 }
 
 /// Pre-load provider keys at startup (env, then auth.json) so the shareable
-/// Http layer never touches Env/Fs inside worker tasks.
-pub fn load_keys(include_stored: bool = true) -> Vec<(str, str)> needs { std.sys.Env, std.sys.Fs, std.sys.Process, http.Client, std.sys.Clock } {
+/// Http layer never touches Env/Fs inside worker tasks. When `offline` is true,
+/// skips network upkeep (Google AI Ultra refresh, Radius catalog refresh).
+pub fn load_keys(include_stored: bool = true, offline: bool = false) -> Vec<(str, str)> needs { std.sys.Env, std.sys.Fs, std.sys.Process, http.Client, std.sys.Clock } {
     let out: Vec<(str, str)> = []
     let home = std.sys.Env.var("HOME") ?? ""
     let stored_root = bloodpie.config.agent_root(home.clone())
-    start_upkeep(stored_root.clone())
+    if !offline { start_upkeep(stored_root.clone()) }
     let ultra_secret = std.sys.Env.var("BLOODPIE_GOOGLE_ULTRA_CLIENT_SECRET") ?? ""
     let ultra_id = std.sys.Env.var("BLOODPIE_GOOGLE_ULTRA_CLIENT_ID") ?? ""
     if !ultra_secret.is_empty() { out.push(move (ULTRA_CLIENT.clone(), "$ultra_id|$ultra_secret".clone())) }
@@ -1550,9 +1551,21 @@ fn request_keys(keys: Vec<(str, str)>, root: str, model: bloodpie.ai.Model, opts
 
 /// After a 401: renew the account token once (saved, under the store's
 /// lock) and return the new one, or "" when there is nothing to renew.
-fn renewed_after_401(keys: Vec<(str, str)>, root: str, model: bloodpie.ai.Model, opts: bloodpie.ai.Options) -> str needs { std.sys.Fs, std.sys.Clock, http.Client } fails { bloodpie.ai.ProviderError } {
+fn renewed_after_401(keys: Vec<(str, str)>, root: str, model: bloodpie.ai.Model, opts: bloodpie.ai.Options) -> str needs { std.sys.Fs, std.sys.Clock, http.Client, std.sys.Process } fails { bloodpie.ai.ProviderError } {
     if root.is_empty() || !opts.api_key.is_empty() { return "" }
-    let used = resolve_key(keys, model.clone(), opts)
+    let used = resolve_key(keys.clone(), model.clone(), opts)
+    if model.provider == "google-ai-ultra" {
+        let client = raw_key(keys, ULTRA_CLIENT)
+        let cut = client.find("|") ?? client.len()
+        let secret = if cut < client.len() { client[cut + 1..client.len()].clone() } else { "" }
+        let ultra = bloodpie.signin.renew_ultra_with(root, client[0..cut].clone(), secret, true) catch {
+            bloodpie.signin.SigninError { message } => fail bloodpie.ai.ProviderError { message: "OAuth refresh failed for google-ai-ultra: $message. Sign in again with /login google-ai-ultra" },
+        }
+        return match ultra {
+            .Some(cred) => if cred.access == used || cred.access.is_empty() { "" } else { cred.access.clone() },
+            .None => "",
+        }
+    }
     let renewed = bloodpie.signin.renew_if_due(root, model.provider.clone(), true) catch {
         bloodpie.signin.SigninError { message } => fail bloodpie.ai.ProviderError { message },
     }
@@ -2281,7 +2294,7 @@ pub fn transform_messages(move messages: Vec<bloodpie.ai.Message>, model: bloodp
     out
 }
 
-fn build_request(keys: Vec<(str, str)>, model: bloodpie.ai.Model, system: str, messages_in: Vec<bloodpie.ai.Message>, tools: Vec<bloodpie.ai.ToolDecl>, opts: bloodpie.ai.Options, streaming: bool, amzdate: str = "", datestamp: str = "", timeout_ms: u64 = 3600000, idle_ms: u64 = 0, retention: str = "") -> http.ClientRequest needs { std.sys.Clock } fails { bloodpie.ai.ProviderError } {
+fn build_request(keys: Vec<(str, str)>, model: bloodpie.ai.Model, system: str, messages_in: Vec<bloodpie.ai.Message>, tools: Vec<bloodpie.ai.ToolDecl>, opts: bloodpie.ai.Options, streaming: bool, amzdate: str = "", datestamp: str = "", timeout_ms: u64 = 3600000, idle_ms: u64 = 0, retention: str = "", headers_ms: u64 = 0) -> http.ClientRequest needs { std.sys.Clock } fails { bloodpie.ai.ProviderError } {
     let identity = bloodpie.identity.headers(model.clone(), opts.clone())
     let messages = bloodpie.modelsfile.shape_messages(transform_messages(messages_in.clone(), model.clone()), model)
     if model.provider == "azure" && model.base_url.is_empty() { fail bloodpie.ai.ProviderError { message: "Azure OpenAI base URL is required. Set AZURE_OPENAI_BASE_URL or AZURE_OPENAI_RESOURCE_NAME, or pass azureBaseUrl, azureResourceName, or model.baseUrl." } }
@@ -2371,7 +2384,7 @@ fn build_request(keys: Vec<(str, str)>, model: bloodpie.ai.Model, system: str, m
         endpoint(named)?
     } else { endpoint(model.clone())? }
     let req = http.ClientRequest.post(url)
-    req = req.with_timeout(http.ClientTimeout { total_ms: timeout_ms, idle_ms: if idle_ms > 0 { idle_ms } else { timeout_ms }, headers_ms: timeout_ms })
+    req = req.with_timeout(http.ClientTimeout { total_ms: timeout_ms, idle_ms, headers_ms: if headers_ms > 0 { headers_ms } else { timeout_ms } })
     req = req.with_json_body(wire.clone())
     // Client identity goes on first: every header set below replaces it (Pi `getIdentityHeaders`).
     for h in identity { match try req.clone().with_header(h.0.clone(), h.1.clone()) { .Ok(named) => req = named, .Err(_) => {} } }
@@ -2509,14 +2522,85 @@ pub fn provider_headers(model: bloodpie.ai.Model, messages: Vec<bloodpie.ai.Mess
     out
 }
 
-pub fn retryable(status: u16) -> bool { status == 429 || status >= 500 }
+/// Whether an HTTP status alone warrants a provider-level retry (Pi `isRetryableProviderError`).
+pub fn retryable(status: u16) -> bool {
+    status == 408 || status == 409 || status == 429 || status >= 500
+}
 
-fn http_complete(keys: Vec<(str, str)>, model: bloodpie.ai.Model, system: str, messages: Vec<bloodpie.ai.Message>, tools: Vec<bloodpie.ai.ToolDecl>, opts: bloodpie.ai.Options, retry_max: u64 = 2, retry_delay_ms: u64 = 500, timeout_ms: u64 = 3600000, idle_ms: u64 = 0, retention: str = "", root: str = "") -> bloodpie.ai.Message needs { std.sys.Fs, http.Client, std.sys.Clock, bloodpie.ai.Deltas } fails { bloodpie.ai.ProviderError } {
+/// Whether a provider HTTP response should be retried, honouring `x-should-retry`
+/// before falling back to the status rule (Pi `isRetryableProviderError`).
+pub fn should_retry_response(status: u16, headers: http.ClientHeaders) -> bool {
+    match headers.get("x-should-retry") {
+        .Some(v) => {
+            let low = v.trim().lower()
+            if low == "true" { return true }
+            if low == "false" { return false }
+        },
+        .None => {},
+    }
+    retryable(status)
+}
+
+priv fn ceil_seconds(ms: u64) -> u64 {
+    if ms == 0 { 0 } else { (ms + 999) / 1000 }
+}
+
+priv fn check_server_retry_delay(delay_ms: u64, max_retry_delay_ms: u64, error_message: str) -> u64 fails { bloodpie.ai.ProviderError } {
+    if max_retry_delay_ms > 0 && delay_ms > max_retry_delay_ms {
+        fail bloodpie.ai.ProviderError { message: "Server requested ${ceil_seconds(delay_ms)}s retry delay (max: ${ceil_seconds(max_retry_delay_ms)}s). $error_message" }
+    }
+    delay_ms
+}
+
+priv fn parse_server_retry_delay_ms(headers: http.ClientHeaders, now_ms: u64) -> Option<u64> {
+    if headers.get("retry-after-ms") is .Some(raw) {
+        let parsed: Option<f64> = try std.num.parse_f64(raw.trim())
+        if parsed is .Some(ms) {
+            if ms >= 0.0 { return .Some(ms.to_u64()) }
+            return .Some(0)
+        }
+    }
+    if headers.get("retry-after") is .Some(raw) {
+        let trimmed = raw.trim()
+        let parsed: Option<f64> = try std.num.parse_f64(trimmed.clone())
+        if parsed is .Some(secs) {
+            if secs >= 0.0 { return .Some((secs * 1000.0).to_u64()) }
+            return .Some(0)
+        }
+        if http.parse_date(trimmed) is .Some(ts) {
+            let target_ms = (ts.ns / 1000000).to_u64()
+            return .Some(if target_ms > now_ms { target_ms - now_ms } else { 0 })
+        }
+    }
+    .None
+}
+
+/// Delay before the next provider-level retry attempt (Pi `getRetryDelayMs`).
+/// Honours `retry-after-ms` and `retry-after` (seconds or HTTP-date), fails
+/// immediately when a server-requested delay exceeds `max_retry_delay_ms` (0
+/// disables the limit), and otherwise uses deterministic exponential backoff
+/// capped at 8 s.
+pub fn retry_delay_for_response(headers: http.ClientHeaders, retry_index: u64, retry_delay_ms: u64, max_retry_delay_ms: u64, now_ms: u64, error_message: str) -> u64 fails { bloodpie.ai.ProviderError } {
+    if parse_server_retry_delay_ms(headers, now_ms) is .Some(server_ms) {
+        return check_server_retry_delay(server_ms, max_retry_delay_ms, error_message)?
+    }
+    let base: u64 = if retry_delay_ms > 0 { retry_delay_ms } else { 500 }
+    let delay = base
+    let k: u64 = 0
+    while k < retry_index && delay < 8000 {
+        delay *= 2
+        k += 1
+    }
+    if delay > 8000 { 8000 } else { delay }
+}
+
+fn http_complete(keys: Vec<(str, str)>, model: bloodpie.ai.Model, system: str, messages: Vec<bloodpie.ai.Message>, tools: Vec<bloodpie.ai.ToolDecl>, opts: bloodpie.ai.Options, retry_max: u64 = 2, retry_delay_ms: u64 = 500, timeout_ms: u64 = 3600000, idle_ms: u64 = 0, retention: str = "", root: str = "", headers_ms: u64 = 0, max_retry_delay_ms: u64 = 60000) -> bloodpie.ai.Message needs { std.sys.Fs, http.Client, std.sys.Clock, bloodpie.ai.Deltas, std.sys.Process } fails { bloodpie.ai.ProviderError } {
+    let max_tries = opts.max_retries ?? retry_max
     let api_key2 = opts.api_key.clone()
     let resp = loop (n: u64 = 0) {
         let now = amz_now()
-        let opts2 = bloodpie.ai.Options { thinking: opts.thinking, max_tokens: opts.max_tokens, temperature: opts.temperature, api_key: api_key2.clone(), abort: opts.abort, thinking_budgets: opts.thinking_budgets, session_id: opts.session_id.clone(), user_agent: opts.user_agent.clone(), attribution: opts.attribution }
-        let req = build_request(keys.clone(), model.clone(), system.clone(), messages.clone(), tools.clone(), opts2, false, now.0, now.1, timeout_ms, idle_ms, retention.clone())?
+        let opts2 = bloodpie.ai.Options { thinking: opts.thinking, max_tokens: opts.max_tokens, temperature: opts.temperature, api_key: api_key2.clone(), abort: opts.abort, thinking_budgets: opts.thinking_budgets, session_id: opts.session_id.clone(), user_agent: opts.user_agent.clone(), attribution: opts.attribution, max_retries: opts.max_retries }
+        let req = build_request(keys.clone(), model.clone(), system.clone(), messages.clone(), tools.clone(), opts2, false, now.0, now.1, timeout_ms, idle_ms, retention.clone(), headers_ms)?
         let r = http.Client.execute(req) catch {
             e => fail bloodpie.ai.ProviderError { message: "http: ${http.ClientError.describe(e)}" },
         }
@@ -2527,8 +2611,10 @@ fn http_complete(keys: Vec<(str, str)>, model: bloodpie.ai.Model, system: str, m
                 continue(n + 1)
             }
         }
-        if retryable(r.status) && n < retry_max {
-            let delay = retry_delay_ms * (n + 1) * (n + 1)
+        if n < max_tries && should_retry_response(r.status, r.headers.clone()) {
+            let err_preview = std.text.from_utf8(r.body.clone()) catch { std.Malformed { .. } => "(binary error body)" }
+            let now_ms = (std.sys.Clock.wall().ns / 1000000).to_u64()
+            let delay = retry_delay_for_response(r.headers.clone(), n, retry_delay_ms, max_retry_delay_ms, now_ms, "provider ${r.status}: $err_preview")?
             bloodpie.ai.retry_wait(delay)?
             continue(n + 1)
         }
@@ -3602,8 +3688,8 @@ priv fn cancel_on(abort: std.tasks.CancelToken, move finished: std.tasks.CancelS
 
 /// `http_stream`, interruptible. A read waiting on a silent server never gets
 /// to look at the abort token; cancelling its task scope stops it.
-fn stoppable_stream(keys: Vec<(str, str)>, model: bloodpie.ai.Model, system: str, messages: Vec<bloodpie.ai.Message>, tools: Vec<bloodpie.ai.ToolDecl>, opts: bloodpie.ai.Options, retry_max: u64 = 2, retry_delay_ms: u64 = 500, timeout_ms: u64 = 3600000, idle_ms: u64 = 0, retention: str = "", root: str = "") -> bloodpie.ai.Message needs { std.sys.Fs, http.Client, std.sys.Clock, bloodpie.ai.Deltas, std.tasks.Tasks } fails { bloodpie.ai.ProviderError } {
-    let .Some(abort) = opts.abort else { return http_stream(keys, model, system, messages, tools, opts, retry_max, retry_delay_ms, timeout_ms, idle_ms, retention, root)? }
+fn stoppable_stream(keys: Vec<(str, str)>, model: bloodpie.ai.Model, system: str, messages: Vec<bloodpie.ai.Message>, tools: Vec<bloodpie.ai.ToolDecl>, opts: bloodpie.ai.Options, retry_max: u64 = 2, retry_delay_ms: u64 = 500, timeout_ms: u64 = 3600000, idle_ms: u64 = 0, retention: str = "", root: str = "", headers_ms: u64 = 0, max_retry_delay_ms: u64 = 60000) -> bloodpie.ai.Message needs { std.sys.Fs, http.Client, std.sys.Clock, bloodpie.ai.Deltas, std.tasks.Tasks, std.sys.Process } fails { bloodpie.ai.ProviderError } {
+    let .Some(abort) = opts.abort else { return http_stream(keys, model, system, messages, tools, opts, retry_max, retry_delay_ms, timeout_ms, idle_ms, retention, root, headers_ms, max_retry_delay_ms)? }
     let finished = std.tasks.CancelSource.new()
     let reply: Option<bloodpie.ai.Message> = .None
     let problem = "aborted"
@@ -3611,7 +3697,7 @@ fn stoppable_stream(keys: Vec<(str, str)>, model: bloodpie.ai.Model, system: str
         let control = std.tasks.scope_token()
         scope {
             let watcher = fork { cancel_on(abort, finished.share(), control) }
-            match try http_stream(keys, model, system, messages, tools, opts, retry_max, retry_delay_ms, timeout_ms, idle_ms, retention, root) {
+            match try http_stream(keys, model, system, messages, tools, opts, retry_max, retry_delay_ms, timeout_ms, idle_ms, retention, root, headers_ms, max_retry_delay_ms) {
                 .Ok(m) => reply = .Some(m),
                 .Err(e) => problem = e.message.clone(),
             }
@@ -3624,7 +3710,7 @@ fn stoppable_stream(keys: Vec<(str, str)>, model: bloodpie.ai.Model, system: str
     fail bloodpie.ai.ProviderError { message: if abort.is_cancelled() { "aborted" } else { problem } }
 }
 
-fn http_stream(keys: Vec<(str, str)>, model: bloodpie.ai.Model, system: str, messages: Vec<bloodpie.ai.Message>, tools: Vec<bloodpie.ai.ToolDecl>, opts: bloodpie.ai.Options, retry_max: u64 = 2, retry_delay_ms: u64 = 500, timeout_ms: u64 = 3600000, idle_ms: u64 = 0, retention: str = "", root: str = "") -> bloodpie.ai.Message needs { std.sys.Fs, http.Client, std.sys.Clock, bloodpie.ai.Deltas, std.tasks.Tasks } fails { bloodpie.ai.ProviderError } {
+fn http_stream(keys: Vec<(str, str)>, model: bloodpie.ai.Model, system: str, messages: Vec<bloodpie.ai.Message>, tools: Vec<bloodpie.ai.ToolDecl>, opts: bloodpie.ai.Options, retry_max: u64 = 2, retry_delay_ms: u64 = 500, timeout_ms: u64 = 3600000, idle_ms: u64 = 0, retention: str = "", root: str = "", headers_ms: u64 = 0, max_retry_delay_ms: u64 = 60000) -> bloodpie.ai.Message needs { std.sys.Fs, http.Client, std.sys.Clock, bloodpie.ai.Deltas, std.tasks.Tasks, std.sys.Process } fails { bloodpie.ai.ProviderError } {
     match model.api {
         .OpenaiCompletions => {},
         .AnthropicMessages => {},
@@ -3639,15 +3725,16 @@ fn http_stream(keys: Vec<(str, str)>, model: bloodpie.ai.Model, system: str, mes
         .PiMessages => {},
         _ => {
             // Not a streaming API: the reply is still reported block by block.
-            let whole = http_complete(keys, model, system, messages, tools, opts, retry_max, retry_delay_ms, timeout_ms, idle_ms, retention, root)?
+            let whole = http_complete(keys, model, system, messages, tools, opts, retry_max, retry_delay_ms, timeout_ms, idle_ms, retention, root, headers_ms, max_retry_delay_ms)?
             bloodpie.stream.publish_whole(whole.clone(), false)
             return whole
         },
     }
-    // Retry the open on 429/5xx before any bytes stream (Pi retry semantics).
+    // Retry the open on retryable statuses / x-should-retry before any bytes stream (Pi retry semantics).
+    let max_tries = opts.max_retries ?? retry_max
     let new_key = opts.api_key.clone()
     let parts = loop (n: u64 = 0) {
-        let req = build_request(keys.clone(), model.clone(), system.clone(), messages.clone(), tools.clone(), bloodpie.ai.Options { api_key: new_key.clone(), ..opts.clone() }, true, "", "", timeout_ms, idle_ms, retention.clone())?
+        let req = build_request(keys.clone(), model.clone(), system.clone(), messages.clone(), tools.clone(), bloodpie.ai.Options { api_key: new_key.clone(), ..opts.clone() }, true, "", "", timeout_ms, idle_ms, retention.clone(), headers_ms)?
         let candidate = http.Client.open(req) catch {
             e => fail bloodpie.ai.ProviderError { message: "http: ${http.ClientError.describe(e)}" },
         }
@@ -3667,9 +3754,10 @@ fn http_stream(keys: Vec<(str, str)>, model: bloodpie.ai.Model, system: str, mes
                 },
             }
         }
-        if retryable(opened_parts.0) && n < retry_max {
+        if n < max_tries && should_retry_response(opened_parts.0, opened_parts.1.clone()) {
             http.BodyHandle.close_quiet(move opened_parts.2)
-            let delay = retry_delay_ms * (n + 1) * (n + 1)
+            let now_ms = (std.sys.Clock.wall().ns / 1000000).to_u64()
+            let delay = retry_delay_for_response(opened_parts.1.clone(), n, retry_delay_ms, max_retry_delay_ms, now_ms, "provider ${opened_parts.0}")?
             bloodpie.ai.retry_wait(delay)?
             continue(n + 1)
         }
@@ -3772,9 +3860,10 @@ fn stream_step(mut track: bloodpie.stream.Track, acc: SseAcc, model: bloodpie.ai
     bloodpie.stream.publish(mut track, acc.thinking_text, acc.text, acc.tool_id, acc.tool_name, acc.tool_args, acc.calls, usage)
 }
 
-/// Real HTTP transport (Blood `pkg/http`); keys pre-loaded via `load_keys()`
-/// (--api-key opts still win per call). Shareable: safe in task workers.
-pub layer Http(move keys: Vec<(str, str)>, retry_max: u64, retry_delay_ms: u64, timeout_ms: u64, idle_ms: u64, retention: str, root: str, offline: bool): bloodpie.ai.Transport needs { std.sys.Fs, http.Client, std.sys.Clock, bloodpie.ai.Deltas, std.tasks.Tasks, std.sys.Process } {
+/// Real HTTP transport (Blood `pkg/http`) with explicit header timeout
+/// (`retry.provider.timeoutMs`) and server retry-delay cap
+/// (`retry.provider.maxRetryDelayMs`). Shareable: safe in task workers.
+pub layer HttpWithLimits(move keys: Vec<(str, str)>, retry_max: u64, retry_delay_ms: u64, timeout_ms: u64, idle_ms: u64, retention: str, root: str, offline: bool, headers_ms: u64, max_retry_delay_ms: u64): bloodpie.ai.Transport needs { std.sys.Fs, http.Client, std.sys.Clock, bloodpie.ai.Deltas, std.tasks.Tasks, std.sys.Process } {
     fn complete(model: bloodpie.ai.Model, system: str, messages: Vec<bloodpie.ai.Message>, tools: Vec<bloodpie.ai.ToolDecl>, opts: bloodpie.ai.Options) -> bloodpie.ai.Message fails { bloodpie.ai.ProviderError } {
         if offline || model.provider == "faux" {
             return provide { bloodpie.ai.Faux } { bloodpie.ai.Transport.complete(model, system, messages, tools, opts)? }
@@ -3783,9 +3872,9 @@ pub layer Http(move keys: Vec<(str, str)>, retry_max: u64, retry_delay_ms: u64, 
         let (keys, model) = bloodpie.modelsfile.for_request(keys, root, model, opts.api_key)?
         let keys = request_keys(session_upkeep(keys, root, model, opts)?, root, model, opts)?
         if model.api == .GoogleInteractions || model.api == .OpenaiCodexResponses || model.api == .PiMessages {
-            stoppable_stream(keys, model, system, messages, tools, opts, retry_max, retry_delay_ms, timeout_ms, idle_ms, retention, root)?
+            stoppable_stream(keys, model, system, messages, tools, opts, retry_max, retry_delay_ms, timeout_ms, idle_ms, retention, root, headers_ms, max_retry_delay_ms)?
         } else {
-            http_complete(keys, model, system, messages, tools, opts, retry_max, retry_delay_ms, timeout_ms, idle_ms, retention.clone(), root)?
+            http_complete(keys, model, system, messages, tools, opts, retry_max, retry_delay_ms, timeout_ms, idle_ms, retention.clone(), root, headers_ms, max_retry_delay_ms)?
         }
     }
     fn stream(model: bloodpie.ai.Model, system: str, messages: Vec<bloodpie.ai.Message>, tools: Vec<bloodpie.ai.ToolDecl>, opts: bloodpie.ai.Options) -> bloodpie.ai.Message fails { bloodpie.ai.ProviderError } {
@@ -3794,7 +3883,32 @@ pub layer Http(move keys: Vec<(str, str)>, retry_max: u64, retry_delay_ms: u64, 
         }
         let (keys, model) = bloodpie.modelsfile.for_request(keys, root, model, opts.api_key)?
         let keys = request_keys(session_upkeep(keys, root, model, opts)?, root, model, opts)?
-        stoppable_stream(keys, model, system, messages, tools, opts, retry_max, retry_delay_ms, timeout_ms, idle_ms, retention, root)?
+        stoppable_stream(keys, model, system, messages, tools, opts, retry_max, retry_delay_ms, timeout_ms, idle_ms, retention, root, headers_ms, max_retry_delay_ms)?
+    }
+}
+
+/// Real HTTP transport (Blood `pkg/http`); keys pre-loaded via `load_keys()`
+/// (--api-key opts still win per call). Shareable: safe in task workers.
+pub layer Http(move keys: Vec<(str, str)>, retry_max: u64, retry_delay_ms: u64, timeout_ms: u64, idle_ms: u64, retention: str, root: str, offline: bool): bloodpie.ai.Transport needs { std.sys.Fs, http.Client, std.sys.Clock, bloodpie.ai.Deltas, std.tasks.Tasks, std.sys.Process } {
+    fn complete(model: bloodpie.ai.Model, system: str, messages: Vec<bloodpie.ai.Message>, tools: Vec<bloodpie.ai.ToolDecl>, opts: bloodpie.ai.Options) -> bloodpie.ai.Message fails { bloodpie.ai.ProviderError } {
+        if offline || model.provider == "faux" {
+            return provide { bloodpie.ai.Faux } { bloodpie.ai.Transport.complete(model, system, messages, tools, opts)? }
+        }
+        let (keys, model) = bloodpie.modelsfile.for_request(keys, root, model, opts.api_key)?
+        let keys = request_keys(session_upkeep(keys, root, model, opts)?, root, model, opts)?
+        if model.api == .GoogleInteractions || model.api == .OpenaiCodexResponses || model.api == .PiMessages {
+            stoppable_stream(keys, model, system, messages, tools, opts, retry_max, retry_delay_ms, timeout_ms, idle_ms, retention, root, 0, 60000)?
+        } else {
+            http_complete(keys, model, system, messages, tools, opts, retry_max, retry_delay_ms, timeout_ms, idle_ms, retention.clone(), root, 0, 60000)?
+        }
+    }
+    fn stream(model: bloodpie.ai.Model, system: str, messages: Vec<bloodpie.ai.Message>, tools: Vec<bloodpie.ai.ToolDecl>, opts: bloodpie.ai.Options) -> bloodpie.ai.Message fails { bloodpie.ai.ProviderError } {
+        if offline || model.provider == "faux" {
+            return provide { bloodpie.ai.Faux } { bloodpie.ai.Transport.stream(model, system, messages, tools, opts)? }
+        }
+        let (keys, model) = bloodpie.modelsfile.for_request(keys, root, model, opts.api_key)?
+        let keys = request_keys(session_upkeep(keys, root, model, opts)?, root, model, opts)?
+        stoppable_stream(keys, model, system, messages, tools, opts, retry_max, retry_delay_ms, timeout_ms, idle_ms, retention, root, 0, 60000)?
     }
 }
 
@@ -4218,7 +4332,58 @@ test "provider payloads" {
     assert uri_encode("/model/amazon.nova-lite-v1:0/converse") == "/model/amazon.nova-lite-v1%3A0/converse"
     let auth = sigv4_authorization("POST", "bedrock-runtime.us-east-1.amazonaws.com", "/model/amazon.nova-lite-v1:0/converse", "", "{}", "us-east-1", "bedrock", "AKIDEXAMPLE", "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY", "20150830T123600Z", "20150830")
     assert auth == "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/bedrock/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=6def7c9a3f10c953531bfdb08c0a2dc315964cb71cb6cb51424e9223f045369b"
-    assert retryable(429) && retryable(503) && !retryable(400) && !retryable(200)
+    assert retryable(408) && retryable(409) && retryable(429) && retryable(503) && !retryable(400) && !retryable(200)
+}
+
+test "provider retry honours x-should-retry, retry-after, maxRetryDelayMs, headers_ms and max_retries override" {
+    let yes = http.ClientHeaders.new()
+    yes.set("x-should-retry", "true")?
+    let no = http.ClientHeaders.new()
+    no.set("x-should-retry", "false")?
+    assert should_retry_response(400, yes)
+    assert !should_retry_response(503, no)
+    assert should_retry_response(408, http.ClientHeaders.new()) && should_retry_response(409, http.ClientHeaders.new())
+    let ra_ms = http.ClientHeaders.new()
+    ra_ms.set("retry-after-ms", "250")?
+    assert retry_delay_for_response(ra_ms.clone(), 0, 500, 60000, 0, "err")? == 250
+    let too_long = match try retry_delay_for_response(ra_ms, 0, 500, 100, 0, "rate limited") {
+        .Ok(_) => "",
+        .Err(e) => e.message.clone(),
+    }
+    assert too_long == "Server requested 1s retry delay (max: 1s). rate limited"
+    let ra_sec = http.ClientHeaders.new()
+    ra_sec.set("retry-after", "3")?
+    assert retry_delay_for_response(ra_sec.clone(), 0, 500, 60000, 0, "err")? == 3000
+    assert retry_delay_for_response(ra_sec, 0, 500, 0, 0, "err")? == 3000
+    // Exponential backoff capped at 8 s when server sends no header.
+    assert retry_delay_for_response(http.ClientHeaders.new(), 0, 500, 60000, 0, "err")? == 500
+    assert retry_delay_for_response(http.ClientHeaders.new(), 1, 500, 60000, 0, "err")? == 1000
+    assert retry_delay_for_response(http.ClientHeaders.new(), 10, 500, 60000, 0, "err")? == 8000
+    // headers_ms reaches ClientTimeout and idle_ms 0 stays 0.
+    let m = bloodpie.ai.Model { id: "gpt-5-mini", name: "x", provider: "openai", api: .OpenaiCompletions }
+    provide { std.sys.Clock.Fixed } {
+        let req = build_request([("openai", "k")], m.clone(), "sys", [], [], bloodpie.ai.Options {}, false, "", "", 3600000, 0, "", 4321)?
+        assert req.timeout.headers_ms == 4321 && req.timeout.idle_ms == 0 && req.timeout.total_ms == 3600000
+    }
+    // max_retries: .Some(0) disables provider retries even when layer retry_max > 0.
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, bloodpie.ai.NoDeltas, std.tasks.PoolTasks, std.sys.MemFs, std.sys.Process.Test, HttpWithLimits([], 3, 1, 60000, 0, "", "", false, 4321, 500) } {
+        let slow = http.ClientHeaders.new()
+        slow.set("retry-after", "2")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(http.Method.Post, http.StubMatch.Exact { path: "/v1/chat/completions" }, 429, slow, std.bytes.of_str("busy")))
+        let cap_err = match try bloodpie.ai.Transport.complete(m.clone(), "sys", [], [], bloodpie.ai.Options { api_key: "k" }) {
+            .Ok(_) => "",
+            .Err(e) => e.message.clone(),
+        }
+        assert cap_err == "Server requested 2s retry delay (max: 1s). provider 429: busy"
+        assert http.ClientStubCtrl.request_count() == 1
+        http.ClientStubCtrl.clear_requests()
+        let no_retry = match try bloodpie.ai.Transport.complete(m, "sys", [], [], bloodpie.ai.Options { api_key: "k", max_retries: .Some(0) }) {
+            .Ok(_) => "",
+            .Err(e) => e.message.clone(),
+        }
+        assert no_retry == "provider 429: busy"
+        assert http.ClientStubCtrl.request_count() == 1
+    }
 }
 
 test "http transport via stub" {
@@ -4826,6 +4991,8 @@ pub fn pi_usage_of(u: std.json.Cursor) -> bloodpie.ai.Usage {
         out.output = u.opt_u64("output")? ?? 0
         out.cache_read = u.opt_u64("cacheRead")? ?? 0
         out.cache_write = u.opt_u64("cacheWrite")? ?? 0
+        out.cache_write_1h = u.opt_u64("cacheWrite1h")? ?? 0
+        out.image_output = u.opt_u64("imageOutput")? ?? 0
         out.total = u.opt_u64("totalTokens")? ?? (out.input + out.output + out.cache_read + out.cache_write)
         out.reasoning = u.opt_u64("reasoning")? ?? 0
     } catch {
@@ -5015,10 +5182,16 @@ pub fn openrouter_image_usage(u: std.json.Cursor) -> bloodpie.ai.Usage {
             .Some(d) => cached = d.opt_u64("cached_tokens")? ?? 0,
             .None => {}
         }
+        let img_toks = 0
+        match u.get_field("completion_tokens_details")? {
+            .Some(d) => img_toks = d.opt_u64("image_tokens")? ?? 0,
+            .None => {}
+        }
         if prompt_tokens == 0 && completion == 0 { return out }
         let cache_read = if cached < prompt_tokens { cached } else { prompt_tokens }
         out.input = prompt_tokens - cache_read
         out.output = completion
+        out.image_output = img_toks
         out.cache_read = cache_read
         out.total = prompt_tokens + completion
     } catch {
