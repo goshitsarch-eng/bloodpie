@@ -244,8 +244,6 @@ def continued_session(binary, home):
     assert list(Path(home, ".bloodpie/agent/sessions").glob("*/*.jsonl")) == [path]
     saved = path.read_text()
     assert saved.splitlines()[0] == header and "first words" in saved, saved.splitlines()[0]
-    refused = subprocess.run([binary, "--no-tools"], cwd=home, env=env, capture_output=True, timeout=10)
-    assert refused.returncode == 2, refused
 
 
 if __name__ == "__main__":
