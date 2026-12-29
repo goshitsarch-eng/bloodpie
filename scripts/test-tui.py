@@ -1,5 +1,6 @@
 """Exercise the real interactive binary with an isolated offline session on a PTY."""
 import fcntl
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import termios
+import threading
 import time
 
 
@@ -151,6 +153,64 @@ def run(binary, home, count, track_mouse=False):
             proc.wait()
 
 
+def stalled_request(binary, home):
+    """Esc must end a request to a server that has stopped sending."""
+    requests = []
+
+    class Model(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers["content-length"]))
+            requests.append(1)
+            self.send_response(200)
+            self.send_header("content-type", "text/event-stream")
+            self.send_header("connection", "close")
+            self.end_headers()
+            first = len(requests) == 1
+            text = "STARTED" if first else "SECOND-REPLY"
+            self.wfile.write(b'data: {"choices":[{"delta":{"content":"%s"}}]}\n\n' % text.encode())
+            self.wfile.flush()
+            if first:
+                time.sleep(60)
+            else:
+                self.wfile.write(b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Model)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    agent = Path(home, ".bloodpie/agent")
+    agent.mkdir(parents=True)
+    (agent / "models.json").write_text(json.dumps({"providers": {"stall": {
+        "baseUrl": f"http://127.0.0.1:{server.server_port}/v1", "api": "openai-completions",
+        "apiKey": "k", "models": [{"id": "m"}]}}}))
+    (agent / "settings.json").write_text(json.dumps({"defaultProvider": "stall", "defaultModel": "m"}))
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 16, 72, 0, 0))
+    env = dict(HOME=home, PWD=home, PATH=os.environ["PATH"], TERM="xterm-256color", PI_OFFLINE="1")
+    proc = subprocess.Popen([binary], cwd=home, env=env, stdin=slave, stdout=slave,
+                            stderr=slave, start_new_session=True)
+    os.close(slave)
+    try:
+        wait_for(master, b"Enter sends")
+        os.write(master, b"first\r")
+        wait_for(master, b"STARTED")
+        os.write(master, b"\x1b")
+        wait_for(master, b"(stopped)", timeout=5)
+        os.write(master, b"again\r")
+        wait_for(master, b"SECOND-REPLY", timeout=8)
+        assert len(requests) == 2, f"the stopped request was retried: {len(requests)} requests"
+        os.write(master, b"\x04")
+        assert proc.wait(timeout=5) == 0
+    finally:
+        os.close(master)
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        server.shutdown()
+
+
 if __name__ == "__main__":
     count = int(sys.argv[2]) if len(sys.argv) > 2 else 100
     if count < 20:
@@ -160,4 +220,6 @@ if __name__ == "__main__":
         run(binary, home, count)
     with tempfile.TemporaryDirectory() as home:
         run(binary, home, count, track_mouse=True)
+    with tempfile.TemporaryDirectory() as home:
+        stalled_request(binary, home)
     print(f"Passed {count + 3} offline turns, paging, compaction, exit and session persistence")
