@@ -80,6 +80,10 @@ Every earlier test used the offline echo provider, so the real wire formats had 
 
 Not exercised against the real services, and Bedrock's and Google Interactions' framing have unit tests only.
 
+## MCP
+
+The stdio client treated its own 50 ms read timeout as a broken connection, so a server that took longer than that to start or to run a tool failed (anything launched with `npx` or `uvx`). The fixture answered instantly, so the test passed. Also fixed: a server that exited was reported as a timeout, a late reply could answer the next request, and server logging accumulated in memory. Tool calls now get 5 minutes and other requests 30 s.
+
 ## Command line
 
 - With no credential configured, print, REPL and RPC modes **answered any model with the offline echo provider, under the real model's name**. It now stands in only for `--offline` or `BLOODPIE_HTTP=0`; otherwise the request fails with `no API key for provider …`.
