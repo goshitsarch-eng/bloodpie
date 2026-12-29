@@ -1,0 +1,544 @@
+/// Typed telemetry schemas, validators, and model-request / tool-call span
+/// builders (Pi `packages/telemetry` TE-3, TE-8, TE-10; `packages/ai/src/telemetry.ts`).
+namespace bloodpie.telemetry
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum AttrType { Str, Num, Bool, StrList, NumList, BoolList }
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum Cardinality { Low, High }
+
+@derive(std.Eq, std.Show, std.Json)
+pub enum ParentRule { Any, RootOrExternal, Spans { names: Vec<str> } }
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct AttrDef {
+    name: str,
+    kind: AttrType,
+    description: str,
+    required: bool = false,
+    values: Vec<str> = [],
+    sensitive: bool = false,
+    cardinality: Cardinality = Cardinality.Low,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct EventDef {
+    name: str,
+    description: str,
+    attributes: Vec<AttrDef> = [],
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct SpanDef {
+    name: str,
+    description: str,
+    parents: ParentRule = ParentRule.Any,
+    start_attributes: Vec<AttrDef> = [],
+    end_attributes: Vec<AttrDef> = [],
+    events: Vec<EventDef> = [],
+    error_when: str = "",
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct MetricDef {
+    name: str,
+    kind: MetricKind,
+    description: str,
+    unit: str = "",
+    boundaries: Vec<f64> = [],
+    attributes: Vec<AttrDef> = [],
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct TelemetrySchema {
+    version: u64 = 1,
+    spans: Vec<SpanDef> = [],
+    metrics: Vec<MetricDef> = [],
+}
+
+/// Active model request span handle matching upstream `pi.ai.request` / `pi.ai.poll`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ModelRequestSpan {
+    handle: SpanHandle,
+    provider: str,
+    model: str,
+    poll: bool = false,
+    started_ns: u64 = 0,
+    first_chunk_seen: bool = false,
+}
+
+/// Active tool call span handle (`pi.tool.execute`).
+@derive(std.Eq, std.Show, std.Json)
+pub struct ToolCallSpan {
+    handle: SpanHandle,
+    tool_name: str,
+    started_ns: u64 = 0,
+}
+
+/// Truncate `s` to at most `max_chars` Unicode scalar values on a valid UTF-8 boundary.
+priv fn truncate_chars(s: str, max_chars: u64) -> str {
+    let i: u64 = 0
+    let count: u64 = 0
+    while i < s.len() && count < max_chars {
+        let b = s.byte(i)
+        let step: u64 = if b < 0x80 {
+            1
+        } else if b < 0xe0 {
+            2
+        } else if b < 0xf0 {
+            3
+        } else {
+            4
+        }
+        if i + step > s.len() { break }
+        i += step
+        count += 1
+    }
+    if i >= s.len() { s.clone() } else { s[0..i].clone() }
+}
+
+priv fn usage_cost_micro(u: bloodpie.ai.Usage) -> u64 {
+    u.cost_in_micro + u.cost_out_micro + u.cost_cr_micro + u.cost_cw_micro
+}
+
+priv fn stop_values() -> Vec<str> {
+    ["pending", "stop", "length", "toolUse", "error", "aborted", "deferred"]
+}
+
+priv fn model_request_def(name: str, description: str) -> SpanDef {
+    SpanDef {
+        name: name.clone(),
+        description: description.clone(),
+        parents: .Any,
+        start_attributes: [
+            AttrDef { name: "provider", kind: .Str, description: "Provider identifier.", required: true },
+            AttrDef { name: "api", kind: .Str, description: "API identifier.", required: true },
+            AttrDef { name: "model", kind: .Str, description: "Requested model identifier.", required: true },
+            AttrDef { name: "reasoning", kind: .Str, description: "Scalar requested reasoning level.", required: false },
+        ],
+        end_attributes: [
+            AttrDef { name: "stop", kind: .Str, description: "Normalized stop reason.", values: stop_values() },
+            AttrDef { name: "usage.input", kind: .Num, description: "Uncached input tokens." },
+            AttrDef { name: "usage.output", kind: .Num, description: "Output tokens." },
+            AttrDef { name: "usage.cache_read", kind: .Num, description: "Cache-read tokens." },
+            AttrDef { name: "usage.cache_write", kind: .Num, description: "Cache-write tokens." },
+            AttrDef { name: "cost.total", kind: .Num, description: "Total request cost in USD." },
+            AttrDef { name: "response.id", kind: .Str, description: "Provider response identifier.", cardinality: .High },
+        ],
+        events: [
+            EventDef { name: "pi.ai.first_chunk", description: "First normalized stream event delivered." },
+            EventDef {
+                name: "pi.ai.block",
+                description: "A completed content block; content is never recorded.",
+                attributes: [
+                    AttrDef { name: "type", kind: .Str, description: "Block kind.", required: true, values: ["text", "thinking", "tool_call"] },
+                    AttrDef { name: "index", kind: .Num, description: "Content block index.", required: true },
+                    AttrDef { name: "chars", kind: .Num, description: "Character count.", required: true },
+                    AttrDef { name: "tool", kind: .Str, description: "Tool name, for tool-call blocks only.", required: false },
+                ],
+            },
+        ],
+        error_when: "Stop reason is error: provider_error with at most 500 error-message characters. Aborted stays ok.",
+    }
+}
+
+/// Exact counterpart to upstream `packages/ai/src/telemetry.ts` `AI_TELEMETRY_SCHEMA`.
+priv fn ai_telemetry_schema() -> TelemetrySchema {
+    let provider = AttrDef { name: "provider", kind: .Str, description: "Provider identifier.", required: true }
+    let model = AttrDef { name: "model", kind: .Str, description: "Requested model identifier.", required: true }
+    TelemetrySchema {
+        version: 1,
+        spans: [
+            model_request_def("pi.ai.request", "One logical model request, including authentication and provider setup."),
+            model_request_def("pi.ai.poll", "One deferred-response poll, not the deferred request's lifetime."),
+        ],
+        metrics: [
+            MetricDef {
+                name: "pi.ai.request.duration",
+                kind: .Histogram,
+                description: "Logical request or poll duration.",
+                unit: "ms",
+                boundaries: default_duration_boundaries(),
+                attributes: [
+                    provider.clone(),
+                    model.clone(),
+                    AttrDef { name: "stop", kind: .Str, description: "Normalized stop reason.", required: true, values: stop_values() },
+                ],
+            },
+            MetricDef {
+                name: "pi.ai.first_chunk.duration",
+                kind: .Histogram,
+                description: "Time to the first normalized stream event.",
+                unit: "ms",
+                boundaries: default_duration_boundaries(),
+                attributes: [provider.clone(), model.clone()],
+            },
+            MetricDef {
+                name: "pi.ai.tokens",
+                kind: .Counter,
+                description: "Reported model token usage; pending and deferred polls are excluded.",
+                unit: "token",
+                attributes: [
+                    provider.clone(),
+                    model.clone(),
+                    AttrDef { name: "kind", kind: .Str, description: "Token usage category.", required: true, values: ["input", "output", "cache_read", "cache_write"] },
+                ],
+            },
+            MetricDef {
+                name: "pi.ai.cost",
+                kind: .Counter,
+                description: "Reported model cost; pending and deferred polls are excluded.",
+                unit: "USD",
+                attributes: [provider, model],
+            },
+        ],
+    }
+}
+
+/// Tool call and turn span schema (arguments and output contents are never recorded).
+priv fn tool_telemetry_schema() -> TelemetrySchema {
+    TelemetrySchema {
+        version: 1,
+        spans: [
+            SpanDef {
+                name: "agent.turn",
+                description: "One agent turn covering model requests and tool calls.",
+                parents: .RootOrExternal,
+                start_attributes: [
+                    AttrDef { name: "gen_ai.request.model", kind: .Str, description: "Requested model identifier.", required: true },
+                ],
+                end_attributes: [
+                    AttrDef { name: "gen_ai.usage.total_tokens", kind: .Num, description: "Total token usage." },
+                ],
+                error_when: "The turn failed with an error.",
+            },
+            SpanDef {
+                name: "pi.tool.execute",
+                description: "One tool execution; arguments and output are never recorded.",
+                parents: .Spans { names: ["agent.turn"] },
+                start_attributes: [
+                    AttrDef { name: "tool.name", kind: .Str, description: "Tool name.", required: true },
+                    AttrDef { name: "tool.args_bytes", kind: .Num, description: "Serialized argument byte size.", required: true },
+                    AttrDef { name: "tool.call_id", kind: .Str, description: "Tool call identifier.", required: false, cardinality: .High },
+                ],
+                end_attributes: [
+                    AttrDef { name: "tool.is_error", kind: .Bool, description: "Whether the tool returned an error." },
+                    AttrDef { name: "tool.result_bytes", kind: .Num, description: "Result text byte size." },
+                ],
+                error_when: "Tool execution failed or returned is_error=true.",
+            },
+        ],
+        metrics: [],
+    }
+}
+
+priv fn attr_type_matches(expected: AttrType, val: AttrValue) -> bool {
+    match expected {
+        .Str => val is .Str(_),
+        .Num => val is .Int(_) || val is .Float(_),
+        .Bool => val is .Bool(_),
+        .StrList => val is .StrList(_),
+        .NumList => val is .IntList(_) || val is .FloatList(_),
+        .BoolList => val is .BoolList(_),
+    }
+}
+
+/// Validate a schema definition (duplicate names, metric high-cardinality ban, histogram boundaries).
+priv fn validate_schema(schema: TelemetrySchema) -> Vec<str> {
+    let errors: Vec<str> = []
+    let seen_spans: Vec<str> = []
+    for sp in schema.spans {
+        if seen_spans.contains(sp.name) {
+            errors.push("duplicate span name: ${sp.name}")
+        } else {
+            seen_spans.push(sp.name.clone())
+        }
+    }
+    let seen_metrics: Vec<str> = []
+    for m in schema.metrics {
+        if seen_metrics.contains(m.name) {
+            errors.push("duplicate metric name: ${m.name}")
+        } else {
+            seen_metrics.push(m.name.clone())
+        }
+        if m.kind != .Histogram && !m.boundaries.is_empty() {
+            errors.push("metric ${m.name}: boundaries only allowed on histograms")
+        }
+        let bi: u64 = 0
+        while bi < m.boundaries.len() {
+            if !std.f64.is_finite(m.boundaries[bi]) {
+                errors.push("metric ${m.name}: non-finite boundary")
+            } else if bi > 0 && m.boundaries[bi] <= m.boundaries[bi - 1] {
+                errors.push("metric ${m.name}: boundaries must be strictly increasing")
+            }
+            bi += 1
+        }
+        for a in m.attributes {
+            if a.cardinality == .High {
+                errors.push("metric ${m.name}: high-cardinality attribute rejected: ${a.name}")
+            }
+        }
+    }
+    errors
+}
+
+priv fn validate_attr_list(label: str, defs: Vec<AttrDef>, attrs: Vec<Attr>, mut errors: Vec<str>) {
+    for d in defs {
+        let found: Option<AttrValue> = .None
+        for a in attrs {
+            if a.key == d.name {
+                found = .Some(a.value.clone())
+                break
+            }
+        }
+        match found {
+            .None => if d.required { errors.push("$label: missing required attribute ${d.name}") },
+            .Some(val) => {
+                if !attr_type_matches(d.kind, val.clone()) {
+                    errors.push("$label: wrong type for attribute ${d.name}")
+                } else if !d.values.is_empty() {
+                    match val {
+                        .Str(s) => if !d.values.contains(s) {
+                            errors.push("$label: invalid value '$s' for attribute ${d.name}")
+                        },
+                        _ => (),
+                    }
+                }
+            },
+        }
+    }
+    for a in attrs {
+        let declared = false
+        for d in defs {
+            if d.name == a.key {
+                declared = true
+                break
+            }
+        }
+        if !declared {
+            errors.push("$label: undeclared attribute ${a.key}")
+        }
+    }
+}
+
+priv fn validate_span(schema: TelemetrySchema, span: SpanRecord) -> Vec<str> {
+    let errors: Vec<str> = []
+    let found: Option<SpanDef> = .None
+    for sd in schema.spans {
+        if sd.name == span.name {
+            found = .Some(sd.clone())
+            break
+        }
+    }
+    let .Some(def) = found else {
+        errors.push("unknown span: ${span.name}")
+        return errors
+    }
+    let all_defs: Vec<AttrDef> = []
+    for d in def.start_attributes { all_defs.push(move d.clone()) }
+    for d in def.end_attributes { all_defs.push(move d.clone()) }
+    validate_attr_list("span ${span.name}", all_defs, span.attributes, mut errors)
+    for ev in span.events {
+        let ev_def: Option<EventDef> = .None
+        for ed in def.events {
+            if ed.name == ev.name {
+                ev_def = .Some(ed.clone())
+                break
+            }
+        }
+        match ev_def {
+            .None => errors.push("span ${span.name}: undeclared event ${ev.name}"),
+            .Some(ed) => validate_attr_list("event ${ev.name}", ed.attributes, ev.attributes, mut errors),
+        }
+    }
+    errors
+}
+
+priv fn validate_metric(schema: TelemetrySchema, m: Measurement) -> Vec<str> {
+    let errors: Vec<str> = []
+    let found: Option<MetricDef> = .None
+    for md in schema.metrics {
+        if md.name == m.name {
+            found = .Some(md.clone())
+            break
+        }
+    }
+    let .Some(def) = found else {
+        errors.push("unknown metric: ${m.name}")
+        return errors
+    }
+    if def.kind != m.kind {
+        errors.push("metric ${m.name}: wrong instrument kind")
+    }
+    validate_attr_list("metric ${m.name}", def.attributes, m.attributes, mut errors)
+    errors
+}
+
+/// Start a model request (`pi.ai.request`) or deferred poll (`pi.ai.poll`) span.
+priv fn begin_model_request(mut rec: Recorder, parent: Option<SpanHandle>, model: bloodpie.ai.Model, reasoning: str, poll: bool) -> ModelRequestSpan needs { std.sys.Clock } {
+    let name = if poll { "pi.ai.poll" } else { "pi.ai.request" }
+    let attrs: Vec<Attr> = [
+        Attr { key: "provider", value: .Str(model.provider.clone()) },
+        Attr { key: "api", value: .Str(bloodpie.ai.api_name(model.api)) },
+        Attr { key: "model", value: .Str(model.id.clone()) },
+    ]
+    if !reasoning.is_empty() {
+        attrs.push(move Attr { key: "reasoning", value: .Str(reasoning.clone()) })
+    }
+    let handle = begin_span(mut rec, parent, SpanOptions { name, kind: .Client, attributes: attrs })
+    let started_ns = handle.start_ns
+    ModelRequestSpan {
+        handle,
+        provider: model.provider.clone(),
+        model: model.id.clone(),
+        poll,
+        started_ns,
+        first_chunk_seen: false,
+    }
+}
+
+/// Record the first normalized stream chunk event and `pi.ai.first_chunk.duration` histogram.
+priv fn model_request_first_chunk(mut rec: Recorder, mut req: ModelRequestSpan) needs { std.sys.Clock } {
+    if !rec.enabled || req.first_chunk_seen { return }
+    req.first_chunk_seen = true
+    let now = next_now_ns(mut rec)
+    add_event_at(mut rec, req.handle, "pi.ai.first_chunk", [], now)
+    let dur_ms = if now >= req.started_ns { (now - req.started_ns).to_f64() / 1000000.0 } else { 0.0 }
+    record_histogram(
+        mut rec,
+        InstrumentOptions {
+            name: "pi.ai.first_chunk.duration",
+            description: "Time to the first normalized stream event.",
+            unit: "ms",
+            boundaries: default_duration_boundaries(),
+        },
+        dur_ms,
+        [
+            Attr { key: "provider", value: .Str(req.provider.clone()) },
+            Attr { key: "model", value: .Str(req.model.clone()) },
+        ],
+        .Some(req.handle.clone()),
+        now,
+    )
+}
+
+/// Record a completed content block metadata event (`pi.ai.block`); content is never recorded.
+priv fn model_request_block(mut rec: Recorder, req: ModelRequestSpan, block_type: str, index: u64, chars: u64, tool_name: str) needs { std.sys.Clock } {
+    if !rec.enabled { return }
+    let attrs: Vec<Attr> = [
+        Attr { key: "type", value: .Str(block_type.clone()) },
+        Attr { key: "index", value: .Int(index.to_i64()) },
+        Attr { key: "chars", value: .Int(chars.to_i64()) },
+    ]
+    if block_type == "tool_call" && !tool_name.is_empty() {
+        attrs.push(move Attr { key: "tool", value: .Str(tool_name.clone()) })
+    }
+    add_event(mut rec, req.handle, "pi.ai.block", attrs)
+}
+
+/// Finish a model request span, applying upstream status rules and recording duration/token/cost metrics.
+priv fn end_model_request(mut rec: Recorder, req: ModelRequestSpan, stop: str, usage: bloodpie.ai.Usage, response_id: str, error_message: str) needs { std.sys.Clock } {
+    if !rec.enabled { return }
+    let now = next_now_ns(mut rec)
+    let cost_usd = usage_cost_micro(usage).to_f64() / 1000000.0
+    let end_attrs: Vec<Attr> = [
+        Attr { key: "stop", value: .Str(stop.clone()) },
+        Attr { key: "usage.input", value: .Int(usage.input.to_i64()) },
+        Attr { key: "usage.output", value: .Int(usage.output.to_i64()) },
+        Attr { key: "usage.cache_read", value: .Int(usage.cache_read.to_i64()) },
+        Attr { key: "usage.cache_write", value: .Int(usage.cache_write.to_i64()) },
+        Attr { key: "cost.total", value: .Float(cost_usd) },
+    ]
+    if !response_id.is_empty() {
+        end_attrs.push(move Attr { key: "response.id", value: .Str(response_id.clone()) })
+    }
+    set_attrs(mut rec, req.handle, end_attrs)
+    // Match upstream: only `error` marks span Error (capped at 500 chars); `aborted` stays Ok.
+    if stop == "error" {
+        set_status(mut rec, req.handle, .Error { name: "provider_error", message: truncate_chars(error_message, 500) })
+    }
+    let dur_ms = if now >= req.started_ns { (now - req.started_ns).to_f64() / 1000000.0 } else { 0.0 }
+    record_histogram(
+        mut rec,
+        InstrumentOptions {
+            name: "pi.ai.request.duration",
+            description: "Logical request or poll duration.",
+            unit: "ms",
+            boundaries: default_duration_boundaries(),
+        },
+        dur_ms,
+        [
+            Attr { key: "provider", value: .Str(req.provider.clone()) },
+            Attr { key: "model", value: .Str(req.model.clone()) },
+            Attr { key: "stop", value: .Str(stop.clone()) },
+        ],
+        .Some(req.handle.clone()),
+        now,
+    )
+    if !req.poll || (stop != "pending" && stop != "deferred") {
+        let tok_opts = InstrumentOptions { name: "pi.ai.tokens", description: "Reported model token usage; pending and deferred polls are excluded.", unit: "token" }
+        record_counter(mut rec, tok_opts.clone(), usage.input.to_f64(), [
+            Attr { key: "provider", value: .Str(req.provider.clone()) },
+            Attr { key: "model", value: .Str(req.model.clone()) },
+            Attr { key: "kind", value: .Str("input") },
+        ], now)
+        record_counter(mut rec, tok_opts.clone(), usage.output.to_f64(), [
+            Attr { key: "provider", value: .Str(req.provider.clone()) },
+            Attr { key: "model", value: .Str(req.model.clone()) },
+            Attr { key: "kind", value: .Str("output") },
+        ], now)
+        record_counter(mut rec, tok_opts.clone(), usage.cache_read.to_f64(), [
+            Attr { key: "provider", value: .Str(req.provider.clone()) },
+            Attr { key: "model", value: .Str(req.model.clone()) },
+            Attr { key: "kind", value: .Str("cache_read") },
+        ], now)
+        record_counter(mut rec, tok_opts, usage.cache_write.to_f64(), [
+            Attr { key: "provider", value: .Str(req.provider.clone()) },
+            Attr { key: "model", value: .Str(req.model.clone()) },
+            Attr { key: "kind", value: .Str("cache_write") },
+        ], now)
+        record_counter(
+            mut rec,
+            InstrumentOptions { name: "pi.ai.cost", description: "Reported model cost; pending and deferred polls are excluded.", unit: "USD" },
+            cost_usd,
+            [
+                Attr { key: "provider", value: .Str(req.provider.clone()) },
+                Attr { key: "model", value: .Str(req.model.clone()) },
+            ],
+            now,
+        )
+    }
+    end_span_at(mut rec, req.handle, now)
+}
+
+priv fn end_model_request_stop(mut rec: Recorder, req: ModelRequestSpan, stop: bloodpie.ai.StopReason, usage: bloodpie.ai.Usage, response_id: str, error_message: str) needs { std.sys.Clock } {
+    end_model_request(mut rec, req, bloodpie.ai.stop_name(stop), usage, response_id, error_message)
+}
+
+/// Start a tool call span (`pi.tool.execute`); only argument byte size is recorded, never args.
+priv fn begin_tool_call(mut rec: Recorder, parent: Option<SpanHandle>, tool_name: str, args_bytes: u64, call_id: str) -> ToolCallSpan needs { std.sys.Clock } {
+    let attrs: Vec<Attr> = [
+        Attr { key: "tool.name", value: .Str(tool_name.clone()) },
+        Attr { key: "tool.args_bytes", value: .Int(args_bytes.to_i64()) },
+    ]
+    if !call_id.is_empty() {
+        attrs.push(move Attr { key: "tool.call_id", value: .Str(call_id.clone()) })
+    }
+    let handle = begin_span(mut rec, parent, SpanOptions { name: "pi.tool.execute", kind: .Internal, attributes: attrs })
+    let started_ns = handle.start_ns
+    ToolCallSpan { handle, tool_name: tool_name.clone(), started_ns }
+}
+
+/// Finish a tool call span; result content is never recorded.
+priv fn end_tool_call(mut rec: Recorder, call: ToolCallSpan, is_error: bool, result_bytes: u64, error_message: str) needs { std.sys.Clock } {
+    if !rec.enabled { return }
+    set_attrs(mut rec, call.handle, [
+        Attr { key: "tool.is_error", value: .Bool(is_error) },
+        Attr { key: "tool.result_bytes", value: .Int(result_bytes.to_i64()) },
+    ])
+    if is_error {
+        set_status(mut rec, call.handle, .Error { name: "tool_error", message: truncate_chars(error_message, 500) })
+    }
+    end_span(mut rec, call.handle)
+}
