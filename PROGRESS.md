@@ -86,6 +86,11 @@ Every earlier test used the offline echo provider, so the real wire formats had 
 
 - When a session could not be saved (another process had changed it, or the file was not writable), RPC clients were told only on stderr and print mode dropped the finished reply. RPC now emits `session_save_failed`; print mode writes the reply and exits 1. The process that lost the race still saves nothing further to that file; `/clone` keeps its conversation.
 
+- The terminal and desktop apps rewrote a session's header as id `h`, folder `.`, so `-c` and `--session-id` could never find what they had written. They now keep it.
+- Any argument made `bloodpie` open the plain line mode, and `bloodpie-tui` ignored its arguments. The terminal app now opens for `-c`, `-r`, `--session`, `--session-id`, `--fork`, `--name`, `--model`, `--provider` and `--thinking`; other flags keep line mode.
+
+Still open: the terminal and desktop apps save by rewriting the file from the messages in memory. Resuming a session that has branches, labels or usage records and then sending a message flattens or drops them.
+
 Not exercised against the real services, and Bedrock's and Google Interactions' framing have unit tests only.
 
 ## File and shell tools

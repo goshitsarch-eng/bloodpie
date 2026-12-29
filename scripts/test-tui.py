@@ -211,6 +211,43 @@ def stalled_request(binary, home):
         server.shutdown()
 
 
+def continued_session(binary, home):
+    """-c reopens what the terminal app wrote, in the same file under the same header."""
+    env = dict(HOME=home, PWD=home, PATH=os.environ["PATH"], TERM="xterm-256color",
+               BLOODPIE_HTTP="0", PI_OFFLINE="1")
+
+    def turn(flags, prompt, shown):
+        master, slave = pty.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+        proc = subprocess.Popen([binary, *flags], cwd=home, env=env, stdin=slave, stdout=slave,
+                                stderr=slave, start_new_session=True)
+        os.close(slave)
+        try:
+            screen = wait_for(master, shown)
+            os.write(master, prompt.encode() + b"\r")
+            wait_for_reply(master, Path(home, ".bloodpie/agent/sessions"),
+                           f'faux(faux-1): {prompt}"'.encode())
+            os.write(master, b"\x04")
+            assert proc.wait(timeout=5) == 0
+            return screen
+        finally:
+            os.close(master)
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+    turn((), "first words", b"Enter sends")
+    path, = Path(home, ".bloodpie/agent/sessions").glob("*/*.jsonl")
+    header = path.read_text().splitlines()[0]
+    assert json.loads(header)["cwd"] == home, header
+    turn(("-c",), "second words", b"resumed 2 messages")
+    assert list(Path(home, ".bloodpie/agent/sessions").glob("*/*.jsonl")) == [path]
+    saved = path.read_text()
+    assert saved.splitlines()[0] == header and "first words" in saved, saved.splitlines()[0]
+    refused = subprocess.run([binary, "--no-tools"], cwd=home, env=env, capture_output=True, timeout=10)
+    assert refused.returncode == 2, refused
+
+
 if __name__ == "__main__":
     count = int(sys.argv[2]) if len(sys.argv) > 2 else 100
     if count < 20:
@@ -222,4 +259,6 @@ if __name__ == "__main__":
         run(binary, home, count, track_mouse=True)
     with tempfile.TemporaryDirectory() as home:
         stalled_request(binary, home)
+    with tempfile.TemporaryDirectory() as home:
+        continued_session(binary, str(Path(home).resolve()))
     print(f"Passed {count + 3} offline turns, paging, compaction, exit and session persistence")
