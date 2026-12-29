@@ -23,6 +23,8 @@ pub enum Msg {
     EditorText { text: str },
     Saved { file: str, revision: str },
     SaveFailed,
+    /// How long the worker has been on its job.
+    Tick { ms: u64 },
     /// A reply's words before it goes on to call tools.
     Said { text: str },
     ToolStart { id: str, name: str, args: str },
@@ -192,6 +194,7 @@ pub struct State {
     expand_tools: bool = false,
     /// Esc was pressed and the reply has not ended yet.
     stopping: bool = false,
+    busy_ms: u64 = 0,
     /// The git branch of the project, "" outside a repository.
     branch: str = "",
     key_expand_code: u32 = 111,
@@ -680,7 +683,8 @@ fn draw(mut s: State, mut v: tui.View<Msg>) {
         if s.busy && !login {
             let frames: Vec<str> = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"]
             let status = if s.stopping { "Stopping…" } else if s.live.is_empty() { "Working…" } else { "Streaming" }
-            v.text("  ${frames[s.live.len() % 8]}  $status   ·   Esc interrupt", .{ foreground: accent })
+            let took = if s.busy_ms >= 1000 { "  ${bloodpie.toolview.elapsed(s.busy_ms)}" } else { "" }
+            v.text("  ${frames[(s.busy_ms / 100) % 8]}  $status$took   ·   Esc interrupt", .{ foreground: accent })
         }
         if picking {
             let label = if s.picker_kind == "login" { "Connect provider" } else if s.picker_kind == "model" { "Select model" } else { s.picker_kind.clone() }
@@ -1635,6 +1639,7 @@ fn on(mut s: State, move msg: Msg) -> tui.Action {
             s.pending_followup = !s.followups.is_empty()
             .Redraw
         },
+        .Tick { ms } => { s.busy_ms = ms; if s.busy { .Redraw } else { .None } },
         .SaveFailed => {
             s.unsaved = true
             s.lines.push(move "error: Session changed or not writable. Use /clone to preserve this conversation.")
@@ -1779,17 +1784,43 @@ fn watch_interrupt(move interrupt: std.tasks.CancelSource, move finished: std.ta
     std.tasks.CancelSource.close(move finished)
 }
 
-fn worker(work: std.sync.Channel<Work>, inbox: std.sync.Shared<std.sync.Mutex<std.sync.Sink<Msg>>>, waker: terminal.Waker) needs { bloodpie.ai.Classifier, bloodpie.ai.ImageGen, bloodpie.ai.Transport, std.sys.Fs, std.sys.Process, terminal.TermWakeSys, http.Client, std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Stdio , bloodpie.ai.Deltas} {
+/// Sends a tick while the worker has a job, so the spinner and the time taken
+/// keep moving while a provider or a tool says nothing. Blocks between jobs.
+fn beat(jobs: std.sync.Channel<bool>, inbox: std.sync.Shared<std.sync.Mutex<std.sync.Sink<Msg>>>, waker: terminal.Waker, every_ms: u64) needs { std.sys.Clock, std.tasks.Tasks, terminal.TermWakeSys } {
+    loop {
+        let .Ok(busy) = try std.sync.Channel.recv(jobs) else { break }
+        if !busy { continue }
+        let started = std.sys.Clock.now()
+        send_msg(inbox, move Msg.Tick { ms: 0 })
+        loop {
+            match std.sync.Channel.recv_timeout(jobs, every_ms * 1_000_000) {
+                .Ok(still) => { if !still { break } },
+                .Err(e) => {
+                    if e is .Closed { return }
+                    send_msg(inbox, move Msg.Tick { ms: (std.sys.Clock.now() - started) / 1_000_000 })
+                    let _woke = waker.wake()
+                },
+            }
+        }
+    }
+}
+
+fn worker(work: std.sync.Channel<Work>, inbox: std.sync.Shared<std.sync.Mutex<std.sync.Sink<Msg>>>, waker: terminal.Waker, every_ms: u64) needs { bloodpie.ai.Classifier, bloodpie.ai.ImageGen, bloodpie.ai.Transport, std.sys.Fs, std.sys.Process, terminal.TermWakeSys, http.Client, std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Stdio , bloodpie.ai.Deltas} {
     let warm_state = bloodpie.warming.new_state()
     defer std.sync.Shared.release_mutex(move warm_state)
+    let jobs = std.sync.Channel.new<bool>(8)
+    defer std.sync.Channel.release(jobs)
     scope {
+    let beats = fork { beat(jobs, inbox, waker, every_ms) }
     let warm_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
     defer bloodpie.warming.cancel_tasks(move warm_tasks)
     loop (guard: u64 = 0) {
         if guard > 100000 { break }
+        let _idle = std.sync.Channel.send(jobs, false)
         match try work.recv() {
             .Err(_) => break,
             .Ok(item) => {
+                let _busy = std.sync.Channel.send(jobs, true)
                 let Work { unsaved, workspace, shell, compact_on, home, agent_root, session_name, trusted, budgets, retention, kind, nav_entries, nav_upto, branch_reserve, session_file, revision, route_catalog, virtual_state, system_extra, ui, prompt, model, system, history, archive, thinking, cancel, steer } = item
                 if kind == "goal" {
                     let result = bloodpie.goal.interactive(prompt, model)
@@ -2078,6 +2109,8 @@ fn worker(work: std.sync.Channel<Work>, inbox: std.sync.Shared<std.sync.Mutex<st
             }
         }
     }
+    std.sync.Channel.close(jobs)
+    std.tasks.Task.join_ok(move beats)
     }
 }
 
@@ -3109,7 +3142,7 @@ fn session(wake: terminal.WakeChannel, inbox: std.sync.Channel<Msg>, inbox_sink:
     let ui_box = bloodpie.codemode.ui_new("tui")
     let work_sink = work.sink()
     let status = scope {
-        let task = fork { worker(work, inbox_sink, waker) }
+        let task = fork { worker(work, inbox_sink, waker, 100) }
         let st = tui.run(
             mut rt, mut state, config, wake, inbox,
             { mut s, mut v => draw(mut s, mut v) },
