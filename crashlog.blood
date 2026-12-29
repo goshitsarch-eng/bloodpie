@@ -1,0 +1,269 @@
+/// The crash log (Pi `core/crash-log.ts`): `crashes.json` in the agent
+/// directory holds the last few times the program ended by failing, so that
+/// the next start can say so and a bug report can carry the details.
+namespace bloodpie.crashlog
+
+const MAX_RECORDS: u64 = 5
+/// Seven days, in milliseconds: an older crash is no longer announced.
+const MAX_AGE_MS: i64 = 604800000
+
+/// One record of crashes.json. `kind` is "fatal_error", "uncaught_exception"
+/// or "terminal_lost" (the program left because its terminal went away:
+/// not a fault of the program, recorded so the next start can say why it
+/// disappeared). `fields` are the record's members as the file has them, so
+/// a member this version does not know survives a rewrite.
+pub struct Record { timestamp: str = "", kind: str = "", message: str = "", session_file: str = "", notified: bool = false, fields: Vec<(str, str)> = [] }
+
+pub fn path(root: str) -> str { "$root/crashes.json" }
+
+priv fn raw_of(fields: Vec<(str, str)>, name: str) -> str {
+    for kv in fields { if kv.0 == name { return kv.1.clone() } }
+    ""
+}
+
+/// The string member `name`, or "" when it is missing or not a string.
+priv fn text_of(fields: Vec<(str, str)>, name: str) -> str {
+    let raw = raw_of(fields, name)
+    if !raw.starts_with("\"") { return "" }
+    bloodpie.jsonedit.unquote(raw) ?? ""
+}
+
+priv fn is_text(fields: Vec<(str, str)>, name: str) -> bool {
+    let raw = raw_of(fields, name)
+    raw.starts_with("\"") && bloodpie.jsonedit.unquote(raw) is .Some(_)
+}
+
+/// The records of the crash log under agent directory `root`, oldest first.
+/// A missing or unreadable file is an empty log, and an element without a
+/// timestamp and a message is not a record.
+pub fn read(root: str) -> Vec<Record> needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text(path(root))
+    let .Some(raw) = text else { return [] }
+    let found: Vec<Record> = []
+    for item in bloodpie.jsonedit.elems(raw) {
+        if !item.trim().starts_with("{") { continue }
+        if bloodpie.jsonedit.fields(item) is .Some(fields) {
+            if !is_text(fields, "timestamp") || !is_text(fields, "message") { continue }
+            let timestamp = text_of(fields, "timestamp")
+            let kind = text_of(fields, "kind")
+            let message = text_of(fields, "message")
+            let session_file = text_of(fields, "sessionFile")
+            let notified = raw_of(fields, "notified") == "true"
+            found.push(move Record { timestamp, kind, message, session_file, notified, fields: fields.clone() })
+        }
+    }
+    found
+}
+
+/// The records as a JSON array on one line, without the `notified` marks:
+/// what a bug report carries.
+pub fn for_report(records: Vec<Record>) -> str {
+    let items: Vec<str> = []
+    for r in records {
+        let kept: Vec<(str, str)> = []
+        for kv in r.fields { if kv.0 != "notified" { kept.push(move (kv.0.clone(), kv.1.clone())) } }
+        items.push(move bloodpie.jsonedit.object(kept))
+    }
+    "[${std.text.join(items, ", ")}]"
+}
+
+priv fn save(root: str, records: Vec<Record>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let items: Vec<str> = []
+    for r in records { items.push(move bloodpie.jsonedit.object(r.fields)) }
+    let flat = "[${std.text.join(items, ", ")}]"
+    let shown: Option<str> = try std.json.format_pretty(flat)
+    std.sys.Fs.make_dir_all(root)?
+    std.sys.write_text(path(root), "${shown ?? flat}\n")?
+}
+
+/// Adds a crash to the log and keeps the newest five. This is best effort,
+/// for a program that is already failing: false when nothing was written.
+pub fn record(root: str, kind: str, message: str, session_file: str, cwd: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let timestamp = std.time.format_rfc3339(std.sys.Clock.wall())
+    let session = if session_file.is_empty() { "null" } else { bloodpie.jsonedit.quote(session_file) }
+    let fields: Vec<(str, str)> = [
+        ("timestamp", bloodpie.jsonedit.quote(timestamp)),
+        ("version", bloodpie.jsonedit.quote(bloodpie.selfupdate.current_version())),
+        ("kind", bloodpie.jsonedit.quote(kind)),
+        ("message", bloodpie.jsonedit.quote(message)),
+        ("stack", "null"),
+        ("sessionFile", session),
+        ("cwd", bloodpie.jsonedit.quote(cwd)),
+    ]
+    let all = read(root)
+    all.push(move Record { timestamp, kind: kind.clone(), message: message.clone(), session_file: session_file.clone(), fields })
+    let first = if all.len() > MAX_RECORDS { all.len() - MAX_RECORDS } else { 0 }
+    let kept: Vec<Record> = []
+    for i in first..all.len() { kept.push(move all[i].clone()) }
+    match try save(root, kept) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn announced(r: Record) -> Record {
+    let fields: Vec<(str, str)> = []
+    for kv in r.fields { if kv.0 != "notified" { fields.push(move (kv.0.clone(), kv.1.clone())) } }
+    fields.push(move ("notified", "true"))
+    Record { timestamp: r.timestamp.clone(), kind: r.kind.clone(), message: r.message.clone(), session_file: r.session_file.clone(), notified: true, fields }
+}
+
+priv fn recent(r: Record, now_ms: i64) -> bool {
+    let at: Option<std.time.Timestamp> = try std.time.parse_rfc3339(r.timestamp)
+    let .Some(t) = at else { return false }
+    now_ms - t.ns / 1000000 <= MAX_AGE_MS
+}
+
+/// The newest crash of the last seven days that has not been announced.
+/// Every record is then marked as announced, so the notice is shown once.
+pub fn take_unnotified(root: str) -> Option<Record> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let records = read(root)
+    let now_ms = std.sys.Clock.wall().ns / 1000000
+    let found: Option<Record> = .None
+    let n = records.len()
+    for i in 0..n {
+        let r = records[n - 1 - i].clone()
+        if !r.notified && recent(r, now_ms) {
+            found = .Some(r)
+            break
+        }
+    }
+    let .Some(crash) = found else { return .None }
+    let marked: Vec<Record> = []
+    for r in records { marked.push(move if r.notified { r.clone() } else { announced(r) }) }
+    // Not being able to mark them only means the notice shows again.
+    match try save(root, marked) {
+        .Ok(_) => {},
+        .Err(e) => std.sys.Stdio.eprintln("bloodpie: could not update ${path(root)}: ${std.sys.IoKind.message(e.kind)}"),
+    }
+    .Some(crash)
+}
+
+/// Empties the crash log, after a bug report has taken its records.
+pub fn clear(root: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let there: Option<bool> = try std.sys.Fs.exists(path(root))
+    if !(there ?? false) { return }
+    // The records can be attached again if this fails.
+    match try std.sys.Fs.remove(path(root)) {
+        .Ok(_) => {},
+        .Err(e) => std.sys.Stdio.eprintln("bloodpie: could not remove ${path(root)}: ${std.sys.IoKind.message(e.kind)}"),
+    }
+}
+
+/// A timestamp of the log as local date and time.
+priv fn local_time(timestamp: str) -> str needs { std.sys.Clock } {
+    let at: Option<std.time.Timestamp> = try std.time.parse_rfc3339(timestamp)
+    let .Some(t) = at else { return timestamp.clone() }
+    let here: Option<std.time.DateTime> = try std.time.local(t)
+    let dt = here ?? std.time.utc(t)
+    "${std.time.format_date(dt.date)} ${std.time.format_time(dt.time)}"
+}
+
+/// What the next start says about a crash (Pi's two warnings).
+pub fn notice(r: Record) -> str needs { std.sys.Clock } {
+    let when = local_time(r.timestamp)
+    if r.kind == "terminal_lost" {
+        return "bloodpie exited on $when because its terminal went away (${r.message}). Use /resume to continue that session."
+    }
+    "bloodpie crashed on $when (${r.message}). Run /bug to report it; the crash details are attached automatically."
+}
+
+/// What a failing program tells its user before it leaves.
+pub fn instructions(session_file: str) -> str {
+    let resume = if session_file.is_empty() { "start bloodpie and" } else { "run `bloodpie -r` to resume the session, then" }
+    "To report this crash: $resume run /bug. The crash details are attached automatically."
+}
+
+/// The kind of crash an input or output failure is: a broken pipe or an
+/// I/O error on the terminal means the terminal went away.
+pub fn io_kind(kind: std.sys.IoKind) -> str {
+    match kind {
+        .BrokenPipe => "terminal_lost",
+        .Other { code } => if code == 5 { "terminal_lost" } else { "fatal_error" },
+        _ => "fatal_error",
+    }
+}
+
+/// Records the failure that is ending an interactive session and, when it
+/// could be recorded, says how to report it.
+pub fn ended(root: str, kind: str, message: str, session_file: str, cwd: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if !record(root, kind, message, session_file, cwd) { return }
+    if kind != "terminal_lost" { std.sys.Stdio.eprintln(instructions(session_file)) }
+}
+
+test "crashes are recorded, five are kept, and the newest is announced once" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Fixed } {
+        assert read("/agent").is_empty() && take_unnotified("/agent") is .None
+        assert record("/agent", "fatal_error", "io error: no space left", "/s/one.jsonl", "/proj")
+        let text = std.sys.Fs.read_text("/agent/crashes.json")?
+        assert text.starts_with("[\n  {\n    \"timestamp\": \"") && text.ends_with("\n  }\n]\n")
+        assert text.contains("\"kind\": \"fatal_error\"") && text.contains("\"message\": \"io error: no space left\"") && text.contains("\"stack\": null")
+        assert text.contains("\"sessionFile\": \"/s/one.jsonl\"") && text.contains("\"cwd\": \"/proj\"") && text.contains("\"version\": \"0.1.0\"")
+        for i in 0..6 { assert record("/agent", "terminal_lost", "gone $i", "", "/proj") }
+        let all = read("/agent")
+        assert all.len() == 5 && all[0].message == "gone 1" && all[4].message == "gone 5" && all[4].kind == "terminal_lost" && all[4].session_file.is_empty()
+        assert !all[4].notified
+        // The newest is announced, and all of them count as announced afterwards.
+        let crash = take_unnotified("/agent")
+        assert crash is .Some(c) && c.message == "gone 5"
+        assert take_unnotified("/agent") is .None
+        assert read("/agent").len() == 5 && read("/agent")[0].notified
+        // A crash after that is announced on its own.
+        assert record("/agent", "fatal_error", "boom", "", "/proj")
+        assert take_unnotified("/agent") is .Some(again) && again.message == "boom"
+        // What a report carries has no `notified` marks.
+        assert !for_report(read("/agent")).contains("notified") && for_report(read("/agent")).contains("\"message\": \"boom\"")
+        clear("/agent")
+        assert read("/agent").is_empty() && !(std.sys.Fs.exists("/agent/crashes.json")?)
+        clear("/agent")
+        assert (std.sys.Stdio.Capture.stderr_text()?).is_empty()
+    }
+}
+
+test "old, foreign and broken records" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/agent")?
+        // Not JSON, or not an array: an empty log.
+        std.sys.write_text("/agent/crashes.json", "{broken")?
+        assert read("/agent").is_empty()
+        std.sys.write_text("/agent/crashes.json", "{\"timestamp\": \"x\", \"message\": \"y\"}")?
+        assert read("/agent").is_empty()
+        // Elements without a timestamp and a message are not records; unknown members survive a rewrite.
+        std.sys.write_text("/agent/crashes.json", "[1, {\"message\": \"no time\"}, {\"timestamp\": 5, \"message\": \"m\"}, {\"timestamp\": \"1900-01-01T00:00:00Z\", \"message\": \"ancient\", \"later\": [1, 2]}]")?
+        let all = read("/agent")
+        assert all.len() == 1 && all[0].message == "ancient" && all[0].kind.is_empty()
+        // Older than seven days: never announced, and the file is left as it is.
+        assert take_unnotified("/agent") is .None
+        assert record("/agent", "fatal_error", "new", "", "/p")
+        assert (std.sys.Fs.read_text("/agent/crashes.json")?).contains("\"later\": [\n")
+        assert take_unnotified("/agent") is .Some(c) && c.message == "new"
+        // A timestamp that is no time is never recent.
+        std.sys.write_text("/agent/crashes.json", "[{\"timestamp\": \"yesterday\", \"message\": \"m\"}]")?
+        assert take_unnotified("/agent") is .None
+    }
+}
+
+test "the notices are Pi's" {
+    provide { std.sys.Clock.Fixed } {
+        let crash = Record { timestamp: "2026-12-01T10:20:30Z", kind: "fatal_error", message: "boom" }
+        let said = notice(crash)
+        assert said.starts_with("bloodpie crashed on 2026-12-01 ") && said.ends_with(" (boom). Run /bug to report it; the crash details are attached automatically.")
+        let lost = notice(Record { timestamp: "2026-12-01T10:20:30Z", kind: "terminal_lost", message: "broken pipe" })
+        assert lost.starts_with("bloodpie exited on 2026-12-01 ") && lost.ends_with(" because its terminal went away (broken pipe). Use /resume to continue that session.")
+        assert notice(Record { timestamp: "some day", kind: "uncaught_exception", message: "x" }) == "bloodpie crashed on some day (x). Run /bug to report it; the crash details are attached automatically."
+        assert instructions("") == "To report this crash: start bloodpie and run /bug. The crash details are attached automatically."
+        assert instructions("/s/a.jsonl") == "To report this crash: run `bloodpie -r` to resume the session, then run /bug. The crash details are attached automatically."
+        assert io_kind(.BrokenPipe) == "terminal_lost" && io_kind(.Other { code: 5 }) == "terminal_lost" && io_kind(.Other { code: 28 }) == "fatal_error" && io_kind(.Denied) == "fatal_error"
+    }
+}
+
+test "a failure that ends a session is recorded with how to report it" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Fixed } {
+        ended("/agent", "fatal_error", "io error: denied", "", "/proj")
+        assert std.sys.Stdio.Capture.stderr_text()? == "To report this crash: start bloodpie and run /bug. The crash details are attached automatically.\n"
+        std.sys.Stdio.Capture.clear_stderr()
+        // A lost terminal has nobody to tell.
+        ended("/agent", "terminal_lost", "broken pipe", "", "/proj")
+        assert (std.sys.Stdio.Capture.stderr_text()?).is_empty() && read("/agent").len() == 2
+    }
+}
