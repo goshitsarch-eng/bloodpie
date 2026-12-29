@@ -1376,6 +1376,18 @@ pub fn route_model(keys: Vec<(str, str)>, model: bloodpie.ai.Model, key: str) ->
     out
 }
 
+/// A classifier or image model as this credential reaches it: routed like a
+/// chat model, and GitHub Copilot serves its classifiers under `/v1` (Pi
+/// `copilotV1`).
+pub fn side_model(keys: Vec<(str, str)>, model: bloodpie.ai.Model, key: str) -> bloodpie.ai.Model {
+    let out = route_model(keys, model.clone(), key)
+    if out.provider == "github-copilot" && !out.base_url.is_empty() {
+        let root = if out.base_url.ends_with("/") { out.base_url[0..out.base_url.len() - 1].clone() } else { out.base_url.clone() }
+        if !root.ends_with("/v1") { out.base_url = "$root/v1" }
+    }
+    out
+}
+
 /// Real HTTP transport selection: BLOODPIE_HTTP=1 forces it on, =0 forces
 /// the offline faux transport, and unset turns it on automatically when
 /// any provider credential is configured (Pi-like first run after /login).
@@ -4245,7 +4257,11 @@ pub layer HttpClassifier(move keys: Vec<(str, str)>, root: str, offline: bool): 
         if offline {
             return provide { bloodpie.ai.FauxClassifier } { bloodpie.ai.Classifier.classify(model, state_json, questions, api_key, images, temperature)? }
         }
-        let keys = request_keys(keys, root, model, bloodpie.ai.Options { api_key: api_key.clone() })?
+        // The secret alone (an account credential is stored with its refresh token), and the routed address.
+        let held = request_keys(keys, root, model, bloodpie.ai.Options { api_key: api_key.clone() })?
+        let secret = resolve_key(held.clone(), model.clone(), bloodpie.ai.Options { api_key: api_key.clone() })
+        let model = side_model(held, model.clone(), secret.clone())
+        let keys: Vec<(str, str)> = [(model.provider.clone(), secret)]
         check_classifier_images(model.clone(), images.clone(), if model.api == .PiDecision { "Pi Decision" } else if model.api == .OpenaiDecisions { "OpenAI Decisions" } else { "System One API" })?
         if model.api == .CloudflareSystemOne {
             return system_one_classify(keys, model, state_json, questions, api_key, images)?
@@ -4610,10 +4626,10 @@ fn system_one_classify(keys: Vec<(str, str)>, model: bloodpie.ai.Model, state_js
         found
     }
     if key.is_empty() {
-        fail bloodpie.ai.ProviderError { message: "no API token for provider ${model.provider} (set CLOUDFLARE_API_TOKEN)" }
+        fail bloodpie.ai.ProviderError { message: "no API key for provider ${model.provider} (set CLOUDFLARE_API_KEY, or sign in with /login ${model.provider})" }
     }
     if model.base_url.contains("{CLOUDFLARE_ACCOUNT_ID}") || model.base_url.is_empty() {
-        fail bloodpie.ai.ProviderError { message: "Cloudflare Workers AI needs an account id: set CLOUDFLARE_ACCOUNT_ID" }
+        fail bloodpie.ai.ProviderError { message: "Cloudflare Workers AI needs an account id: set CLOUDFLARE_ACCOUNT_ID, or sign in again with /login ${model.provider}" }
     }
     let base = base_of(model.clone())?
     let req = try {
@@ -4694,30 +4710,148 @@ fn image_http_error(label: str, resp: http.ClientResponse) -> bloodpie.ai.Images
     bloodpie.ai.ImagesResult { stop_reason: "error", error: "$label error (${resp.status}): $text" }
 }
 
-fn parse_openrouter_images_result(body: Vec<u8>, label: str) -> bloodpie.ai.ImagesResult {
+/// A member that is a string, or "" for anything else.
+fn member_str(c: std.json.Cursor, name: str) -> str {
+    let text: Option<str> = try { c.opt_str(name.clone())? ?? "" }
+    text ?? ""
+}
+
+/// A member as text: a string, or a whole number's digits; "" otherwise.
+fn member_text(c: std.json.Cursor, name: str) -> str {
+    let said = member_str(c.clone(), name.clone()).trim().clone()
+    if !said.is_empty() { return said }
+    let number: Option<u64> = try { c.field(name.clone())?.as_u64()? }
+    match number { .Some(n) => "$n".clone(), .None => "".clone() }
+}
+
+/// OpenRouter Images request (Pi api/openrouter-images.ts `buildParams`):
+/// the prompt, `response_format: "b64_json"`, the size as `resolution`,
+/// and reference images inside the same `/images` request. "" when the
+/// input has no text.
+pub fn openrouter_images_json(model: bloodpie.ai.Model, input: Vec<bloodpie.ai.ImageIn>, aspect: str, size: str) -> str {
+    let texts: Vec<str> = []
+    let refs: Vec<str> = []
+    for b in input {
+        match b {
+            .Text { text } => texts.push(move text.clone()),
+            .Image { data, mime } => refs.push(move "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:${bloodpie.rpc.esc(mime.clone())};base64,${bloodpie.rpc.esc(data.clone())}\"}}".clone()),
+        }
+    }
+    let prompt = std.text.join(texts, "\n\n").trim().clone()
+    if prompt.is_empty() { return "" }
+    let out = "{\"model\":\"${bloodpie.rpc.esc(model.id.clone())}\",\"prompt\":\"${bloodpie.rpc.esc(prompt)}\",\"response_format\":\"b64_json\""
+    if !aspect.is_empty() { out.push(",\"aspect_ratio\":\"${bloodpie.rpc.esc(aspect.clone())}\"") }
+    if !size.is_empty() { out.push(",\"resolution\":\"${bloodpie.rpc.esc(size.clone())}\"") }
+    if !refs.is_empty() { out.push(",\"input_references\":[${std.text.join(refs, ",")}]") }
+    out.push("}")
+    out
+}
+
+/// OpenRouter Images reply (Pi `parseResponse`): each image is a data URL or
+/// base64 with its `media_type`; an image without one is an error, never
+/// guessed to be a PNG.
+pub fn parse_openrouter_images_result(body: Vec<u8>) -> bloodpie.ai.ImagesResult {
     let out = bloodpie.ai.ImagesResult {}
+    let problem = ""
     try {
         let root = std.json.Cursor.new(body.view_of())
         out.response_id = root.opt_str("id")? ?? ""
         match root.get_field("usage")? { .Some(uc) => out.usage = openrouter_image_usage(uc), .None => {} }
-        let data = root.field("data")?
-        let walk = data.clone()
-        loop (g: u64 = 0) {
-            if g > 16 { break }
+        if root.get_field("error")? is .Some(err) {
+            let message = member_str(err.clone(), "message").trim().clone()
+            let code = member_text(err, "code")
+            if !message.is_empty() { problem = message } else if !code.is_empty() { problem = "Provider error ($code)" }
+        }
+        if problem.is_empty() {
+            let seen: u64 = 0
+            if root.get_field("data")? is .Some(data) {
+                let walk = data.clone()
+                loop (g: u64 = 0) {
+                    if g > 64 { break }
+                    match walk.next_elem()? {
+                        .Some(item) => {
+                            seen += 1
+                            let b64 = member_str(item.clone(), "b64_json")
+                            if !b64.is_empty() {
+                                if parse_data_url(b64.clone()) is .Some(blk) {
+                                    out.output.push(move blk)
+                                } else {
+                                    let mime = member_str(item, "media_type").trim().clone()
+                                    if mime.is_empty() { problem = "Provider returned an image without a media type"; break }
+                                    out.output.push(move bloodpie.ai.ImageIn.Image { data: b64, mime })
+                                }
+                            }
+                        },
+                        .None => break,
+                    }
+                    continue(g + 1)
+                }
+            }
+            if problem.is_empty() && seen == 0 { problem = "Provider returned no images" }
+            if problem.is_empty() && out.output.is_empty() { problem = "Provider returned no inline image data" }
+        }
+    } catch {
+        _ => { problem = "Provider returned an unexpected response" }
+    }
+    if !problem.is_empty() { return bloodpie.ai.ImagesResult { stop_reason: "error", error: problem, usage: out.usage } }
+    out
+}
+
+/// Pi Images request (Pi api/pi-image.ts): `{model, context:{input}, options?}`.
+pub fn pi_image_json(model: bloodpie.ai.Model, input: Vec<bloodpie.ai.ImageIn>, aspect: str, size: str) -> str {
+    let parts: Vec<str> = []
+    for b in input {
+        match b {
+            .Text { text } => parts.push(move "{\"type\":\"text\",\"text\":\"${bloodpie.rpc.esc(text.clone())}\"}".clone()),
+            .Image { data, mime } => parts.push(move "{\"type\":\"image\",\"data\":\"${bloodpie.rpc.esc(data.clone())}\",\"mimeType\":\"${bloodpie.rpc.esc(mime.clone())}\"}".clone()),
+        }
+    }
+    let opts: Vec<str> = []
+    if !aspect.is_empty() { opts.push(move "\"aspectRatio\":\"${bloodpie.rpc.esc(aspect.clone())}\"".clone()) }
+    if !size.is_empty() { opts.push(move "\"size\":\"${bloodpie.rpc.esc(size.clone())}\"".clone()) }
+    let options = if opts.is_empty() { "".clone() } else { ",\"options\":{${std.text.join(opts, ",")}}".clone() }
+    "{\"model\":\"${bloodpie.rpc.esc(model.id.clone())}\",\"context\":{\"input\":[${std.text.join(parts, ",")}]}$options}"
+}
+
+/// Pi Images reply: `{output:[text and image blocks], usage?, responseId?}`.
+pub fn parse_pi_image(body: Vec<u8>) -> bloodpie.ai.ImagesResult {
+    let out = bloodpie.ai.ImagesResult {}
+    let problem = ""
+    try {
+        let root = std.json.Cursor.new(body.view_of())
+        out.response_id = root.opt_str("responseId")? ?? ""
+        match root.get_field("usage")? { .Some(uc) => out.usage = pi_usage_of(uc), .None => {} }
+        let blocks = root.field("output")?
+        let walk = blocks.clone()
+        loop (i: u64 = 0) {
+            if i > 64 { break }
             match walk.next_elem()? {
                 .Some(item) => {
-                    let b64 = item.opt_str("b64_json")? ?? ""
-                    if !b64.is_empty() { out.output.push(move bloodpie.ai.ImageIn.Image { data: b64, mime: "image/png" }) }
+                    let kind = item.opt_str("type")? ?? ""
+                    if kind == "text" {
+                        match item.opt_str("text")? {
+                            .Some(t) => out.output.push(move bloodpie.ai.ImageIn.Text { text: t }),
+                            .None => { problem = "Pi Image returned an invalid text block at index $i"; break },
+                        }
+                    } else if kind == "image" {
+                        let data = item.opt_str("data")? ?? ""
+                        let mime = item.opt_str("mimeType")? ?? ""
+                        if data.is_empty() || mime.is_empty() { problem = "Pi Image returned an invalid image block at index $i"; break }
+                        out.output.push(move bloodpie.ai.ImageIn.Image { data, mime })
+                    } else {
+                        problem = "Pi Image returned an unknown output block type at index $i"
+                        break
+                    }
                 },
                 .None => break,
             }
-            continue(g + 1)
+            continue(i + 1)
         }
-        if out.output.is_empty() { return bloodpie.ai.ImagesResult { stop_reason: "error", error: "$label returned no images" } }
-        out
     } catch {
-        _ => bloodpie.ai.ImagesResult { stop_reason: "error", error: "$label returned an unexpected response" },
+        _ => { problem = "Pi Image returned an unexpected response" }
     }
+    if !problem.is_empty() { return bloodpie.ai.ImagesResult { stop_reason: "error", error: problem } }
+    out
 }
 
 /// HTTP image generation (OpenRouter Images + Chat Images, Pi Images).
@@ -4726,8 +4860,11 @@ pub layer HttpImageGen(move keys: Vec<(str, str)>, root: str, offline: bool): bl
         if offline {
             return provide { bloodpie.ai.FauxImageGen } { bloodpie.ai.ImageGen.generate(model, input, aspect, size, api_key)? }
         }
-        let keys = request_keys(keys, root, model, bloodpie.ai.Options { api_key: api_key.clone() })?
-        let label = match model.api { .OpenrouterChatImages => "OpenRouter chat image API", .PiImage => "Pi Images", _ => "OpenRouter image API" }
+        let held = request_keys(keys, root, model, bloodpie.ai.Options { api_key: api_key.clone() })?
+        let secret = resolve_key(held.clone(), model.clone(), bloodpie.ai.Options { api_key: api_key.clone() })
+        let model = side_model(held, model.clone(), secret.clone())
+        let keys: Vec<(str, str)> = [(model.provider.clone(), secret)]
+        let label = match model.api { .OpenrouterChatImages => "OpenRouter chat image API", .PiImage => "Pi Image", _ => "OpenRouter Images" }
         if model.api != .OpenrouterImages && model.api != .OpenrouterChatImages && model.api != .PiImage {
             fail bloodpie.ai.ProviderError { message: "unsupported image API for ${model.id}" }
         }
@@ -4740,12 +4877,10 @@ pub layer HttpImageGen(move keys: Vec<(str, str)>, root: str, offline: bool): bl
             fail bloodpie.ai.ProviderError { message: "no API key for provider ${model.provider}" }
         }
         let base = base_of(model.clone())?
-        // Split input into text + reference images (chat-images keeps order below).
-        let texts: Vec<str> = []
-        let refs: Vec<bloodpie.ai.ImageIn> = []
-        for b in input { match b { .Text { text } => texts.push(move text.clone()), .Image { .. } => refs.push(move b.clone()) } }
-        if !refs.is_empty() && !model.input_images {
-            return bloodpie.ai.ImagesResult { stop_reason: "error", error: "$label does not support image input for ${model.id}" }
+        let has_refs = false
+        for b in input { match b { .Image { .. } => has_refs = true, .Text { .. } => {} } }
+        if has_refs && !model.input_images {
+            return bloodpie.ai.ImagesResult { stop_reason: "error", error: if model.api == .PiImage { "Pi Image model ${model.id} does not support image input".clone() } else { "$label does not support image input for ${model.id}".clone() } }
         }
         if model.api == .OpenrouterChatImages {
             let parts: Vec<str> = []
@@ -4800,30 +4935,91 @@ pub layer HttpImageGen(move keys: Vec<(str, str)>, root: str, offline: bool): bl
                 _ => return bloodpie.ai.ImagesResult { stop_reason: "error", error: "$label returned an unexpected response" },
             }
         }
-        // OpenRouter Images / Pi Images: /images (+ /images/edits with refs).
-        let prompt = std.text.join(texts, "\n\n")
-        if prompt.trim().is_empty() {
-            return bloodpie.ai.ImagesResult { stop_reason: "error", error: "$label requires a text prompt" }
+        // Pi Images: POST <base>/image; OpenRouter Images: POST <base>/images.
+        let payload = if model.api == .PiImage { pi_image_json(model.clone(), input.clone(), aspect.clone(), size.clone()) } else { openrouter_images_json(model.clone(), input.clone(), aspect.clone(), size.clone()) }
+        if payload.is_empty() {
+            return bloodpie.ai.ImagesResult { stop_reason: "error", error: "Image generation request requires a text prompt" }
         }
-        let extra = ""
-        if !aspect.is_empty() { extra = "${extra},\"aspect_ratio\":\"${bloodpie.rpc.esc(aspect.clone())}\"" }
-        if !size.is_empty() { extra = "${extra},\"size\":\"${bloodpie.rpc.esc(size.clone())}\"" }
-        let ref_parts: Vec<str> = []
-        for b in refs { match b { .Image { data, mime } => ref_parts.push(move "$data".clone()), .Text { .. } => {} } }
-        let endpoint = if ref_parts.is_empty() { "images" } else { "images/edits" }
-        let refs_json = if ref_parts.is_empty() { "".clone() } else {
-            let items: Vec<str> = []
-            { let i: u64 = 0; for b in refs { match b { .Image { data, mime } => items.push(move "{\"image_url\":\"data:$mime;base64,$data\"}".clone()), .Text { .. } => {} }; i += 1 } }
-            ",\"input_references\":[${std.text.join(items, ",")}]".clone()
-        }
-        let payload = "{\"model\":\"${bloodpie.rpc.esc(model.id.clone())}\",\"prompt\":\"${bloodpie.rpc.esc(prompt)}\"$extra$refs_json}"
-        let r0e = http.ClientRequest.post("$base/$endpoint").with_json_body(payload)
+        let r0e = http.ClientRequest.post(if model.api == .PiImage { "$base/image" } else { "$base/images" }).with_json_body(payload)
         let req = if key.is_empty() { r0e } else { match try r0e.with_bearer(key.clone()) { .Ok(x) => x, .Err(_) => fail bloodpie.ai.ProviderError { message: "$label: invalid request" } } }
         let resp = http.Client.execute(req) catch {
             e => fail bloodpie.ai.ProviderError { message: "$label http: ${http.ClientError.describe(e)}" },
         }
         if resp.status >= 400 { return image_http_error(label.clone(), resp) }
-        parse_openrouter_images_result(std.bytes.of_str(resp.text() catch { _ => "" }), label.clone())
+        let reply = std.bytes.of_str(resp.text() catch { _ => "" })
+        if model.api == .PiImage { parse_pi_image(reply) } else { parse_openrouter_images_result(reply) }
+    }
+}
+
+priv fn block_of(b: bloodpie.ai.ImageIn) -> (str, str) {
+    match b { .Image { data, mime } => (data.clone(), mime.clone()), .Text { text } => ("text".clone(), text.clone()) }
+}
+
+test "Pi Images and OpenRouter Images send Pi's requests and read its replies" {
+    let png = bloodpie.ai.ImageIn.Image { data: "AAAA", mime: "image/webp" }
+    let words: Vec<bloodpie.ai.ImageIn> = [bloodpie.ai.ImageIn.Text { text: "a \"red\" kite" }, png.clone(), bloodpie.ai.ImageIn.Text { text: "at dusk" }]
+    let radius = bloodpie.ai.Model { provider: "radius", id: "img-1", name: "I", api: .PiImage, base_url: "https://radius.pi.dev/v1/", input_images: true }
+    assert pi_image_json(radius.clone(), words.clone(), "16:9", "2K") == "{\"model\":\"img-1\",\"context\":{\"input\":[{\"type\":\"text\",\"text\":\"a \\\"red\\\" kite\"},{\"type\":\"image\",\"data\":\"AAAA\",\"mimeType\":\"image/webp\"},{\"type\":\"text\",\"text\":\"at dusk\"}]},\"options\":{\"aspectRatio\":\"16:9\",\"size\":\"2K\"}}"
+    assert pi_image_json(radius.clone(), [bloodpie.ai.ImageIn.Text { text: "x" }], "", "") == "{\"model\":\"img-1\",\"context\":{\"input\":[{\"type\":\"text\",\"text\":\"x\"}]}}"
+    let got = parse_pi_image(std.bytes.of_str("{\"output\":[{\"type\":\"text\",\"text\":\"done\"},{\"type\":\"image\",\"data\":\"QUJD\",\"mimeType\":\"image/jpeg\"}],\"usage\":{\"input\":3,\"output\":5},\"responseId\":\"r-1\"}"))
+    assert got.stop_reason == "stop" && got.output.len() == 2 && got.response_id == "r-1" && got.usage.input == 3 && got.usage.total == 8
+    assert block_of(got.output[0].clone()) == ("text", "done") && block_of(got.output[1].clone()) == ("QUJD", "image/jpeg")
+    assert parse_pi_image(std.bytes.of_str("{\"output\":[{\"type\":\"image\",\"data\":\"QUJD\"}]}")).error == "Pi Image returned an invalid image block at index 0"
+    assert parse_pi_image(std.bytes.of_str("{\"output\":[{\"type\":\"text\",\"text\":\"a\"},{\"type\":\"video\"}]}")).error == "Pi Image returned an unknown output block type at index 1"
+    assert parse_pi_image(std.bytes.of_str("{\"answers\":{}}")).error == "Pi Image returned an unexpected response"
+    let or = bloodpie.ai.Model { provider: "openrouter", id: "vendor/draw", name: "D", api: .OpenrouterImages, base_url: "https://openrouter.ai/api/v1", input_images: true }
+    assert openrouter_images_json(or.clone(), words.clone(), "1:1", "1K") == "{\"model\":\"vendor/draw\",\"prompt\":\"a \\\"red\\\" kite\\n\\nat dusk\",\"response_format\":\"b64_json\",\"aspect_ratio\":\"1:1\",\"resolution\":\"1K\",\"input_references\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/webp;base64,AAAA\"}}]}"
+    assert openrouter_images_json(or.clone(), [png.clone()], "", "").is_empty()
+    let two = parse_openrouter_images_result(std.bytes.of_str("{\"id\":\"gen-1\",\"data\":[{\"b64_json\":\"QUJD\",\"media_type\":\"image/jpeg\"},{\"b64_json\":\"data:image/webp;base64,REVG\"},{\"url\":\"https://x\"}],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":6}}"))
+    assert two.stop_reason == "stop" && two.output.len() == 2 && two.response_id == "gen-1" && two.usage.total == 10
+    assert block_of(two.output[0].clone()) == ("QUJD", "image/jpeg") && block_of(two.output[1].clone()) == ("REVG", "image/webp")
+    assert parse_openrouter_images_result(std.bytes.of_str("{\"data\":[{\"b64_json\":\"QUJD\"}]}")).error == "Provider returned an image without a media type"
+    assert parse_openrouter_images_result(std.bytes.of_str("{\"data\":[]}")).error == "Provider returned no images"
+    assert parse_openrouter_images_result(std.bytes.of_str("{\"data\":[{\"url\":\"https://x\"}]}")).error == "Provider returned no inline image data"
+    assert parse_openrouter_images_result(std.bytes.of_str("{\"error\":{\"message\":\" moderated \"}}")).error == "moderated"
+    assert parse_openrouter_images_result(std.bytes.of_str("{\"error\":{\"code\":402}}")).error == "Provider error (402)"
+    assert parse_openrouter_images_result(std.bytes.of_str("[]")).error == "Provider returned an unexpected response"
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.MemFs, HttpImageGen([("radius", "rad-key"), ("openrouter", "or-key")], "", false) } {
+        http.ClientStubCtrl.on_post("/v1/image", 200, "{\"output\":[{\"type\":\"image\",\"data\":\"QUJD\",\"mimeType\":\"image/png\"}]}")
+        http.ClientStubCtrl.on_post("/api/v1/images", 200, "{\"data\":[{\"b64_json\":\"QUJD\",\"media_type\":\"image/png\"}]}")
+        assert bloodpie.ai.ImageGen.generate(radius.clone(), words.clone(), "", "", "")?.output.len() == 1
+        assert bloodpie.ai.ImageGen.generate(or.clone(), words.clone(), "", "", "")?.output.len() == 1
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 2 && sent[0].url == "https://radius.pi.dev/v1/image" && sent[0].headers.get("authorization") == .Some("Bearer rad-key")
+        assert sent[1].url == "https://openrouter.ai/api/v1/images" && sent[1].headers.get("authorization") == .Some("Bearer or-key")
+        assert bloodpie.ai.ImageGen.generate(or.clone(), [png.clone()], "", "", "")?.error == "Image generation request requires a text prompt"
+        let blind = bloodpie.ai.Model { provider: "radius", id: "img-2", name: "I", api: .PiImage, base_url: "https://radius.pi.dev/v1" }
+        assert bloodpie.ai.ImageGen.generate(blind, words.clone(), "", "", "")?.error == "Pi Image model img-2 does not support image input"
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "classifier requests use the account's address and only the secret" {
+    let qs: Vec<bloodpie.ai.ClassifierQuestion> = [bloodpie.ai.ClassifierQuestion { name: "spam", kind: "bool", true_means: "junk" }]
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.MemFs, HttpClassifier([("env:CLOUDFLARE_ACCOUNT_ID", "acct-env")], "/agent", false) } {
+        std.sys.Fs.make_dir_all("/agent")?
+        // GitHub Copilot: the account's host from the token, under /v1, with the access token alone.
+        bloodpie.signin.save("/agent", "github-copilot", bloodpie.signin.Credential { access: "tid=1;proxy-ep=proxy.business.githubcopilot.com", refresh: "ghu_refresh", expires: 9000000 })?
+        let cop = bloodpie.ai.Model { provider: "github-copilot", id: "judge", name: "J", api: .TypesafeSystemOne, base_url: "https://api.individual.githubcopilot.com" }
+        http.ClientStubCtrl.on_post("/v1/systemone", 500, "{}")
+        let _first = try bloodpie.ai.Classifier.classify(cop, "{\"text\":\"hi\"}", qs.clone(), "", [], 0.0)
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1 && sent[0].url == "https://api.business.githubcopilot.com/v1/systemone"
+        assert sent[0].headers.get("authorization") == .Some("Bearer tid=1;proxy-ep=proxy.business.githubcopilot.com")
+        // Cloudflare: the stored account id wins over the environment's; without any, nothing is sent.
+        http.ClientStubCtrl.clear_requests()
+        bloodpie.signin.save_key("/agent", "cloudflare-workers-ai", [("key", "cf-key"), ("CLOUDFLARE_ACCOUNT_ID", "acct-stored")])?
+        let cf = bloodpie.ai.Model { provider: "cloudflare-workers-ai", id: "@cf/judge", name: "C", api: .CloudflareSystemOne, base_url: "https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/ai" }
+        http.ClientStubCtrl.on_post("/client/v4/accounts/acct-stored/ai/run", 500, "{}")
+        let _second = try bloodpie.ai.Classifier.classify(cf.clone(), "{\"text\":\"hi\"}", qs.clone(), "", [], 0.0)
+        let cf_sent = http.ClientStubCtrl.requests()
+        assert cf_sent.len() == 1 && cf_sent[0].url == "https://api.cloudflare.com/client/v4/accounts/acct-stored/ai/run" && cf_sent[0].headers.get("authorization") == .Some("Bearer cf-key")
+    }
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.MemFs, HttpClassifier([("cloudflare-workers-ai", "cf-key")], "", false) } {
+        let cf = bloodpie.ai.Model { provider: "cloudflare-workers-ai", id: "@cf/judge", name: "C", api: .CloudflareSystemOne, base_url: "https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/ai" }
+        let said = match try bloodpie.ai.Classifier.classify(cf, "{}", qs.clone(), "", [], 0.0) { .Ok(_) => "".clone(), .Err(e) => e.message.clone() }
+        assert said.starts_with("Cloudflare Workers AI needs an account id: set CLOUDFLARE_ACCOUNT_ID") && !said.contains("cf-key")
+        assert http.ClientStubCtrl.request_count() == 0
     }
 }
 
