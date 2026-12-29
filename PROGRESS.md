@@ -67,10 +67,25 @@ The sidebar shows how long ago each session was used and lists other projects; c
 - RPC ignored `compaction.enabled = false`.
 - With compaction off, 1,000 RPC turns of 1.8 KB take 5.9 s, peak 50 MB, and leave a 4.0 MB session.
 
+## Command line
+
+- With no credential configured, print, REPL and RPC modes **answered any model with the offline echo provider, under the real model's name**. It now stands in only for `--offline` or `BLOODPIE_HTTP=0`; otherwise the request fails with `no API key for provider …`.
+- Unknown options went to the model as prompt text, `-p` without a prompt opened the REPL, and bad `--mode`/`--thinking` values were ignored. All are errors now.
+
+## Long sessions, large histories
+
+| Measure | Result |
+|---|---|
+| Desktop, 400 turns typed into the window | memory 170 → 184 MB; descriptors and threads flat; 0 CPU when idle; about 145 ms CPU per turn, constant |
+| Desktop, one wheel step | 34 ms CPU at 30 turns and at 400: the cost of drawing a frame in software |
+| Desktop, first frame with 40 sessions of 4 MB | 0.94 s |
+| Terminal UI, list 41 such sessions / open one of 1,000 turns | 478 ms / 38 ms, 29 MB |
+| CLI, `--continue` into a 4 MB session and run a turn | 30 ms, 40 MB |
+
 ## Next
 
-1. TUI and CLI improvements.
-2. Desktop: long-session soak test; memory use (about 175 MB resident with software rendering; 219 MB after listing a 4 MB session).
+1. Desktop on a real GPU and under Wayland (software rendering under X11 is all that has run).
+2. Desktop memory: about 175 MB resident with software rendering, 219 MB after listing a 4 MB session.
 
 ## Platform status
 
