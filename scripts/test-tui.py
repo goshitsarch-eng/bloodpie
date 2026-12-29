@@ -121,6 +121,15 @@ def run(binary, home, count, track_mouse=False):
         assert path.read_bytes() == original
         copy, = (p for p in sessions.glob("*/*.jsonl") if p != path)
         assert 'faux(faux-1): after checkpoint' in copy.read_text()
+        # `!command` runs in the shell, not the model; a prompt typed while it
+        # runs waits its turn. The arithmetic proves a shell produced the text.
+        os.write(master, b"!sleep 1; echo shell-$((40+2))\r")
+        os.write(master, b"queued behind the command\r")
+        copies = lambda: [line for p in sessions.glob("*/*.jsonl") for line in p.read_text().splitlines()]
+        wait_for_reply(master, sessions, b'faux(faux-1): queued behind the command"')
+        ran = [json.loads(line)["message"] for line in copies() if '"bashExecution"' in line]
+        assert [m["output"].strip() for m in ran] == ["shell-42"], ran
+        assert not any('faux(faux-1): !sleep' in line for line in copies())
         os.write(master, b"\x04")
         assert proc.wait(timeout=5) == 0
     finally:

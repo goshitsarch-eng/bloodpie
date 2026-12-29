@@ -616,8 +616,7 @@ fn apply_entries(mut s: State, entries: Vec<bloodpie.session.Entry>, upto: u64) 
                 s.history.push(move bloodpie.session.entry_message("user", text.clone(), blocks.clone(), "", "", false))
             },
             .BashExecution { command, output, exit_code, cancelled, truncated, full_output_path, excluded, .. } => {
-                s.lines.push(move "$$ $command".clone())
-                for part in output.split("\n") { s.lines.push(move part.clone()) }
+                s.lines.push(move "$$ $command\n$output")
                 s.history.push(move bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text(bloodpie.session.bash_execution_text(command.clone(), output.clone(), exit_code, cancelled, truncated, full_output_path.clone()))], bash_command: command.clone(), bash_output: output.clone(), bash_exit: exit_code, bash_excluded: excluded })
             },
             .Compaction { summary, tokens_before, details, first_kept, .. } => {
@@ -913,6 +912,19 @@ fn ac_enter(mut s: State) {
     ac_accept(mut s, cands)
 }
 
+priv fn is_shell_command(text: str) -> bool { text.starts_with("!") && text.len() > 1 }
+
+/// Runs `!command` (`!!command` keeps it out of the model's context). Returns
+/// the transcript entry, the same one a resumed session shows, and the record.
+fn run_shell(exts: Vec<bloodpie.ext.Extension>, text: str) -> (str, bloodpie.ai.Message) needs { bloodpie.ai.Classifier, bloodpie.ai.ImageGen, bloodpie.ai.Transport, std.sys.Fs, std.sys.Process, http.Client , std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Env, bloodpie.ai.Deltas, std.sys.Stdio} fails { bloodpie.ai.ProviderError, std.sys.IoError } {
+    let excl = text.starts_with("!!")
+    let typed = text[if excl { 2 } else { 1 }..text.len()].clone()
+    let (cmd, r) = bloodpie.cli.run_user_bash(exts, typed, excl, ".", .None)?
+    let output = if r.raw.is_empty() { r.text.clone() } else { r.raw.clone() }
+    let message = bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text(bloodpie.session.bash_execution_text(cmd.clone(), output.clone(), r.exit_code, false, r.truncated, r.full_output_path.clone()))], bash_command: cmd.clone(), bash_output: output, bash_exit: r.exit_code, bash_excluded: excl, bash_truncated: r.truncated, bash_full_path: r.full_output_path.clone() }
+    ("$$ $cmd\n${r.text}", message)
+}
+
 pub fn submit(mut s: State) needs { bloodpie.ai.Classifier, bloodpie.ai.ImageGen, bloodpie.ai.Transport, std.sys.Fs, std.sys.Process, http.Client , std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Env, bloodpie.ai.Deltas, std.sys.Stdio} fails { bloodpie.ai.ProviderError, std.sys.IoError } {
     let text = s.input.text().trim().clone()
     if text.is_empty() { return }
@@ -997,14 +1009,10 @@ pub fn submit(mut s: State) needs { bloodpie.ai.Classifier, bloodpie.ai.ImageGen
             ["theme".clone(), "thinking".clone(), "model".clone(), "compaction".clone(), "cache-warming".clone()], false)
         return
     }
-    if text.starts_with("!") && text.len() > 1 {
-        let excl = text.starts_with("!!")
-        let cmd = text[if excl { 2 } else { 1 }..text.len()].clone()
-        let (cmd, r) = bloodpie.cli.run_user_bash(s.exts.clone(), cmd.clone(), excl, ".", .None)?
-        s.lines.push(move "$$ $cmd".clone())
-        s.lines.push(move r.text.clone())
-        { let bout = if r.raw.is_empty() { r.text.clone() } else { r.raw.clone() }
-        s.history.push(move bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text(bloodpie.session.bash_execution_text(cmd.clone(), bout.clone(), r.exit_code, false, r.truncated, r.full_output_path.clone()))], bash_command: cmd.clone(), bash_output: bout, bash_exit: r.exit_code, bash_excluded: excl, bash_truncated: r.truncated, bash_full_path: r.full_output_path.clone() }) }
+    if is_shell_command(text) {
+        let (shown, message) = run_shell(s.exts.clone(), text)?
+        s.lines.push(move shown)
+        s.history.push(move message)
         return
     }
     if text.starts_with("/name") {
@@ -1439,6 +1447,24 @@ fn worker(work: std.sync.Channel<Work>, inbox: std.sync.Shared<std.sync.Mutex<st
                     let _ = waker.wake()
                     continue(guard + 1)
                 }
+                if kind == "bash" {
+                    std.sync.Shared.release_mutex(move ui)
+                    std.tasks.CancelSource.close(move cancel)
+                    std.sync.Shared.release_mutex(move steer)
+                    let exts = bloodpie.ext.load_extensions_in(agent_root.clone(), home.clone(), ".", trusted)
+                    match try run_shell(exts, prompt) {
+                        .Ok(done) => {
+                            history.push(move done.1.clone())
+                            if !persist_history(home, agent_root, session_file, mut revision, session_name, history, virtual_state, system_extra, [], archive) {
+                                send_msg(inbox, move Msg.Note("error: Session changed or not writable. Use /clone to preserve this conversation."))
+                            } else { send_msg(inbox, move Msg.Saved { file: session_file.clone(), revision }) }
+                            send_msg(inbox, move Msg.Done { history, compacted: 0, text: done.0.clone(), tokens: 0, thinking: "", routed_model: "", virtual_state: "", sys_extra: "", extra_texts: [], extra_show: [] })
+                        },
+                        .Err(e) => send_msg(inbox, move Msg.Failed("Command failed: ${e.message}")),
+                    }
+                    let _woke4 = waker.wake()
+                    continue(guard + 1)
+                }
                 if kind == "codex" {
                     let problem = match try codex_login(agent_root, cancel.token(), inbox, waker) {
                         .Ok(_) => "",
@@ -1822,6 +1848,20 @@ fn enqueue_or_submit(mut s: State, sink: std.sync.Sink<Work>, cancel_box: std.sy
             .Err(.Closed { item }) => { let Work { cancel: cc2, steer: stc2, ui: uc2, .. } = item; std.tasks.CancelSource.close(move cc2); std.sync.Shared.release_mutex(move stc2); std.sync.Shared.release_mutex(move uc2); s.busy = false; s.lines.push(move "error: Worker unavailable. Retry your request.") },
         }
         std.sync.Shared.release_mutex(move steer_box9)
+        return .Redraw
+    }
+    if is_shell_command(text) && !s.busy {
+        s.input.clear()
+        s.busy = true
+        let job = Work { kind: "bash", prompt: text, model: s.model.clone(), system: "", history: s.history.clone(), archive: s.archive.clone(),
+            thinking: s.thinking, cancel: reset_cancel(cancel_box), steer: steer_box.share(), ui: ui_box.share(),
+            home: s.home.clone(), agent_root: s.agent_root.clone(), trusted: s.trusted, session_file: s.session_file.clone(), revision: s.revision.clone(),
+            session_name: s.session_name.clone(), virtual_state: s.virtual_state.clone(), system_extra: s.system_extra.clone() }
+        match sink.try_send(move job) {
+            .Ok(_) => {},
+            .Err(.Full { item }) => { let Work { cancel: c3, steer: st3, ui: u3, .. } = item; std.tasks.CancelSource.close(move c3); std.sync.Shared.release_mutex(move st3); std.sync.Shared.release_mutex(move u3); s.busy = false; s.lines.push(move "error: Worker busy; retry shortly") },
+            .Err(.Closed { item }) => { let Work { cancel: c4, steer: st4, ui: u4, .. } = item; std.tasks.CancelSource.close(move c4); std.sync.Shared.release_mutex(move st4); std.sync.Shared.release_mutex(move u4); s.busy = false; s.lines.push(move "error: Worker unavailable") },
+        }
         return .Redraw
     }
     if text.is_empty() || text.starts_with("/") {
