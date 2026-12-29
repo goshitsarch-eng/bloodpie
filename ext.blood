@@ -258,7 +258,11 @@ pub fn parse_decls(json: str) -> Vec<bloodpie.ai.ToolDecl> {
                             },
                             .None => d.opt_str("params")? ?? "{\"type\":\"object\"}",
                         }
-                        out.push(move bloodpie.ai.ToolDecl { name, description: d.opt_str("description")? ?? "", parameters_json: params_json })
+                        let output_json = match d.get_field("outputSchema")? {
+                            .Some(o) => if o.kind()? == .Object { raw_json(o)? } else { "" },
+                            .None => "",
+                        }
+                        out.push(move bloodpie.ai.ToolDecl { name, description: d.opt_str("description")? ?? "", parameters_json: params_json, execution_mode: d.opt_str("executionMode")? ?? "", output_schema: output_json })
                     }
                     continue(i + 1)
                 },
@@ -483,53 +487,122 @@ pub fn emit(exts: Vec<Extension>, event: str, payload_json: str, cwd: str, move 
     all_drafts
 }
 
-/// Extension `prepare_turn(turn_json)` hook (Pi prepareNextTurn/prepareRequest):
-/// may return JSON {"system": "...", "append_user": "..."} to adjust the next
-/// provider call; nil/invalid leaves the turn untouched. Later extensions win
-/// per-field. Returns (system override or "", user text to append or "").
-pub fn prepare_turn(exts: Vec<Extension>, turn: u64, cwd: str, move ui: Option<std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>> = .None) -> (str, str, Vec<str>) needs { std.sys.Fs, std.sys.Process, bloodpie.ai.Deltas, std.sys.Stdio , std.sys.Clock} {
+/// What one extension's hook script answered. `ran` is false when the
+/// extension has no such hook, cannot be read, or its script failed.
+struct HookAnswer { ran: bool = false, is_nil: bool = true, text: str = "", drafts: Vec<str> = [] }
+
+/// Runs `script` behind one extension's source, with the tool host in place.
+/// An extension that never mentions `hook` is not run. `keep` saves what the
+/// script stored and collects the messages it queued.
+fn hook_answer(ext: Extension, hook: str, script: str, cwd: str, ui_state: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>, keep: bool) -> HookAnswer needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, bloodpie.ai.Deltas, std.sys.Clock } {
+    let read: Option<str> = try std.sys.Fs.read_text(ext.path.clone())
+    let .Some(src) = move read else { return HookAnswer {} }
+    if !src.contains(hook) { return HookAnswer {} }
+    let vm = lua.Vm.with_limits(lua.Limits { max_steps: 500_000 }) catch { lua.Error { .. } => return HookAnswer {} }
+    bloodpie.codemode.register_all(mut vm)
+    let out = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move out)
+    let notes = notes_box()
+    defer std.sync.Shared.release_mutex(move notes)
+    let store = std.sync.Shared.new_mutex<Vec<(str, str)>>(bloodpie.codemode.load_store(cwd))
+    defer std.sync.Shared.release_mutex(move store)
+    let ui_sh = ui_state.share()
+    defer std.sync.Shared.release_mutex(move ui_sh)
+    let bridge_x = std.sync.Shared.new_mutex(bloodpie.codemode.ToolBridge {})
+    defer std.sync.Shared.release_mutex(move bridge_x)
+    let appended = bloodpie.codemode.appended_box()
+    defer std.sync.Shared.release_mutex(move appended)
+    let result = provide { bloodpie.codemode.ToolsHost(out, cwd.clone(), store, notes, ui_sh, bridge_x, appended) } {
+        try vm.eval_with_host("$src\n$script")
+    }
+    let drafts: Vec<str> = []
+    if keep {
+        drafts = bloodpie.codemode.take_appended(appended)
+        persist_store(store, cwd)
+        drain_notes(notes)
+    }
+    match result {
+        .Ok(v) => HookAnswer { ran: true, is_nil: v.is_nil(), text: v.to_str() ?? "", drafts },
+        .Err(_) => HookAnswer { drafts },
+    }
+}
+
+/// Everything a `prepare_turn` hook may ask for (Pi `AgentLoopTurnUpdate`).
+/// Empty fields change nothing. `tools` counts only when `has_tools` is set:
+/// an empty list then means no tools at all.
+pub struct TurnPlan { system: str = "", append_user: str = "", drafts: Vec<str> = [], model: str = "", thinking: str = "", tools: Vec<str> = [], has_tools: bool = false, messages: Vec<str> = [] }
+
+/// Reads what a `prepare_turn` result says beside `system` and `append_user`:
+/// `model`, `thinkingLevel`, `tools` (names) and `messages` (user texts, or
+/// objects with a `content` text).
+fn plan_read(text: str, mut plan: TurnPlan) {
+    // A result that is not JSON asks for nothing.
+    let _read: Option<bool> = try {
+        let cur = std.json.Cursor.new(std.bytes.of_str(text.clone()).view_of())
+        let model = cur.opt_str("model")? ?? ""
+        if !model.is_empty() { plan.model = model }
+        let level = cur.opt_str("thinkingLevel")? ?? ""
+        if !level.is_empty() { plan.thinking = level }
+        if cur.get_field("tools")? is .Some(ts) {
+            if ts.kind()? == .Array {
+                let names: Vec<str> = []
+                let walk = ts
+                loop (g: u64 = 0) {
+                    if g > 4096 { break }
+                    match walk.next_elem()? {
+                        .Some(e) => if e.kind()? == .Str { names.push(move e.as_str()?) },
+                        .None => break,
+                    }
+                    continue(g + 1)
+                }
+                plan.tools = names
+                plan.has_tools = true
+            }
+        }
+        if cur.get_field("messages")? is .Some(ms) {
+            if ms.kind()? == .Array {
+                let walk = ms
+                loop (g: u64 = 0) {
+                    if g > 4096 { break }
+                    match walk.next_elem()? {
+                        .Some(e) => {
+                            let said = if e.kind()? == .Str { e.as_str()? } else if e.kind()? == .Object { e.opt_str("content")? ?? "" } else { "" }
+                            if !said.is_empty() { plan.messages.push(move said) }
+                        },
+                        .None => break,
+                    }
+                    continue(g + 1)
+                }
+            }
+        }
+        true
+    }
+}
+
+/// `prepare_turn` with everything a hook may see and ask for. The hook is still
+/// called as `prepare_turn(TURN_JSON)` with `{"turn":N}`; `state_json` is given
+/// to it as the global `TURN_STATE_JSON` (turn, model, thinking level, tools).
+pub fn prepare_turn_plan(exts: Vec<Extension>, turn: u64, state_json: str, cwd: str, move ui: Option<std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>> = .None) -> TurnPlan needs { std.sys.Fs, std.sys.Process, bloodpie.ai.Deltas, std.sys.Stdio , std.sys.Clock} {
     let ui_state = bloodpie.codemode.ui_take(move ui)
     defer std.sync.Shared.release_mutex(move ui_state)
     let system_out = ""
     let append_out = ""
     let all_drafts: Vec<str> = []
+    let plan = TurnPlan {}
     for ext in exts {
-        let src = std.sys.Fs.read_text(ext.path.clone()) catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
-        if !src.contains("prepare_turn") { continue }
-        let vm = lua.Vm.with_limits(lua.Limits { max_steps: 500_000 }) catch { _ => continue }
-        bloodpie.codemode.register_all(mut vm)
-        let out = std.sync.Shared.new_mutex<Vec<str>>([])
-        let notes = notes_box()
-        let store = std.sync.Shared.new_mutex<Vec<(str, str)>>(bloodpie.codemode.load_store(cwd.clone()))
-        let ui_sh = ui_state.share()
-        defer std.sync.Shared.release_mutex(move ui_sh)
-        let bridge_x = std.sync.Shared.new_mutex(bloodpie.codemode.ToolBridge {})
-        defer std.sync.Shared.release_mutex(move bridge_x)
-        let appended = bloodpie.codemode.appended_box()
-        defer std.sync.Shared.release_mutex(move appended)
-        let result = provide { bloodpie.codemode.ToolsHost(out, cwd.clone(), store, notes, ui_sh, bridge_x, appended) } {
-            try vm.eval_with_host("$src\nTURN_JSON = '{\"turn\":' .. $turn .. '}'\nif prepare_turn then return prepare_turn(TURN_JSON) end return nil")
-        }
-        for d in bloodpie.codemode.take_appended(appended) { all_drafts.push(move d.clone()) }
-        persist_store(store, cwd.clone())
-        drain_notes(notes)
-        std.sync.Shared.release_mutex(move out)
-        std.sync.Shared.release_mutex(move notes)
-        std.sync.Shared.release_mutex(move store)
-        match result {
-            .Ok(v) => {
-                let text = v.to_str() ?? ""
-                if !text.is_empty() {
-                    let sys = bloodpie.tools.json_str(text.clone(), "system")
-                    if !sys.is_empty() { system_out = sys }
-                    let app = bloodpie.tools.json_str(text.clone(), "append_user")
-                    if !app.is_empty() { append_out = app }
-                }
-            },
-            .Err(_) => continue,
-        }
+        let said = hook_answer(ext, "prepare_turn", "TURN_JSON = '{\"turn\":' .. $turn .. '}'\nTURN_STATE_JSON = [====[$state_json]====]\nif prepare_turn then return prepare_turn(TURN_JSON) end return nil", cwd, ui_state, true)
+        for d in said.drafts { all_drafts.push(move d.clone()) }
+        if said.text.is_empty() { continue }
+        let sys = bloodpie.tools.json_str(said.text.clone(), "system")
+        if !sys.is_empty() { system_out = sys }
+        let app = bloodpie.tools.json_str(said.text.clone(), "append_user")
+        if !app.is_empty() { append_out = app }
+        plan_read(said.text.clone(), mut plan)
     }
-    (system_out, append_out, all_drafts)
+    plan.system = system_out
+    plan.append_user = append_out
+    plan.drafts = all_drafts
+    plan
 }
 
 /// Project-trust decision hook (Pi `project_trust` extension event): fires
@@ -609,90 +682,115 @@ pub fn decide_warming(exts: Vec<Extension>, payload: str, cwd: str) -> str needs
     ""
 }
 
+/// What `before_tool` decides for one call (Pi `ToolCallEventResult`): the
+/// arguments to run it with, or a block, with the reason the model is given
+/// and whether the run should end once every call of the reply asks for that.
+pub struct ToolGate { args: str, blocked: bool = false, reason: str = "", terminate: bool = false }
+
+/// A `before_tool` result that blocks with a reason: a JSON object holding
+/// `"block": true` and nothing beside it but `reason` and `terminate`.
+/// Any other text a hook returns is the call's new arguments.
+fn block_verdict(text: str) -> Option<ToolGate> {
+    if !text.trim().starts_with("{") { return .None }
+    let verdict: Option<ToolGate> = try {
+        let cur = std.json.Cursor.new(std.bytes.of_str(text.clone()).view_of())
+        if cur.kind()? != .Object { return .None }
+        if !(cur.opt_bool("block")? ?? false) { return .None }
+        let walk = cur
+        loop (guard: u64 = 0) {
+            if guard > 8 { return .None }
+            match walk.next_field()? {
+                .Some(f) => {
+                    let k = std.text.from_utf8_slice(f.key_raw)?.trim().clone()
+                    if k != "block" && k != "reason" && k != "terminate" { return .None }
+                    continue(guard + 1)
+                },
+                .None => break,
+            }
+        }
+        ToolGate { args: "", blocked: true, reason: cur.opt_str("reason")? ?? "", terminate: cur.opt_bool("terminate")? ?? false }
+    }
+    verdict
+}
+
 /// Extension `before_tool(name, args_json)` hook: return new args JSON to
 /// rewrite the call, or nil/false to block it (Pi tool_call event semantics).
-pub fn before_tool(exts: Vec<Extension>, name: str, args_json: str, cwd: str, move ui: Option<std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>> = .None) -> Option<str> needs { std.sys.Fs, std.sys.Process , std.sys.Stdio, bloodpie.ai.Deltas, std.sys.Clock} {
+/// Beside new arguments or
+/// nil/false, a hook may return `{"block":true,"reason":"...","terminate":true}`
+/// (`reason` and `terminate` optional) to block the call with a reason.
+pub fn before_tool_gate(exts: Vec<Extension>, name: str, args_json: str, cwd: str, move ui: Option<std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>> = .None) -> ToolGate needs { std.sys.Fs, std.sys.Process , std.sys.Stdio, bloodpie.ai.Deltas, std.sys.Clock} {
     let ui_state = bloodpie.codemode.ui_take(move ui)
     defer std.sync.Shared.release_mutex(move ui_state)
     let current = args_json.clone()
     for ext in exts {
-        let src = std.sys.Fs.read_text(ext.path.clone()) catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
-        if !src.contains("before_tool") { continue }
-        let vm = lua.Vm.with_limits(lua.Limits { max_steps: 500_000 }) catch { _ => continue }
-        bloodpie.codemode.register_all(mut vm)
-        let out = std.sync.Shared.new_mutex<Vec<str>>([])
-        let notes = notes_box()
-        let store = std.sync.Shared.new_mutex<Vec<(str, str)>>(bloodpie.codemode.load_store(cwd.clone()))
-        let ui_sh = ui_state.share()
-        defer std.sync.Shared.release_mutex(move ui_sh)
-        let bridge_x = std.sync.Shared.new_mutex(bloodpie.codemode.ToolBridge {})
-        defer std.sync.Shared.release_mutex(move bridge_x)
-        let appended = bloodpie.codemode.appended_box()
-        defer std.sync.Shared.release_mutex(move appended)
-        let result = provide { bloodpie.codemode.ToolsHost(out, cwd.clone(), store, notes, ui_sh, bridge_x, appended) } {
-            try vm.eval_with_host("$src\nARGS_JSON = [====[$current]====]\nTOOL_NAME = [====[$name]====]\nif before_tool then return before_tool(TOOL_NAME, ARGS_JSON) end return ARGS_JSON")
-        }
-        std.sync.Shared.release_mutex(move out)
-        std.sync.Shared.release_mutex(move notes)
-        std.sync.Shared.release_mutex(move store)
-        match result {
-            .Ok(v) => {
-                if v.is_nil() { return .None }
-                let next = v.to_str() ?? ""
-                if next.is_empty() || next == "false" { return .None }
-                current = next
-            },
-            .Err(_) => continue,
-        }
+        let said = hook_answer(ext, "before_tool", "ARGS_JSON = [====[$current]====]\nTOOL_NAME = [====[$name]====]\nif before_tool then return before_tool(TOOL_NAME, ARGS_JSON) end return ARGS_JSON", cwd, ui_state, false)
+        if !said.ran { continue }
+        if said.is_nil || said.text.is_empty() || said.text == "false" { return ToolGate { args: current, blocked: true } }
+        if block_verdict(said.text.clone()) is .Some(verdict) { return verdict }
+        current = said.text.clone()
     }
-    .Some(current)
+    ToolGate { args: current }
+}
+
+/// A tool result as `after_tool` sees it and may change it (Pi
+/// `ToolResultEventResult`, and `terminate`). `details`, `usage` and
+/// `structured` hold raw JSON, "" when there is none.
+pub struct ToolPatch { text: str, is_error: bool = false, details: str = "", usage: str = "", structured: str = "", terminate: bool = false }
+
+fn raw_json(c: std.json.Cursor) -> str fails { std.json.Bad, std.Malformed } {
+    if c.kind()? == .Null { return "" }
+    let bytes = c.raw()?
+    std.bytes.to_str(bytes)?
+}
+
+/// The part of RESULT_JSON beside text and error flag.
+fn patch_fields(p: ToolPatch) -> str {
+    let out = ""
+    if !p.details.is_empty() { out.push(",\"details\":${p.details}") }
+    if !p.usage.is_empty() { out.push(",\"usage\":${p.usage}") }
+    if !p.structured.is_empty() { out.push(",\"structuredContent\":${p.structured}") }
+    if p.terminate { out.push(",\"terminate\":true") }
+    out
+}
+
+/// Reads what a patch says beside text and error flag. Replacing the text
+/// without giving structured content drops the old one: it may no longer match.
+fn patch_apply(patch: std.json.Cursor, mut kept: ToolPatch, text_replaced: bool) fails { std.json.Bad, std.Malformed } {
+    if patch.get_field("details")? is .Some(d) { let raw = raw_json(d)?; if !raw.is_empty() { kept.details = raw } }
+    if patch.get_field("usage")? is .Some(u) { let raw = raw_json(u)?; if !raw.is_empty() { kept.usage = raw } }
+    match patch.get_field("structuredContent")? {
+        .Some(sc) => kept.structured = raw_json(sc)?,
+        .None => if text_replaced { kept.structured = "" },
+    }
+    if patch.opt_bool("terminate")? is .Some(t) { kept.terminate = t }
 }
 
 /// Extension `after_tool(name, args_json, result_json)` hook (Pi tool_result):
-/// handlers chain in load order; each may return a patch JSON
-/// {"text": ..., "is_error": ...} (either field optional) or nil to keep.
-/// Returns the final (text, is_error).
-pub fn after_tool(exts: Vec<Extension>, name: str, args_json: str, text: str, is_error: bool, cwd: str, move ui: Option<std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>> = .None) -> (str, bool) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, bloodpie.ai.Deltas, std.sys.Clock } {
+/// handlers chain in load order; each may return a patch JSON or nil to keep
+/// the result. RESULT_JSON holds `text`, `is_error` and, when set, `details`,
+/// `usage`, `structuredContent` and `terminate`; a patch may hold any of them.
+pub fn after_tool_patch(exts: Vec<Extension>, name: str, args_json: str, start: ToolPatch, cwd: str, move ui: Option<std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>> = .None) -> ToolPatch needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, bloodpie.ai.Deltas, std.sys.Clock } {
     let ui_state = bloodpie.codemode.ui_take(move ui)
     defer std.sync.Shared.release_mutex(move ui_state)
-    let cur_text = text.clone()
-    let cur_err = is_error
+    let cur_text = start.text.clone()
+    let cur_err = start.is_error
+    let kept = start.clone()
     for ext in exts {
-        let src = std.sys.Fs.read_text(ext.path.clone()) catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
-        if !src.contains("after_tool") { continue }
-        let vm = lua.Vm.with_limits(lua.Limits { max_steps: 500_000 }) catch { _ => continue }
-        bloodpie.codemode.register_all(mut vm)
-        let out = std.sync.Shared.new_mutex<Vec<str>>([])
-        let notes = notes_box()
-        let store = std.sync.Shared.new_mutex<Vec<(str, str)>>(bloodpie.codemode.load_store(cwd.clone()))
-        let ui_sh = ui_state.share()
-        defer std.sync.Shared.release_mutex(move ui_sh)
-        let bridge_x = std.sync.Shared.new_mutex(bloodpie.codemode.ToolBridge {})
-        defer std.sync.Shared.release_mutex(move bridge_x)
-        let appended = bloodpie.codemode.appended_box()
-        defer std.sync.Shared.release_mutex(move appended)
-        let result_json = "{\"text\":\"${bloodpie.rpc.esc(cur_text.clone())}\",\"is_error\":$cur_err}"
-        let result = provide { bloodpie.codemode.ToolsHost(out, cwd.clone(), store, notes, ui_sh, bridge_x, appended) } {
-            try vm.eval_with_host("$src\nARGS_JSON = [====[$args_json]====]\nRESULT_JSON = [====[$result_json]====]\nTOOL_NAME = [====[$name]====]\nif after_tool then return after_tool(TOOL_NAME, ARGS_JSON, RESULT_JSON) end return nil")
-        }
-        std.sync.Shared.release_mutex(move out)
-        std.sync.Shared.release_mutex(move notes)
-        std.sync.Shared.release_mutex(move store)
-        match result {
-            .Ok(v) => {
-                let patch = v.to_str() ?? ""
-                if !patch.is_empty() {
-                    try {
-                        let cur = std.json.Cursor.new(std.bytes.of_str(patch.clone()).view_of())
-                        if cur.get_field("text")? is .Some(_) { cur_text = bloodpie.tools.json_str(patch.clone(), "text") }
-                        match cur.opt_bool("is_error")? { .Some(b) => cur_err = b, .None => match cur.opt_bool("isError")? { .Some(b) => cur_err = b, .None => {} } }
-                    } catch { _ => {} }
-                }
-            },
-            .Err(_) => continue,
+        let result_json = "{\"text\":\"${bloodpie.rpc.esc(cur_text.clone())}\",\"is_error\":$cur_err${patch_fields(kept)}}"
+        let said = hook_answer(ext, "after_tool", "ARGS_JSON = [====[$args_json]====]\nRESULT_JSON = [====[$result_json]====]\nTOOL_NAME = [====[$name]====]\nif after_tool then return after_tool(TOOL_NAME, ARGS_JSON, RESULT_JSON) end return nil", cwd, ui_state, false)
+        if said.text.is_empty() { continue }
+        let patch = said.text.clone()
+        // A patch that is not JSON changes nothing.
+        let _applied: Option<bool> = try {
+            let cur = std.json.Cursor.new(std.bytes.of_str(patch.clone()).view_of())
+            let text_given = cur.get_field("text")? is .Some(_)
+            patch_apply(cur, mut kept, text_given)?
+            if text_given { cur_text = bloodpie.tools.json_str(patch.clone(), "text") }
+            match cur.opt_bool("is_error")? { .Some(b) => cur_err = b, .None => match cur.opt_bool("isError")? { .Some(b) => cur_err = b, .None => {} } }
+            true
         }
     }
-    (cur_text, cur_err)
+    ToolPatch { text: cur_text, is_error: cur_err, details: kept.details.clone(), usage: kept.usage.clone(), structured: kept.structured.clone(), terminate: kept.terminate }
 }
 
 /// Extension `on_input(text, source)` hook (Pi input event): fires after
@@ -935,8 +1033,9 @@ test "lua extension load and run" {
         assert r.text == "EXT:hi"
         std.sys.write_text("/w/.bloodpie/extensions/guard.lua", "before_tool = function(name, args) if name == 'bash' then return nil end return args end")?
         let exts2 = load_extensions("/h", "/w", true)
-        assert before_tool(exts2.clone(), "bash", "{}", "/w") is .None
-        assert (before_tool(exts2, "read", "{}", "/w") ?? "") == "{}"
+        assert before_tool_gate(exts2.clone(), "bash", "{}", "/w").blocked
+        let passed = before_tool_gate(exts2, "read", "{}", "/w")
+        assert !passed.blocked && passed.args == "{}"
 
 }
 }
