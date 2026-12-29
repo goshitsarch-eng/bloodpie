@@ -22,13 +22,14 @@ pub enum Msg {
     Footer { text: str },
     EditorText { text: str },
     Saved { file: str, revision: str },
+    SaveFailed,
     Navigated { summary: str, revision: str },
     Compacted { summary: str, cut: u64, cost_micro: u64 = 0, details: str = "", tokens_before: u64 = 0 },
     LlamaList { items: Vec<str>, note: str = "", picker: str = "llama", repo: str = "" },
 }
 
 /// One unit of generation work for the worker task.
-pub struct Work { workspace: str = ".", shell: str = "sh", compact_on: bool = true, home: str = "", agent_root: str = "", session_name: str = "", trusted: bool = false, budgets: Option<bloodpie.ai.ThinkingBudgets> = .None, retention: str = "", kind: str = "prompt", llama_url: str = "", route_catalog: Vec<bloodpie.ai.Model> = [], virtual_state: str = "", system_extra: str = "", nav_entries: Vec<bloodpie.session.Entry> = [], nav_upto: u64 = 0, branch_reserve: u64 = 16384, session_file: str = "", revision: str = "", ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>,
+pub struct Work { unsaved: bool = false, workspace: str = ".", shell: str = "sh", compact_on: bool = true, home: str = "", agent_root: str = "", session_name: str = "", trusted: bool = false, budgets: Option<bloodpie.ai.ThinkingBudgets> = .None, retention: str = "", kind: str = "prompt", llama_url: str = "", route_catalog: Vec<bloodpie.ai.Model> = [], virtual_state: str = "", system_extra: str = "", nav_entries: Vec<bloodpie.session.Entry> = [], nav_upto: u64 = 0, branch_reserve: u64 = 16384, session_file: str = "", revision: str = "", ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>,
     prompt: str,
     model: bloodpie.ai.Model,
     system: str,
@@ -170,6 +171,8 @@ pub struct State {
     last_escape_ms: u64 = 0,
     autocomplete_max: u64 = 5,
     session_file: str = "", revision: str = "",
+    /// The last save failed, so the file lacks part of the conversation.
+    unsaved: bool = false,
     output_pad: u64 = 1,
     editor_pad: u64 = 0,
     session_root: str = "",
@@ -650,6 +653,7 @@ fn reset_session(mut s: State) {
     s.virtual_state = ""
     s.session_name = ""
     s.live = ""
+    s.unsaved = false
 }
 
 fn apply_entries(mut s: State, entries: Vec<bloodpie.session.Entry>, upto: u64) {
@@ -1182,8 +1186,15 @@ pub fn submit(mut s: State) needs { bloodpie.ai.Classifier, bloodpie.ai.ImageGen
         let cloned = ""
         let head = header_for(new_file, "", std.sys.Env.var("PWD") ?? ".")
         let origin = if s.revision.is_empty() { "".clone() } else { s.session_file.clone() }
-        match try bloodpie.session.commit(new_file.clone(), bloodpie.session.stamp_entries(entries_of_history(s.history, s.session_name, s.virtual_state, s.system_extra, [], s.archive, head.0, head.1, 0, origin), bloodpie.cli.now_ms()), mut cloned) {
-            .Ok(_) => { s.revision = cloned; s.session_file = new_file.clone(); s.lines.push(move "cloned session: $new_file".clone()) },
+        let copied = match records_on_disk(s.session_file, s.revision, s.unsaved) {
+            .Some(records) => {
+                records[0] = bloodpie.session.Entry.Header { id: head.0.clone(), cwd: head.1.clone(), timestamp: bloodpie.cli.now_ms(), parent: origin }
+                records
+            },
+            .None => bloodpie.session.stamp_entries(entries_of_history(s.history, s.session_name, s.virtual_state, s.system_extra, [], s.archive, head.0, head.1, 0, origin), bloodpie.cli.now_ms()),
+        }
+        match try bloodpie.session.commit(new_file.clone(), copied, mut cloned) {
+            .Ok(_) => { s.revision = cloned; s.unsaved = false; s.session_file = new_file.clone(); s.lines.push(move "cloned session: $new_file".clone()) },
             .Err(_) => s.lines.push(move "(clone failed)".clone()),
         }
         return
@@ -1392,7 +1403,13 @@ fn on(mut s: State, move msg: Msg) -> tui.Action {
             s.pending_followup = !s.followups.is_empty()
             .Redraw
         },
+        .SaveFailed => {
+            s.unsaved = true
+            s.lines.push(move "error: Session changed or not writable. Use /clone to preserve this conversation.")
+            .Redraw
+        },
         .Saved { file, revision } => {
+            s.unsaved = false
             if s.session_file == file { s.revision = revision }
             .Redraw
         },
@@ -1502,7 +1519,7 @@ fn worker(work: std.sync.Channel<Work>, inbox: std.sync.Shared<std.sync.Mutex<st
         match try work.recv() {
             .Err(_) => break,
             .Ok(item) => {
-                let Work { workspace, shell, compact_on, home, agent_root, session_name, trusted, budgets, retention, kind, nav_entries, nav_upto, branch_reserve, session_file, revision, route_catalog, virtual_state, system_extra, ui, prompt, model, system, history, archive, thinking, cancel, steer } = item
+                let Work { unsaved, workspace, shell, compact_on, home, agent_root, session_name, trusted, budgets, retention, kind, nav_entries, nav_upto, branch_reserve, session_file, revision, route_catalog, virtual_state, system_extra, ui, prompt, model, system, history, archive, thinking, cancel, steer } = item
                 if kind == "goal" {
                     let result = bloodpie.goal.interactive(prompt, model)
                     std.sync.Shared.release_mutex(move ui)
@@ -1534,8 +1551,16 @@ fn worker(work: std.sync.Channel<Work>, inbox: std.sync.Shared<std.sync.Mutex<st
                     match move ran {
                         .Some(done) => {
                             history.push(move done.1.clone())
-                            if !persist_history(workspace, home, agent_root, session_file, mut revision, session_name, history, virtual_state, system_extra, [], archive) {
-                                send_msg(inbox, move Msg.Note("error: Session changed or not writable. Use /clone to preserve this conversation."))
+                            let kept_on_disk = match records_on_disk(session_file, revision, unsaved) {
+                                .Some(records) => {
+                                    let had = records.len()
+                                    records.push(move record_of(done.1.clone(), "$had", bloodpie.cli.last_entry_id(records.clone()), ""))
+                                    extend_session(session_file, records, had, session_name, mut revision)
+                                },
+                                .None => persist_history(workspace, home, agent_root, session_file, mut revision, session_name, history, virtual_state, system_extra, [], archive),
+                            }
+                            if !kept_on_disk {
+                                send_msg(inbox, move Msg.SaveFailed)
                             } else { send_msg(inbox, move Msg.Saved { file: session_file.clone(), revision }) }
                             send_msg(inbox, move Msg.Done { history, compacted: 0, text: done.0.clone(), tokens: 0, thinking: "", routed_model: "", virtual_state: "", sys_extra: "", extra_texts: [], extra_show: [] })
                         },
@@ -1622,10 +1647,19 @@ fn worker(work: std.sync.Channel<Work>, inbox: std.sync.Shared<std.sync.Mutex<st
                     } else {
                         let before = bloodpie.ai.estimate_tokens(history)
                         if cut > 0 && !summary.trim().is_empty() {
+                            let context_len = history.len()
                             archive_prefix(mut archive, history, cut)
                             bloodpie.cli.compact_history(mut history, cut, summary, compact_details2, before)
-                            if !persist_history(workspace, home, agent_root, session_file, mut revision, session_name, history, virtual_state, system_extra, [], archive) {
-                                send_msg(inbox, move Msg.Note("error: Session changed or not writable. Use /clone to preserve this conversation."))
+                            let kept_on_disk = match records_on_disk(session_file, revision, unsaved) {
+                                .Some(records) => {
+                                    let had = records.len()
+                                    records.push(move bloodpie.session.Entry.Compaction { id: "$had", parent: bloodpie.cli.last_entry_id(records.clone()), summary: summary.clone(), first_kept: bloodpie.cli.first_kept_id(records.clone(), context_len - cut), tokens_before: before, details: bloodpie.agent.merge_file_ops_json(compact_details2.clone(), bloodpie.session.latest_compaction_details(records.clone())) })
+                                    extend_session(session_file, records, had, session_name, mut revision)
+                                },
+                                .None => persist_history(workspace, home, agent_root, session_file, mut revision, session_name, history, virtual_state, system_extra, [], archive),
+                            }
+                            if !kept_on_disk {
+                                send_msg(inbox, move Msg.SaveFailed)
                             } else { send_msg(inbox, move Msg.Saved { file: session_file.clone(), revision }) }
                         }
                         send_msg(inbox, move Msg.Compacted { summary, cut, cost_micro: compact_cost, details: compact_details2, tokens_before: before })
@@ -1732,10 +1766,19 @@ fn worker(work: std.sync.Channel<Work>, inbox: std.sync.Shared<std.sync.Mutex<st
                         }
                     }
                     if reply_turn is .Some(tn) {
+                        let context_len = history.len()
                         archive_prefix(mut archive, history, tn.compacted)
                         finish_turn(mut history, prompt, tn)
-                        if !persist_history(workspace, home, agent_root, session_file, mut revision, session_name, history, if tn.virtual_state.is_empty() { virtual_state.clone() } else { tn.virtual_state.clone() }, bloodpie.session.system_fragment(tn.system_final, tn.tools_json), tn.appended_entries, archive) {
-                            send_msg(inbox, move Msg.Note("error: Session changed or not writable. Use /clone to preserve this conversation."))
+                        let kept_on_disk = match records_on_disk(session_file, revision, unsaved) {
+                            .Some(records) => {
+                                let had = records.len()
+                                bloodpie.cli.append_turn(mut records, tn.clone(), prompt.clone(), context_len, "${model.provider}/${model.id}", virtual_state.clone(), route_catalog.clone())
+                                extend_session(session_file, records, had, session_name, mut revision)
+                            },
+                            .None => persist_history(workspace, home, agent_root, session_file, mut revision, session_name, history, if tn.virtual_state.is_empty() { virtual_state.clone() } else { tn.virtual_state.clone() }, bloodpie.session.system_fragment(tn.system_final, tn.tools_json), tn.appended_entries, archive),
+                        }
+                        if !kept_on_disk {
+                            send_msg(inbox, move Msg.SaveFailed)
                         } else { send_msg(inbox, move Msg.Saved { file: session_file.clone(), revision }) }
                         if tn.compacted > 0 { warm_ctx = history.clone() }
                     }
@@ -1770,6 +1813,36 @@ fn worker(work: std.sync.Channel<Work>, inbox: std.sync.Shared<std.sync.Mutex<st
 /// Persist the TUI transcript to the per-directory session file (Pi TUI
 /// keeps sessions just like print/REPL modes).
 /// Session entries for a message history (TUI persist/export/clone).
+/// The session record for one message. `next` is the id a checkpoint keeps from.
+fn record_of(m: bloodpie.ai.Message, id: str, parent: str, next: str) -> bloodpie.session.Entry {
+    if m.is_compaction {
+        let raw = bloodpie.ai.message_text(m)
+        let summ = if raw.starts_with("(session summary) ") { raw[18..raw.len()].clone() } else { raw }
+        return bloodpie.session.Entry.Compaction { id, parent, summary: summ, first_kept: next, tokens_before: m.compact_tokens_before, details: m.compact_details.clone() }
+    }
+    if !m.bash_command.is_empty() {
+        return bloodpie.session.Entry.BashExecution { id, parent, command: m.bash_command.clone(), output: m.bash_output.clone(), exit_code: m.bash_exit, truncated: m.bash_truncated, full_output_path: m.bash_full_path.clone(), excluded: m.bash_excluded }
+    }
+    bloodpie.session.Entry.Message { id, parent, role: if m.role is .Assistant { "assistant" } else if m.role is .ToolResult { "toolResult" } else { "user" }, model_key: if m.provider.is_empty() { "" } else { "${m.provider}/${m.response_model}" }, text: bloodpie.ai.message_text(m), input_tokens: m.usage.input, output_tokens: m.usage.output, cache_read: m.usage.cache_read, cache_write: m.usage.cache_write, blocks: bloodpie.session.blocks_json(m.content), tool_call_id: m.tool_call_id.clone(), tool_name: m.tool_name.clone(), is_error: m.is_error, api: m.api.clone(), stop_reason: if m.role is .Assistant { bloodpie.ai.stop_name(m.stop) } else { "" }, thinking_level: m.thinking_level.clone(), response_model: m.response_model.clone(), response_id: m.response_id.clone(), nested_calls: m.nested_calls.clone(), details: m.details.clone() }
+}
+
+/// The records of a session already on disk, to add to. None when the file is
+/// not yet written, or a save has failed and only a whole rewrite is complete.
+fn records_on_disk(file: str, written: str, unsaved: bool) -> Option<Vec<bloodpie.session.Entry>> {
+    if written.is_empty() || unsaved { return .None }
+    let parsed: Option<Vec<bloodpie.session.Entry>> = try bloodpie.session.decode_for_update(written.clone(), file.clone())
+    parsed
+}
+
+/// Writes `records`, the first `had` of them already in the file, which stay
+/// byte for byte as they were: branches, labels and usage included.
+fn extend_session(file: str, mut records: Vec<bloodpie.session.Entry>, had: u64, name: str, mut revision: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if !name.is_empty() && bloodpie.session.session_name(records.clone()) != name {
+        records.push(move bloodpie.session.Entry.Custom { id: "${records.len()}", parent: bloodpie.cli.last_entry_id(records.clone()), kind: "session_name", data: name.clone() })
+    }
+    match try bloodpie.session.commit_tail(file, records, had, bloodpie.cli.now_ms(), mut revision) { .Ok(_) => true, .Err(_) => false }
+}
+
 /// What a session file's header should say: what it says already, otherwise
 /// this folder and the file's own id, which is how `-c` finds it again.
 fn header_for(file: str, written: str, here: str) -> (str, str, u64, str) {
@@ -1791,19 +1864,7 @@ fn entries_of_history(full: Vec<bloodpie.ai.Message>, name: str, vstate: str = "
     for mi in 0..archive.len() + full.len() {
         let m = if mi < archive.len() { archive[mi].clone() } else { full[mi - archive.len()].clone() }
         idx += 1
-        if m.is_compaction {
-            let raw = bloodpie.ai.message_text(m)
-            let summ = if raw.starts_with("(session summary) ") { raw[18..raw.len()].clone() } else { raw }
-            entries.push(move bloodpie.session.Entry.Compaction { id: "$idx", parent: parent.clone(), summary: summ, first_kept: "${idx + 1}", tokens_before: m.compact_tokens_before, details: m.compact_details.clone() })
-            parent = "$idx"
-            continue
-        }
-        if !m.bash_command.is_empty() {
-            entries.push(move bloodpie.session.Entry.BashExecution { id: "$idx", parent: parent.clone(), command: m.bash_command.clone(), output: m.bash_output.clone(), exit_code: m.bash_exit, truncated: m.bash_truncated, full_output_path: m.bash_full_path.clone(), excluded: m.bash_excluded })
-            parent = "$idx"
-            continue
-        }
-        entries.push(move bloodpie.session.Entry.Message { id: "$idx", parent: parent.clone(), role: if m.role is .Assistant { "assistant" } else if m.role is .ToolResult { "toolResult" } else { "user" }, model_key: if m.provider.is_empty() { "" } else { "${m.provider}/${m.response_model}" }, text: bloodpie.ai.message_text(m), input_tokens: m.usage.input, output_tokens: m.usage.output, cache_read: m.usage.cache_read, cache_write: m.usage.cache_write, blocks: bloodpie.session.blocks_json(m.content), tool_call_id: m.tool_call_id.clone(), tool_name: m.tool_name.clone(), is_error: m.is_error, api: m.api.clone(), stop_reason: if m.role is .Assistant { bloodpie.ai.stop_name(m.stop) } else { "" }, thinking_level: m.thinking_level.clone(), response_model: m.response_model.clone(), response_id: m.response_id.clone(), nested_calls: m.nested_calls.clone(), details: m.details.clone() })
+        entries.push(move record_of(m, "$idx", parent.clone(), "${idx + 1}"))
         parent = "$idx"
     }
     if !name.is_empty() {
@@ -1936,7 +1997,7 @@ fn enqueue_or_submit(mut s: State, sink: std.sync.Sink<Work>, cancel_box: std.sy
         let shared_cancel9 = std.tasks.CancelSource.new()
         let steer9: Vec<str> = []
         let steer_box9 = std.sync.Shared.new_mutex(move steer9)
-        let wrk9 = Work { workspace: std.sys.Env.var("PWD") ?? ".", prompt: instructions, model: s.model.clone(), system: s.system.clone(), history: s.history.clone(), archive: s.archive.clone(), thinking: s.thinking, cancel: shared_cancel9, steer: steer_box9.share(), shell: bloodpie.tools.shell_for_bash(), home: s.home.clone(), agent_root: s.agent_root.clone(), session_file: s.session_file.clone(), revision: s.revision.clone(), session_name: s.session_name.clone(), trusted: s.trusted, kind: "compact", virtual_state: s.virtual_state.clone(), system_extra: s.system_extra.clone(), ui: ui_box.share() }
+        let wrk9 = Work { unsaved: s.unsaved, workspace: std.sys.Env.var("PWD") ?? ".", prompt: instructions, model: s.model.clone(), system: s.system.clone(), history: s.history.clone(), archive: s.archive.clone(), thinking: s.thinking, cancel: shared_cancel9, steer: steer_box9.share(), shell: bloodpie.tools.shell_for_bash(), home: s.home.clone(), agent_root: s.agent_root.clone(), session_file: s.session_file.clone(), revision: s.revision.clone(), session_name: s.session_name.clone(), trusted: s.trusted, kind: "compact", virtual_state: s.virtual_state.clone(), system_extra: s.system_extra.clone(), ui: ui_box.share() }
         match sink.try_send(move wrk9) {
             .Ok(_) => {},
             .Err(.Full { item }) => { let Work { cancel: cc, steer: stc, ui: uc, .. } = item; std.tasks.CancelSource.close(move cc); std.sync.Shared.release_mutex(move stc); std.sync.Shared.release_mutex(move uc); s.busy = false; s.lines.push(move "error: Worker unavailable. Retry your request.") },
@@ -1948,7 +2009,7 @@ fn enqueue_or_submit(mut s: State, sink: std.sync.Sink<Work>, cancel_box: std.sy
     if is_shell_command(text) && !s.busy {
         s.input.clear()
         s.busy = true
-        let job = Work { kind: "bash", workspace: std.sys.Env.var("PWD") ?? ".", prompt: text, model: s.model.clone(), system: "", history: s.history.clone(), archive: s.archive.clone(),
+        let job = Work { kind: "bash", unsaved: s.unsaved, workspace: std.sys.Env.var("PWD") ?? ".", prompt: text, model: s.model.clone(), system: "", history: s.history.clone(), archive: s.archive.clone(),
             thinking: s.thinking, cancel: reset_cancel(cancel_box), steer: steer_box.share(), ui: ui_box.share(),
             shell: bloodpie.tools.shell_for_bash(), home: s.home.clone(), agent_root: s.agent_root.clone(), trusted: s.trusted, session_file: s.session_file.clone(), revision: s.revision.clone(),
             session_name: s.session_name.clone(), virtual_state: s.virtual_state.clone(), system_extra: s.system_extra.clone() }
@@ -2004,7 +2065,7 @@ fn enqueue_or_submit(mut s: State, sink: std.sync.Sink<Work>, cancel_box: std.sy
     s.live = ""
     let sys = if s.system.is_empty() { bloodpie.coding.default_system_prompt() } else { s.system.clone() }
     let shared_cancel = reset_cancel(cancel_box)
-    match sink.try_send(move Work { workspace: std.sys.Env.var("PWD") ?? ".", prompt: text, model: s.model.clone(), system: sys, history: s.history.clone(), archive: s.archive.clone(), thinking: s.thinking, cancel: shared_cancel, steer: steer_box.share(), shell: bloodpie.tools.shell_for_bash(), compact_on: s.compact_on, home: s.home.clone(), agent_root: s.agent_root.clone(), session_file: s.session_file.clone(), revision: s.revision.clone(), session_name: s.session_name.clone(), trusted: s.trusted, budgets: bloodpie.config.thinking_budgets(bloodpie.config.load_settings(s.home.clone())), retention: std.sys.Env.var("PI_CACHE_RETENTION") ?? "", route_catalog: if s.model.is_virtual { s.models.clone() } else { [] }, virtual_state: s.virtual_state.clone(), system_extra: s.system_extra.clone(), ui: ui_box.share() }) {
+    match sink.try_send(move Work { unsaved: s.unsaved, workspace: std.sys.Env.var("PWD") ?? ".", prompt: text, model: s.model.clone(), system: sys, history: s.history.clone(), archive: s.archive.clone(), thinking: s.thinking, cancel: shared_cancel, steer: steer_box.share(), shell: bloodpie.tools.shell_for_bash(), compact_on: s.compact_on, home: s.home.clone(), agent_root: s.agent_root.clone(), session_file: s.session_file.clone(), revision: s.revision.clone(), session_name: s.session_name.clone(), trusted: s.trusted, budgets: bloodpie.config.thinking_budgets(bloodpie.config.load_settings(s.home.clone())), retention: std.sys.Env.var("PI_CACHE_RETENTION") ?? "", route_catalog: if s.model.is_virtual { s.models.clone() } else { [] }, virtual_state: s.virtual_state.clone(), system_extra: s.system_extra.clone(), ui: ui_box.share() }) {
         .Ok(_) => {},
         .Err(.Full { item }) => { let Work { cancel: c1, steer: st1, ui: u1, .. } = item; std.tasks.CancelSource.close(move c1); std.sync.Shared.release_mutex(move st1); std.sync.Shared.release_mutex(move u1); s.busy = false; s.lines.push(move "error: Worker unavailable. Retry your request.") },
         .Err(.Closed { item }) => { let Work { cancel: c2, steer: st2, ui: u2, .. } = item; std.tasks.CancelSource.close(move c2); std.sync.Shared.release_mutex(move st2); std.sync.Shared.release_mutex(move u2); s.busy = false; s.lines.push(move "error: Worker unavailable. Retry your request.") },

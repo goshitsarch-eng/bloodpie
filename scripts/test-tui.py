@@ -240,10 +240,17 @@ def continued_session(binary, home):
     path, = Path(home, ".bloodpie/agent/sessions").glob("*/*.jsonl")
     header = path.read_text().splitlines()[0]
     assert json.loads(header)["cwd"] == home, header
+    # Records the terminal app does not show, such as labels, must survive it.
+    label = json.dumps({"type": "label", "id": "keep-me", "parentId": "1", "targetId": "1",
+                        "label": "bookmark", "timestamp": "2026-01-01T00:00:00.000Z"})
+    with path.open("a") as file:
+        file.write(label + "\n")
+    before = path.read_text()
     turn(("-c",), "second words", b"resumed 2 messages")
     assert list(Path(home, ".bloodpie/agent/sessions").glob("*/*.jsonl")) == [path]
     saved = path.read_text()
-    assert saved.splitlines()[0] == header and "first words" in saved, saved.splitlines()[0]
+    assert saved.startswith(before), "continuing rewrote records already saved"
+    assert "second words" in saved and label in saved
 
 
 if __name__ == "__main__":
