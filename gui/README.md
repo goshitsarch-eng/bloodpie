@@ -93,8 +93,8 @@ at the top for the rest.
   what it was asked, a count of lines or of added and removed lines, and a
   timer. A row shows the first lines of its output (the last ones for a
   command), as many as Pi shows, and a file that was read is its header only;
-  a click on the row, or Ctrl+O for all rows, shows everything, the arguments
-  and **Copy output**. An edit is a diff with line numbers, coloured rows and
+  a click on the row, or Ctrl+O for all rows, shows everything, the arguments,
+  **Copy output** and, for a file, **Open file**. An edit is a diff with line numbers, coloured rows and
   the changed words marked. Reading a skill shows as `[skill] name`, an
   instruction file as `read resource` and Bloodpie's own documentation as
   `read docs`. A running call shows its arguments as soon as it starts. Images a tool returns, and images sent
