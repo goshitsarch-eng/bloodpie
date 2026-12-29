@@ -238,6 +238,8 @@ pub struct State {
     header_text: str = "",
     footer_text: str = "",
     custom_title: str = "",
+    /// How the terminal is used: screen mode, scrolling, mouse (tuiscreen.blood).
+    scr: bloodpie.tuiscreen.Screen = bloodpie.tuiscreen.Screen {},
     /// What the command line fixed for the whole run: tools, extensions,
     /// system prompt, API key and the rest.
     launch: bloodpie.cli.Args = bloodpie.cli.Args {},
@@ -681,6 +683,7 @@ fn draw(mut s: State, mut v: tui.View<Msg>) {
     if s.busy && !login { used += 1 }
     let page = if height > used { height - used } else { 0 }
     if width != s.view.width || s.view.indexed > s.lines.len() { s.view = Transcript { width } }
+    s.scr.note_rows(s.view.rows.len())
     while s.view.indexed < s.lines.len() {
         index_entry_at(mut s.view, s.lines, s.view.indexed, width, s.hide_thinking, s.expand_tools)
         s.view.indexed += 1
@@ -701,6 +704,7 @@ fn draw(mut s: State, mut v: tui.View<Msg>) {
     let first = if welcome {
         if s.view.starts.len() > 1 { s.view.starts[1] } else { end }
     } else if end > page { end - page } else { 0 }
+    s.scr.note_view(first, end, count, if welcome { first } else { 0 })
     let accent = theme_fg(s, "accent")
     v.col_keyed("root", .fill()) { mut v =>
         if welcome {
@@ -811,9 +815,7 @@ priv fn home_path(path: str, home: str) -> str {
 
 /// The terminal tab's name: the folder tells one session from another.
 pub fn window_title(folder: str) -> str {
-    let name = ""
-    for part in folder.split("/") { if !part.is_empty() { name = "$part" } }
-    if name.is_empty() { "bloodpie" } else { "bloodpie · ${terminal.sanitize(name)}" }
+    bloodpie.tuiscreen.title_text("", "", bloodpie.tuiscreen.folder_name(folder))
 }
 
 test "a later attempt replaces the retry line on screen" {
@@ -829,8 +831,8 @@ test "a later attempt replaces the retry line on screen" {
 }
 
 test "the tab is named for the folder" {
-    assert window_title("/home/me/code/app") == "bloodpie · app"
-    assert window_title("/home/me/code/app/") == "bloodpie · app"
+    assert window_title("/home/me/code/app") == "bloodpie - app"
+    assert window_title("/home/me/code/app/") == "bloodpie - app"
     assert window_title("/") == "bloodpie"
 }
 
@@ -3134,9 +3136,7 @@ fn handle_event(mut s: State, ev: terminal.Event, rx: [u8], work_sink: std.sync.
             if chosen == "theme" {
                 s.picker_kind = "theme".clone()
                 s.picker.push(move "system".clone())
-                s.picker.push(move "dark".clone())
-                s.picker.push(move "light".clone())
-                for tn in bloodpie.tui.list_theme_files(s.agent_root.clone()) { s.picker.push(move tn.clone()) }
+                for tn in bloodpie.tuitheme.names(s.scr.theme_src) { s.picker.push(move tn.clone()) }
             } else if chosen == "compaction" {
                 let cfg = bloodpie.config.load_settings(s.home.clone())
                 cfg.compaction_enabled = !s.compact_on
@@ -3340,8 +3340,11 @@ fn handle_event(mut s: State, ev: terminal.Event, rx: [u8], work_sink: std.sync.
             cfg.theme = chosen.clone()
             match try bloodpie.config.save_settings(home2, cfg) {
                 .Ok(_) => {
-                    s.theme_name = chosen.clone()
-                    s.lines.push(move "theme: $chosen (applies on restart)".clone())
+                    // The theme is in use from here on, not from the next start.
+                    s.scr.theme_wish = chosen.clone()
+                    s.scr.theme_kept = true
+                    let wrong = use_theme(mut s, chosen.clone())
+                    s.lines.push(move if wrong.is_empty() { "theme: $chosen" } else { "theme: $chosen ($wrong)" })
                 },
                 .Err(_) => s.lines.push(move "could not save settings".clone()),
             }
@@ -3494,36 +3497,660 @@ fn handle_event(mut s: State, ev: terminal.Event, rx: [u8], work_sink: std.sync.
     } else { .None }
 }
 
+/// The transcript's node in the layout: the keyed column `draw` puts the
+/// transcript rows in.
+fn transcript_node() -> tui.Id { tui.Id.root().child("root").child("transcript") }
+
+/// Paints one frame into the runtime's grid without writing it, and notes
+/// where the transcript landed.
+fn paint_frame(mut rt: tui.Runtime<Msg>, mut state: State, now: u64) {
+    rt.paint_with_canvas(now, { mut v => draw(mut state, mut v) }, { _decl, _laid, mut _grid => () })
+    state.scr.fake_cursor(mut rt.grid)
+    if state.scr.links { bloodpie.tuiscreen.link_urls(mut rt.grid, 0, rt.grid.rows) }
+    let area = rt.node_rect(transcript_node()) ?? terminal.rect(0, 0, rt.cols.to_u64(), 0)
+    state.scr.area_x = area.x.to_u64()
+    state.scr.area_y = area.y.to_u64()
+    state.scr.area_w = area.w.to_u64()
+    state.scr.area_h = area.h.to_u64()
+}
+
+/// How painted rows are written to the terminal's own screen.
+fn screen_ink(rt: tui.Runtime<Msg>, links: bool) -> bloodpie.tuiscreen.Ink {
+    bloodpie.tuiscreen.Ink { ground: rt.theme().base.raw, depth: rt.caps.color, links }
+}
+
+/// The whole conversation as lines of text: what is above the transcript,
+/// every transcript row, and the editor and footer below. The transcript is
+/// painted a screenful at a time from its start; the last frame painted
+/// shows its end.
+fn whole_document(mut rt: tui.Runtime<Msg>, mut state: State, now: u64) -> Vec<str> {
+    let ink = screen_ink(rt, state.scr.links)
+    let lines: Vec<str> = []
+    // Far enough up to be the start; `draw` brings it into range.
+    state.view.above_tail = 1099511627776
+    paint_frame(mut rt, mut state, now)
+    for row in 0..state.scr.area_y { lines.push(move bloodpie.tuiscreen.grid_line(rt.grid, row, ink)) }
+    let next = state.scr.first
+    loop (guard: u64 = 0) {
+        let first = state.scr.first
+        let end = state.scr.end
+        for i in next..end {
+            if i >= first && i - first < state.scr.area_h { lines.push(move bloodpie.tuiscreen.grid_line(rt.grid, state.scr.area_y + (i - first), ink)) }
+        }
+        if end > next { next = end }
+        let page = if end > first { end - first } else { 0 }
+        if end >= state.scr.count || page == 0 || guard > 100000 { break }
+        let left = state.scr.count - end
+        state.view.above_tail = if left > page { left - page } else { 0 }
+        paint_frame(mut rt, mut state, now)
+        continue(guard + 1)
+    }
+    for row in (state.scr.area_y + state.scr.area_h)..rt.grid.rows { lines.push(move bloodpie.tuiscreen.grid_line(rt.grid, row, ink)) }
+    lines
+}
+
+/// One frame of the regular screen: the bytes that bring the terminal's own
+/// screen up to date. The frame is painted taller than the screen by what
+/// sits above the transcript, so that its transcript part and what is below
+/// fill the screen.
+fn regular_frame(mut rt: tui.Runtime<Msg>, mut state: State, now: u64, cols: u16, rows: u16) -> str {
+    for _pass in 0..2 {
+        let tall = std.num.min<u64>(terminal.MAX_TERM_ROWS.to_u64(), rows.to_u64() + state.scr.area_y).to_u16()
+        if rt.cols != cols || rt.rows != tall { rt.resize(cols, tall) }
+        state.view.above_tail = 0
+        let above = state.scr.area_y
+        paint_frame(mut rt, mut state, now)
+        if state.scr.area_y == above { break }
+    }
+    let total = state.scr.total(rt.grid.rows)
+    let replay = state.scr.replay || state.scr.back.wants_replay(total, cols.to_u64(), rows.to_u64(), state.scr.prefs.clear_on_shrink)
+    state.scr.replay = false
+    let bytes = if replay || !state.scr.back.started {
+        let doc = whole_document(mut rt, mut state, now)
+        let caret = state.scr.caret(rt.grid)
+        state.scr.back.frame(move doc, 0, cols.to_u64(), rows.to_u64(), caret, replay)
+    } else {
+        let caret = state.scr.caret(rt.grid)
+        let tail = state.scr.tail(rt.grid, screen_ink(rt, state.scr.links))
+        state.scr.back.frame(move tail, state.scr.tail_first(), cols.to_u64(), rows.to_u64(), caret, false)
+    }
+    state.scr.committed = if state.scr.first < state.view.rows.len() { state.scr.first } else { state.view.rows.len() }
+    bytes
+}
+
+/// Whether a key is Ctrl+C, which ends the app when nothing else takes it.
+fn is_interrupt(ev: terminal.Event) -> bool {
+    if ev is .Key { code, mods, kind, .. } {
+        return kind != terminal.KEY_RELEASE && ((mods == terminal.MOD_CTRL && (code == 99 || code == 67)) || code == 3)
+    }
+    false
+}
+
+/// What a run of the app's loop ended with: the terminal driver's status and
+/// the conversation as text, when it is to be printed after the alternate
+/// screen is left.
+struct ScreenEnd { status: i32 = 0, transcript: Vec<str> = [] }
+
+/// The theme in the file at `path`, under the name it was asked for by.
+fn theme_at(path: str, name: str) -> bloodpie.tuitheme.Loaded needs { std.sys.Fs } {
+    let got = bloodpie.tui.load_theme_path_checked(path.clone())
+    bloodpie.tuitheme.Loaded { name: name.clone(), base: if got.0 == "light" { "light" } else { "dark" }, colors: got.1.clone(), problem: got.2.clone(), path: path.clone(), text: bloodpie.tuitheme.file_text(path) }
+}
+
+/// Runs the app on the terminal until it quits, in the screen mode
+/// `state.scr.regular` names. The loop is the app's own, not the library's,
+/// so that it can draw on the terminal's own screen, mark what the mouse
+/// selects on a painted frame, and write to the terminal between frames.
+/// Draws with the theme a setting names from now on: a theme's name,
+/// `system`, or a `light/dark` pair. Gives the reason when the theme could
+/// not be used and the dark one stands in.
+fn use_theme(mut s: State, wish: str) -> str needs { std.sys.Fs } {
+    let got = bloodpie.tuitheme.load(bloodpie.tuitheme.pick(wish, s.scr.light), s.scr.theme_src)
+    s.theme_name = got.name.clone()
+    s.theme_colors = got.colors.clone()
+    s.scr.theme_light = got.base == "light"
+    s.scr.theme_path = got.path.clone()
+    s.scr.theme_text = got.text.clone()
+    s.scr.retheme = true
+    got.problem.clone()
+}
+
+/// The terminal said whether it is light or dark: `system` and a
+/// light/dark pair change with it.
+fn ground_changed(mut s: State, light: bool) needs { std.sys.Fs } {
+    let first = !s.scr.ground_known
+    s.scr.ground_known = true
+    if s.scr.light == light && !first { return }
+    let moved = s.scr.light != light
+    s.scr.light = light
+    if moved && bloodpie.tuitheme.follows(s.scr.theme_wish) && s.scr.preview.is_empty() {
+        let _wrong = use_theme(mut s, s.scr.theme_wish.clone())
+    }
+}
+
+/// While the theme picker is open the highlighted theme is shown at once;
+/// closing it without a choice puts the old one back.
+fn theme_preview(mut s: State) needs { std.sys.Fs } {
+    if s.picker_kind == "theme" && !s.picker.is_empty() {
+        let name = s.picker.get_cloned(s.picker_idx) ?? ""
+        if s.scr.preview.is_empty() { s.scr.theme_before = s.scr.theme_wish.clone() }
+        if !name.is_empty() && name != s.scr.preview {
+            s.scr.preview = name.clone()
+            let _wrong = use_theme(mut s, name)
+        }
+    } else if !s.scr.preview.is_empty() {
+        s.scr.preview = ""
+        if !s.scr.theme_kept { let _wrong = use_theme(mut s, s.scr.theme_before.clone()) }
+        s.scr.theme_kept = false
+    }
+}
+
+/// Looks at the theme's file again, once a second, and takes what changed.
+/// A file that stops being a valid theme leaves the last good one in use.
+fn theme_reload(mut s: State, now_ms: u64) needs { std.sys.Fs } {
+    if s.scr.theme_path.is_empty() || now_ms < s.scr.theme_seen_ms + 1000 { return }
+    s.scr.theme_seen_ms = now_ms
+    let text = bloodpie.tuitheme.file_text(s.scr.theme_path)
+    if text.is_empty() || text == s.scr.theme_text { return }
+    s.scr.theme_text = text.clone()
+    let wrong = bloodpie.tui.validate_theme(text.clone())
+    if !wrong.is_empty() {
+        s.lines.push(move "(theme ${s.theme_name} not reloaded: $wrong)")
+        s.scr.retheme = true
+        return
+    }
+    let got = bloodpie.tui.theme_of_text(text)
+    s.theme_colors = got.1.clone()
+    s.scr.theme_light = got.0 == "light"
+    s.scr.retheme = true
+}
+
+/// The transcript rows that start a prompt of the user's.
+fn prompt_rows(s: State) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for r in 0..s.view.rows.len() {
+        if s.view.rows[r].kind is .User && (r == 0 || !(s.view.rows[r - 1].kind is .User)) { out.push(r) }
+    }
+    out
+}
+
+/// Scrolls the transcript so that row `top` is its first row.
+fn scroll_top(mut s: State, top: u64, now_ms: u64) {
+    let limit = if s.scr.count > s.view.page { s.scr.count - s.view.page } else { 0 }
+    s.view.above_tail = if top >= limit { 0 } else { limit - top }
+    s.scr.bar_until_ms = now_ms + 1000
+}
+
+fn scroll_by(mut s: State, rows: u64, up: bool, now_ms: u64) {
+    if up { s.view.above_tail += rows } else { s.view.above_tail = if s.view.above_tail > rows { s.view.above_tail - rows } else { 0 } }
+    s.scr.bar_until_ms = now_ms + 1000
+}
+
+/// Puts the selected text on the clipboard: with the desktop's own tool,
+/// and through the terminal (OSC 52) when the app runs at the far end of a
+/// connection or has no such tool.
+fn copy_selection(mut s: State, now_ms: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let text = s.scr.sel.text()
+    if text.is_empty() { return }
+    let native = bloodpie.tools.copy_to_clipboard(text.clone(), s.cwd.clone())
+    let through = (bloodpie.tuiscreen.remote_session() || !native) && text.len() <= bloodpie.tuiscreen.CLIPBOARD_MAX
+    if through { s.scr.outbox.push(bloodpie.tuiscreen.clipboard_seq(text)) }
+    if native || through { s.scr.say("Copied!", now_ms, 1000) } else { s.scr.say("Copy failed", now_ms, 5000) }
+}
+
+/// Brings the current match into view, a third of the way down.
+fn find_reveal(mut s: State, now_ms: u64) {
+    if s.scr.find.at >= s.scr.find.hits.len() { return }
+    let row = s.scr.find.hits[s.scr.find.at].row
+    if row >= s.scr.first && row < s.scr.end { return }
+    let lead = s.view.page / 3
+    scroll_top(mut s, if row > lead { row - lead } else { 0 }, now_ms)
+}
+
+/// Searches the transcript again for the words in the search box.
+fn find_refresh(mut s: State, now_ms: u64) {
+    let rows: Vec<str> = []
+    for r in 0..s.view.rows.len() { rows.push(move s.view.rows[r].text.clone()) }
+    let hits = bloodpie.tuiscreen.find_hits(rows, s.scr.find.query)
+    s.scr.find.settle(move hits, s.scr.first)
+    find_reveal(mut s, now_ms)
+}
+
+/// Whether a key event is one of the keys of a fullscreen action.
+fn key_hit(s: State, action: str, ev: terminal.Event) -> bool {
+    for kv in s.scr.keys {
+        if kv.0 == action {
+            let want = bloodpie.tui.parse_chord(kv.1.clone())
+            if want.0 != 0 && tui.matches_chord(tui.chord(want.0, want.1), ev) { return true }
+        }
+    }
+    false
+}
+
+/// A key while the search box is open: it types, steps through the
+/// matches, or closes the box.
+fn find_key(mut s: State, ev: terminal.Event, now_ms: u64) -> bool {
+    if !(ev is .Key { .. }) || is_interrupt(ev) { return false }
+    let back = key_hit(s, "searchPrevious", ev)
+    let on = !back && key_hit(s, "searchNext", ev)
+    if key_hit(s, "searchClose", ev) {
+        s.scr.find = bloodpie.tuiscreen.Find {}
+    } else if back || on {
+        s.scr.find.go(back)
+        find_reveal(mut s, now_ms)
+    } else if tui.matches_chord(tui.chord(terminal.KEY_BACKSPACE, 0), ev) {
+        let q = s.scr.find.query.clone()
+        if !q.is_empty() {
+            s.scr.find.query = q[0..q.floor_char_boundary(q.len() - 1)].clone()
+            find_refresh(mut s, now_ms)
+        }
+    } else if ev is .Key { code, mods, kind, .. } {
+        let typed = kind != terminal.KEY_RELEASE && (mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) == 0 && code >= 32 && code != 127 && !(code >= 57344 && code <= 63743)
+        if typed {
+            s.scr.find.query.push(std.text.from_scalar(code))
+            find_refresh(mut s, now_ms)
+        }
+    }
+    true
+}
+
+/// The mouse in fullscreen: the wheel scrolls, a drag selects, the
+/// scrollbar and the jump marker answer a press.
+fn screen_mouse(mut rt: tui.Runtime<Msg>, mut s: State, kind: u8, button: u8, col: u64, row: u64, mods: u8, now_ms: u64) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let modal = !s.picker.is_empty() || s.picker_searchable
+    if kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN {
+        if modal { return false }
+        let down = kind == terminal.MOUSE_SCROLL_DOWN
+        let rows = s.scr.wheel.rows(down, now_ms, s.scr.prefs.wheel_lines, s.scr.wheel_fast)
+        scroll_by(mut s, if (mods & terminal.MOD_ALT) != 0 { rows * 5 } else { rows }, !down, now_ms)
+        return true
+    }
+    if kind == terminal.MOUSE_PRESS && button == 0 {
+        if s.scr.on_jump(col, row) {
+            s.view.above_tail = 0
+            return true
+        }
+        if s.scr.bar_shown && s.scr.in_transcript(col, row) && col + 1 == s.scr.area_x + s.scr.area_w {
+            let top = s.scr.bar_press(row)
+            scroll_top(mut s, top, now_ms)
+            return true
+        }
+        if !modal && s.scr.in_transcript(col, row) && row < rt.grid.rows {
+            s.scr.press(s.scr.spot_at(col, row), bloodpie.tuiscreen.row_cells(rt.grid, row), now_ms)
+            return true
+        }
+        // A press anywhere else lets go of what was selected.
+        if s.scr.sel.on {
+            s.scr.sel = bloodpie.tuiscreen.Selection {}
+            rt.mark_dirty()
+        }
+        return false
+    }
+    if kind == terminal.MOUSE_DRAG {
+        if s.scr.bar_held {
+            let top = s.scr.bar_pull(row)
+            scroll_top(mut s, top, now_ms)
+            return true
+        }
+        if s.scr.sel.dragging {
+            let at = s.scr.spot_at(col, row)
+            let y = s.scr.screen_row(at.row) ?? row
+            if y < rt.grid.rows { s.scr.drag(at, bloodpie.tuiscreen.row_cells(rt.grid, y)) }
+            // Held past an edge, the transcript scrolls under the pointer.
+            s.scr.sel.pull = if row < s.scr.area_y { 1 } else if row >= s.scr.area_y + s.scr.area_h { 2 } else { 0 }
+            return true
+        }
+        return false
+    }
+    if kind == terminal.MOUSE_RELEASE {
+        if s.scr.bar_held {
+            s.scr.bar_held = false
+            s.scr.bar_until_ms = now_ms + 1000
+            return true
+        }
+        if s.scr.sel.dragging {
+            s.scr.sel.dragging = false
+            s.scr.sel.pull = 0
+            if s.scr.sel.on && s.scr.prefs.copy_on_select {
+                s.scr.remember(rt.grid)
+                copy_selection(mut s, now_ms)
+            }
+            // A plain click on a web address opens it.
+            let url = if s.scr.sel.on || s.scr.sel.clicks != 1 { "" } else { bloodpie.tuiscreen.link_at(rt.grid, col, row) }
+            if url.starts_with("http://") || url.starts_with("https://") {
+                let cmd = std.sys.command(if std.os.target() is .MacOs { "open" } else { "xdg-open" })
+                cmd.args = [url.clone()]
+                cmd.timeout_ns = 3000000000
+                let _opened: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+            }
+            return true
+        }
+    }
+    false
+}
+
+/// What the screen itself does with an event before the app sees it:
+/// scrolling, selecting, search. True when the event is used up.
+fn screen_event(mut rt: tui.Runtime<Msg>, mut s: State, ev: terminal.Event, now_ms: u64) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let page_up = key_hit(s, "pageUp", ev)
+    let page_down = key_hit(s, "pageDown", ev)
+    let modal = !s.picker.is_empty() || s.picker_searchable
+    // On the regular screen the terminal scrolls its own history.
+    if s.scr.regular { return !modal && (page_up || page_down) }
+    if ev is .Mouse { kind, button, col, row, mods, .. } { return screen_mouse(mut rt, mut s, kind, button, col.to_u64(), row.to_u64(), mods, now_ms) }
+    if ev is .Focus { gained } {
+        // A window that loses the keyboard cannot finish a drag.
+        if !gained && s.scr.sel.dragging { s.scr.sel = bloodpie.tuiscreen.Selection {} }
+        return false
+    }
+    if s.scr.find.open { return find_key(mut s, ev, now_ms) }
+    if modal || !(ev is .Key { .. }) { return false }
+    let step = if s.view.page > 5 { s.view.page - 4 } else { 1 }
+    let half = if s.view.page > 3 { s.view.page / 2 } else { 1 }
+    if key_hit(s, "search", ev) {
+        s.scr.find = bloodpie.tuiscreen.Find { open: true }
+    } else if page_up || page_down {
+        scroll_by(mut s, step, page_up, now_ms)
+    } else if key_hit(s, "halfPageUp", ev) || key_hit(s, "halfPageDown", ev) {
+        scroll_by(mut s, half, key_hit(s, "halfPageUp", ev), now_ms)
+    } else if key_hit(s, "lineUp", ev) || key_hit(s, "lineDown", ev) {
+        scroll_by(mut s, 1, key_hit(s, "lineUp", ev), now_ms)
+    } else if key_hit(s, "top", ev) {
+        scroll_top(mut s, 0, now_ms)
+    } else if key_hit(s, "bottom", ev) {
+        s.view.above_tail = 0
+    } else if key_hit(s, "previousPrompt", ev) {
+        let target: u64 = 0
+        for r in prompt_rows(s) { if r < s.scr.first { target = r } }
+        scroll_top(mut s, target, now_ms)
+    } else if key_hit(s, "nextPrompt", ev) {
+        let target = std.u64.MAX
+        for r in prompt_rows(s) { if r > s.scr.first && target == std.u64.MAX { target = r } }
+        scroll_top(mut s, target, now_ms)
+    } else if s.scr.sel.on && tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) {
+        s.scr.sel = bloodpie.tuiscreen.Selection {}
+    } else {
+        return false
+    }
+    true
+}
+
+/// What the screen does when time passes without input. True when the
+/// frame has to be drawn again.
+fn screen_tick(mut s: State, now_ms: u64) -> bool {
+    if s.scr.regular { return false }
+    let again = false
+    if !s.scr.flash.is_empty() && now_ms >= s.scr.flash_until_ms { again = true }
+    if s.scr.bar_shown && !s.scr.bar_visible(now_ms) { again = true }
+    if s.scr.sel.dragging && s.scr.sel.pull != 0 && now_ms >= s.scr.sel.pull_ms + 50 {
+        let up = s.scr.sel.pull == 1
+        s.scr.sel.pull_ms = now_ms
+        scroll_by(mut s, 1, up, now_ms)
+        // The selection takes in the row that comes into view.
+        if up {
+            let row = if s.scr.first > 0 { s.scr.first - 1 } else { 0 }
+            s.scr.sel.to = bloodpie.tuiscreen.Spot { row, col: 0 }
+            s.scr.sel.to_end = bloodpie.tuiscreen.Spot { row, col: 0 }
+        } else {
+            let row = if s.scr.end < s.scr.count { s.scr.end } else if s.scr.count > 0 { s.scr.count - 1 } else { 0 }
+            s.scr.sel.to = bloodpie.tuiscreen.Spot { row, col: s.scr.area_w }
+            s.scr.sel.to_end = bloodpie.tuiscreen.Spot { row, col: s.scr.area_w }
+        }
+        s.scr.sel.on = true
+        again = true
+    }
+    again
+}
+
+fn packed_ink(packed: u32) -> terminal.Color {
+    if packed == 0 { terminal.Color.Default } else { terminal.rgb(((packed / 65536) % 256).to_u8(), ((packed / 256) % 256).to_u8(), (packed % 256).to_u8()) }
+}
+
+/// Draws what fullscreen puts over a painted frame: search matches and
+/// the search box, the selection, the scrollbar, the marker that jumps to
+/// the latest message, and a short message in the corner.
+fn paint_extras(mut rt: tui.Runtime<Msg>, mut s: State, now_ms: u64) {
+    terminal.reset_clips(mut rt.grid)
+    s.scr.remember(rt.grid)
+    let marks = bloodpie.tuiscreen.FindInk { text: packed_ink(bloodpie.tui.theme_lookup(s.theme_colors, "searchMatchText")), ground: packed_ink(bloodpie.tui.theme_lookup(s.theme_colors, "searchMatchBg")) }
+    s.scr.tints = bloodpie.tuiscreen.Tints { selected: packed_ink(bloodpie.tui.theme_lookup(s.theme_colors, "selectedBg")), track: packed_ink(bloodpie.tui.theme_lookup(s.theme_colors, "scrollbarTrack")), thumb: packed_ink(bloodpie.tui.theme_lookup(s.theme_colors, "scrollbarThumb")) }
+    s.scr.paint_hits(mut rt.grid, marks)
+    s.scr.paint_selection(mut rt.grid)
+    s.scr.paint_bar(mut rt.grid, now_ms)
+    s.scr.paint_jump(mut rt.grid, bloodpie.tui.key_label(s.scr.key_of("bottom")))
+    s.scr.paint_find(mut rt.grid)
+    s.scr.paint_flash(mut rt.grid, now_ms)
+    s.scr.fake_cursor(mut rt.grid)
+}
+
+/// Writes `on` to the terminal and leaves `off` to be written when the app
+/// ends, however it ends: the driver's own modes are undone that way on a
+/// signal, and the app's have to be as well.
+fn term_step(mut h: terminal.Host, on: str, off: str) needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let code = std.os.term_exit_step_for(1, 1, std.bytes.of_str(on.clone()).view_of(), std.bytes.of_str(off.clone()).view_of())
+    // Output that is not the standard one has no such record: write it plainly.
+    if code != 0 { let _plain = h.write(on) }
+}
+
+fn run_screen(mut rt: tui.Runtime<Msg>, mut state: State, wake: terminal.WakeChannel, inbox: std.sync.Channel<Msg>, work_sink: std.sync.Sink<Work>, cancel_box: std.sync.Shared<std.sync.Mutex<std.tasks.CancelSource>>, steer_box: std.sync.Shared<std.sync.Mutex<Vec<str>>>, ui_box: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) -> ScreenEnd needs { bloodpie.ai.Classifier, bloodpie.ai.ImageGen, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, bloodpie.ai.Transport, http.Client, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Random, bloodpie.ai.Deltas } {
+    let regular = state.scr.regular
+    let muxed = bloodpie.tuiscreen.muxed()
+    // The driver reports every pointer movement; a multiplexer forwards
+    // those slowly, so there the app asks for less itself.
+    let own_mouse = !regular && state.scr.mouse && muxed
+    let h = terminal.Host.open_options(terminal.HostOptions { mouse: !regular && state.scr.mouse && !muxed, inline: if regular { 1 } else { 0 } })
+    let end = ScreenEnd {}
+    if !h.is_tty() {
+        end.status = terminal.Host.close(move h)
+        return end
+    }
+    let ws = h.size()
+    if ws.ws_col > 0 && ws.ws_row > 0 { rt.resize(ws.ws_col, ws.ws_row) }
+    if regular {
+        rt.modes.kitty = if rt.modes.kitty == 0 { 0 } else { 7 }
+    } else {
+        term_step(mut h, bloodpie.tuiscreen.AUTOWRAP_OFF, bloodpie.tuiscreen.AUTOWRAP_ON)
+        if own_mouse { term_step(mut h, bloodpie.tuiscreen.MOUSE_BUTTONS_ON, bloodpie.tuiscreen.MOUSE_BUTTONS_OFF) }
+    }
+    let scratch: [u8; 4096] = [0; 4096]
+    let events = Vec.with_capacity<terminal.Event>(64)
+    let folder = bloodpie.tuiscreen.folder_name(bloodpie.config.work_dir())
+    state.scr.title = ""
+    state.scr.wheel_fast = bloodpie.tuiscreen.wheel_accelerates()
+    // PI_PROGRAM_STATUS=1 or 0 settles whether status reports are sent;
+    // otherwise the terminal is asked and reports start when it answers.
+    let status_asked = bloodpie.tuiscreen.env_switch("PROGRAM_STATUS")
+    state.scr.status_on = status_asked == "1"
+    state.scr.status_last = ""
+    if status_asked != "1" && status_asked != "0" { let _ask = h.write(bloodpie.tuiscreen.STATUS_ASK) }
+    // `system` and a light/dark pair go by the terminal's background: it is
+    // asked, and the first frame waits a tenth of a second for the answer.
+    let follows = bloodpie.tuitheme.follows(state.scr.theme_wish)
+    if follows { term_step(mut h, bloodpie.tuiscreen.GROUND_ASK, bloodpie.tuiscreen.GROUND_DONE) }
+    let ground_wait = if follows && !state.scr.ground_known { h.now() + 100000000 } else { 0 }
+    let own_esc_ms = bloodpie.tuiscreen.esc_timeout_ms()
+    let esc_ms = if own_esc_ms > 0 { own_esc_ms } else { state.term_env.esc_timeout_ms }
+    if esc_ms > 0 { rt.keys = terminal.InputStream.with_options(terminal.Decoder.Options { esc_timeout_ns: esc_ms * 1000000 }) }
+    let quit = false
+    while !quit && h.is_tty() {
+        let drained: u64 = 0
+        while drained < 64 {
+            match inbox.try_recv() {
+                .Ok(msg) => {
+                    match step(mut state, move msg, work_sink, cancel_box, steer_box, ui_box) {
+                        .Quit => { quit = true },
+                        .Redraw => rt.mark_dirty(),
+                        .None => (),
+                    }
+                    drained += 1
+                },
+                .Err(_) => break,
+            }
+            if quit { break }
+        }
+        if quit || state.scr.reopen { break }
+        if rt.modes.want != 0 && !h.apply(mut rt.modes) {
+            end.status = 1
+            break
+        }
+        theme_preview(mut state)
+        theme_reload(mut state, h.now() / 1000000)
+        if state.scr.retheme {
+            state.scr.retheme = false
+            let chrome = if state.scr.theme_light { tui.Theme.light(rt.caps.color) } else { tui.Theme.dark(rt.caps.color) }
+            chrome.border_focus = theme_fg(state, "accent")
+            rt.set_theme(chrome)
+            rt.mark_dirty()
+        }
+        let holding = !state.scr.ground_known && h.now() < ground_wait
+        if rt.is_dirty() && !holding {
+            let now = h.now()
+            if regular {
+                let size = h.size()
+                let bytes = regular_frame(mut rt, mut state, now, size.ws_col, size.ws_row)
+                if !h.write(bytes) {
+                    end.status = 1
+                    break
+                }
+            } else {
+                paint_frame(mut rt, mut state, now)
+                paint_extras(mut rt, mut state, now / 1000000)
+                let _len = rt.commit()
+                if !rt.flush(mut h) {
+                    end.status = 1
+                    break
+                }
+            }
+        }
+        state.scr.retitle(state.custom_title, state.session_name, folder)
+        state.scr.report(state.busy, state.session_name, h.now() / 1000000)
+        if !state.scr.outbox.is_empty() {
+            let extra = std.mem.take(mut state.scr.outbox)
+            if !h.write(extra) {
+                end.status = 1
+                break
+            }
+        }
+        // A full batch of messages leaves more waiting: look for input
+        // without blocking and come back to them.
+        let timer = state.scr.wake_ms() * 1000000
+        let wait = if drained == 64 { 1u64 } else { rt.keys.wait_deadline(if holding { ground_wait } else if rt.is_dirty() { h.now() + 16000000 } else { timer }) }
+        rt.compact_rx()
+        let ready = rt.poll_host(mut h, wake, wait, mut scratch)
+        if ready < 0 {
+            end.status = 1
+            break
+        }
+        let now = h.now()
+        events.clear()
+        rt.step_bytes(b"", now, mut events)
+        h.sync_input_deadline(rt.keys.deadline)
+        if screen_tick(mut state, now / 1000000) { rt.mark_dirty() }
+        // A frame painted only to route an event has not reached the
+        // terminal: it is still owed once the events are done.
+        let owed = false
+        for ev in events {
+            // The event is routed by the layout, which has to be current.
+            if rt.is_dirty() && !regular {
+                paint_frame(mut rt, mut state, now)
+                owed = true
+            }
+            if screen_event(mut rt, mut state, ev, now / 1000000) {
+                rt.mark_dirty()
+                continue
+            }
+            if ev is .Background { light, rgb } {
+                ground_changed(mut state, match rgb { .Some(packed) => bloodpie.tuitheme.light_ground(packed), .None => light })
+                rt.mark_dirty()
+            }
+            if ev is .Unknown { span } {
+                let from = span.off.to_u64()
+                let size = span.len.to_u64()
+                let known = from <= rt.rx.len() && size <= rt.rx.len() - from && bloodpie.tuiscreen.status_answered(rt.rx.view_of()[from..(from + size)])
+                if known { state.scr.status_on = true }
+            }
+            let routed = rt.route_event(ev)
+            let action = match routed {
+                .Some(ix) => match rt.msg_at(ix) {
+                    .Some(msg) => step(mut state, move msg, work_sink, cancel_box, steer_box, ui_box),
+                    .None => tui.Action.None,
+                },
+                .None => handle_event(mut state, ev, rt.rx.view_of(), work_sink, cancel_box, steer_box, ui_box),
+            }
+            match action {
+                .Quit => { quit = true },
+                .Redraw => rt.mark_dirty(),
+                .None => { if routed is .None && is_interrupt(ev) { quit = true } },
+            }
+            if quit { break }
+        }
+        if owed { rt.mark_dirty() }
+    }
+    // What the run leaves on the terminal.
+    let _bye = h.write(state.scr.farewell())
+    if follows { let _quiet = h.write(bloodpie.tuiscreen.GROUND_DONE) }
+    if regular {
+        let _rest = h.write(state.scr.back.finish())
+    } else {
+        if state.scr.prefs.exit_transcript && !state.scr.reopen && h.is_tty() {
+            end.transcript = whole_document(mut rt, mut state, h.now())
+        }
+        if own_mouse { let _mouse = h.write(bloodpie.tuiscreen.MOUSE_BUTTONS_OFF) }
+        let _wrap = h.write(bloodpie.tuiscreen.AUTOWRAP_ON)
+    }
+    let closed = terminal.Host.close(move h)
+    if closed != 0 { end.status = closed }
+    end
+}
+
 fn session(wake: terminal.WakeChannel, inbox: std.sync.Channel<Msg>, inbox_sink: std.sync.Shared<std.sync.Mutex<std.sync.Sink<Msg>>>, options: bloodpie.cli.Args) -> u8 needs { bloodpie.ai.Classifier, bloodpie.ai.ImageGen, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, bloodpie.ai.Transport , http.Client, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Random, bloodpie.ai.Deltas} {
     let home0 = std.sys.Env.var("HOME") ?? ""
     let clock = bloodpie.env.timings(bloodpie.env.timing(), bloodpie.cli.now_ms())
     let settings = bloodpie.cli.launch_settings(bloodpie.config.load_settings(home0), options.clone())
-    let theme_setting = {
-        // --use-theme names the theme for this run; the setting is left alone.
-        let raw = if options.use_theme.is_empty() { settings.theme.trim().clone() } else { options.use_theme.trim().clone() }
-        if raw.contains("/") {
-            let parts = std.text.split(raw.clone(), "/")
-            let fg_bg = std.sys.Env.var("COLORFGBG") ?? ""
-            let bg = { let segs = std.text.split(fg_bg, ";"); if segs.len() > 1 { segs[segs.len() - 1].clone() } else { "".clone() } }
-            let lightish = bg == "7" || bg == "9" || bg == "15"
-            if lightish { parts.get_cloned(0) ?? "dark" } else { parts.get_cloned(1) ?? parts.get_cloned(0) ?? "dark" }
-        } else { raw }
-    }
     let root_for_theme = bloodpie.config.agent_root(home0.clone())
+    // The theme: --use-theme for this run, else the setting, else `system`,
+    // which with a light/dark pair follows the terminal. Until the terminal
+    // answers, COLORFGBG says whether it is light.
+    let screen_prefs = bloodpie.tuiscreen.load_prefs(root_for_theme.clone(), bloodpie.config.work_dir())
+    let theme_flag = options.use_theme.trim().clone()
+    let theme_wish = if theme_flag.is_empty() { screen_prefs.theme.clone() } else { theme_flag }
+    // --no-themes leaves only the themes named with --theme (Pi).
+    let theme_extra: Vec<str> = []
+    if !options.no_themes { for listed in settings.themes { theme_extra.push(move listed.clone()) } }
+    for named in options.themes { theme_extra.push(move named.clone()) }
+    let theme_trust = bloodpie.config.trust_decision(home0.clone(), bloodpie.config.work_dir()) ?? false
+    let theme_src = bloodpie.tuitheme.Sources { root: root_for_theme.clone(), cwd: if theme_trust { bloodpie.config.work_dir() } else { "" }, extra: theme_extra.clone(), discover: !options.no_themes }
+    let light_start = bloodpie.tuitheme.light_from_fgbg(std.sys.Env.var("COLORFGBG") ?? "") ?? false
+    let theme_setting = bloodpie.tuitheme.pick(theme_wish, light_start)
+    let first_theme = bloodpie.tuitheme.load(theme_setting, theme_src)
+    // A --theme file called NAME.json answers to NAME as well, whatever
+    // name it gives itself.
+    let by_file = if first_theme.problem.starts_with("Theme not found") { bloodpie.cli.theme_file(options.themes.clone(), theme_setting.clone()) } else { "" }
+    if !by_file.is_empty() { first_theme = theme_at(by_file, theme_setting.clone()) }
+    // A name no theme file answers to may still be a package's theme, which
+    // boot_state looks up once the project is trusted.
+    let theme_lost = first_theme.problem.starts_with("Theme not found")
     let empty_colors: Vec<(str, u32)> = []
-    let builtin_theme = theme_setting.is_empty() || theme_setting == "dark" || theme_setting == "light" || theme_setting == "system"
-    // A --theme file or folder holding the theme comes first; --no-themes
-    // stops looking anywhere else (Pi: explicit paths still load).
-    let named_theme = if builtin_theme { "" } else { bloodpie.cli.theme_file(options.themes.clone(), theme_setting.clone()) }
-    let custom_theme = if builtin_theme { ("".clone(), empty_colors, "".clone()) } else if !named_theme.is_empty() { bloodpie.tui.load_theme_path_checked(named_theme) } else if options.no_themes { ("", empty_colors, "") } else { bloodpie.tui.load_theme_path_checked("$root_for_theme/themes/${theme_setting}.json") }
-    let theme = if theme_setting == "light" || custom_theme.0 == "light" { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
-    let state = boot_state(settings, if options.no_themes && named_theme.is_empty() && !builtin_theme { "" } else { theme_setting.clone() }, custom_theme.1.clone(), custom_theme.2.clone(), root_for_theme.clone(), true, options.clone())
+    let theme = if first_theme.base == "light" { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
+    // With --no-themes a name no --theme path answers to is not looked for further.
+    let state = boot_state(settings, if options.no_themes && theme_lost { "" } else { theme_setting.clone() }, if theme_lost { empty_colors } else { first_theme.colors.clone() }, if theme_lost { "" } else { first_theme.problem.clone() }, root_for_theme.clone(), true, options.clone())
     if !state.start_errors.is_empty() {
         for problem in state.start_errors { std.sys.Stdio.eprintln("Error: $problem") }
         for problem in state.start_errors { if problem.starts_with("Failed to load extension") { std.sys.Stdio.eprintln("Hint: Start without extensions using \"bloodpie -ne\"."); break } }
         return 1
     }
     clock.mark("boot", bloodpie.cli.now_ms())
+    if state.theme_colors.is_empty() {
+        state.theme_colors = bloodpie.tuitheme.builtin("dark").colors.clone()
+        state.lines.push(move "(${first_theme.problem}; using the dark theme)")
+    }
+    state.scr.theme_wish = theme_wish.clone()
+    state.scr.light = light_start
+    state.scr.theme_light = first_theme.base == "light"
+    state.scr.theme_path = first_theme.path.clone()
+    state.scr.theme_text = first_theme.text.clone()
+    let trusted_now = bloodpie.config.trust_decision(home0.clone(), bloodpie.config.work_dir()) ?? false
+    state.scr.theme_src = bloodpie.tuitheme.Sources { root: root_for_theme.clone(), cwd: if trusted_now { bloodpie.config.work_dir() } else { "" }, extra: theme_extra, discover: theme_src.discover }
     let refused = apply_start(mut state, options.clone())
     if refused == bloodpie.cli.QUIT { return 0 }
     if !refused.is_empty() {
@@ -3538,15 +4165,30 @@ fn session(wake: terminal.WakeChannel, inbox: std.sync.Channel<Msg>, inbox_sink:
     if !state.input.text().is_empty() {
         std.sync.Shared.with_mutex<std.sync.Sink<Msg>, ()>(inbox_sink, { mut sk => { let _sent = sk.send(move Msg.Send) } })
     }
-    // Leave drag selection to the terminal unless the user opts into wheel events.
-    let track_mouse = (std.sys.Env.var("BLOODPIE_MOUSE") ?? "") == "1"
-    let config = tui.RunConfig { title: window_title(bloodpie.config.work_dir()), mouse: track_mouse }
-    let rt = tui.Runtime.new<Msg>(80, 24, theme, terminal.caps_from_env(), config)
-    // A focused box takes the theme's focus colour, which by default is the
-    // red of an error.
-    let chrome = rt.theme()
-    chrome.border_focus = theme_fg(state, "accent")
-    rt.set_theme(chrome)
+    state.scr.prefs = screen_prefs
+    state.scr.keys = bloodpie.tuiscreen.screen_keys(bloodpie.tui.load_keybindings(home0.clone(), "."))
+    // The settings beat the variables, so what the command line slice read
+    // from the environment alone is brought into line.
+    state.term_env.clear_on_shrink = state.scr.prefs.clear_on_shrink
+    state.term_env.hardware_cursor = state.scr.prefs.hardware_cursor
+    let asked_mode = state.launch.tui_mode.clone()
+    state.scr.regular = if asked_mode == "regular" { true } else if asked_mode == "fullscreen" { false } else { state.scr.prefs.regular }
+    let term_env = bloodpie.tui.term_env()
+    if term_env.tmux && term_env.want_links.is_empty() { term_env.tmux_links = bloodpie.tui.tmux_passes_links() }
+    let shows = bloodpie.tui.term_caps(term_env)
+    state.scr.links = shows.links
+    state.scr.images = bloodpie.tui.image_protocol()
+    // Fullscreen takes the mouse, as Pi does: the wheel scrolls and a drag
+    // selects. BLOODPIE_MOUSE=0 leaves the mouse to the terminal.
+    let track_mouse = !state.scr.regular && (std.sys.Env.var("BLOODPIE_MOUSE") ?? "") != "0"
+    state.scr.mouse = track_mouse
+    let driver_caps = terminal.caps_from_env()
+    // PI_TRUE_COLOR and the terminal.trueColor setting overrule what the
+    // terminal's name suggests about 24-bit colour.
+    let true_color = if !term_env.want_true_color.is_empty() { term_env.want_true_color.clone() } else { state.scr.prefs.true_color.clone() }
+    if true_color == "1" && !(driver_caps.color is .Mono) { driver_caps.color = .Truecolor }
+    if true_color == "0" && driver_caps.color is .Truecolor { driver_caps.color = .C256 }
+    driver_caps.osc8 = shows.links
     let waker = wake.waker()
     let work = std.sync.Channel.new<Work>(4)
     defer std.sync.Channel.close_drain(move work) { move item => { std.tasks.CancelSource.close(move item.cancel); std.sync.Shared.release_mutex(move item.steer); std.sync.Shared.release_mutex(move item.ui) } }
@@ -3558,20 +4200,26 @@ fn session(wake: terminal.WakeChannel, inbox: std.sync.Channel<Msg>, inbox_sink:
     let cursor = if theme is .Light { "#006293" } else { "#6bcbe7" }
     let _set: Option<()> = try std.sys.Stdio.write_out("\x1b]12;$cursor\x07")
     // Without mouse tracking many terminals send the wheel as arrow keys, which
-    // would swap the input for an earlier prompt.
-    if !track_mouse { let _wheel: Option<()> = try std.sys.Stdio.write_out("\x1b[?1007l") }
+    // would swap the input for an earlier prompt. That only happens on the
+    // alternate screen.
+    let arrow_wheel = !track_mouse && !state.scr.regular
+    if arrow_wheel { let _wheel: Option<()> = try std.sys.Stdio.write_out("\x1b[?1007l") }
     // The tab is renamed while the app runs; keep the old name to give back.
     let _kept: Option<()> = try std.sys.Stdio.write_out("\x1b[22;0t")
     let work_sink = work.sink()
+    let left: Vec<str> = []
     let launch = state.launch.clone()
     let status = scope {
         let task = fork { worker(work, inbox_sink, waker, 100, launch.clone()) }
-        let st = tui.run(
-            mut rt, mut state, config, wake, inbox,
-            { mut s, mut v => draw(mut s, mut v) },
-            { mut s, move msg => step(mut s, move msg, work_sink, cancel_box, steer_box, ui_box) },
-            { mut s, ev, rx => handle_event(mut s, ev, rx, work_sink, cancel_box, steer_box, ui_box) },
-        )
+        let rt = tui.Runtime.new<Msg>(80, 24, theme, driver_caps, tui.RunConfig { title: window_title(bloodpie.config.work_dir()), mouse: track_mouse })
+        // A focused box takes the theme's focus colour, which by default is the
+        // red of an error.
+        let chrome = rt.theme()
+        chrome.border_focus = theme_fg(state, "accent")
+        rt.set_theme(chrome)
+        let ended = run_screen(mut rt, mut state, wake, inbox, work_sink, cancel_box, steer_box, ui_box)
+        let st = ended.status
+        left = ended.transcript
         // Release a sender waiting for space before joining the worker.
         std.sync.Channel.close(inbox)
         std.sync.Shared.with_mutex<std.tasks.CancelSource, ()>(cancel_box, { mut src => src.cancel() })
@@ -3581,8 +4229,14 @@ fn session(wake: terminal.WakeChannel, inbox: std.sync.Channel<Msg>, inbox_sink:
     }
     // Back to the terminal's own cursor colour.
     let _reset: Option<()> = try std.sys.Stdio.write_out("\x1b]112\x07")
-    if !track_mouse { let _wheel: Option<()> = try std.sys.Stdio.write_out("\x1b[?1007h") }
+    if arrow_wheel { let _wheel: Option<()> = try std.sys.Stdio.write_out("\x1b[?1007h") }
     let _named: Option<()> = try std.sys.Stdio.write_out("\x1b[23;0t")
+    // Fullscreen leaves the conversation in the terminal's history when it
+    // goes (fullscreenExitOutput), and both modes say how to come back.
+    if !left.is_empty() { let _said: Option<()> = try std.sys.Stdio.write_out(bloodpie.tuiscreen.transcript_text(left)) }
+    let saved = if state.session_file.is_empty() || state.revision.is_empty() { "" } else { state.session_file.clone() }
+    let hint = bloodpie.tuiscreen.resume_hint(saved)
+    if !hint.is_empty() { let _hinted: Option<()> = try std.sys.Stdio.write_out(hint) }
     std.sync.Sink.release(move work_sink)
     std.sync.Shared.release_mutex_with(move cancel_box) { move src => std.tasks.CancelSource.close(move src) }
     std.sync.Shared.release_mutex(move steer_box)
