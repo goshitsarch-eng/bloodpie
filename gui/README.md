@@ -22,6 +22,12 @@ The screenshots use the offline provider, which echoes the prompt.
 - `--screenshot` renders one frame to a PNG without opening a window, then exits.
 - `BLOODPIE_HTTP=0` runs offline, as for the terminal program.
 
+## Wayland
+
+The app runs as a native Wayland client. GNOME draws no title bar for one that
+draws none itself, so under GNOME it opens through XWayland. Set
+`BLOODPIE_WAYLAND=1` to keep native Wayland there.
+
 ## Projects
 
 The sidebar lists this project's sessions and, under them, up to five other
