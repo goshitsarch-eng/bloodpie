@@ -1,0 +1,2179 @@
+/// The YAML reader for frontmatter. Pi hands the text between the `---`
+/// fences to the `yaml` package and shows the message of the first error as
+/// it comes. This reader gives the same values for the YAML it supports and,
+/// for the errors listed in the tests below, the same message, line, column
+/// and pointer. What it does not support it reports in its own words
+/// ("frontmatter line N: ...") rather than guessing at a value.
+///
+/// It has three parts: tokens (the same pieces, with the same extents, as the
+/// package's lexer makes), the indent each token gets from the package's
+/// parser, and a reader over the tokens that applies the package's rules in
+/// the order the package applies them, stopping at the first problem.
+/// Written from the YAML rules and from reading how the package behaves; no
+/// code of the package is used. Positions count UTF-16 units, as Pi's do.
+namespace bloodpie.resources
+
+priv const Y_NONE: i64 = -1
+
+/// The message for a mapping key that is too long, as the package words it.
+priv const Y_LONG_KEY: str = "The : indicator must be at most 1024 chars after the start of an implicit block mapping key"
+
+/// How deep collections may nest before the reader gives up.
+priv const Y_MAX_DEPTH: i64 = 100
+
+@derive(Copy, std.Eq)
+priv enum YKind { Space, Comment, Newline, Scalar, Dq, Sq, Bsh, Bsbody, Seq, Qm, Colon, Fms, Fme, Fss, Fse, Comma, Anchor, Tag, Alias, DocStart, DocEnd, Directive, FlowEnd, Doc, Other, Junk, Stuck, Eof }
+
+@derive(Copy, std.Eq)
+priv enum YState { Stream, LineStart, BlockStart, InDoc, Flow }
+
+/// One token: its kind and the bytes `a..e` it covers.
+@derive(Copy)
+priv struct YTok { kind: YKind, a: i64, e: i64 }
+
+/// A scalar's value: `kind` is "str", "bool", "num", "null" or "other".
+priv struct YVal { kind: str, text: Vec<u8> = [] }
+
+priv struct YPair { key: YVal, val: YVal }
+
+/// What reading one value gives: the token after it, its value, and the
+/// offset where the value ends.
+priv struct YNode { next: i64, kind: str = "other", text: Vec<u8> = [], end: i64 = 0 }
+
+priv struct YLex {
+    b: Vec<u8>
+    n: i64
+    pos: i64 = 0
+    toks: Vec<YTok> = []
+    indent_next: i64 = 0
+    indent_value: i64 = 0
+    flow_level: i64 = 0
+    flow_key: bool = false
+    bs_indent: i64 = -1
+    bs_keep: bool = false
+    line_end: i64 = -1
+}
+
+priv struct YRead {
+    b: Vec<u8>
+    n: i64
+    toks: Vec<YTok>
+    st: Vec<i64>
+    problem: str = ""
+    fields: Vec<Field> = []
+    flow_entries: Vec<YPair> = []
+    depth: i64 = 0
+}
+
+// ---- bytes -----------------------------------------------------------------
+
+/// The byte at `i`, or -1 outside the text.
+priv fn y_at(b: Vec<u8>, i: i64) -> i64 {
+    if i < 0 || i >= b.len().to_i64() { return Y_NONE }
+    b[i.to_u64()].to_i64()
+}
+
+priv fn y_empty(c: i64) -> bool { c == Y_NONE || c == 32 || c == 10 || c == 13 || c == 9 }
+
+/// One of `, [ ] { }`.
+priv fn y_flow_ind(c: i64) -> bool { c == 44 || c == 91 || c == 93 || c == 123 || c == 125 }
+
+priv fn y_sub(b: Vec<u8>, a: i64, e: i64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let n = b.len().to_i64()
+    let i: i64 = if a < 0 { 0 } else { a }
+    while i < e && i < n {
+        out.push(b[i.to_u64()])
+        i += 1
+    }
+    out
+}
+
+priv fn y_add(mut out: Vec<u8>, more: Vec<u8>) {
+    for c in more { out.push(c) }
+}
+
+priv fn y_add_str(mut out: Vec<u8>, more: str) {
+    let bytes = std.bytes.of_str(more)
+    for c in bytes { out.push(c) }
+}
+
+priv fn y_pad(mut out: Vec<u8>, count: i64) {
+    let k: i64 = 0
+    while k < count {
+        out.push(32)
+        k += 1
+    }
+}
+
+priv fn y_find(b: Vec<u8>, c: i64, from: i64, to: i64) -> i64 {
+    let i = from
+    while i < to {
+        if y_at(b, i) == c { return i }
+        i += 1
+    }
+    Y_NONE
+}
+
+/// A code point as UTF-8.
+priv fn y_put_code(mut out: Vec<u8>, code: i64) {
+    if code < 128 {
+        out.push(code.to_u8())
+    } else if code < 2048 {
+        out.push((192 + code / 64).to_u8())
+        out.push((128 + code % 64).to_u8())
+    } else if code < 65536 {
+        out.push((224 + code / 4096).to_u8())
+        out.push((128 + (code / 64) % 64).to_u8())
+        out.push((128 + code % 64).to_u8())
+    } else {
+        out.push((240 + code / 262144).to_u8())
+        out.push((128 + (code / 4096) % 64).to_u8())
+        out.push((128 + (code / 64) % 64).to_u8())
+        out.push((128 + code % 64).to_u8())
+    }
+}
+
+// ---- tokens ----------------------------------------------------------------
+
+priv fn yl_push(mut s: YLex, kind: YKind, e: i64) {
+    let a = s.pos
+    if e > a {
+        s.toks.push(YTok { kind, a, e })
+        s.pos = e
+    }
+}
+
+priv fn yl_mark(mut s: YLex, kind: YKind) {
+    let a = s.pos
+    s.toks.push(YTok { kind, a, e: a })
+}
+
+priv fn yl_spaces(mut s: YLex, tabs: bool) {
+    let i = s.pos
+    while y_at(s.b, i) == 32 || (tabs && y_at(s.b, i) == 9) { i += 1 }
+    yl_push(mut s, YKind.Space, i)
+}
+
+priv fn yl_newline(mut s: YLex) {
+    let at = s.pos
+    if y_at(s.b, at) == 10 { yl_push(mut s, YKind.Newline, at + 1) }
+}
+
+/// Where the line holding the position ends. Kept between calls, so that a
+/// long line is walked once.
+priv fn yl_line_end(mut s: YLex) -> i64 {
+    if s.line_end >= s.pos { return s.line_end }
+    let i = s.pos
+    while i < s.n && y_at(s.b, i) != 10 { i += 1 }
+    s.line_end = i
+    i
+}
+
+/// True for `---` or `...` followed by white space or the end.
+priv fn yl_doc_marker(s: YLex, off: i64) -> bool {
+    let c = y_at(s.b, off)
+    if c != 45 && c != 46 { return false }
+    y_at(s.b, off + 1) == c && y_at(s.b, off + 2) == c && y_empty(y_at(s.b, off + 3))
+}
+
+priv fn y_ind_kind(c: i64) -> YKind {
+    if c == 45 { return YKind.Seq }
+    if c == 63 { return YKind.Qm }
+    YKind.Colon
+}
+
+priv fn yl_run(mut s: YLex) {
+    let state = YState.Stream
+    let idle: u64 = 0
+    while s.pos < s.n {
+        let pos0 = s.pos
+        let len0 = s.toks.len()
+        state = match state {
+            .Stream => yl_stream(mut s),
+            .LineStart => yl_line_start(mut s),
+            .BlockStart => yl_block_start(mut s),
+            .InDoc => yl_doc(mut s),
+            .Flow => yl_flow(mut s),
+        }
+        if s.pos == pos0 && s.toks.len() == len0 {
+            idle += 1
+            if idle > 3 {
+                yl_mark(mut s, YKind.Stuck)
+                return
+            }
+        } else {
+            idle = 0
+        }
+    }
+}
+
+priv fn yl_stream(mut s: YLex) -> YState {
+    let le = yl_line_end(mut s)
+    if y_at(s.b, s.pos) == 37 {
+        yl_push(mut s, YKind.Directive, le)
+        yl_newline(mut s)
+        return YState.Stream
+    }
+    let i = s.pos
+    while y_at(s.b, i) == 32 || y_at(s.b, i) == 9 { i += 1 }
+    let c = y_at(s.b, i)
+    if c == Y_NONE || c == 35 || c == 10 {
+        yl_spaces(mut s, true)
+        yl_push(mut s, YKind.Comment, le)
+        yl_newline(mut s)
+        return YState.Stream
+    }
+    yl_mark(mut s, YKind.Doc)
+    yl_line_start(mut s)
+}
+
+priv fn yl_line_start(mut s: YLex) -> YState {
+    let at = s.pos
+    let c = y_at(s.b, at)
+    if (c == 45 || c == 46) && yl_doc_marker(s, at) {
+        if c == 45 { yl_push(mut s, YKind.DocStart, at + 3) } else { yl_push(mut s, YKind.DocEnd, at + 3) }
+        s.indent_value = 0
+        s.indent_next = 0
+        if c == 45 { return YState.InDoc }
+        return YState.Stream
+    }
+    yl_spaces(mut s, false)
+    s.indent_value = s.pos - at
+    if s.indent_next > s.indent_value && !y_empty(y_at(s.b, s.pos + 1)) { s.indent_next = s.indent_value }
+    yl_block_start(mut s)
+}
+
+priv fn yl_block_start(mut s: YLex) -> YState {
+    let at = s.pos
+    let c0 = y_at(s.b, at)
+    if (c0 == 45 || c0 == 63 || c0 == 58) && y_empty(y_at(s.b, at + 1)) {
+        yl_push(mut s, y_ind_kind(c0), at + 1)
+        yl_spaces(mut s, true)
+        s.indent_next = s.indent_value + 1
+        s.indent_value += s.pos - at
+        return YState.BlockStart
+    }
+    YState.InDoc
+}
+
+/// Tags, anchors and the `-`, `?`, `:` indicators that may lead a value.
+priv fn yl_indicators(mut s: YLex) {
+    loop {
+        let at = s.pos
+        let c = y_at(s.b, at)
+        if c == 33 {
+            let i = at + 1
+            while !y_empty(y_at(s.b, i)) { i += 1 }
+            yl_push(mut s, YKind.Tag, i)
+            yl_spaces(mut s, true)
+            continue
+        }
+        if c == 38 {
+            let e = yl_anchor_end(s)
+            yl_push(mut s, YKind.Anchor, e)
+            yl_spaces(mut s, true)
+            continue
+        }
+        if c == 45 || c == 63 || c == 58 {
+            let in_flow = s.flow_level > 0
+            let c1 = y_at(s.b, at + 1)
+            if y_empty(c1) || (in_flow && y_flow_ind(c1)) {
+                if !in_flow {
+                    s.indent_next = s.indent_value + 1
+                } else if s.flow_key {
+                    s.flow_key = false
+                }
+                yl_push(mut s, y_ind_kind(c), at + 1)
+                yl_spaces(mut s, true)
+                continue
+            }
+        }
+        break
+    }
+}
+
+priv fn yl_anchor_end(s: YLex) -> i64 {
+    let i = s.pos + 1
+    while !y_empty(y_at(s.b, i)) && !y_flow_ind(y_at(s.b, i)) { i += 1 }
+    i
+}
+
+priv fn yl_doc(mut s: YLex) -> YState {
+    yl_spaces(mut s, true)
+    let le = yl_line_end(mut s)
+    yl_indicators(mut s)
+    let at = s.pos
+    let c: i64 = if at < le { y_at(s.b, at) } else { Y_NONE }
+    if c == 35 {
+        yl_push(mut s, YKind.Comment, le)
+        c = Y_NONE
+    }
+    if c == Y_NONE {
+        yl_newline(mut s)
+        return yl_line_start(mut s)
+    }
+    if c == 123 || c == 91 {
+        if c == 123 { yl_push(mut s, YKind.Fms, at + 1) } else { yl_push(mut s, YKind.Fss, at + 1) }
+        s.flow_key = false
+        s.flow_level = 1
+        return YState.Flow
+    }
+    if c == 125 || c == 93 {
+        if c == 125 { yl_push(mut s, YKind.Fme, at + 1) } else { yl_push(mut s, YKind.Fse, at + 1) }
+        return YState.InDoc
+    }
+    if c == 42 {
+        let e = yl_anchor_end(s)
+        yl_push(mut s, YKind.Alias, e)
+        return YState.InDoc
+    }
+    if c == 34 || c == 39 { return yl_quoted(mut s) }
+    if c == 124 || c == 62 {
+        yl_block_header(mut s)
+        yl_spaces(mut s, true)
+        let rest = s.pos
+        if rest < le {
+            let what = y_rest_kind(s.b, rest, le)
+            yl_push(mut s, what, le)
+        }
+        yl_newline(mut s)
+        return yl_block_scalar(mut s)
+    }
+    yl_plain(mut s)
+}
+
+/// Where a scalar goes on after the line end before `off`, or -1 when the
+/// next line does not belong to it.
+priv fn yl_continue(s: YLex, off: i64) -> i64 {
+    let c = y_at(s.b, off)
+    if s.indent_next > 0 {
+        let ind: i64 = 0
+        while c == 32 {
+            ind += 1
+            c = y_at(s.b, off + ind)
+        }
+        if c == 10 || ind >= s.indent_next { return off + ind }
+        return Y_NONE
+    }
+    if yl_doc_marker(s, off) { return Y_NONE }
+    off
+}
+
+priv fn yl_plain(mut s: YLex) -> YState {
+    let in_flow = s.flow_level > 0
+    let a = s.pos
+    let end = a - 1
+    let i = a - 1
+    loop {
+        i += 1
+        let c = y_at(s.b, i)
+        if c == Y_NONE { break }
+        if c == 58 {
+            let nx = y_at(s.b, i + 1)
+            if y_empty(nx) || (in_flow && y_flow_ind(nx)) { break }
+            end = i
+        } else if y_empty(c) {
+            let nx = y_at(s.b, i + 1)
+            if nx == 35 || (in_flow && y_flow_ind(nx)) { break }
+            if c == 10 {
+                let cs = yl_continue(s, i + 1)
+                if cs == Y_NONE { break }
+                if cs - 2 > i { i = cs - 2 }
+            }
+        } else {
+            if in_flow && y_flow_ind(c) { break }
+            end = i
+        }
+    }
+    s.toks.push(YTok { kind: YKind.Scalar, a, e: end + 1 })
+    s.pos = end + 1
+    if in_flow { return YState.Flow }
+    YState.InDoc
+}
+
+priv fn yl_quoted(mut s: YLex) -> YState {
+    let at = s.pos
+    let q = y_at(s.b, at)
+    let end = y_find(s.b, q, at + 1, s.n)
+    if q == 39 {
+        while end != Y_NONE && y_at(s.b, end + 1) == 39 { end = y_find(s.b, 39, end + 2, s.n) }
+    } else {
+        while end != Y_NONE {
+            let k: i64 = 0
+            while y_at(s.b, end - 1 - k) == 92 { k += 1 }
+            if k % 2 == 0 { break }
+            end = y_find(s.b, 34, end + 1, s.n)
+        }
+    }
+    if end != Y_NONE {
+        let nl = y_find(s.b, 10, at, end)
+        while nl != Y_NONE {
+            let cs = yl_continue(s, nl + 1)
+            if cs == Y_NONE { break }
+            nl = y_find(s.b, 10, cs, end)
+        }
+        if nl != Y_NONE { end = nl - 1 }
+    }
+    if end == Y_NONE { end = s.n }
+    let e: i64 = if end + 1 > s.n { s.n } else { end + 1 }
+    if q == 34 { yl_push(mut s, YKind.Dq, e) } else { yl_push(mut s, YKind.Sq, e) }
+    if s.flow_level > 0 { return YState.Flow }
+    YState.InDoc
+}
+
+priv fn yl_block_header(mut s: YLex) {
+    s.bs_indent = Y_NONE
+    s.bs_keep = false
+    let at = s.pos
+    let i = at
+    loop {
+        i += 1
+        let c = y_at(s.b, i)
+        if c == 43 {
+            s.bs_keep = true
+        } else if c >= 49 && c <= 57 {
+            s.bs_indent = c - 49
+        } else if c != 45 {
+            break
+        }
+    }
+    let j = at
+    while !y_empty(y_at(s.b, j)) && y_at(s.b, j) != 35 { j += 1 }
+    yl_push(mut s, YKind.Bsh, j)
+}
+
+/// The body of a `|` or `>` scalar, as one token.
+priv fn yl_block_scalar(mut s: YLex) -> YState {
+    let a = s.pos
+    let nl = a - 1
+    let indent: i64 = 0
+    let i = a
+    loop {
+        let c = y_at(s.b, i)
+        if c == 32 {
+            indent += 1
+        } else if c == 10 {
+            nl = i
+            indent = 0
+        } else {
+            break
+        }
+        i += 1
+    }
+    if indent >= s.indent_next {
+        if s.bs_indent == Y_NONE {
+            s.indent_next = indent
+        } else if s.indent_next == 0 {
+            s.indent_next = s.bs_indent + 1
+        } else {
+            s.indent_next = s.bs_indent + s.indent_next
+        }
+        loop {
+            let cs = yl_continue(s, nl + 1)
+            if cs == Y_NONE { break }
+            nl = y_find(s.b, 10, cs, s.n)
+            if nl == Y_NONE { break }
+        }
+        if nl == Y_NONE { nl = s.n }
+    }
+    let j = nl + 1
+    let c = y_at(s.b, j)
+    while c == 32 {
+        j += 1
+        c = y_at(s.b, j)
+    }
+    if c == 9 {
+        while c == 9 || c == 32 || c == 13 || c == 10 {
+            j += 1
+            c = y_at(s.b, j)
+        }
+        nl = j - 1
+    } else if !s.bs_keep {
+        loop {
+            let k = nl - 1
+            let ck = y_at(s.b, k)
+            let last = k
+            while ck == 32 {
+                k -= 1
+                ck = y_at(s.b, k)
+            }
+            if ck == 10 && k >= a && k + 1 + indent > last { nl = k } else { break }
+        }
+    }
+    let e: i64 = if nl + 1 > s.n { s.n } else { nl + 1 }
+    s.toks.push(YTok { kind: YKind.Bsbody, a, e })
+    s.pos = e
+    yl_line_start(mut s)
+}
+
+priv fn yl_flow(mut s: YLex) -> YState {
+    let indent: i64 = Y_NONE
+    loop {
+        let p0 = s.pos
+        yl_newline(mut s)
+        if s.pos > p0 {
+            let p1 = s.pos
+            yl_spaces(mut s, false)
+            indent = s.pos - p1
+            s.indent_value = indent
+        }
+        yl_spaces(mut s, true)
+        if s.pos == p0 { break }
+    }
+    let le = yl_line_end(mut s)
+    let first = s.pos
+    let c0: i64 = if first < le { y_at(s.b, first) } else { Y_NONE }
+    let low = indent != Y_NONE && indent < s.indent_next && c0 != 35
+    let marker = indent == 0 && yl_doc_marker(s, first)
+    let closing = indent == s.indent_next - 1 && s.flow_level == 1 && (c0 == 93 || c0 == 125)
+    if (low || marker) && !closing {
+        s.flow_level = 0
+        yl_mark(mut s, YKind.FlowEnd)
+        return yl_line_start(mut s)
+    }
+    while s.pos < le && y_at(s.b, s.pos) == 44 {
+        let comma = s.pos
+        yl_push(mut s, YKind.Comma, comma + 1)
+        yl_spaces(mut s, true)
+        s.flow_key = false
+    }
+    yl_indicators(mut s)
+    let at = s.pos
+    let c: i64 = if at < le { y_at(s.b, at) } else { Y_NONE }
+    if c == Y_NONE { return YState.Flow }
+    if c == 35 {
+        yl_push(mut s, YKind.Comment, le)
+        return YState.Flow
+    }
+    if c == 123 || c == 91 {
+        if c == 123 { yl_push(mut s, YKind.Fms, at + 1) } else { yl_push(mut s, YKind.Fss, at + 1) }
+        s.flow_key = false
+        s.flow_level += 1
+        return YState.Flow
+    }
+    if c == 125 || c == 93 {
+        if c == 125 { yl_push(mut s, YKind.Fme, at + 1) } else { yl_push(mut s, YKind.Fse, at + 1) }
+        s.flow_key = true
+        s.flow_level -= 1
+        if s.flow_level > 0 { return YState.Flow }
+        return YState.InDoc
+    }
+    if c == 42 {
+        let e = yl_anchor_end(s)
+        yl_push(mut s, YKind.Alias, e)
+        return YState.Flow
+    }
+    if c == 34 || c == 39 {
+        s.flow_key = true
+        return yl_quoted(mut s)
+    }
+    if c == 58 {
+        let nx = y_at(s.b, at + 1)
+        if s.flow_key || y_empty(nx) || nx == 44 {
+            s.flow_key = false
+            yl_push(mut s, YKind.Colon, at + 1)
+            yl_spaces(mut s, true)
+            return YState.Flow
+        }
+    }
+    s.flow_key = false
+    yl_plain(mut s)
+}
+
+/// What the rest of a line after `|` or `>` is: a comment, text the package
+/// calls "not a YAML token", or text it would take for a token of its own.
+priv fn y_rest_kind(b: Vec<u8>, a: i64, e: i64) -> YKind {
+    let c = y_at(b, a)
+    if c == 35 { return YKind.Comment }
+    if e - a == 1 && (c == 45 || c == 63 || c == 58 || y_flow_ind(c)) { return YKind.Junk }
+    if e - a == 3 && (c == 45 || c == 46) && y_at(b, a + 1) == c && y_at(b, a + 2) == c { return YKind.Junk }
+    if c == 37 || c == 42 || c == 38 || c == 33 || c == 39 || c == 34 || c == 124 || c == 62 { return YKind.Junk }
+    YKind.Other
+}
+
+/// The indent the package's parser holds when it meets each token.
+priv fn y_stamps(b: Vec<u8>, toks: Vec<YTok>) -> Vec<i64> {
+    let out: Vec<i64> = []
+    let at_nl = true
+    let ind: i64 = 0
+    for t in toks {
+        out.push(ind)
+        let k = t.kind
+        if k == YKind.Bsbody || k == YKind.Newline {
+            at_nl = true
+            ind = 0
+        } else if k == YKind.Space {
+            if at_nl && y_at(b, t.a) == 32 { ind += t.e - t.a }
+        } else if k == YKind.Seq || k == YKind.Qm || k == YKind.Colon {
+            if at_nl { ind += t.e - t.a }
+        } else if k != YKind.Doc && k != YKind.FlowEnd {
+            at_nl = false
+        }
+    }
+    out
+}
+
+// ---- text ------------------------------------------------------------------
+
+priv fn y_len(b: Vec<u8>) -> i64 { b.len().to_i64() }
+
+priv fn y_count(v: Vec<i64>) -> i64 { v.len().to_i64() }
+
+/// The number at `i`, or 0 outside the list.
+priv fn y_num(v: Vec<i64>, i: i64) -> i64 {
+    if i < 0 || i >= v.len().to_i64() { return 0 }
+    v[i.to_u64()]
+}
+
+priv fn y_digit(c: i64) -> bool { c >= 48 && c <= 57 }
+
+/// UTF-16 units in the bytes `a..e` of `b`.
+priv fn y_units(b: Vec<u8>, a: i64, e: i64) -> i64 {
+    let count: i64 = 0
+    let i = a
+    while i < e {
+        let c = y_at(b, i)
+        if c >= 240 {
+            count += 2
+        } else if c >= 192 || (c >= 0 && c < 128) {
+            count += 1
+        }
+        i += 1
+    }
+    count
+}
+
+/// The part of `text` from UTF-16 unit `from` up to unit `to`.
+priv fn y_cut(text: Vec<u8>, from: i64, to: i64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let unit: i64 = 0
+    let i: i64 = 0
+    let n = y_len(text)
+    while i < n {
+        let c = y_at(text, i)
+        let size: i64 = if c < 128 { 1 } else if c < 224 { 2 } else if c < 240 { 3 } else { 4 }
+        let width: i64 = if size == 4 { 2 } else { 1 }
+        if unit >= from && unit + width <= to {
+            let piece = y_sub(text, i, i + size)
+            y_add(mut out, piece)
+        }
+        unit += width
+        i += size
+    }
+    out
+}
+
+/// True when the bytes hold nothing but spaces.
+priv fn y_blank(v: Vec<u8>) -> bool {
+    for c in v {
+        if c != 32 { return false }
+    }
+    true
+}
+
+/// The package's layout of an error: the message, where it is, the line and
+/// a pointer under it. `a0..e0` is the place. `wide` gives a place that runs
+/// over a line end a pointer of its whole length, as the package does for a
+/// token whose line ends it has not counted.
+priv fn y_pretty(b: Vec<u8>, msg: str, a0: i64, e0: i64, wide: bool) -> str {
+    let n = y_len(b)
+    let a: i64 = if a0 > n { n } else { a0 }
+    let e: i64 = if e0 > n + 1 { n + 1 } else { e0 }
+    let line: i64 = 1
+    let start: i64 = 0
+    let prev_start: i64 = 0
+    let i: i64 = 0
+    while i < a && i < n {
+        if y_at(b, i) == 10 {
+            line += 1
+            prev_start = start
+            start = i + 1
+        }
+        i += 1
+    }
+    let col = y_units(b, start, a) + 1
+    let le = start
+    while le < n && y_at(b, le) != 10 { le += 1 }
+    let shown = y_sub(b, start, le)
+    let out = "$msg at line $line, column $col"
+    let ci = col - 1
+    let ll = y_units(shown, 0, y_len(shown))
+    if ci >= 60 && ll > 80 {
+        let trim: i64 = if ll - 79 < ci - 39 { ll - 79 } else { ci - 39 }
+        let kept = y_cut(shown, trim, ll)
+        let cut: Vec<u8> = []
+        y_add_str(mut cut, "…")
+        y_add(mut cut, kept)
+        shown = cut
+        ci -= trim - 1
+        ll = y_units(shown, 0, y_len(shown))
+    }
+    if ll > 80 {
+        let cut = y_cut(shown, 0, 79)
+        y_add_str(mut cut, "…")
+        shown = cut
+    }
+    let lead = y_cut(shown, 0, ci)
+    if line > 1 && y_blank(lead) {
+        let prev = y_sub(b, prev_start, start)
+        if y_units(prev, 0, y_len(prev)) > 80 {
+            let cut = y_cut(prev, 0, 79)
+            y_add_str(mut cut, "…\n")
+            prev = cut
+        }
+        y_add(mut prev, shown)
+        shown = prev
+    }
+    if !y_blank(shown) {
+        let count: i64 = 1
+        let stop: i64 = if e < n { e } else { n }
+        let same = y_find(b, 10, a, stop) == Y_NONE
+        if wide || same {
+            let over: i64 = if e > n { e - n } else { 0 }
+            count = y_units(b, a, stop) + over
+            if 80 - ci < count { count = 80 - ci }
+            if count < 1 { count = 1 }
+        }
+        let rest: Vec<u8> = []
+        y_add_str(mut rest, ":\n\n")
+        y_add(mut rest, shown)
+        rest.push(10)
+        y_pad(mut rest, ci)
+        let k: i64 = 0
+        while k < count {
+            rest.push(94)
+            k += 1
+        }
+        rest.push(10)
+        out.push(text_of(rest))
+    }
+    out
+}
+
+priv fn y_line_of(b: Vec<u8>, at: i64) -> i64 {
+    let line: i64 = 1
+    let n = y_len(b)
+    let i: i64 = 0
+    while i < at && i < n {
+        if y_at(b, i) == 10 { line += 1 }
+        i += 1
+    }
+    line
+}
+
+/// The first index in `a..e` that holds no space or tab.
+priv fn y_trim_start(b: Vec<u8>, a: i64, e: i64) -> i64 {
+    let i = a
+    while i < e && (y_at(b, i) == 32 || y_at(b, i) == 9) { i += 1 }
+    i
+}
+
+/// The end of `a..e` once trailing spaces and tabs are left out.
+priv fn y_trim_end(b: Vec<u8>, a: i64, e: i64) -> i64 {
+    let i = e
+    while i > a && (y_at(b, i - 1) == 32 || y_at(b, i - 1) == 9) { i -= 1 }
+    i
+}
+
+/// A plain or single-quoted value with its line breaks folded: one break
+/// becomes a space, and each further one a line end.
+priv fn y_unfold(src: Vec<u8>) -> Vec<u8> {
+    let n = y_len(src)
+    let nl = y_find(src, 10, 0, n)
+    if nl == Y_NONE { return src.clone() }
+    let out = y_sub(src, 0, y_trim_end(src, 0, nl))
+    let sep: u8 = 32
+    let from = nl + 1
+    loop {
+        let next = y_find(src, 10, from, n)
+        if next == Y_NONE { break }
+        let a = y_trim_start(src, from, next)
+        let e = y_trim_end(src, a, next)
+        if e == a {
+            if sep == 10 { out.push(10) } else { sep = 10 }
+        } else {
+            out.push(sep)
+            let piece = y_sub(src, a, e)
+            y_add(mut out, piece)
+            sep = 32
+        }
+        from = next + 1
+    }
+    out.push(sep)
+    let last = y_sub(src, y_trim_start(src, from, n), n)
+    y_add(mut out, last)
+    out
+}
+
+priv fn y_is_number(v: Vec<u8>, t: str) -> bool {
+    let n = y_len(v)
+    let c0 = y_at(v, 0)
+    let c1 = y_at(v, 1)
+    if n > 2 && c0 == 48 && (c1 == 111 || c1 == 120) {
+        let k: i64 = 2
+        while k < n {
+            let c = y_at(v, k)
+            let ok = if c1 == 111 { c >= 48 && c <= 55 } else { y_digit(c) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70) }
+            if !ok { return false }
+            k += 1
+        }
+        return true
+    }
+    if t == ".inf" || t == ".Inf" || t == ".INF" || t == "-.inf" || t == "-.Inf" || t == "-.INF" || t == "+.inf" || t == "+.Inf" || t == "+.INF" { return true }
+    if t == ".nan" || t == ".NaN" || t == ".NAN" { return true }
+    let i: i64 = if c0 == 43 || c0 == 45 { 1 } else { 0 }
+    let digits: i64 = 0
+    while y_digit(y_at(v, i)) {
+        i += 1
+        digits += 1
+    }
+    if y_at(v, i) == 46 {
+        i += 1
+        while y_digit(y_at(v, i)) {
+            i += 1
+            digits += 1
+        }
+    }
+    if digits == 0 { return false }
+    if i == n { return true }
+    if y_at(v, i) != 101 && y_at(v, i) != 69 { return false }
+    i += 1
+    if y_at(v, i) == 43 || y_at(v, i) == 45 { i += 1 }
+    if i >= n { return false }
+    while i < n {
+        if !y_digit(y_at(v, i)) { return false }
+        i += 1
+    }
+    true
+}
+
+/// The type the core schema gives a plain value.
+priv fn y_plain_kind(v: Vec<u8>) -> str {
+    let t = text_of(v)
+    if t.is_empty() || t == "~" || t == "null" || t == "Null" || t == "NULL" { return "null" }
+    if t == "true" || t == "True" || t == "TRUE" || t == "false" || t == "False" || t == "FALSE" { return "bool" }
+    if y_is_number(v, t) { return "num" }
+    "str"
+}
+
+/// A number in one spelling, so that 1, 1.0 and 0x1 are one key. "" for a
+/// NaN, which equals nothing.
+priv fn y_canon_num(v: Vec<u8>) -> str {
+    let t = text_of(v)
+    if t == ".nan" || t == ".NaN" || t == ".NAN" { return "" }
+    let c0 = y_at(v, 0)
+    if t.ends_with("inf") || t.ends_with("Inf") || t.ends_with("INF") {
+        if c0 == 45 { return "-inf" }
+        return "+inf"
+    }
+    let n = y_len(v)
+    let c1 = y_at(v, 1)
+    let digits: Vec<u8> = []
+    let exp: i64 = 0
+    let neg = false
+    if n > 2 && c0 == 48 && (c1 == 111 || c1 == 120) {
+        let base: u64 = if c1 == 111 { 8 } else { 16 }
+        let val: u64 = 0
+        let k: i64 = 2
+        while k < n {
+            let c = y_at(v, k)
+            let d: i64 = if c <= 57 { c - 48 } else if c >= 97 { c - 87 } else { c - 55 }
+            if val > 1152921504606846975 { return "raw:$t" }
+            val = val * base + d.to_u64()
+            k += 1
+        }
+        digits = std.bytes.of_str("$val")
+    } else {
+        neg = c0 == 45
+        let i: i64 = if c0 == 43 || c0 == 45 { 1 } else { 0 }
+        while y_digit(y_at(v, i)) {
+            digits.push(y_at(v, i).to_u8())
+            i += 1
+        }
+        if y_at(v, i) == 46 {
+            i += 1
+            while y_digit(y_at(v, i)) {
+                digits.push(y_at(v, i).to_u8())
+                exp -= 1
+                i += 1
+            }
+        }
+        if y_at(v, i) == 101 || y_at(v, i) == 69 {
+            i += 1
+            let eneg = y_at(v, i) == 45
+            if y_at(v, i) == 43 || y_at(v, i) == 45 { i += 1 }
+            let ev: i64 = 0
+            while i < n {
+                ev = ev * 10 + (y_at(v, i) - 48)
+                if ev > 100000 { return "raw:$t" }
+                i += 1
+            }
+            if eneg { exp -= ev } else { exp += ev }
+        }
+    }
+    let a: i64 = 0
+    while y_at(digits, a) == 48 { a += 1 }
+    let e = y_len(digits)
+    while e > a && y_at(digits, e - 1) == 48 {
+        e -= 1
+        exp += 1
+    }
+    if e == a { return "0" }
+    let body = text_of(y_sub(digits, a, e))
+    if neg { return "-${body}e$exp" }
+    "${body}e$exp"
+}
+
+/// A key in the form two equal keys share; "" for a key equal to no other.
+priv fn y_canon_key(key: YVal) -> str {
+    if key.kind == "str" {
+        let t = text_of(key.text)
+        return "s:$t"
+    }
+    if key.kind == "bool" {
+        let c = y_at(key.text, 0)
+        if c == 116 || c == 84 { return "b:t" }
+        return "b:f"
+    }
+    if key.kind == "null" { return "n:" }
+    if key.kind == "num" {
+        let c = y_canon_num(key.text)
+        if c.is_empty() { return "" }
+        return "d:$c"
+    }
+    ""
+}
+
+/// Text as a JSON string.
+priv fn y_json(src: Vec<u8>) -> str {
+    let hex = "0123456789abcdef"
+    let out: Vec<u8> = []
+    out.push(34)
+    for c in src {
+        if c == 34 {
+            y_add_str(mut out, "\\\"")
+        } else if c == 92 {
+            y_add_str(mut out, "\\\\")
+        } else if c == 8 {
+            y_add_str(mut out, "\\b")
+        } else if c == 12 {
+            y_add_str(mut out, "\\f")
+        } else if c == 10 {
+            y_add_str(mut out, "\\n")
+        } else if c == 13 {
+            y_add_str(mut out, "\\r")
+        } else if c == 9 {
+            y_add_str(mut out, "\\t")
+        } else if c < 32 {
+            y_add_str(mut out, "\\u00")
+            out.push(hex.byte((c / 16).to_u64()))
+            out.push(hex.byte((c % 16).to_u64()))
+        } else {
+            out.push(c)
+        }
+    }
+    out.push(34)
+    text_of(out)
+}
+
+/// The package's name for a kind of token; "" for one it has no message for.
+priv fn y_type_name(k: YKind) -> str {
+    if k == YKind.Scalar { return "scalar" }
+    if k == YKind.Dq { return "double-quoted-scalar" }
+    if k == YKind.Sq { return "single-quoted-scalar" }
+    if k == YKind.Bsh { return "block-scalar-header" }
+    if k == YKind.Fms { return "flow-map-start" }
+    if k == YKind.Fss { return "flow-seq-start" }
+    if k == YKind.Fme { return "flow-map-end" }
+    if k == YKind.Fse { return "flow-seq-end" }
+    if k == YKind.Seq { return "seq-item-ind" }
+    if k == YKind.Qm { return "explicit-key-ind" }
+    if k == YKind.Colon { return "map-value-ind" }
+    if k == YKind.Comma { return "comma" }
+    ""
+}
+
+/// This reader's words for a token it does not read.
+priv fn y_unsupported_text(k: YKind) -> str {
+    if k == YKind.Anchor { return "anchors (&name) are not supported" }
+    if k == YKind.Alias { return "aliases (*name) are not supported" }
+    if k == YKind.Tag { return "tags (!name) are not supported" }
+    if k == YKind.Qm { return "explicit keys (\"? key\") are not supported" }
+    if k == YKind.Seq { return "a list item (\"- \") is not expected here" }
+    if k == YKind.Colon { return "a mapping entry without a key is not supported" }
+    if k == YKind.Directive { return "directives (%YAML, %TAG) are not supported" }
+    if k == YKind.DocStart { return "a document marker (---) inside the frontmatter is not supported" }
+    if k == YKind.DocEnd { return "text after a document end marker (...) is not supported" }
+    if k == YKind.Doc { return "more than one document is not supported" }
+    if k == YKind.Fse { return "a \"]\" without its \"[\"" }
+    if k == YKind.Fme { return "a \"}\" without its \"{\"" }
+    if k == YKind.Comma { return "a \",\" outside a flow collection" }
+    if k == YKind.Junk || k == YKind.Other { return "text after a block scalar indicator (| or >) is not supported" }
+    "this text cannot be read"
+}
+
+/// The entry a key and its value make. A boolean is "true" or "false"; a
+/// null, a list and a mapping carry no text.
+priv fn y_field(key: YVal, kind: str, text: Vec<u8>) -> Field {
+    let name = text_of(key.text)
+    if kind == "bool" {
+        let c = y_at(text, 0)
+        if c == 116 || c == 84 { return Field { key: name, value: "true", kind: "bool" } }
+        return Field { key: name, value: "false", kind: "bool" }
+    }
+    if kind == "null" || kind == "other" { return Field { key: name, value: "", kind: kind.clone() } }
+    Field { key: name, value: text_of(text), kind: kind.clone() }
+}
+
+// ---- the reader ------------------------------------------------------------
+
+priv fn yr_kind(r: YRead, i: i64) -> YKind {
+    if i < 0 || i >= r.toks.len().to_i64() { return YKind.Eof }
+    r.toks[i.to_u64()].kind
+}
+
+priv fn yr_a(r: YRead, i: i64) -> i64 {
+    if i < 0 || i >= r.toks.len().to_i64() { return r.n }
+    r.toks[i.to_u64()].a
+}
+
+priv fn yr_e(r: YRead, i: i64) -> i64 {
+    if i < 0 || i >= r.toks.len().to_i64() { return r.n }
+    r.toks[i.to_u64()].e
+}
+
+priv fn yr_st(r: YRead, i: i64) -> i64 { y_num(r.st, i) }
+
+/// Sets the problem in the package's layout, unless one is set already.
+priv fn yr_lib(mut r: YRead, msg: str, a: i64, e: i64, wide: bool) {
+    if r.problem.is_empty() { r.problem = y_pretty(r.b, msg, a, e, wide) }
+}
+
+/// Sets the problem in this reader's own words, unless one is set already.
+priv fn yr_own(mut r: YRead, at: i64, what: str) {
+    if r.problem.is_empty() {
+        let line = y_line_of(r.b, at)
+        r.problem = "frontmatter line $line: $what"
+    }
+}
+
+priv fn yr_unsupported(mut r: YRead, i: i64) {
+    let at = yr_a(r, i)
+    let what = y_unsupported_text(yr_kind(r, i))
+    yr_own(mut r, at, what)
+}
+
+priv fn yr_bad(r: YRead) -> bool { !r.problem.is_empty() }
+
+/// True where a block collection hands back to the document.
+priv fn yr_ends(r: YRead, i: i64) -> bool {
+    let k = yr_kind(r, i)
+    k == YKind.Eof || k == YKind.DocEnd || k == YKind.DocStart || k == YKind.Doc
+}
+
+priv fn yr_has_nl(r: YRead, i: i64) -> bool {
+    y_find(r.b, 10, yr_a(r, i), yr_e(r, i)) != Y_NONE
+}
+
+/// Skips spaces, comments and line ends: (the index reached, whether a line
+/// end was crossed, whether a comment was seen).
+priv fn yr_scan(r: YRead, from: i64) -> (i64, bool, bool) {
+    let i = from
+    let nl = false
+    let com = false
+    loop {
+        let k = yr_kind(r, i)
+        if k == YKind.Space {
+            i += 1
+        } else if k == YKind.Comment {
+            com = true
+            i += 1
+        } else if k == YKind.Newline {
+            nl = true
+            i += 1
+        } else {
+            break
+        }
+    }
+    (i, nl, com)
+}
+
+/// A comment must have white space before it.
+priv fn yr_glued(mut r: YRead, i: i64) -> bool {
+    if yr_kind(r, i) != YKind.Comment || i <= 0 { return false }
+    let p = yr_kind(r, i - 1)
+    if p == YKind.Dq || p == YKind.Sq || p == YKind.Colon || p == YKind.Comma || p == YKind.Fss || p == YKind.Fms || p == YKind.Fse || p == YKind.Fme || p == YKind.Bsh {
+        let a = yr_a(r, i)
+        let e = yr_e(r, i)
+        yr_lib(mut r, "Comments must be separated from other tokens by white space characters", a, e, false)
+        return true
+    }
+    false
+}
+
+/// The space token holding a tab right before token `j` (not below index
+/// `low`), or -1.
+priv fn yr_tab_at(r: YRead, j: i64, low: i64) -> i64 {
+    if j > low && j > 0 && yr_kind(r, j - 1) == YKind.Space {
+        if y_find(r.b, 9, yr_a(r, j - 1), yr_e(r, j - 1)) != Y_NONE { return j - 1 }
+    }
+    Y_NONE
+}
+
+priv fn yr_tab_on_new_line(r: YRead, t: i64) -> bool {
+    let p = t - 1
+    if p >= 0 && yr_kind(r, p) == YKind.Space { p -= 1 }
+    if p < 0 { return true }
+    let k = yr_kind(r, p)
+    k == YKind.Newline || k == YKind.Bsbody || k == YKind.Doc || k == YKind.Seq || k == YKind.Qm
+}
+
+/// The package's rule against tabs as indentation, for the token at `j`.
+priv fn yr_tab_rule(mut r: YRead, j: i64, low: i64, parent: i64, block_next: bool) -> bool {
+    let t = yr_tab_at(r, j, low)
+    if t == Y_NONE { return false }
+    if (yr_tab_on_new_line(r, t) && yr_st(r, t) <= parent) || block_next {
+        let a = yr_a(r, t)
+        let e = yr_e(r, t)
+        yr_lib(mut r, "Tabs are not allowed as indentation", a, e, false)
+        return true
+    }
+    false
+}
+
+priv fn yr_dash_tab(mut r: YRead, j: i64, low: i64) -> bool {
+    let t = yr_tab_at(r, j, low)
+    if t != Y_NONE && yr_tab_on_new_line(r, t) {
+        let a = yr_a(r, t)
+        let e = yr_e(r, t)
+        yr_lib(mut r, "Tabs are not allowed as indentation", a, e, false)
+        return true
+    }
+    false
+}
+
+priv fn yr_is_scalar(r: YRead, i: i64) -> bool {
+    let k = yr_kind(r, i)
+    k == YKind.Scalar || k == YKind.Dq || k == YKind.Sq
+}
+
+/// The index of the colon that makes the scalar at `i` a key, or -1.
+priv fn yr_key_colon(r: YRead, i: i64) -> i64 {
+    if !yr_is_scalar(r, i) { return Y_NONE }
+    let j = i + 1
+    while yr_kind(r, j) == YKind.Space { j += 1 }
+    if yr_kind(r, j) == YKind.Colon { return j }
+    Y_NONE
+}
+
+priv fn yr_key_colon_after(r: YRead, from: i64) -> bool {
+    let j = from
+    while yr_kind(r, j) == YKind.Space { j += 1 }
+    yr_kind(r, j) == YKind.Colon
+}
+
+priv fn yr_starts_block(r: YRead, i: i64) -> bool {
+    yr_kind(r, i) == YKind.Seq || yr_key_colon(r, i) != Y_NONE
+}
+
+/// The package's message for a token that follows a finished value.
+priv fn yr_node_end(mut r: YRead, i: i64) {
+    let name = y_type_name(yr_kind(r, i))
+    let a = yr_a(r, i)
+    let e = yr_e(r, i)
+    let wide = yr_has_nl(r, i)
+    yr_lib(mut r, "Unexpected $name at node end", a, e, wide)
+}
+
+// ---- scalars ---------------------------------------------------------------
+
+/// The value of the scalar token at `i`.
+priv fn yr_scalar(mut r: YRead, i: i64) -> YVal {
+    let k = yr_kind(r, i)
+    let a = yr_a(r, i)
+    let src = y_sub(r.b, a, yr_e(r, i))
+    let n = y_len(src)
+    if k == YKind.Scalar {
+        let c = y_at(src, 0)
+        let bad = if c == 44 { "flow indicator character ," } else if c == 37 { "directive indicator character %" } else if c == 124 { "block scalar indicator |" } else if c == 62 { "block scalar indicator >" } else if c == 64 { "reserved character @" } else if c == 96 { "reserved character `" } else { "" }
+        if !bad.is_empty() {
+            yr_lib(mut r, "Plain value cannot start with $bad", a, a + 1, false)
+            return YVal { kind: "str" }
+        }
+        let v = y_unfold(src)
+        return YVal { kind: y_plain_kind(v), text: v }
+    }
+    if k == YKind.Sq {
+        if n == 1 || y_at(src, n - 1) != 39 {
+            yr_lib(mut r, "Missing closing 'quote", a + n, a + n + 1, false)
+            return YVal { kind: "str" }
+        }
+        let inner = y_unfold(y_sub(src, 1, n - 1))
+        let out: Vec<u8> = []
+        let m = y_len(inner)
+        let p: i64 = 0
+        while p < m {
+            let c = y_at(inner, p)
+            out.push(c.to_u8())
+            if c == 39 && y_at(inner, p + 1) == 39 { p += 1 }
+            p += 1
+        }
+        return YVal { kind: "str", text: out }
+    }
+    let text = yr_double_quoted(mut r, a, src)
+    YVal { kind: "str", text }
+}
+
+/// The character a one-letter escape stands for, or -1.
+priv fn y_escape(c: i64) -> i64 {
+    if c == 48 { return 0 }
+    if c == 97 { return 7 }
+    if c == 98 { return 8 }
+    if c == 101 { return 27 }
+    if c == 102 { return 12 }
+    if c == 110 { return 10 }
+    if c == 114 { return 13 }
+    if c == 116 || c == 9 { return 9 }
+    if c == 118 { return 11 }
+    if c == 78 { return 133 }
+    if c == 95 { return 160 }
+    if c == 76 { return 8232 }
+    if c == 80 { return 8233 }
+    if c == 32 || c == 34 || c == 47 || c == 92 { return c }
+    Y_NONE
+}
+
+/// The text of a double-quoted scalar: escapes resolved, line breaks folded.
+priv fn yr_double_quoted(mut r: YRead, a: i64, src: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    // The first half of a surrogate pair written as two \u escapes.
+    let high: i64 = Y_NONE
+    let n = y_len(src)
+    let i: i64 = 1
+    while i < n - 1 {
+        let c = y_at(src, i)
+        let code: i64 = Y_NONE
+        let piece: Vec<u8> = []
+        if c == 10 {
+            let fold: i64 = 0
+            loop {
+                let nx = y_at(src, i + 1)
+                if !(nx == 32 || nx == 9 || nx == 10 || nx == 13) { break }
+                if nx == 10 { fold += 1 }
+                i += 1
+            }
+            if fold == 0 { piece.push(32) }
+            let k: i64 = 0
+            while k < fold {
+                piece.push(10)
+                k += 1
+            }
+        } else if c == 92 {
+            i += 1
+            let nx = y_at(src, i)
+            if y_escape(nx) != Y_NONE {
+                code = y_escape(nx)
+            } else if nx == 10 {
+                while y_at(src, i + 1) == 32 || y_at(src, i + 1) == 9 { i += 1 }
+            } else if nx == 120 || nx == 117 || nx == 85 {
+                let length: i64 = if nx == 120 { 2 } else if nx == 117 { 4 } else { 8 }
+                let ok = i + 1 + length <= n
+                code = 0
+                let k: i64 = 0
+                while ok && k < length {
+                    let h = y_at(src, i + 1 + k)
+                    if y_digit(h) {
+                        code = code * 16 + (h - 48)
+                    } else if h >= 97 && h <= 102 {
+                        code = code * 16 + (h - 87)
+                    } else if h >= 65 && h <= 70 {
+                        code = code * 16 + (h - 55)
+                    } else {
+                        ok = false
+                    }
+                    k += 1
+                }
+                if !ok {
+                    let raw = text_of(y_sub(src, i - 1, i + 1 + length))
+                    yr_lib(mut r, "Invalid escape sequence $raw", a + i - 1, a + i, false)
+                    return []
+                }
+                if code > 1114111 {
+                    // Pi shows the JavaScript engine's own words here.
+                    if r.problem.is_empty() { r.problem = "Invalid code point $code" }
+                    return []
+                }
+                i += length
+            } else {
+                let raw = text_of(y_sub(src, i - 1, i + 1))
+                yr_lib(mut r, "Invalid escape sequence $raw", a + i - 1, a + i, false)
+                return []
+            }
+        } else if c == 32 || c == 9 {
+            let w = i
+            while y_at(src, i + 1) == 32 || y_at(src, i + 1) == 9 { i += 1 }
+            if y_at(src, i + 1) != 10 { piece = y_sub(src, w, i + 1) }
+        } else {
+            piece.push(c.to_u8())
+        }
+        if code >= 56320 && code <= 57343 && high != Y_NONE {
+            y_put_code(mut out, 65536 + (high - 55296) * 1024 + (code - 56320))
+            high = Y_NONE
+        } else if code != Y_NONE || !piece.is_empty() {
+            if high != Y_NONE {
+                y_put_code(mut out, 65533)
+                high = Y_NONE
+            }
+            if code >= 55296 && code <= 56319 {
+                high = code
+            } else if code >= 56320 && code <= 57343 {
+                y_put_code(mut out, 65533)
+            } else if code != Y_NONE {
+                y_put_code(mut out, code)
+            } else {
+                y_add(mut out, piece)
+            }
+        }
+        i += 1
+    }
+    if high != Y_NONE { y_put_code(mut out, 65533) }
+    if n == 1 || y_at(src, n - 1) != 34 {
+        yr_lib(mut r, "Missing closing \"quote", a + n, a + n + 1, false)
+        return []
+    }
+    out
+}
+
+/// What may follow a finished value on its line: the index after the line
+/// end.
+priv fn yr_tail(mut r: YRead, from: i64) -> i64 {
+    let i = from
+    loop {
+        let k = yr_kind(r, i)
+        if k == YKind.Space {
+            i += 1
+        } else if k == YKind.Comment {
+            if yr_glued(mut r, i) { return i }
+            i += 1
+        } else if k == YKind.Newline {
+            return i + 1
+        } else if yr_ends(r, i) {
+            return i
+        } else if k == YKind.Scalar || k == YKind.Dq || k == YKind.Sq || k == YKind.Bsh || k == YKind.Fms || k == YKind.Fss || k == YKind.Seq || k == YKind.Qm {
+            yr_node_end(mut r, i)
+            return i
+        } else {
+            yr_unsupported(mut r, i)
+            return i
+        }
+    }
+}
+
+// ---- values ----------------------------------------------------------------
+
+/// Reads the value that starts at token `i`. `inline` says that it sits on
+/// its key's line; `parent` is the indent of the collection that holds it.
+priv fn yr_node(mut r: YRead, i: i64, inline: bool, parent: i64) -> YNode {
+    r.depth += 1
+    let got = yr_node_in(mut r, i, inline, parent)
+    r.depth -= 1
+    got
+}
+
+priv fn yr_node_in(mut r: YRead, i: i64, inline: bool, parent: i64) -> YNode {
+    let k = yr_kind(r, i)
+    let a = yr_a(r, i)
+    if r.depth > Y_MAX_DEPTH {
+        yr_own(mut r, a, "collections are nested too deeply")
+        return YNode { next: i }
+    }
+    if yr_is_scalar(r, i) {
+        if yr_key_colon(r, i) != Y_NONE {
+            if inline {
+                yr_lib(mut r, "Nested mappings are not allowed in compact mappings", a, a + 1, false)
+                return YNode { next: i }
+            }
+            let m = yr_st(r, i)
+            let got = yr_block_map(mut r, i, m, false)
+            return YNode { next: got.0, end: got.1 }
+        }
+        let val = yr_scalar(mut r, i)
+        if yr_bad(r) { return YNode { next: i } }
+        let ni = yr_tail(mut r, i + 1)
+        let end = yr_a(r, ni)
+        return YNode { next: ni, kind: val.kind.clone(), text: val.text.clone(), end }
+    }
+    if k == YKind.Bsh { return yr_block_scalar(mut r, i, parent) }
+    if k == YKind.Fss || k == YKind.Fms {
+        let j = yr_flow(mut r, i, false)
+        if yr_bad(r) { return YNode { next: i } }
+        if yr_key_colon_after(r, j) {
+            yr_own(mut r, a, "a list or mapping used as a key is not supported")
+            return YNode { next: i }
+        }
+        let ni = yr_tail(mut r, j)
+        let end = yr_a(r, ni)
+        return YNode { next: ni, end }
+    }
+    if k == YKind.Seq {
+        if inline {
+            yr_lib(mut r, "Unexpected block-seq-ind on same line with key", a, a + 1, false)
+            return YNode { next: i }
+        }
+        let sx = yr_st(r, i)
+        let got = yr_block_seq(mut r, i, sx)
+        return YNode { next: got.0, end: got.1 }
+    }
+    yr_unsupported(mut r, i)
+    YNode { next: i }
+}
+
+/// What goes between two lines of a block scalar: 1 a line end, 2 a space,
+/// 3 two line ends.
+priv fn y_sep(mut out: Vec<u8>, sep: i64) {
+    if sep == 2 { out.push(32) }
+    if sep == 1 || sep == 3 { out.push(10) }
+    if sep == 3 { out.push(10) }
+}
+
+/// Reads the `|` or `>` scalar whose header is token `i`.
+priv fn yr_block_scalar(mut r: YRead, i: i64, parent: i64) -> YNode {
+    let a = yr_a(r, i)
+    let head = y_sub(r.b, a, yr_e(r, i))
+    let chomp: i64 = 0
+    let digit = false
+    let h: i64 = 1
+    while h < y_len(head) {
+        let c = y_at(head, h)
+        if chomp == 0 && (c == 45 || c == 43) {
+            chomp = c
+        } else if !digit && c >= 49 && c <= 57 {
+            digit = true
+        } else {
+            let shown = text_of(head)
+            yr_lib(mut r, "Block scalar header includes extra characters: $shown", a + h, a + h + 1, false)
+            return YNode { next: i }
+        }
+        h += 1
+    }
+    let j = i + 1
+    if yr_kind(r, j) == YKind.Space { j += 1 }
+    let after = yr_kind(r, j)
+    if after == YKind.Comment {
+        if yr_glued(mut r, j) { return YNode { next: i } }
+        j += 1
+    } else if after == YKind.Other {
+        let ja = yr_a(r, j)
+        let je = yr_e(r, j)
+        let shown = text_of(y_sub(r.b, ja, je))
+        yr_lib(mut r, "Not a YAML token: $shown", ja, je, false)
+        return YNode { next: i }
+    } else if after == YKind.Junk {
+        yr_unsupported(mut r, j)
+        return YNode { next: i }
+    }
+    if digit {
+        yr_own(mut r, a, "a block scalar with an indentation indicator (a digit after | or >) is not supported")
+        return YNode { next: i }
+    }
+    if yr_kind(r, j) == YKind.Newline { j += 1 }
+    if yr_kind(r, j) != YKind.Bsbody {
+        yr_own(mut r, a, "this text cannot be read")
+        return YNode { next: i }
+    }
+    let base = yr_a(r, j)
+    let body_end = yr_e(r, j)
+    let src = y_sub(r.b, base, body_end)
+    let size = y_len(src)
+    // Each line: its indent, and where its text starts and ends.
+    let inds: Vec<i64> = []
+    let from: Vec<i64> = []
+    let to: Vec<i64> = []
+    if size > 0 {
+        let p: i64 = 0
+        loop {
+            let q = p
+            while y_at(src, q) == 32 { q += 1 }
+            let e = q
+            while e < size && y_at(src, e) != 10 { e += 1 }
+            inds.push(q - p)
+            from.push(q)
+            to.push(e)
+            if e >= size { break }
+            p = e + 1
+        }
+    }
+    let total = y_count(inds)
+    let chomp_start = total
+    while chomp_start > 0 && y_num(from, chomp_start - 1) == y_num(to, chomp_start - 1) { chomp_start -= 1 }
+    if chomp_start == 0 {
+        let text: Vec<u8> = []
+        if chomp == 43 && total > 0 {
+            let many: i64 = if total > 1 { total - 1 } else { 1 }
+            let x: i64 = 0
+            while x < many {
+                text.push(10)
+                x += 1
+            }
+        }
+        return YNode { next: j + 1, kind: "str", text, end: body_end }
+    }
+    let trim = parent
+    let first: i64 = 0
+    let x: i64 = 0
+    while x < chomp_start {
+        let ind = y_num(inds, x)
+        if y_num(from, x) == y_num(to, x) {
+            if ind > trim { trim = ind }
+        } else {
+            if ind < trim {
+                let at = base + y_num(from, x)
+                yr_lib(mut r, "Block scalars with more-indented leading empty lines must use an explicit indentation indicator", at, at + 1, false)
+                return YNode { next: i }
+            }
+            trim = ind
+            first = x
+            break
+        }
+        x += 1
+    }
+    x = total
+    while x > chomp_start {
+        if y_num(inds, x - 1) > trim {
+            chomp_start = x
+            break
+        }
+        x -= 1
+    }
+    let out: Vec<u8> = []
+    let sep: i64 = 0
+    let deep_before = false
+    x = 0
+    while x < first {
+        y_pad(mut out, y_num(inds, x) - trim)
+        out.push(10)
+        x += 1
+    }
+    let folded = y_at(head, 0) == 62
+    x = first
+    while x < chomp_start {
+        let ind = y_num(inds, x)
+        let ca = y_num(from, x)
+        let ce = y_num(to, x)
+        let content = y_sub(src, ca, ce)
+        if !folded {
+            y_sep(mut out, sep)
+            y_pad(mut out, ind - trim)
+            y_add(mut out, content)
+            sep = 1
+        } else if ind > trim || y_at(content, 0) == 9 {
+            if sep == 2 {
+                sep = 1
+            } else if !deep_before && sep == 1 {
+                sep = 3
+            }
+            y_sep(mut out, sep)
+            y_pad(mut out, ind - trim)
+            y_add(mut out, content)
+            sep = 1
+            deep_before = true
+        } else if ce == ca {
+            if sep == 1 { out.push(10) } else { sep = 1 }
+        } else {
+            y_sep(mut out, sep)
+            y_add(mut out, content)
+            sep = 2
+            deep_before = false
+        }
+        x += 1
+    }
+    if chomp == 43 {
+        x = chomp_start
+        while x < total {
+            out.push(10)
+            y_pad(mut out, y_num(inds, x) - trim)
+            x += 1
+        }
+        if y_at(out, y_len(out) - 1) != 10 { out.push(10) }
+    } else if chomp != 45 {
+        out.push(10)
+    }
+    YNode { next: j + 1, kind: "str", text: out, end: body_end }
+}
+
+priv fn yr_flow_trivia(mut r: YRead, from: i64) -> i64 {
+    let j = from
+    loop {
+        let k = yr_kind(r, j)
+        if k == YKind.Space || k == YKind.Newline {
+            j += 1
+        } else if k == YKind.Comment {
+            if yr_glued(mut r, j) { return j }
+            j += 1
+        } else {
+            return j
+        }
+    }
+}
+
+/// Checks the flow collection that opens at token `i` and returns the index
+/// after its closing bracket. A flow mapping leaves its entries in
+/// `flow_entries`.
+priv fn yr_flow(mut r: YRead, i: i64, root: bool) -> i64 {
+    r.depth += 1
+    let j = yr_flow_in(mut r, i, root)
+    r.depth -= 1
+    j
+}
+
+priv fn yr_flow_in(mut r: YRead, i: i64, root: bool) -> i64 {
+    if r.depth > Y_MAX_DEPTH {
+        let at = yr_a(r, i)
+        yr_own(mut r, at, "collections are nested too deeply")
+        return i
+    }
+    let is_map = yr_kind(r, i) == YKind.Fms
+    let name = if is_map { "Flow map" } else { "Flow sequence" }
+    let mark = if is_map { "}" } else { "]" }
+    let seen = Map.new<str, bool>()
+    let entries: Vec<YPair> = []
+    let want_item = true
+    let j = i + 1
+    loop {
+        j = yr_flow_trivia(mut r, j)
+        if yr_bad(r) { return j }
+        let k = yr_kind(r, j)
+        let at = yr_a(r, j)
+        if k == YKind.FlowEnd || yr_ends(r, j) {
+            if root {
+                yr_lib(mut r, "$name must end with a $mark", at, at + 1, false)
+            } else {
+                yr_lib(mut r, "$name in block collection must be sufficiently indented and end with a $mark", at, at + 1, false)
+            }
+            return j
+        }
+        if (is_map && k == YKind.Fme) || (!is_map && k == YKind.Fse) {
+            r.flow_entries = entries.clone()
+            return j + 1
+        }
+        if k == YKind.Fse || k == YKind.Fme {
+            yr_own(mut r, at, "a flow collection is closed with the wrong bracket")
+            return j
+        }
+        if k == YKind.Comma {
+            if want_item {
+                yr_own(mut r, at, "a \",\" with nothing before it in a flow collection")
+                return j
+            }
+            want_item = true
+            j += 1
+            continue
+        }
+        if !want_item {
+            yr_own(mut r, at, "a \",\" is missing between the items of a flow collection")
+            return j
+        }
+        let key = YVal { kind: "other" }
+        let key_lines = false
+        if yr_is_scalar(r, j) {
+            key = yr_scalar(mut r, j)
+            key_lines = yr_has_nl(r, j)
+            j += 1
+        } else if k == YKind.Fss || k == YKind.Fms {
+            j = yr_flow(mut r, j, false)
+        } else {
+            yr_unsupported(mut r, j)
+            return j
+        }
+        if yr_bad(r) { return j }
+        let val = YVal { kind: "null" }
+        let j2 = yr_flow_trivia(mut r, j)
+        if yr_bad(r) { return j }
+        if yr_kind(r, j2) == YKind.Colon {
+            if !is_map {
+                let t = j
+                while t < j2 {
+                    if yr_kind(r, t) == YKind.Newline { key_lines = true }
+                    t += 1
+                }
+                if key_lines {
+                    yr_own(mut r, at, "a key that runs over a line end inside a flow sequence is not supported")
+                    return j
+                }
+                if y_units(r.b, at, yr_a(r, j2)) > 1024 {
+                    yr_own(mut r, at, "a key longer than 1024 characters inside a flow sequence is not supported")
+                    return j
+                }
+            }
+            j = yr_flow_trivia(mut r, j2 + 1)
+            if yr_bad(r) { return j }
+            let vk = yr_kind(r, j)
+            if yr_is_scalar(r, j) {
+                val = yr_scalar(mut r, j)
+                j += 1
+            } else if vk == YKind.Fss || vk == YKind.Fms {
+                j = yr_flow(mut r, j, false)
+                val = YVal { kind: "other" }
+            } else if !(vk == YKind.Comma || vk == YKind.Fse || vk == YKind.Fme || vk == YKind.FlowEnd || yr_ends(r, j)) {
+                yr_unsupported(mut r, j)
+                return j
+            }
+            if yr_bad(r) { return j }
+        }
+        if is_map {
+            let ck = y_canon_key(key)
+            if !ck.is_empty() && seen.contains(ck) {
+                yr_lib(mut r, "Map keys must be unique", at, at + 1, false)
+                return j
+            }
+            seen.insert(move ck, true)
+            entries.push(move YPair { key, val })
+        }
+        want_item = false
+    }
+}
+
+/// Reads the block mapping whose first key is token `first`, at indent `m`:
+/// (the token after it, the offset where it ends). The entries of the top
+/// mapping are kept.
+priv fn yr_block_map(mut r: YRead, first: i64, m: i64, top: bool) -> (i64, i64) {
+    let seen = Map.new<str, bool>()
+    let i = first
+    let ni = first
+    let end_off = yr_a(r, first)
+    loop {
+        let a = yr_a(r, i)
+        let e = yr_e(r, i)
+        let colon = yr_key_colon(r, i)
+        if yr_has_nl(r, i) {
+            yr_lib(mut r, "Implicit keys need to be on a single line", a, e, false)
+            return (i, 0)
+        }
+        let key = yr_scalar(mut r, i)
+        if yr_bad(r) { return (i, 0) }
+        let ck = y_canon_key(key)
+        if !ck.is_empty() && seen.contains(ck) {
+            yr_lib(mut r, "Map keys must be unique", a, a + 1, false)
+            return (i, 0)
+        }
+        seen.insert(move ck, true)
+        if colon == Y_NONE {
+            if yr_glued(mut r, i + 1) { return (i, 0) }
+            yr_lib(mut r, "Implicit map keys need to be followed by map values", a, e, false)
+            return (i, 0)
+        }
+        let c = colon + 1
+        if yr_glued(mut r, c) { return (i, 0) }
+        let got = yr_scan(r, c)
+        let v = got.0
+        let kind = "null"
+        let text: Vec<u8> = []
+        let long_key = y_units(r.b, a, yr_a(r, colon)) > 1024
+        let vst = yr_st(r, v)
+        let blocky = yr_starts_block(r, v)
+        if yr_ends(r, v) {
+            if long_key {
+                yr_lib(mut r, Y_LONG_KEY, a, e, false)
+                return (i, 0)
+            }
+            ni = c
+            end_off = yr_a(r, v)
+        } else if !got.1 {
+            if yr_tab_rule(mut r, v, c, m, blocky) { return (i, 0) }
+            if long_key && yr_key_colon(r, v) == Y_NONE {
+                yr_lib(mut r, Y_LONG_KEY, a, e, false)
+                return (i, 0)
+            }
+            let node = yr_node(mut r, v, true, m)
+            if yr_bad(r) { return (i, 0) }
+            ni = node.next
+            kind = node.kind.clone()
+            text = node.text.clone()
+            end_off = node.end
+        } else if vst > m || (vst == m && yr_kind(r, v) == YKind.Seq) {
+            if yr_tab_rule(mut r, v, c, m, blocky) { return (i, 0) }
+            if long_key {
+                yr_lib(mut r, Y_LONG_KEY, a, e, false)
+                return (i, 0)
+            }
+            let node = yr_node(mut r, v, false, m)
+            if yr_bad(r) { return (i, 0) }
+            ni = node.next
+            kind = node.kind.clone()
+            text = node.text.clone()
+            end_off = node.end
+        } else {
+            if yr_tab_rule(mut r, v, c, m, false) { return (i, 0) }
+            if long_key {
+                yr_lib(mut r, Y_LONG_KEY, a, e, false)
+                return (i, 0)
+            }
+            ni = c
+            end_off = yr_a(r, v)
+        }
+        if top { r.fields.push(move y_field(key, kind, text)) }
+        let after = yr_scan(r, ni)
+        let j = after.0
+        let jst = yr_st(r, j)
+        if yr_ends(r, j) || jst < m { return (ni, end_off) }
+        if yr_tab_rule(mut r, j, ni, m, false) { return (i, 0) }
+        let ja = yr_a(r, j)
+        let jk = yr_kind(r, j)
+        if jst > m {
+            if yr_is_scalar(r, j) && !after.2 {
+                yr_lib(mut r, "All mapping items must start at the same column", end_off, end_off + 1, false)
+            } else {
+                yr_own(mut r, ja, "a line is indented more than the mapping it follows")
+            }
+            return (i, 0)
+        }
+        if !yr_is_scalar(r, j) {
+            if jk == YKind.Seq {
+                yr_own(mut r, ja, "a list item where a mapping key is expected")
+            } else if jk == YKind.Fss || jk == YKind.Fms || jk == YKind.Bsh {
+                yr_own(mut r, ja, "a list, mapping or block scalar used as a key is not supported")
+            } else {
+                yr_unsupported(mut r, j)
+            }
+            return (i, 0)
+        }
+        i = j
+    }
+}
+
+/// Reads the block list whose first dash is token `first`, at indent `sx`:
+/// (the token after it, the offset where it ends).
+priv fn yr_block_seq(mut r: YRead, first: i64, sx: i64) -> (i64, i64) {
+    let i = first
+    loop {
+        let c = i + 1
+        let got = yr_scan(r, c)
+        let v = got.0
+        let ni = c
+        let end_off = yr_a(r, v)
+        if yr_ends(r, v) { return (c, end_off) }
+        let vst = yr_st(r, v)
+        if !got.1 || vst > sx {
+            let blocky = yr_starts_block(r, v)
+            if yr_tab_rule(mut r, v, c, sx, blocky) { return (i, 0) }
+            let node = yr_node(mut r, v, false, sx)
+            if yr_bad(r) { return (i, 0) }
+            ni = node.next
+            end_off = node.end
+        } else if vst == sx && yr_kind(r, v) == YKind.Seq {
+            if yr_dash_tab(mut r, v, c) { return (i, 0) }
+            i = v
+            continue
+        } else {
+            return (c, end_off)
+        }
+        let after = yr_scan(r, ni)
+        let j = after.0
+        if yr_ends(r, j) { return (ni, end_off) }
+        let jst = yr_st(r, j)
+        if jst == sx && yr_kind(r, j) == YKind.Seq {
+            if yr_dash_tab(mut r, j, ni) { return (i, 0) }
+            i = j
+            continue
+        }
+        if jst > sx {
+            let ja = yr_a(r, j)
+            yr_own(mut r, ja, "a line is indented more than the list it follows")
+            return (i, 0)
+        }
+        return (ni, end_off)
+    }
+}
+
+/// What follows a `...` line: nothing may.
+priv fn yr_after_end(mut r: YRead, at: i64) {
+    let got = yr_scan(r, at + 1)
+    let j = got.0
+    let k = yr_kind(r, j)
+    if k == YKind.Eof { return }
+    let ja = yr_a(r, j)
+    if k == YKind.Doc {
+        yr_own(mut r, ja, y_unsupported_text(YKind.Doc))
+    } else {
+        yr_own(mut r, ja, y_unsupported_text(YKind.DocEnd))
+    }
+}
+
+/// Reads the whole text as one document.
+priv fn yr_document(mut r: YRead) {
+    let i: i64 = 0
+    loop {
+        let lead = yr_kind(r, i)
+        if lead == YKind.Space || lead == YKind.Comment || lead == YKind.Newline { i += 1 } else { break }
+    }
+    if yr_kind(r, i) == YKind.Eof { return }
+    if yr_kind(r, i) != YKind.Doc {
+        yr_unsupported(mut r, i)
+        return
+    }
+    i += 1
+    let start = yr_scan(r, i)
+    let j = start.0
+    let k = yr_kind(r, j)
+    if k == YKind.Eof { return }
+    if k == YKind.DocEnd {
+        yr_after_end(mut r, j)
+        return
+    }
+    let is_flow = k == YKind.Fss || k == YKind.Fms
+    if !is_flow {
+        let blocky = yr_starts_block(r, j)
+        if yr_tab_rule(mut r, j, i, 0, blocky) { return }
+    }
+    let collection = false
+    let ni = j
+    if is_flow {
+        let c = yr_flow(mut r, j, true)
+        if yr_bad(r) { return }
+        if yr_key_colon_after(r, c) {
+            let ja = yr_a(r, j)
+            yr_own(mut r, ja, "a list or mapping used as a key is not supported")
+            return
+        }
+        if k == YKind.Fms {
+            let entries = r.flow_entries.clone()
+            for p in entries { r.fields.push(move y_field(p.key, p.val.kind, p.val.text)) }
+        }
+        ni = yr_tail(mut r, c)
+    } else if yr_key_colon(r, j) != Y_NONE {
+        let m = yr_st(r, j)
+        let got = yr_block_map(mut r, j, m, true)
+        ni = got.0
+        collection = true
+    } else if k == YKind.Seq {
+        let sx = yr_st(r, j)
+        let got = yr_block_seq(mut r, j, sx)
+        ni = got.0
+        collection = true
+    } else {
+        let node = yr_node(mut r, j, false, 0)
+        ni = node.next
+    }
+    if yr_bad(r) { return }
+    let after = yr_scan(r, ni)
+    let t = after.0
+    let tk = yr_kind(r, t)
+    if tk == YKind.Eof { return }
+    if tk == YKind.DocEnd {
+        yr_after_end(mut r, t)
+        return
+    }
+    let name = y_type_name(tk)
+    let ta = yr_a(r, t)
+    let te = yr_e(r, t)
+    let wide = yr_has_nl(r, t)
+    if tk == YKind.Colon || tk == YKind.Comma || tk == YKind.Fse || tk == YKind.Fme || (after.1 && !collection && !name.is_empty()) {
+        let shown = y_json(y_sub(r.b, ta, te))
+        yr_lib(mut r, "Unexpected $name token in YAML stream: $shown", ta, te, wide)
+    } else if tk == YKind.Scalar || tk == YKind.Dq || tk == YKind.Sq || tk == YKind.Bsh || tk == YKind.Fms || tk == YKind.Fss || tk == YKind.Seq || tk == YKind.Qm {
+        yr_node_end(mut r, t)
+    } else {
+        yr_unsupported(mut r, t)
+    }
+}
+
+/// Reads the YAML between the fences: the entries of its top mapping and,
+/// when the text is not YAML this reader accepts, the problem. A text that
+/// is one scalar or a list gives no entries and no problem, as in Pi.
+fn parse_yaml_map(yaml: str) -> (Vec<Field>, str) {
+    let b = std.bytes.of_str(yaml)
+    let n = b.len().to_i64()
+    let lx = YLex { b: b.clone(), n }
+    yl_run(mut lx)
+    let st = y_stamps(b, lx.toks)
+    let r = YRead { b: b.clone(), n, toks: lx.toks.clone(), st }
+    yr_document(mut r)
+    let none: Vec<Field> = []
+    if !r.problem.is_empty() { return (none, r.problem.clone()) }
+    (r.fields.clone(), "")
+}
+
+// ---- tests -----------------------------------------------------------------
+
+/// What the reader makes of a YAML text, in one line: the problem, or each
+/// entry as `key=kind:value;`.
+priv fn y_show(yaml: str) -> str {
+    let got = parse_yaml_map(yaml)
+    if !got.1.is_empty() { return got.1.clone() }
+    let out = ""
+    for f in got.0 { out.push("${f.key}=${f.kind}:${f.value};") }
+    out
+}
+
+priv fn y_run(piece: str, count: u64) -> str {
+    let out = ""
+    let k: u64 = 0
+    while k < count {
+        out.push(piece)
+        k += 1
+    }
+    out
+}
+
+test "frontmatter YAML: values and their types" {
+    assert y_show("name: x\ndescription: a b c") == "name=str:x;description=str:a b c;"
+    assert y_show("name: x\ndescription: a b c\n") == "name=str:x;description=str:a b c;"
+    assert y_show("s: text\nq: \"true\"\nb: true\nB: False\nn: 12\nf: -1.5e3\nh: 0x1F\no: 0o17\ni: .inf\nz: ~\ne:\nw: Null\nt: 12abc\nd: 1.\nu: .5\nv: 0x\nx: +.INF\ny: .NaN\nk: 1e") == "s=str:text;q=str:true;b=bool:true;B=bool:false;n=num:12;f=num:-1.5e3;h=num:0x1F;o=num:0o17;i=num:.inf;z=null:;e=null:;w=null:;t=str:12abc;d=num:1.;u=num:.5;v=str:0x;x=num:+.INF;y=num:.NaN;k=str:1e;"
+    assert y_show("a: \"Quoted: with colon\"\nb: 'it''s'\nc: \"tab\\there \\\"q\\\" \\\\ \\x41\\u00e9\\U0001F600 \\/\"\nd: \"\\uD83D\\uDE00\"\ne: \"\\uD83D x\"\nf: ''\ng: \"\"") == "a=str:Quoted: with colon;b=str:it's;c=str:tab\there \"q\" \\ Aé😀 /;d=str:😀;e=str:� x;f=str:;g=str:;"
+    assert y_show("d: first\n  second\n\n  third\nq: \"multi\n  line\n\n  text \\\n  joined\"\ns: 'one\n  two'\nlast: x") == "d=str:first second\nthird;q=str:multi line\ntext joined;s=str:one two;last=str:x;"
+    assert y_show("a: |\n  lit\n   more\n\nb: >\n  folded\n  text\n\n  para\nc: >-\n  x\n  y\nd: |+\n  keep\n\ne: |-\n  strip\nf: 1") == "a=str:lit\n more\n;b=str:folded text\npara\n;c=str:x y;d=str:keep\n\n;e=str:strip;f=num:1;"
+    assert y_show("a: >\n  one\n   deep\n  two\n\n\n  three\nb: |\n\n  lead\nc: >+\n\nd: |\ne: x") == "a=str:one\n deep\ntwo\n\nthree\n;b=str:\nlead\n;c=str:\n;d=str:;e=str:x;"
+    assert y_show("a:\n  |\n   lit\nb: 1") == "a=str:lit\n;b=num:1;"
+    assert y_show("metadata:\n  author: me\n  version: 1.0\ntools:\n  - read\n  - bash\nlist: [a, b]\nmap: {a: 1, b: [x, y]}\nkey:\n- a\n- b\nnext: 1") == "metadata=other:;tools=other:;list=other:;map=other:;key=other:;next=num:1;"
+    assert y_show("a:\n  - x\n  - y: 1\n    z: 2\n  -\n  - [1, 2]\nb: 2") == "a=other:;b=num:2;"
+    assert y_show("# top\nname: x  # trailing\n\n# mid\ndescription: y # more\n") == "name=str:x;description=str:y;"
+    assert y_show("{name: x, description: \"y z\", flag: true, n: 3, none: , list: [a]}") == "name=str:x;description=str:y z;flag=bool:true;n=num:3;none=null:;list=other:;"
+    assert y_show("just text\nmore text") == ""
+    assert y_show("- a\n- b") == ""
+    assert y_show("- a\n  - b") == ""
+    assert y_show("") == ""
+    assert y_show("# only a comment") == ""
+    assert y_show("\n\n") == ""
+    assert y_show("name: x\n...") == "name=str:x;"
+    assert y_show("name: x\n... # done\n\n") == "name=str:x;"
+    assert y_show("a:b") == ""
+    assert y_show("a:#c") == ""
+    assert y_show("名前: 値\némoji: \"😀\"\nkey with spaces: v") == "名前=str:値;émoji=str:😀;key with spaces=str:v;"
+    assert y_show("true: 1\n1: a\n~: z\n\"q\": w") == "true=num:1;1=str:a;~=str:z;q=str:w;"
+    assert y_show(".nan: a\n.nan: b") == ".nan=str:a;.nan=str:b;"
+    assert y_show("a: [x y: z]\nb: [x: y]\nc: [1, 2\n  3]\nd: [1, 2\n]\ne: {}\nf: []") == "a=other:;b=other:;c=other:;d=other:;e=other:;f=other:;"
+    assert y_show("a: b\n   \n# c\nc: d") == "a=str:b;c=str:d;"
+    assert y_show("a: >-\n\n  x\n\n  y\n\n\nb: |+\n  k\n\n\nc: 1") == "a=str:\nx\ny;b=str:k\n\n\n;c=num:1;"
+    assert y_show("name:   spaced   \ndescription:\tafter a tab") == "name=str:spaced;description=str:after a tab;"
+    assert y_show("a: x:y\nb: http://example.com/a#b\nc: -dash\nd: ?q\ne: a , b\nf: \"x\" # c") == "a=str:x:y;b=str:http://example.com/a#b;c=str:-dash;d=str:?q;e=str:a , b;f=str:x;"
+    assert y_show("description: >\n  Use when the user asks\n  for a review.\nname: reviewer\ndisable-model-invocation: true\nargument-hint: \"[file]\"") == "description=str:Use when the user asks for a review.\n;name=str:reviewer;disable-model-invocation=bool:true;argument-hint=str:[file];"
+}
+
+test "frontmatter YAML: errors in the words and layout of Pi's YAML package" {
+    assert y_show("description: Use when: needed") == "Nested mappings are not allowed in compact mappings at line 1, column 14:\n\ndescription: Use when: needed\n             ^\n"
+    assert y_show("name: x\nname: y") == "Map keys must be unique at line 2, column 1:\n\nname: x\nname: y\n^\n"
+    assert y_show("name: x\nsome text") == "Implicit map keys need to be followed by map values at line 2, column 1:\n\nname: x\nsome text\n^^^^^^^^^\n"
+    assert y_show("name: x\nsome text\nother: y") == "Implicit keys need to be on a single line at line 2, column 1:\n\nname: x\nsome text\n^\n"
+    assert y_show("name: \"abc\ndescription: y") == "Missing closing \"quote at line 2, column 15:\n\ndescription: y\n              ^\n"
+    assert y_show("name: \"abc") == "Missing closing \"quote at line 1, column 11:\n\nname: \"abc\n          ^\n"
+    assert y_show("name: 'abc\nfoo: it's") == "Missing closing 'quote at line 1, column 11:\n\nname: 'abc\n          ^\n"
+    assert y_show("name: 'abc") == "Missing closing 'quote at line 1, column 11:\n\nname: 'abc\n          ^\n"
+    assert y_show("description: [WIP] my skill") == "Unexpected scalar at node end at line 1, column 20:\n\ndescription: [WIP] my skill\n                   ^^^^^^^^\n"
+    assert y_show("description: [a, b\nname: x") == "Flow sequence in block collection must be sufficiently indented and end with a ] at line 2, column 1:\n\ndescription: [a, b\nname: x\n^\n"
+    assert y_show("description: {a: 1\nname: x") == "Flow map in block collection must be sufficiently indented and end with a } at line 2, column 1:\n\ndescription: {a: 1\nname: x\n^\n"
+    assert y_show("[a, b") == "Flow sequence must end with a ] at line 1, column 6:\n\n[a, b\n     ^\n"
+    assert y_show("{a: 1") == "Flow map must end with a } at line 1, column 6:\n\n{a: 1\n     ^\n"
+    assert y_show("description: @mention") == "Plain value cannot start with reserved character @ at line 1, column 14:\n\ndescription: @mention\n             ^\n"
+    assert y_show("description: `code` does x") == "Plain value cannot start with reserved character ` at line 1, column 14:\n\ndescription: `code` does x\n             ^\n"
+    assert y_show("description: \"a\\qb\"") == "Invalid escape sequence \\q at line 1, column 16:\n\ndescription: \"a\\qb\"\n               ^\n"
+    assert y_show("name: \"a\\x4\"") == "Invalid escape sequence \\x4\" at line 1, column 9:\n\nname: \"a\\x4\"\n        ^\n"
+    assert y_show("description: >= 2.0") == "Block scalar header includes extra characters: >= at line 1, column 15:\n\ndescription: >= 2.0\n              ^\n"
+    assert y_show("description: |x\n  text") == "Block scalar header includes extra characters: |x at line 1, column 15:\n\ndescription: |x\n              ^\n"
+    assert y_show("description: | text\n  x") == "Not a YAML token: text at line 1, column 16:\n\ndescription: | text\n               ^^^^\n"
+    assert y_show("description: |\n   \n  x") == "Block scalars with more-indented leading empty lines must use an explicit indentation indicator at line 3, column 3:\n\n   \n  x\n  ^\n"
+    assert y_show("tools: - a") == "Unexpected block-seq-ind on same line with key at line 1, column 8:\n\ntools: - a\n       ^\n"
+    assert y_show("\tname: x") == "Tabs are not allowed as indentation at line 1, column 1:\n\n\tname: x\n^\n"
+    assert y_show("name: x\n\tdescription: y") == "Tabs are not allowed as indentation at line 2, column 1:\n\nname: x\n\tdescription: y\n^\n"
+    assert y_show("name: x\ndescription:\n\tvalue") == "Tabs are not allowed as indentation at line 3, column 1:\n\ndescription:\n\tvalue\n^\n"
+    assert y_show("name: \"a\" b") == "Unexpected scalar at node end at line 1, column 11:\n\nname: \"a\" b\n          ^\n"
+    assert y_show("a: 'x' 'y'") == "Unexpected single-quoted-scalar at node end at line 1, column 8:\n\na: 'x' 'y'\n       ^^^\n"
+    assert y_show("name: \"a\"#c") == "Comments must be separated from other tokens by white space characters at line 1, column 10:\n\nname: \"a\"#c\n         ^^\n"
+    assert y_show("name: [a]#c") == "Comments must be separated from other tokens by white space characters at line 1, column 10:\n\nname: [a]#c\n         ^^\n"
+    assert y_show("description: |#c\n  x") == "Comments must be separated from other tokens by white space characters at line 1, column 15:\n\ndescription: |#c\n              ^^\n"
+    assert y_show("\"abc\"\n\nfoo") == "Unexpected scalar token in YAML stream: \"foo\" at line 3, column 1:\n\n\nfoo\n^^^\n"
+    assert y_show("\"abc\"\nfoo: bar") == "Unexpected scalar at node end at line 2, column 1:\n\n\"abc\"\nfoo: bar\n^^^\n"
+    assert y_show("- a\nfoo: bar") == "Unexpected scalar at node end at line 2, column 1:\n\n- a\nfoo: bar\n^^^\n"
+    assert y_show("a: \"x\"\n  b: 1") == "All mapping items must start at the same column at line 2, column 1:\n\na: \"x\"\n  b: 1\n^\n"
+    assert y_show("a:\n    b: 1\n  c: 2") == "All mapping items must start at the same column at line 3, column 1:\n\n    b: 1\n  c: 2\n^\n"
+    assert y_show("a: |\n  x\n y: 1") == "All mapping items must start at the same column at line 3, column 1:\n\n  x\n y: 1\n^\n"
+    assert y_show("key: value\n  more: here") == "Nested mappings are not allowed in compact mappings at line 1, column 6:\n\nkey: value\n     ^\n"
+    assert y_show("name: x\na\n b: y") == "Implicit keys need to be on a single line at line 2, column 1:\n\nname: x\na\n^\n"
+    assert y_show("- a\n   b: 1\n  c: 2") == "Implicit keys need to be on a single line at line 1, column 3:\n\n- a\n  ^\n"
+    assert y_show("a: x\nb") == "Implicit map keys need to be followed by map values at line 2, column 1:\n\na: x\nb\n^\n"
+    assert y_show("a: x\n\"b\" c") == "Implicit map keys need to be followed by map values at line 2, column 1:\n\na: x\n\"b\" c\n^^^\n"
+    assert y_show("a: x\n\"b\"#c") == "Comments must be separated from other tokens by white space characters at line 2, column 4:\n\n\"b\"#c\n   ^^\n"
+    assert y_show("\"a\":#c") == "Unexpected scalar at node end at line 1, column 4:\n\n\"a\":#c\n   ^^^\n"
+    assert y_show("a: x\n, y") == "Plain value cannot start with flow indicator character , at line 2, column 1:\n\na: x\n, y\n^\n"
+    assert y_show("a: %x") == "Plain value cannot start with directive indicator character % at line 1, column 4:\n\na: %x\n   ^\n"
+    assert y_show("a: [|x]") == "Plain value cannot start with block scalar indicator | at line 1, column 5:\n\na: [|x]\n    ^\n"
+    assert y_show("a: [>x]") == "Plain value cannot start with block scalar indicator > at line 1, column 5:\n\na: [>x]\n    ^\n"
+    assert y_show("a: x\n: y") == "frontmatter line 2: a mapping entry without a key is not supported"
+    assert y_show("true: 1\nTrue: 2") == "Map keys must be unique at line 2, column 1:\n\ntrue: 1\nTrue: 2\n^\n"
+    assert y_show("1: a\n1.0: b") == "Map keys must be unique at line 2, column 1:\n\n1: a\n1.0: b\n^\n"
+    assert y_show("0x10: a\n16: b") == "Map keys must be unique at line 2, column 1:\n\n0x10: a\n16: b\n^\n"
+    assert y_show("~: a\nnull: b") == "Map keys must be unique at line 2, column 1:\n\n~: a\nnull: b\n^\n"
+    assert y_show("name: {a: 1, a: 2}") == "Map keys must be unique at line 1, column 14:\n\nname: {a: 1, a: 2}\n             ^\n"
+    assert y_show("a: 1\nb:\n  c: 1\n  c: 2") == "Map keys must be unique at line 4, column 3:\n\n  c: 1\n  c: 2\n  ^\n"
+    assert y_show("\"a\": 1\n'a': 2") == "Map keys must be unique at line 2, column 1:\n\n\"a\": 1\n'a': 2\n^\n"
+    assert y_show("a: \"\\U00110000\"") == "Invalid code point 1114112"
+    assert y_show("a: [1, 2\nb: 1") == "Flow sequence in block collection must be sufficiently indented and end with a ] at line 2, column 1:\n\na: [1, 2\nb: 1\n^\n"
+    assert y_show("a: {x: [1, {y: 2}\nb: 1") == "Flow sequence in block collection must be sufficiently indented and end with a ] at line 2, column 1:\n\na: {x: [1, {y: 2}\nb: 1\n^\n"
+    assert y_show("a: \"x\" \"y\"") == "Unexpected double-quoted-scalar at node end at line 1, column 8:\n\na: \"x\" \"y\"\n       ^^^\n"
+    assert y_show("a: - b") == "Unexpected block-seq-ind on same line with key at line 1, column 4:\n\na: - b\n   ^\n"
+    assert y_show("é😀: @x") == "Plain value cannot start with reserved character @ at line 1, column 6:\n\né😀: @x\n     ^\n"
+    assert y_show("name: \"é😀\" junk") == "Unexpected scalar at node end at line 1, column 13:\n\nname: \"é😀\" junk\n            ^^^^\n"
+    assert y_show("name: x\n  \n   @y: 1") == "Nested mappings are not allowed in compact mappings at line 1, column 7:\n\nname: x\n      ^\n"
+}
+
+test "frontmatter YAML: what the reader does not support is reported" {
+    assert y_show("key: &a value") == "frontmatter line 1: anchors (&name) are not supported"
+    assert y_show("a: *x") == "frontmatter line 1: aliases (*name) are not supported"
+    assert y_show("a: !!str x") == "frontmatter line 1: tags (!name) are not supported"
+    assert y_show("? key\n: value") == "frontmatter line 1: explicit keys (\"? key\") are not supported"
+    assert y_show(": x") == "frontmatter line 1: a mapping entry without a key is not supported"
+    assert y_show("[a, b]: x") == "frontmatter line 1: a list or mapping used as a key is not supported"
+    assert y_show("a: 1\n[a, b]: x") == "frontmatter line 2: a list, mapping or block scalar used as a key is not supported"
+    assert y_show("a: 1\n{b: c}: x") == "frontmatter line 2: a list, mapping or block scalar used as a key is not supported"
+    assert y_show("a: 1\n|\n x") == "frontmatter line 2: a list, mapping or block scalar used as a key is not supported"
+    assert y_show("a: [b]: c") == "frontmatter line 1: a list or mapping used as a key is not supported"
+    assert y_show("%YAML 1.2\nname: x") == "frontmatter line 1: directives (%YAML, %TAG) are not supported"
+    assert y_show("name: x\n--- \nb: 1") == "frontmatter line 2: a document marker (---) inside the frontmatter is not supported"
+    assert y_show("name: x\n...\nmore: y") == "frontmatter line 3: more than one document is not supported"
+    assert y_show("name: x\n... more") == "frontmatter line 2: more than one document is not supported"
+    assert y_show("description: |2\n    text") == "frontmatter line 1: a block scalar with an indentation indicator (a digit after | or >) is not supported"
+    assert y_show("a: 1\n- b") == "frontmatter line 2: a list item where a mapping key is expected"
+    assert y_show("a: [- b]") == "frontmatter line 1: a list item (\"- \") is not expected here"
+    assert y_show("a: [x,, y]") == "frontmatter line 1: a \",\" with nothing before it in a flow collection"
+    assert y_show("a: [, x]") == "frontmatter line 1: a \",\" with nothing before it in a flow collection"
+    assert y_show("a: [\"x\" \"y\"]") == "frontmatter line 1: a \",\" is missing between the items of a flow collection"
+    assert y_show("a: [x}") == "frontmatter line 1: a flow collection is closed with the wrong bracket"
+    assert y_show("a: {x]") == "frontmatter line 1: a flow collection is closed with the wrong bracket"
+    assert y_show("a: [x\n  : y]") == "frontmatter line 1: a key that runs over a line end inside a flow sequence is not supported"
+    assert y_show("- \"a\"\n  - b") == "frontmatter line 2: a line is indented more than the list it follows"
+    assert y_show("- \"a\"\n   b") == "frontmatter line 2: a line is indented more than the list it follows"
+    assert y_show("name: x\n# c\n  description: y") == "frontmatter line 3: a line is indented more than the mapping it follows"
+    assert y_show("a: | -\n  x") == "frontmatter line 1: text after a block scalar indicator (| or >) is not supported"
+    assert y_show("a: | \"q\"\n  x") == "frontmatter line 1: text after a block scalar indicator (| or >) is not supported"
+    assert y_show("a: x\n]") == "frontmatter line 2: a \"]\" without its \"[\""
+    assert y_show("a: x\n}") == "frontmatter line 2: a \"}\" without its \"{\""
+    assert y_show("a: [&x 1]") == "frontmatter line 1: anchors (&name) are not supported"
+    assert y_show("a: {? b}") == "frontmatter line 1: explicit keys (\"? key\") are not supported"
+}
+
+test "frontmatter YAML: long keys, long lines and deep nesting" {
+    let k1024 = y_run("k", 1024)
+    let k1030 = y_run("k", 1030)
+    let x100 = y_run("x", 100)
+    let k70 = y_run("k", 70)
+    let w30 = y_run("w", 30)
+    let a90 = y_run("a", 90)
+    let faces = y_run("😀", 50)
+    let open120 = y_run("[", 120)
+    let open60 = y_run("[", 60)
+    let close60 = y_run("]", 60)
+    // A key may be 1024 characters long, and no longer.
+    assert y_show("${k1024}k: v\nname: x") == "The : indicator must be at most 1024 chars after the start of an implicit block mapping key at line 1, column 1:\n\nkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk…\n^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n"
+    assert y_show("${k1024}: v") == "${k1024}=str:v;"
+    assert y_show("${k1030}: a: b") == "Nested mappings are not allowed in compact mappings at line 1, column 1033:\n\n…kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk: a: b\n                                                                            ^\n"
+    assert y_show("x: [${k1030}: v]") == "frontmatter line 1: a key longer than 1024 characters inside a flow sequence is not supported"
+    // A long line is cut around the place, and the pointer stays under it.
+    assert y_show("description: ${x100}: y") == "Nested mappings are not allowed in compact mappings at line 1, column 14:\n\ndescription: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx…\n             ^\n"
+    assert y_show("name: x\n${k70} ${w30}") == "Implicit map keys need to be followed by map values at line 2, column 1:\n\nname: x\nkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk wwwwwwww…\n^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n"
+    assert y_show("${a90}: 1\n  b: 2") == "Nested mappings are not allowed in compact mappings at line 1, column 93:\n\n…aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa: 1\n                                                                               ^\n"
+    // Columns count UTF-16 units, as Pi's do: each face is two.
+    assert y_show("a: \"${faces}\" x") == "Unexpected scalar at node end at line 1, column 107:\n\n…😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀\" x\n                                                                               ^\n"
+    // Nesting has a limit.
+    assert y_show("a: ${open120}") == "frontmatter line 1: collections are nested too deeply"
+    assert y_show("a: ${open60}${close60}") == "a=other:;"
+}
