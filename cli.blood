@@ -687,19 +687,12 @@ pub fn run(options: Args) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio,
             session_id: bloodpie.session.session_id_of_file(path.clone()), session_file: if a.no_session { "".clone() } else { path.clone() },
             compact: settings.compaction_enabled, steering: settings.steering_mode.clone(),
         }
-        let turn = bloodpie.turn.run(request, settings, model, sys_prompt, history,
-            mut mcp_clients, print_exts, eff_tools, route_catalog, file_images, .None, .None, .None)?
-        let reply = turn.reply.clone()
-        bloodpie.telemetry.export_span(bloodpie.telemetry.Span { name: "agent.turn", start_ns: t0.to_u64(), end_ns: std.sys.Clock.wall().ns.to_u64() }, model.id.clone(), reply.usage.total)
-        if a.no_session {
-            // Ephemeral session: entries still exist in memory; surface
-            // entry_appended events for extension appends (Pi parity).
-            let scratch: Vec<bloodpie.session.Entry> = [bloodpie.session.Entry.Header { id: "h", cwd: ".", timestamp: 0 }]
-            append_drafts(mut scratch, turn.appended_entries.clone(), 1, "", models.clone())
-        }
-        let unsaved = false
+        let profile = std.sys.Env.var("BLOODPIE_PROFILE_SAVE") ?? ""
+        let entries = prior.clone()
+        let saved = if revision.is_empty() || profile == "full" { 0 } else { prior.len() }
+        let ui = bloodpie.codemode.ui_new("")
+        defer std.sync.Shared.release_mutex(move ui)
         if !a.no_session {
-            let entries = prior.clone()
             if !target.2.is_empty() && !entries.is_empty() && (entries[0] is .Header { .. }) {
                 // Fork: new file gets its own header pointing at the source.
                 entries[0] = bloodpie.session.Entry.Header { id: if target.1.is_empty() { "h".clone() } else { target.1.clone() }, cwd: std.sys.Env.var("PWD") ?? cwd.clone(), timestamp: now_ms(), parent: target.2.clone() }
@@ -712,10 +705,26 @@ pub fn run(options: Args) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio,
             } else {
                 record_selection(mut entries, "", model, run_thinking, virtual_keys, now_ms())
             }
-            append_turn(mut entries, turn.clone(), prompt.clone(), history_len, "${model.provider}/${model.id}", vstate_in.clone(), models.clone())
-            let profile = std.sys.Env.var("BLOODPIE_PROFILE_SAVE") ?? ""
-            let saved = if revision.is_empty() || profile == "full" { 0 } else { prior.len() }
+            // The run writes each message to the file when it has finished, so a
+            // process that stops loses none of them. A profiled save is one save.
+            journal_start(ui, profile.is_empty(), path, entries, revision, saved, "", prompt, "", history_len, "${model.provider}/${model.id}")
+        }
+        let turn = bloodpie.turn.run(request, settings, model, sys_prompt, history,
+            mut mcp_clients, print_exts, eff_tools, route_catalog, file_images, .Some(ui.share()), .None, .None)?
+        let reply = turn.reply.clone()
+        bloodpie.telemetry.export_span(bloodpie.telemetry.Span { name: "agent.turn", start_ns: t0.to_u64(), end_ns: std.sys.Clock.wall().ns.to_u64() }, model.id.clone(), reply.usage.total)
+        if a.no_session {
+            // Ephemeral session: entries still exist in memory; surface
+            // entry_appended events for extension appends (Pi parity).
+            let scratch: Vec<bloodpie.session.Entry> = [bloodpie.session.Entry.Header { id: "h", cwd: ".", timestamp: 0 }]
+            append_drafts(mut scratch, turn.appended_entries.clone(), 1, "", models.clone())
+        }
+        let unsaved = false
+        if !a.no_session {
             let no_leaf = ""
+            let unnumbered: u64 = 0
+            journal_settle(ui, turn, mut entries, mut revision, mut saved, mut no_leaf, mut unnumbered)
+            turn_tail(mut entries, turn, vstate_in, models)
             bloodpie.session.settle_tail(mut entries, saved, mut no_leaf, now_ms())
             let started = std.sys.Clock.now()
             bloodpie.session.commit_tail(path, entries, saved, now_ms(), mut revision) catch {
@@ -792,6 +801,14 @@ fn stdin_lines() -> Vec<str> needs { std.sys.Stdio } fails { std.sys.IoError, st
 /// id is written twice. As in Pi, nothing is written before the session holds
 /// a user or assistant message, so one that was only opened leaves no file.
 fn save_repl_entries(path: str, mut entries: Vec<bloodpie.session.Entry>, mut revision: str, mut saved: u64, mut leaf: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    if write_entries(path, mut entries, mut revision, mut saved, mut leaf) { return true }
+    std.sys.Stdio.eprintln("bloodpie: could not save session to $path (check permissions or concurrent changes)")
+    false
+}
+
+/// Appends the entries the file does not hold yet; false when the file could
+/// not be written or was changed by someone else. Says nothing itself.
+fn write_entries(path: str, mut entries: Vec<bloodpie.session.Entry>, mut revision: str, mut saved: u64, mut leaf: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
     let ms = now_ms()
     bloodpie.session.settle_tail(mut entries, saved, mut leaf, ms)
     // The entries in memory get the time the file gets, so a clone or the tree reads the same.
@@ -800,7 +817,7 @@ fn save_repl_entries(path: str, mut entries: Vec<bloodpie.session.Entry>, mut re
     if revision.is_empty() && !bloodpie.session.has_conversation(entries) { return true }
     if saved == entries.len() && !revision.is_empty() { return true }
     bloodpie.session.commit_tail(path, entries, saved, ms, mut revision) catch {
-        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("bloodpie: could not save session to $path (check permissions or concurrent changes)"); return false }
+        std.sys.IoError { .. } => return false
     }
     saved = entries.len()
     true
@@ -906,29 +923,19 @@ pub fn resume_context(entries: Vec<bloodpie.session.Entry>, leaf: str = "") -> (
 /// mode and the terminal app both write through this. `context_len` is how many
 /// messages the turn was given.
 pub fn append_turn(mut entries: Vec<bloodpie.session.Entry>, turn: bloodpie.agent.Turn, prompt: str, context_len: u64, model_key: str, vstate_in: str, models: Vec<bloodpie.ai.Model>, leaf: str = "") needs { std.sys.Clock, bloodpie.ai.Deltas } {
-    // The branch the turn ran on: checkpoints and the stored system prompt
-    // are read from it, not from other branches of the file.
-    let prior = bloodpie.session.branch(entries.clone(), leaf)
-    let seq = entries.len()
-    let par = last_entry_id(entries)
-    if turn.compacted > 0 {
-        entries.push(move bloodpie.session.Entry.Compaction { id: "$seq", parent: par.clone(), summary: turn.summary.clone(), first_kept: first_kept_id(prior, context_len - turn.compacted), tokens_before: turn.tokens_before, system_extra: bloodpie.session.compaction_system_json(turn.system_final.clone(), turn.tools_json.clone(), now_ms()), usage_input: turn.compact_input, usage_output: turn.compact_output, details: bloodpie.agent.merge_file_ops_json(turn.compact_details.clone(), bloodpie.session.latest_compaction_details(prior)) })
-        par = "$seq"
-        seq += 1
-    }
-    if turn.compacted == 0 {
-        let patch = bloodpie.session.system_patch(prior.clone(), turn.system_final.clone(), turn.tools_json.clone())
-        if !patch.is_empty() {
-            entries.push(move bloodpie.session.Entry.Message { id: "$seq", parent: par.clone(), role: "system", text: "", extra: patch })
-            par = "$seq"
-            seq += 1
-        }
-    }
-    entries.push(move bloodpie.session.Entry.Message { id: "$seq", parent: par.clone(), role: "user", text: prompt.clone() })
-    par = "$seq"
-    seq += 1
-    for te in transcript_entries(turn.clone(), seq, "", par.clone(), if turn.routed_model.is_empty() { model_key.clone() } else { turn.routed_model.clone() }, turn.reply.clone()) { entries.push(move te.clone()); seq += 1 }
-    seq = append_drafts(mut entries, turn.appended_entries.clone(), seq, "", models.clone())
+    // The same writer as a running turn uses, here for a turn that has ended.
+    let whole = Journal { entries: entries.clone(), leaf: leaf.clone(), base: entries.len(), base_leaf: leaf.clone(), prompt: prompt.clone(), context_len, model_key: model_key.clone(), compaction_first: true }
+    journal_advance(mut whole, turn, true)
+    entries.clear()
+    for e in whole.entries { entries.push(move e.clone()) }
+    turn_tail(mut entries, turn, vstate_in, models)
+}
+
+/// What follows the messages of a turn that has ended: the entries extensions
+/// appended during it and the router state it left.
+pub fn turn_tail(mut entries: Vec<bloodpie.session.Entry>, turn: bloodpie.agent.Turn, vstate_in: str, models: Vec<bloodpie.ai.Model>) needs { std.sys.Clock, bloodpie.ai.Deltas } {
+    let next = entries.len()
+    let _after = append_drafts(mut entries, turn.appended_entries, next, "", models)
     if !turn.virtual_state.is_empty() && turn.virtual_state != vstate_in {
         entries.push(move bloodpie.session.Entry.Custom { id: "vs-${now_ms()}", parent: last_entry_id(entries), kind: "virtual_state", data: turn.virtual_state.clone() })
     }
@@ -940,12 +947,6 @@ pub fn first_kept_id(entries: Vec<bloodpie.session.Entry>, kept: u64) -> str {
     let ids = resume_context(entries).1
     if kept == 0 || ids.is_empty() { return "" }
     ids[if kept < ids.len() { ids.len() - kept } else { 0 }].clone()
-}
-
-fn append_compaction_entry(mut entries: Vec<bloodpie.session.Entry>, turn: bloodpie.agent.Turn, seq: u64, prefix: str, first_kept: str) -> u64 needs { std.sys.Clock } {
-    if turn.compacted == 0 { return seq }
-    entries.push(move bloodpie.session.Entry.Compaction { id: "$prefix$seq", parent: last_entry_id(entries.clone()), summary: turn.summary.clone(), first_kept: if first_kept.is_empty() { last_entry_id(entries.clone()) } else { first_kept.clone() }, tokens_before: turn.tokens_before, system_extra: bloodpie.session.compaction_system_json(turn.system_final.clone(), turn.tools_json.clone(), now_ms()), usage_input: turn.compact_input, usage_output: turn.compact_output, details: bloodpie.agent.merge_file_ops_json(turn.compact_details.clone(), bloodpie.session.latest_compaction_details(entries.clone())) })
-    seq + 1
 }
 
 fn transcript_entries(turn: bloodpie.agent.Turn, first_seq: u64, prefix: str, first_parent: str, model_key: str, fallback: bloodpie.ai.Message) -> Vec<bloodpie.session.Entry> {
@@ -1226,6 +1227,8 @@ pub fn repl(models: Vec<bloodpie.ai.Model>, model: bloodpie.ai.Model, thinking: 
                 let _ = notifications.send(true)
             }
             record_selection(mut entries, repl_leaf, current, think_live, repl_virtual, now_ms())
+            // The run writes each message to the session file when it has finished.
+            journal_start(ui, true, repl_session_file, entries, repl_revision, saved_count, repl_leaf, composed, "", history.len(), "${current.provider}/${current.id}", true, "", entry_seq)
             let turn_reply3 = try {
                 let turn_cfg = bloodpie.config.load_settings(home)
                 let request = bloodpie.turn.Request {
@@ -1238,20 +1241,15 @@ pub fn repl(models: Vec<bloodpie.ai.Model>, model: bloodpie.ai.Model, thinking: 
                 bloodpie.turn.run(request, turn_cfg, current, sys_live, history,
                     mut mcp_clients, exts, only_tools_eff, repl_models, [], .Some(ui.share()), .None, .None)?
             } catch {
-                bloodpie.ai.ProviderError { message } => { std.sys.Stdio.eprintln("bloodpie: $message"); continue },
-                std.sys.IoError { .. } => { std.sys.Stdio.eprintln("bloodpie: io error"); continue },
+                bloodpie.ai.ProviderError { message } => { std.sys.Stdio.eprintln("bloodpie: $message"); journal_failed(ui, mut entries, mut repl_revision, mut saved_count, mut repl_leaf, mut entry_seq, mut history); continue },
+                std.sys.IoError { .. } => { std.sys.Stdio.eprintln("bloodpie: io error"); journal_failed(ui, mut entries, mut repl_revision, mut saved_count, mut repl_leaf, mut entry_seq, mut history); continue },
             }
             let reply3 = turn_reply3.reply.clone()
             if !turn_reply3.virtual_state.is_empty() { repl_vstate = turn_reply3.virtual_state.clone() }
-            let first_kept = if turn_reply3.compacted > 0 { first_kept_id(bloodpie.session.branch(entries, repl_leaf), history.len() - turn_reply3.compacted) } else { "" }
             compact_history(mut history, turn_reply3.compacted, turn_reply3.summary, turn_reply3.compact_details, turn_reply3.tokens_before)
             history.push(move bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text(composed.clone())] })
             if turn_reply3.transcript.is_empty() { history.push(move reply3.clone()) } else { for tm in turn_reply3.transcript { history.push(move tm.clone()) } }
-            { let patch = bloodpie.session.system_patch(bloodpie.session.branch(entries, repl_leaf), turn_reply3.system_final.clone(), turn_reply3.tools_json.clone()); if !patch.is_empty() { entry_seq += 1; entries.push(move bloodpie.session.Entry.Message { id: "$entry_seq", parent: last_entry_id(entries.clone()), role: "system", text: "", extra: patch }) } }
-            entry_seq += 1
-            entries.push(move bloodpie.session.Entry.Message { id: "$entry_seq", parent: last_entry_id(entries.clone()), role: "user", text: composed })
-            entry_seq = append_compaction_entry(mut entries, turn_reply3.clone(), entry_seq + 1, "", first_kept) - 1
-            { let tes = transcript_entries(turn_reply3.clone(), entry_seq + 1, "", last_entry_id(entries.clone()), if turn_reply3.routed_model.is_empty() { "${current.provider}/${current.id}" } else { turn_reply3.routed_model.clone() }, reply3.clone()); entry_seq += tes.len(); for te in tes { entries.push(move te.clone()) } }
+            journal_settle(ui, turn_reply3, mut entries, mut repl_revision, mut saved_count, mut repl_leaf, mut entry_seq)
             entry_seq = append_drafts(mut entries, turn_reply3.appended_entries.clone(), entry_seq, "", repl_models.clone())
             for de in turn_reply3.appended_entries { match de { .CustomMessage { text, blocks, .. } => history.push(move bloodpie.session.entry_message("user", text.clone(), blocks.clone(), "", "", false)), _ => {} } }
             save_repl_entries(repl_session_file, mut entries, mut repl_revision, mut saved_count, mut repl_leaf)
@@ -1634,6 +1632,8 @@ pub fn repl(models: Vec<bloodpie.ai.Model>, model: bloodpie.ai.Model, thinking: 
                     let _ = notifications.send(true)
                 }
                 record_selection(mut entries, repl_leaf, current, think_live, repl_virtual, now_ms())
+                // The run writes each message to the session file when it has finished.
+                journal_start(ui, true, repl_session_file, entries, repl_revision, saved_count, repl_leaf, expanded, "", history.len(), "${current.provider}/${current.id}", true, "", entry_seq)
                 let turn_reply2 = try {
                     let turn_cfg = bloodpie.config.load_settings(home)
                     let request = bloodpie.turn.Request {
@@ -1646,20 +1646,15 @@ pub fn repl(models: Vec<bloodpie.ai.Model>, model: bloodpie.ai.Model, thinking: 
                     bloodpie.turn.run(request, turn_cfg, current, sys_live, history,
                         mut mcp_clients, exts, only_tools_eff, repl_models, [], .Some(ui.share()), .None, .None)?
                 } catch {
-                    bloodpie.ai.ProviderError { message } => { std.sys.Stdio.eprintln("bloodpie: $message"); continue },
-                    std.sys.IoError { .. } => { std.sys.Stdio.eprintln("bloodpie: io error"); continue },
+                    bloodpie.ai.ProviderError { message } => { std.sys.Stdio.eprintln("bloodpie: $message"); journal_failed(ui, mut entries, mut repl_revision, mut saved_count, mut repl_leaf, mut entry_seq, mut history); continue },
+                    std.sys.IoError { .. } => { std.sys.Stdio.eprintln("bloodpie: io error"); journal_failed(ui, mut entries, mut repl_revision, mut saved_count, mut repl_leaf, mut entry_seq, mut history); continue },
                 }
                 let reply2 = turn_reply2.reply.clone()
                 if !turn_reply2.virtual_state.is_empty() { repl_vstate = turn_reply2.virtual_state.clone() }
-                let first_kept = if turn_reply2.compacted > 0 { first_kept_id(bloodpie.session.branch(entries, repl_leaf), history.len() - turn_reply2.compacted) } else { "" }
                 compact_history(mut history, turn_reply2.compacted, turn_reply2.summary, turn_reply2.compact_details, turn_reply2.tokens_before)
                 history.push(move bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text(expanded.clone())] })
                 if turn_reply2.transcript.is_empty() { history.push(move reply2.clone()) } else { for tm in turn_reply2.transcript { history.push(move tm.clone()) } }
-                { let patch = bloodpie.session.system_patch(bloodpie.session.branch(entries, repl_leaf), turn_reply2.system_final.clone(), turn_reply2.tools_json.clone()); if !patch.is_empty() { entry_seq += 1; entries.push(move bloodpie.session.Entry.Message { id: "$entry_seq", parent: last_entry_id(entries.clone()), role: "system", text: "", extra: patch }) } }
-                entry_seq += 1
-                entries.push(move bloodpie.session.Entry.Message { id: "$entry_seq", parent: last_entry_id(entries.clone()), role: "user", text: expanded.clone() })
-                entry_seq = append_compaction_entry(mut entries, turn_reply2.clone(), entry_seq + 1, "", first_kept) - 1
-            { let tes = transcript_entries(turn_reply2.clone(), entry_seq + 1, "", last_entry_id(entries.clone()), "${current.provider}/${current.id}", reply2.clone()); entry_seq += tes.len(); for te in tes { entries.push(move te.clone()) } }
+                journal_settle(ui, turn_reply2, mut entries, mut repl_revision, mut saved_count, mut repl_leaf, mut entry_seq)
                 entry_seq = append_drafts(mut entries, turn_reply2.appended_entries.clone(), entry_seq, "", repl_models.clone())
                 for de in turn_reply2.appended_entries { match de { .CustomMessage { text, blocks, .. } => history.push(move bloodpie.session.entry_message("user", text.clone(), blocks.clone(), "", "", false)), _ => {} } }
                 save_repl_entries(repl_session_file, mut entries, mut repl_revision, mut saved_count, mut repl_leaf)
@@ -1680,6 +1675,8 @@ pub fn repl(models: Vec<bloodpie.ai.Model>, model: bloodpie.ai.Model, thinking: 
             let _ = notifications.send(true)
         }
         record_selection(mut entries, repl_leaf, current, think_live, repl_virtual, now_ms())
+        // The run writes each message to the session file when it has finished.
+        journal_start(ui, true, repl_session_file, entries, repl_revision, saved_count, repl_leaf, line, "", history.len(), "${current.provider}/${current.id}", true, "", entry_seq)
         let turn_main = try {
             let turn_cfg = bloodpie.config.load_settings(home)
             let request = bloodpie.turn.Request {
@@ -1692,20 +1689,15 @@ pub fn repl(models: Vec<bloodpie.ai.Model>, model: bloodpie.ai.Model, thinking: 
             bloodpie.turn.run(request, turn_cfg, current, sys_live, history,
                 mut mcp_clients, exts, only_tools_eff, repl_models, [], .Some(ui.share()), .None, .None)?
         } catch {
-            bloodpie.ai.ProviderError { message } => { std.sys.Stdio.eprintln("bloodpie: $message"); continue },
-            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("bloodpie: io error"); continue },
+            bloodpie.ai.ProviderError { message } => { std.sys.Stdio.eprintln("bloodpie: $message"); journal_failed(ui, mut entries, mut repl_revision, mut saved_count, mut repl_leaf, mut entry_seq, mut history); continue },
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("bloodpie: io error"); journal_failed(ui, mut entries, mut repl_revision, mut saved_count, mut repl_leaf, mut entry_seq, mut history); continue },
         }
         let reply = turn_main.reply.clone()
         if !turn_main.virtual_state.is_empty() { repl_vstate = turn_main.virtual_state.clone() }
-        let first_kept = if turn_main.compacted > 0 { first_kept_id(bloodpie.session.branch(entries, repl_leaf), history.len() - turn_main.compacted) } else { "" }
         compact_history(mut history, turn_main.compacted, turn_main.summary, turn_main.compact_details, turn_main.tokens_before)
         history.push(move bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text(line.clone())] })
         if turn_main.transcript.is_empty() { history.push(move reply.clone()) } else { for tm in turn_main.transcript { history.push(move tm.clone()) } }
-        { let patch = bloodpie.session.system_patch(bloodpie.session.branch(entries, repl_leaf), turn_main.system_final.clone(), turn_main.tools_json.clone()); if !patch.is_empty() { entry_seq += 1; entries.push(move bloodpie.session.Entry.Message { id: "$entry_seq", parent: last_entry_id(entries.clone()), role: "system", text: "", extra: patch }) } }
-        entry_seq += 1
-        entries.push(move bloodpie.session.Entry.Message { id: "$entry_seq", parent: last_entry_id(entries.clone()), role: "user", text: line.clone() })
-        entry_seq = append_compaction_entry(mut entries, turn_main.clone(), entry_seq + 1, "", first_kept) - 1
-            { let tes = transcript_entries(turn_main.clone(), entry_seq + 1, "", last_entry_id(entries.clone()), "${current.provider}/${current.id}", reply.clone()); entry_seq += tes.len(); for te in tes { entries.push(move te.clone()) } }
+        journal_settle(ui, turn_main, mut entries, mut repl_revision, mut saved_count, mut repl_leaf, mut entry_seq)
         entry_seq = append_drafts(mut entries, turn_main.appended_entries.clone(), entry_seq, "", repl_models.clone())
         for de in turn_main.appended_entries { match de { .CustomMessage { text, blocks, .. } => history.push(move bloodpie.session.entry_message("user", text.clone(), blocks.clone(), "", "", false)), _ => {} } }
         save_repl_entries(repl_session_file, mut entries, mut repl_revision, mut saved_count, mut repl_leaf)

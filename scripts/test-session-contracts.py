@@ -151,7 +151,12 @@ class Contracts(unittest.TestCase):
                                            {'type': 'get_state'}, flags=('--session-dir', blocked))
         self.assertFalse(clone['success'])
         self.assertIn('save', clone['error'])
-        self.assertEqual(before['data'], after['data'])
+        # The first state may be read while the prompt is still being answered, so
+        # the comparison is of what a clone would change: which session this is.
+        def identity(state):
+            return {key: state['data'].get(key) for key in ('sessionFile', 'sessionId', 'sessionName')}
+        self.assertEqual(identity(before), identity(after))
+        self.assertEqual(after['data']['messageCount'], 2)
         self.assertFalse(list(self.home.rglob('*.jsonl')))
 
     def test_new_session_resets_identity(self):

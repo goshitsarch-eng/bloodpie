@@ -242,6 +242,202 @@ pub fn record_selection(mut entries: Vec<bloodpie.session.Entry>, leaf: str, mod
 /// For tests: a session with two branches, read back from the file text it
 /// is written as. Both branches continue from the first answer, and the newer
 /// one ends with a label on that answer.
+/// A turn being written into its session while it runs. The host hands the
+/// session to the run (`journal_begin`); the run adds each message when it has
+/// finished and saves the file (`journal_round`), so a process that stops
+/// loses nothing that had finished; then the host takes the session back
+/// (`journal_settle` after a run that ended, `journal_abandon` after one that
+/// failed).
+pub struct Journal {
+    /// The run saves to `path` as it goes. Off, the session is only carried.
+    on: bool = false,
+    path: str = "",
+    entries: Vec<bloodpie.session.Entry> = [],
+    revision: str = "",
+    saved: u64 = 0,
+    leaf: str = "",
+    /// How many entries the session had, and its leaf, when the turn began.
+    base: u64 = 0,
+    base_leaf: str = "",
+    prompt: str = "",
+    /// The prompt's content blocks when it is more than text (images).
+    blocks: str = "",
+    /// How many messages the model was sent before the prompt.
+    context_len: u64 = 0,
+    model_key: str = "",
+    /// Ids are `prefix` and the number after `seq`; when not `numbered` an id is the entry's position.
+    numbered: bool = false,
+    prefix: str = "",
+    seq: u64 = 0,
+    /// A summary made before the first request goes before the prompt (print
+    /// mode and the terminal app); otherwise it follows the prompt, as in Pi.
+    compaction_first: bool = false,
+    /// What of the turn `entries` holds already.
+    head: bool = false,
+    compacted: bool = false,
+    messages: u64 = 0,
+    user_id: str = "",
+    head_system: str = "",
+    head_tools: str = "",
+}
+
+fn journal_id(mut j: Journal) -> str {
+    if !j.numbered { return "${j.entries.len()}" }
+    j.seq += 1
+    "${j.prefix}${j.seq}"
+}
+
+/// `earlier` is the details of the summary before this one, whose file lists it carries on.
+fn journal_compaction(mut j: Journal, turn: bloodpie.agent.Turn, first_kept: str, earlier: str) needs { std.sys.Clock } {
+    let id = journal_id(mut j)
+    let parent = last_entry_id(j.entries)
+    let made = bloodpie.session.Entry.Compaction { id, parent, summary: turn.summary.clone(), first_kept: first_kept.clone(), tokens_before: turn.tokens_before, system_extra: bloodpie.session.compaction_system_json(turn.system_final, turn.tools_json, now_ms()), usage_input: turn.compact_input, usage_output: turn.compact_output, details: bloodpie.agent.merge_file_ops_json(turn.compact_details, earlier) }
+    j.entries.push(move made)
+    j.compacted = true
+}
+
+fn journal_system(mut j: Journal, patch: str) {
+    if patch.is_empty() { return }
+    let id = journal_id(mut j)
+    let parent = last_entry_id(j.entries)
+    let made = bloodpie.session.Entry.Message { id, parent, role: "system", text: "", extra: patch.clone() }
+    j.entries.push(move made)
+}
+
+/// Adds to `j.entries` what the turn has produced and is not there yet: first
+/// the prompt, with a change of the system prompt or a summary before it, then
+/// each finished message in order. `done` marks the end of the run, where a
+/// turn without a transcript still gets its reply and a system prompt that
+/// changed during the run is recorded.
+pub fn journal_advance(mut j: Journal, turn: bloodpie.agent.Turn, done: bool) needs { std.sys.Clock } {
+    // Checkpoints point back into the branch the turn started from.
+    let prior = bloodpie.session.branch(j.entries.slice(0, j.base), j.base_leaf)
+    if !j.head {
+        let early = j.compaction_first && turn.compacted > 0
+        if early {
+            let kept = first_kept_id(prior, j.context_len - turn.compacted)
+            journal_compaction(mut j, turn, kept, bloodpie.session.latest_compaction_details(prior))
+        }
+        if !early { journal_system(mut j, bloodpie.session.system_patch(prior, turn.system_final, turn.tools_json)) }
+        let id = journal_id(mut j)
+        let parent = last_entry_id(j.entries)
+        j.user_id = id.clone()
+        let asked = bloodpie.session.Entry.Message { id, parent, role: "user", text: j.prompt.clone(), blocks: j.blocks.clone() }
+        j.entries.push(move asked)
+        j.head = true
+        j.head_system = turn.system_final.clone()
+        j.head_tools = turn.tools_json.clone()
+    }
+    if turn.compacted > 0 && !j.compacted {
+        // Nothing kept from before the turn: the summary stands for all of it,
+        // and the context goes on from the prompt.
+        let kept = first_kept_id(prior, j.context_len - turn.compacted)
+        let from = if kept.is_empty() { j.user_id.clone() } else { kept }
+        let earlier = bloodpie.session.latest_compaction_details(j.entries)
+        journal_compaction(mut j, turn, from, earlier)
+    }
+    let fresh = if j.messages < turn.transcript.len() { turn.transcript.slice(j.messages, turn.transcript.len()) } else { [] }
+    if !fresh.is_empty() || (done && turn.transcript.is_empty() && j.messages == 0) {
+        let first = if j.numbered { j.seq + 1 } else { j.entries.len() }
+        let key = if turn.routed_model.is_empty() { j.model_key.clone() } else { turn.routed_model.clone() }
+        let made = transcript_entries(bloodpie.agent.Turn { reply: turn.reply.clone(), transcript: fresh }, first, if j.numbered { j.prefix.clone() } else { "" }, last_entry_id(j.entries), key, turn.reply)
+        if j.numbered { j.seq += made.len() }
+        for e in made { j.entries.push(move e.clone()) }
+    }
+    j.messages = turn.transcript.len()
+    if done && (j.head_system != turn.system_final || j.head_tools != turn.tools_json) {
+        let patch = bloodpie.session.system_patch(bloodpie.session.branch(j.entries, j.leaf), turn.system_final, turn.tools_json)
+        journal_system(mut j, patch)
+    }
+}
+
+/// Hands a session to the run that is about to start. `on` lets the run save
+/// to `path` as it goes. Line mode and RPC number their ids (`numbered`, after
+/// `seq`, behind `prefix`); print mode and the terminal app use positions.
+pub fn journal_start(ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>, on: bool, path: str, entries: Vec<bloodpie.session.Entry>, revision: str, saved: u64, leaf: str, prompt: str, blocks: str, context_len: u64, model_key: str, numbered: bool = false, prefix: str = "", seq: u64 = 0) {
+    journal_begin(ui, Journal { on: on && !path.is_empty(), path: path.clone(), entries: entries.clone(), revision: revision.clone(), saved, leaf: leaf.clone(), prompt: prompt.clone(), blocks: blocks.clone(), context_len, model_key: model_key.clone(), numbered, prefix: prefix.clone(), seq, compaction_first: !numbered })
+}
+
+/// Hands the session to the run that is about to start.
+pub fn journal_begin(ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>, start: Journal) {
+    let j = start.clone()
+    j.base = j.entries.len()
+    j.base_leaf = j.leaf.clone()
+    std.sync.Shared.with_mutex<bloodpie.codemode.UiState, ()>(ui, { mut u => u.journal = j.clone() })
+}
+
+/// True while a run writes its turn into the session file as it goes.
+pub fn journal_on(ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) -> bool {
+    std.sync.Shared.with_mutex<bloodpie.codemode.UiState, bool>(ui, { mut u => u.journal.on })
+}
+
+/// The run calls this when something has finished: what the turn has produced
+/// so far goes into the session file. A save that fails is left to the save
+/// at the end of the turn, which reports it.
+pub fn journal_round(ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>, turn: bloodpie.agent.Turn) needs { std.sys.Fs, std.sys.Clock } {
+    let j = std.sync.Shared.with_mutex<bloodpie.codemode.UiState, Journal>(ui, { mut u => u.journal.clone() })
+    if !j.on { return }
+    journal_advance(mut j, turn, false)
+    let entries = j.entries.clone()
+    let revision = j.revision.clone()
+    let saved = j.saved
+    let leaf = j.leaf.clone()
+    if write_entries(j.path, mut entries, mut revision, mut saved, mut leaf) {
+        j.entries = entries
+        j.revision = revision
+        j.saved = saved
+        j.leaf = leaf
+    } else {
+        j.on = false
+    }
+    std.sync.Shared.with_mutex<bloodpie.codemode.UiState, ()>(ui, { mut u => u.journal = j.clone() })
+}
+
+/// Takes the session back from the run.
+pub fn journal_take(ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) -> Journal {
+    std.sync.Shared.with_mutex<bloodpie.codemode.UiState, Journal>(ui, { mut u =>
+        let held = u.journal.clone()
+        u.journal = Journal { on: false }
+        held
+    })
+}
+
+/// After a run that ended: the session with every message of the turn, those
+/// the run had written already and those it had not. `seq` is the last number
+/// used for an id.
+pub fn journal_settle(ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>, turn: bloodpie.agent.Turn, mut entries: Vec<bloodpie.session.Entry>, mut revision: str, mut saved: u64, mut leaf: str, mut seq: u64) needs { std.sys.Clock } {
+    let j = journal_take(ui)
+    journal_advance(mut j, turn, true)
+    journal_hand_back(j, mut entries, mut revision, mut saved, mut leaf, mut seq)
+}
+
+/// After a run that failed: what it had written stays in the session, as in
+/// Pi. True when the session holds something of the turn, so the host's
+/// context has to be read from it again.
+pub fn journal_abandon(ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>, mut entries: Vec<bloodpie.session.Entry>, mut revision: str, mut saved: u64, mut leaf: str, mut seq: u64) -> bool {
+    let j = journal_take(ui)
+    journal_hand_back(j, mut entries, mut revision, mut saved, mut leaf, mut seq)
+    j.head
+}
+
+/// After a run that failed, for a host that keeps the context in memory: the
+/// session keeps what the run had written, and the context is read from it again.
+pub fn journal_failed(ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>, mut entries: Vec<bloodpie.session.Entry>, mut revision: str, mut saved: u64, mut leaf: str, mut seq: u64, mut history: Vec<bloodpie.ai.Message>) {
+    if !journal_abandon(ui, mut entries, mut revision, mut saved, mut leaf, mut seq) { return }
+    let kept = resume_context(entries, leaf).0
+    history.clear()
+    for m in kept { history.push(move m.clone()) }
+}
+
+fn journal_hand_back(j: Journal, mut entries: Vec<bloodpie.session.Entry>, mut revision: str, mut saved: u64, mut leaf: str, mut seq: u64) {
+    entries.clear()
+    for e in j.entries { entries.push(move e.clone()) }
+    revision = j.revision.clone()
+    saved = j.saved
+    leaf = j.leaf.clone()
+    seq = j.seq
+}
+
 priv fn two_branches() -> Vec<bloodpie.session.Entry> fails { std.sys.IoError, std.Malformed } {
     let written: Vec<bloodpie.session.Entry> = [
         bloodpie.session.Entry.Header { id: "0196a3f2-0000-7000-8000-000000000001", cwd: "/work", timestamp: 1767225600000 },
@@ -262,6 +458,191 @@ priv fn context_text(entries: Vec<bloodpie.session.Entry>, leaf: str) -> str {
     let parts: Vec<str> = []
     for m in resume_context(entries, leaf).0 { parts.push(move bloodpie.ai.message_text(m.clone())) }
     std.text.join(parts, " | ")
+}
+
+priv fn asks_read() -> bloodpie.ai.Message {
+    bloodpie.ai.Message { role: .Assistant, content: [bloodpie.ai.Content.ToolCall { id: "c1", name: "read", arguments: "{\"path\":\"/a.txt\"}" }], stop: .ToolUse }
+}
+
+priv fn read_result() -> bloodpie.ai.Message {
+    bloodpie.ai.Message { role: .ToolResult, content: [bloodpie.ai.Content.Text("file body")], tool_call_id: "c1", tool_name: "read" }
+}
+
+priv fn says(text: str) -> bloodpie.ai.Message {
+    bloodpie.ai.Message { role: .Assistant, content: [bloodpie.ai.Content.Text(text.clone())] }
+}
+
+priv fn on_file(path: str) -> Vec<bloodpie.session.Entry> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    bloodpie.session.decode_for_update(bloodpie.session.snapshot(path, false)?, path)?
+}
+
+test "a run that stops keeps on file every message that had finished" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.SystemEnv } {
+        let path = "/sessions/run.jsonl"
+        let ui = bloodpie.codemode.ui_new("")
+        defer std.sync.Shared.release_mutex(move ui)
+        let start: Vec<bloodpie.session.Entry> = [bloodpie.session.Entry.Header { id: "s1", cwd: "/work", timestamp: 1767225600000 }]
+        journal_start(ui, true, path, start, "", 0, "", "read the file", "", 0, "faux/faux-1")
+        assert journal_on(ui)
+        // Before the first request: the prompt is on file.
+        journal_round(ui, bloodpie.agent.Turn { reply: says(""), system_final: "sys" })
+        let asked = on_file(path)?
+        assert context_text(asked.clone(), "") == "read the file"
+        // The answer is on file before its tool runs.
+        journal_round(ui, bloodpie.agent.Turn { reply: asks_read(), transcript: [asks_read()], system_final: "sys" })
+        let answered = on_file(path)?
+        assert answered.len() == asked.len() + 1
+        // And the tool's result when it has run.
+        journal_round(ui, bloodpie.agent.Turn { reply: asks_read(), transcript: [asks_read(), read_result()], system_final: "sys" })
+        // The process stops here. Nobody takes the session back, and the file has all of it.
+        let kept = on_file(path)?
+        assert kept.len() == asked.len() + 2
+        let sent = resume_context(kept.clone()).0
+        assert sent.len() == 3
+        assert bloodpie.ai.message_text(sent[0].clone()) == "read the file"
+        assert sent[1].role is .Assistant && sent[2].role is .ToolResult
+        assert bloodpie.ai.message_text(sent[2].clone()) == "file body"
+        // Each entry hangs off the one before it: one branch, nothing merged.
+        assert !bloodpie.session.has_branches(kept.clone())
+        let parents = bloodpie.session.parent_indexes(kept.clone())
+        for i in 2..kept.len() { assert parents[i] == i - 1 }
+    }
+}
+
+test "a turn written as it runs leaves the same file as one written at its end" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.SystemEnv, bloodpie.ai.NoDeltas } {
+        let start: Vec<bloodpie.session.Entry> = [bloodpie.session.Entry.Header { id: "s1", cwd: "/work", timestamp: 1767225600000 }]
+        let whole = bloodpie.agent.Turn { reply: says("done"), transcript: [asks_read(), read_result(), says("done")], system_final: "sys" }
+        // Written at its end, as before.
+        let at_end = start.clone()
+        append_turn(mut at_end, whole, "read the file", 0, "faux/faux-1", "", [])
+        let rev_end = ""
+        let saved_end: u64 = 0
+        let leaf_end = ""
+        assert write_entries("/end/s.jsonl", mut at_end, mut rev_end, mut saved_end, mut leaf_end)
+        // Written as it runs, in four saves.
+        let ui = bloodpie.codemode.ui_new("")
+        defer std.sync.Shared.release_mutex(move ui)
+        journal_start(ui, true, "/live/s.jsonl", start, "", 0, "", "read the file", "", 0, "faux/faux-1")
+        journal_round(ui, bloodpie.agent.Turn { reply: says(""), system_final: "sys" })
+        journal_round(ui, bloodpie.agent.Turn { reply: asks_read(), transcript: [asks_read()], system_final: "sys" })
+        journal_round(ui, bloodpie.agent.Turn { reply: asks_read(), transcript: [asks_read(), read_result()], system_final: "sys" })
+        let live = start.clone()
+        let rev_live = ""
+        let saved_live: u64 = 0
+        let leaf_live = ""
+        let seq: u64 = 0
+        journal_settle(ui, whole, mut live, mut rev_live, mut saved_live, mut leaf_live, mut seq)
+        assert saved_live == live.len() - 1
+        assert write_entries("/live/s.jsonl", mut live, mut rev_live, mut saved_live, mut leaf_live)
+        assert bloodpie.session.snapshot("/live/s.jsonl", false)? == bloodpie.session.snapshot("/end/s.jsonl", false)?
+        assert !journal_on(ui)
+    }
+}
+
+test "a run that fails keeps what it had written, and the context follows the file" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.SystemEnv } {
+        let path = "/sessions/failed.jsonl"
+        let ui = bloodpie.codemode.ui_new("")
+        defer std.sync.Shared.release_mutex(move ui)
+        let entries: Vec<bloodpie.session.Entry> = [bloodpie.session.Entry.Header { id: "s1", cwd: "/work", timestamp: 1767225600000 }]
+        let revision = ""
+        let saved: u64 = 0
+        let leaf = ""
+        let seq: u64 = 4
+        let history: Vec<bloodpie.ai.Message> = []
+        // Line mode and RPC number their ids.
+        journal_start(ui, true, path, entries, revision, saved, leaf, "read the file", "", 0, "faux/faux-1", true, "e", seq)
+        journal_round(ui, bloodpie.agent.Turn { reply: says("") })
+        journal_round(ui, bloodpie.agent.Turn { reply: asks_read(), transcript: [asks_read(), read_result()] })
+        // The next request fails: the host takes the session back as the run left it.
+        journal_failed(ui, mut entries, mut revision, mut saved, mut leaf, mut seq, mut history)
+        assert !journal_on(ui)
+        assert history.len() == 3 && bloodpie.ai.message_text(history[0].clone()) == "read the file"
+        assert saved == entries.len() && revision == bloodpie.session.snapshot(path, false)?
+        assert seq > 4 && bloodpie.session.entry_id(entries[entries.len() - 1].clone()) == "e$seq"
+        // The session goes on from there, in the same file.
+        journal_start(ui, true, path, entries, revision, saved, leaf, "again", "", history.len(), "faux/faux-1", true, "e", seq)
+        journal_settle(ui, bloodpie.agent.Turn { reply: says("ok") }, mut entries, mut revision, mut saved, mut leaf, mut seq)
+        assert write_entries(path, mut entries, mut revision, mut saved, mut leaf)
+        assert context_text(on_file(path)?, "") == "read the file |  | file body | again | ok"
+        // A run that fails before anything was written leaves the session as it was.
+        let before = entries.len()
+        journal_start(ui, false, path, entries, revision, saved, leaf, "never sent", "", history.len(), "faux/faux-1", true, "e", seq)
+        journal_failed(ui, mut entries, mut revision, mut saved, mut leaf, mut seq, mut history)
+        assert entries.len() == before && history.len() == 3
+    }
+}
+
+test "a summary made after the prompt was written keeps the turn in context" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.SystemEnv } {
+        let path = "/sessions/long.jsonl"
+        let ui = bloodpie.codemode.ui_new("")
+        defer std.sync.Shared.release_mutex(move ui)
+        let entries: Vec<bloodpie.session.Entry> = [
+            bloodpie.session.Entry.Header { id: "s1", cwd: "/work", timestamp: 1767225600000 },
+            bloodpie.session.Entry.Message { id: "1", parent: "s1", role: "user", text: "old question" },
+            bloodpie.session.Entry.Message { id: "2", parent: "1", role: "assistant", text: "old answer" },
+        ]
+        let revision = ""
+        let saved: u64 = 0
+        let leaf = ""
+        assert write_entries(path, mut entries, mut revision, mut saved, mut leaf)
+        journal_start(ui, true, path, entries, revision, saved, leaf, "new question", "", 2, "faux/faux-1", true, "", 2)
+        journal_round(ui, bloodpie.agent.Turn { reply: says("") })
+        journal_round(ui, bloodpie.agent.Turn { reply: asks_read(), transcript: [asks_read(), read_result()] })
+        // The provider then reports the context as too long, and everything before the turn is summarised.
+        journal_round(ui, bloodpie.agent.Turn { reply: asks_read(), compacted: 2, summary: "gist of the old exchange", transcript: [asks_read(), read_result()], tokens_before: 100 })
+        let kept = on_file(path)?
+        let sent = resume_context(kept.clone()).0
+        assert sent.len() == 4
+        assert sent[0].is_compaction && bloodpie.ai.message_text(sent[0].clone()).contains("gist of the old exchange")
+        assert bloodpie.ai.message_text(sent[1].clone()) == "new question"
+        assert sent[2].role is .Assistant && sent[3].role is .ToolResult
+        // The summary is written once, however many rounds follow.
+        journal_round(ui, bloodpie.agent.Turn { reply: says("done"), compacted: 2, summary: "gist of the old exchange", transcript: [asks_read(), read_result(), says("done")], tokens_before: 100 })
+        assert on_file(path)?.len() == kept.len() + 1
+        // A summary made before the first request stays before the prompt in print mode and the terminal app.
+        let ahead = Journal { entries: entries.clone(), base: entries.len(), prompt: "new question", context_len: 2, model_key: "faux/faux-1", compaction_first: true }
+        journal_advance(mut ahead, bloodpie.agent.Turn { reply: says("done"), compacted: 2, summary: "gist", tokens_before: 100 }, true)
+        assert ahead.entries.len() == entries.len() + 3
+        assert bloodpie.session.entry_kind(ahead.entries[entries.len()].clone()) == "compaction"
+        assert context_text(ahead.entries.clone(), "").ends_with("new question | done")
+    }
+}
+
+test "while a tool runs the session file already holds the prompt and the answer" {
+    provide { bloodpie.ai.Faux, bloodpie.ai.NoDeltas, std.sys.MemFs, std.sys.Process.Test, std.sys.Dns.Memory, std.sys.Poll.Test, std.sys.TlsRoots.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) , std.sys.SystemEnv, std.sys.SystemStdio, bloodpie.ai.FauxClassifier, bloodpie.ai.FauxImageGen } {
+        let path = "/sessions/live.jsonl"
+        let prompt = "tool:read /sessions/live.jsonl"
+        let ui = bloodpie.codemode.ui_new("")
+        defer std.sync.Shared.release_mutex(move ui)
+        let entries: Vec<bloodpie.session.Entry> = [bloodpie.session.Entry.Header { id: "s1", cwd: "/work", timestamp: 1767225600000 }]
+        let revision = ""
+        let saved: u64 = 0
+        let leaf = ""
+        let seq: u64 = 0
+        journal_start(ui, true, path, entries, revision, saved, leaf, prompt, "", 0, "faux/faux-1")
+        let model = bloodpie.ai.Model { id: "faux-1", name: "Faux", provider: "faux", api: .PiMessages }
+        let pool = bloodpie.mcp.Pool.empty()
+        defer bloodpie.mcp.Pool.close(move pool)
+        // The model asks to read the session file itself, so its answer shows what
+        // the file held while the run was still going.
+        let turn = bloodpie.agent.run_hosted_traced(model, "sys", [], prompt, .Off, ".", mut pool, "", [], .None, .None,
+            "sh", [], true, 16384, 20000, "one-at-a-time", "", false, .Some(ui.share()))?
+        let seen = bloodpie.ai.message_text(turn.reply.clone())
+        assert seen.starts_with("tool-result: ")
+        assert seen.contains("\"role\":\"user\"") && seen.contains(prompt)
+        assert seen.contains("\"role\":\"assistant\"") && seen.contains("\"type\":\"toolCall\"")
+        // The file had no result yet when the tool read it.
+        assert !seen.contains("\"role\":\"toolResult\"")
+        journal_settle(ui, turn, mut entries, mut revision, mut saved, mut leaf, mut seq)
+        // The run wrote every message itself, the last answer too: nothing of it is left for the end of the turn.
+        assert saved == entries.len() && revision == bloodpie.session.snapshot(path, false)?
+        assert write_entries(path, mut entries, mut revision, mut saved, mut leaf)
+        let sent = resume_context(on_file(path)?).0
+        assert sent.len() == 4 && sent[2].role is .ToolResult && sent[3].role is .Assistant
+    }
 }
 
 test "resuming a session with two branches sends only the current branch" {

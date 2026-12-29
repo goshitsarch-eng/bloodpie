@@ -22,6 +22,8 @@ pub enum Msg {
     Footer { text: str },
     EditorText { text: str },
     Saved { file: str, revision: str },
+    /// A run that failed left its prompt and what it had finished in the file.
+    Kept { file: str, revision: str },
     SaveFailed,
     /// How long the worker has been on its job.
     Tick { ms: u64 },
@@ -1989,6 +1991,17 @@ fn on(mut s: State, move msg: Msg) -> tui.Action {
             if s.session_file == file { s.revision = revision; s.leaf = "" }
             .Redraw
         },
+        .Kept { file, revision } => {
+            // The conversation goes on from what the file holds, as in Pi: the
+            // prompt and every message the run had finished.
+            if s.session_file == file {
+                s.unsaved = false
+                s.revision = revision
+                s.leaf = ""
+                if records_on_disk(s.session_file, s.revision, false) is .Some(entries) { s.history = bloodpie.cli.resume_context(entries).0 }
+            }
+            .None
+        },
         .Navigated { summary, revision, editor_text } => {
             s.revision = revision
             s.pending_nav_entries.clear()
@@ -2359,6 +2372,10 @@ fn worker(work: std.sync.Channel<Work>, inbox: std.sync.Shared<std.sync.Mutex<st
                 }
                 let tok = cancel.token()
                 let problem = "Provider returned no response"
+                // The run writes each message to the session file when it has finished,
+                // so a terminal that closes or a process that stops loses none of them.
+                let journaled = begin_journal(ui, session_file, revision, unsaved, leaf, prompt, history, model, thinking, route_catalog, workspace)
+                let was = revision.clone()
                 let reply_turn: Option<bloodpie.agent.Turn> = provide { ChannelDeltas(inbox, waker) , std.sys.SystemStdio } {
                     try {
                         let request = bloodpie.turn.Request {
@@ -2377,6 +2394,16 @@ fn worker(work: std.sync.Channel<Work>, inbox: std.sync.Shared<std.sync.Mutex<st
                     }
                 }
                 let reply: Option<bloodpie.ai.Message> = match reply_turn { .Some(tn) => .Some(tn.reply.clone()), .None => .None }
+                if journaled && reply_turn is .None {
+                    // What the run had finished stays in the session file, and the conversation goes on from it.
+                    let live: Vec<bloodpie.session.Entry> = []
+                    let live_saved: u64 = 0
+                    let live_leaf = ""
+                    let unnumbered: u64 = 0
+                    if bloodpie.cli.journal_abandon(ui, mut live, mut revision, mut live_saved, mut live_leaf, mut unnumbered) && revision != was {
+                        send_msg(inbox, move Msg.Kept { file: session_file.clone(), revision: revision.clone() })
+                    }
+                }
                 if reply is .Some(r2) {
                     if worker_settings.show_cache_miss_notices && r2.stop != .Aborted {
                         if bloodpie.session.detect_cache_miss(entries_of_history(history, ""), r2.usage.input, r2.usage.cache_read, r2.usage.cache_write, "${model.provider}/${model.id}", bloodpie.cli.now_ms(), "") is .Some(miss) {
@@ -2392,7 +2419,15 @@ fn worker(work: std.sync.Channel<Work>, inbox: std.sync.Shared<std.sync.Mutex<st
                         let context_len = history.len()
                         archive_prefix(mut archive, history, tn.compacted)
                         finish_turn(mut history, prompt, tn)
-                        let kept_on_disk = match records_on_disk(session_file, revision, unsaved) {
+                        let kept_on_disk = if journaled {
+                            let live: Vec<bloodpie.session.Entry> = []
+                            let live_saved: u64 = 0
+                            let live_leaf = ""
+                            let unnumbered: u64 = 0
+                            bloodpie.cli.journal_settle(ui, tn, mut live, mut revision, mut live_saved, mut live_leaf, mut unnumbered)
+                            bloodpie.cli.turn_tail(mut live, tn, virtual_state, route_catalog)
+                            extend_session(session_file, mut live, live_saved, session_name, mut revision, live_leaf)
+                        } else { match records_on_disk(session_file, revision, unsaved) {
                             .Some(records) => {
                                 let had = records.len()
                                 // The branch may record another level or a virtual model than the turn ran with (Pi).
@@ -2401,7 +2436,7 @@ fn worker(work: std.sync.Channel<Work>, inbox: std.sync.Shared<std.sync.Mutex<st
                                 extend_session(session_file, mut records, had, session_name, mut revision, leaf.clone())
                             },
                             .None => persist_history(workspace, home, agent_root, session_file, mut revision, session_name, history, if tn.virtual_state.is_empty() { virtual_state.clone() } else { tn.virtual_state.clone() }, bloodpie.session.system_fragment(tn.system_final, tn.tools_json), tn.appended_entries, archive, .Some(model.clone()), thinking, leaf.clone()),
-                        }
+                        } }
                         if !kept_on_disk {
                             send_msg(inbox, move Msg.SaveFailed)
                         } else { send_msg(inbox, move Msg.Saved { file: session_file.clone(), revision }) }
@@ -2455,6 +2490,31 @@ fn record_of(m: bloodpie.ai.Message, id: str, parent: str, next: str) -> bloodpi
 
 /// The records of a session already on disk, to add to. None when the file is
 /// not yet written, or a save has failed and only a whole rewrite is complete.
+/// Hands the session to the run, which then writes each message to the file
+/// when it has finished. False when the file cannot be extended as it stands
+/// (a save failed before, or a conversation that is not on file yet): that
+/// turn is saved at its end.
+fn begin_journal(ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>, file: str, revision: str, unsaved: bool, leaf: str, prompt: str, history: Vec<bloodpie.ai.Message>, model: bloodpie.ai.Model, thinking: bloodpie.ai.ThinkingLevel, catalog: Vec<bloodpie.ai.Model>, workspace: str) -> bool needs { std.sys.Clock } {
+    if file.is_empty() || unsaved { return false }
+    let key = "${model.provider}/${model.id}"
+    if records_on_disk(file, revision, unsaved) is .Some(records) {
+        let live = records.clone()
+        let had = live.len()
+        // The branch may record another level or a virtual model than the turn runs with (Pi).
+        bloodpie.cli.record_selection(mut live, leaf, model, thinking, bloodpie.cli.virtual_model_keys(catalog), bloodpie.cli.now_ms())
+        bloodpie.cli.journal_start(ui, true, file, live, revision, had, leaf, prompt, "", history.len(), key)
+        return true
+    }
+    if !revision.is_empty() || !history.is_empty() { return false }
+    // A new session: its file starts with the header and the model and thinking level.
+    let head = header_for(file, revision, workspace)
+    let selection: Vec<bloodpie.session.Entry> = []
+    bloodpie.cli.push_selection(mut selection, model, thinking, bloodpie.cli.now_ms())
+    let fresh = entries_of_history([], "", "", "", [], [], head.0, head.1, head.2, head.3, selection)
+    bloodpie.cli.journal_start(ui, true, file, fresh, "", 0, leaf, prompt, "", 0, key)
+    true
+}
+
 fn records_on_disk(file: str, written: str, unsaved: bool) -> Option<Vec<bloodpie.session.Entry>> {
     if written.is_empty() || unsaved { return .None }
     let parsed: Option<Vec<bloodpie.session.Entry>> = try bloodpie.session.decode_for_update(written, file)
