@@ -19,11 +19,32 @@ const MAX_ARG_BYTES_TOTAL: u64 = 32768
 /// Bytes of a command's output a script receives (Pi `STRUCTURED_OUTPUT_MAX_BYTES`).
 const MAX_BASH_OUTPUT: u64 = 1048576
 
+/// Output one script may produce with `text()`, `image()`, `print()` and
+/// `console.*`: characters of text and image data, and calls (Pi
+/// `MAX_OUTPUT_CHARS`, `MAX_OUTPUT_ITEMS`). Past either the script fails.
+const MAX_OUTPUT_CHARS: u64 = 16777216
+const MAX_OUTPUT_ITEMS: u64 = 100000
+const OUTPUT_LIMIT: str = "script output exceeded the limit of 16777216 characters or 100000 text(), image(), and console calls. Print a summary instead, or write large data to a file with a tool."
+
+/// Tokens of output a script's result may hold unless its options line says
+/// otherwise, and the characters one token stands for (Pi).
+const DEFAULT_MAX_OUTPUT_TOKENS: u64 = 10000
+const CHARS_PER_TOKEN: u64 = 4
+
+/// What a script may use of the sandbox: Lua steps, and bytes of memory (Pi:
+/// 256 MB). A script in a loop of its own, calling nothing, can only be
+/// stopped by the step limit: the interpreter cannot be interrupted.
+const SCRIPT_STEPS: u64 = 100_000_000
+const SCRIPT_MEMORY: u64 = 268_435_456
+
+const OPTIONS_FIELDS: str = "`max_output_tokens` and `timeout_ms`"
+const IMAGE_EXPECTS: str = "image expects a non-empty image URL string, an object with image_url, or an image block { type: \"image\", data, mimeType }"
+
 /// Lua run before a script. It takes the host functions into locals and
 /// clears their globals, so a script sees only the documented names.
 const SCRIPT_PRELUDE: str = r##"
-local host_tools, host_call, host_text = __cm_tools, __cm_call, __cm_text
-__cm_tools, __cm_call, __cm_text = nil, nil, nil
+local host_tools, host_call, host_text, host_console, host_print, host_image, host_exit = __cm_tools, __cm_call, __cm_text, __cm_console, __cm_print, __cm_image, __cm_exit
+__cm_tools, __cm_call, __cm_text, __cm_console, __cm_print, __cm_image, __cm_exit = nil, nil, nil, nil, nil, nil, nil
 
 local function comparable(name)
   return (string.gsub(string.lower(name), "[^a-z0-9]", ""))
@@ -157,12 +178,19 @@ end
 tools = guard(members, "tools", names, tools_hint(), namespace_of)
 ALL_TOOLS = all
 function text(value) host_text(value) end
+function image(value) host_image(value) end
+function exit() host_exit() end
+function print(...) host_print(...) end
+console = {}
+for _, level in ipairs({ "log", "info", "warn", "error", "debug" }) do
+  console[level] = function(...) host_console(...) end
+end
 models = { classifiers = models_classifiers, classify = models_classify, images = models_images, generateImages = models_generate_images }
 "##
 
 /// The host functions of a script run, each a global until the prelude takes it.
 priv fn script_fns() -> Vec<str> {
-    ["__cm_tools", "__cm_call", "__cm_text", "store", "load", "image", "models_classifiers", "models_classify", "models_images", "models_generate_images"]
+    ["__cm_tools", "__cm_call", "__cm_text", "__cm_console", "__cm_print", "__cm_image", "__cm_exit", "store", "load", "models_classifiers", "models_classify", "models_images", "models_generate_images"]
 }
 
 /// Makes `vm` the sandbox of a model-written script.
@@ -178,11 +206,14 @@ pub fn tool_identifier(name: str) -> str {
     let out = ""
     for i in 0..name.len() {
         let b = name.byte(i)
-        // One `_` for a whole non-ASCII character.
-        if b >= 128 && b < 192 { continue }
-        let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
-        let digit = b >= '0' && b <= '9'
-        if letter || (digit && !out.is_empty()) { out.push_byte(b) } else { out.push("_") }
+        if b < 128 {
+            let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+            let digit = b >= '0' && b <= '9'
+            if letter || (digit && !out.is_empty()) { out.push_byte(b) } else { out.push("_") }
+        } else if b >= 192 {
+            // One `_` for a whole character outside ASCII: its first byte.
+            out.push("_")
+        }
     }
     if out.is_empty() { "_" } else { out }
 }
@@ -447,8 +478,126 @@ priv fn tools_value(bridge: std.sync.Shared<std.sync.Mutex<ToolBridge>>) -> lua.
     list(move rows)
 }
 
+/// A value as `text()`, `print()` and `console.log()` show it: a string as
+/// it is, a table as JSON, and what has no JSON form by its type.
+priv fn show(v: lua.Value) -> str {
+    match v {
+        .Nil => "nil",
+        .Bool(b) => if b { "true" } else { "false" },
+        .Num(n) => {
+            if std.f64.is_nan(n) { return "nan" }
+            if !std.f64.is_finite(n) { return if n > 0.0 { "inf" } else { "-inf" } }
+            let out = ""
+            push_number(mut out, n)
+            out
+        },
+        .Str(bytes) => std.text.from_utf8_lossy(bytes),
+        .Function => "function",
+        .Table(_) => json_of(v) ?? "table",
+    }
+}
+
+/// Adds one item to the script's output: `size` characters of `kind`
+/// ("text", "console" or "image"). Past the output limits the script fails,
+/// and catching the error does not resume it.
+priv fn emit(bridge: std.sync.Shared<std.sync.Mutex<ToolBridge>>, kind: str, text: str, size: u64) fails { lua.Error } {
+    let over = false
+    std.sync.Shared.with_mutex<ToolBridge, ()>(bridge, { mut b =>
+        if b.out_chars + size > MAX_OUTPUT_CHARS || b.items.len() >= MAX_OUTPUT_ITEMS {
+            b.stop = "output"
+            over = true
+        } else {
+            b.out_chars += size
+            b.items.push(move (kind.clone(), text.clone()))
+        }
+    })
+    if over { fail lua.Error { kind: .Limit, message: OUTPUT_LIMIT } }
+}
+
+/// One line of console output: the values as `show` gives them, joined by `sep`.
+priv fn emit_line(bridge: std.sync.Shared<std.sync.Mutex<ToolBridge>>, values: Vec<lua.Value>, sep: str) fails { lua.Error } {
+    let parts: Vec<str> = []
+    for v in values { parts.push(move show(v)) }
+    let line = std.text.join(parts, sep)
+    emit(bridge, "console", line, line.char_count())?
+}
+
+/// The data URL of what `image()` was given: a URL string, a table with
+/// `image_url`, or an image block `{ type = "image", data, mimeType }`.
+priv fn image_url(v: lua.Value) -> str fails { lua.Error } {
+    if v is .Str(_) { return show(v) }
+    if !(v is .Table(_)) { fail lua.Error.host(IMAGE_EXPECTS) }
+    if v.get_view("image_url") is .Some(url) {
+        if !(url is .Str(_)) { fail lua.Error.host(IMAGE_EXPECTS) }
+        return show(url)
+    }
+    let .Some(kind) = v.get_view("type") else { fail lua.Error.host(IMAGE_EXPECTS) }
+    if !(kind is .Str(_)) { fail lua.Error.host(IMAGE_EXPECTS) }
+    if show(kind) != "image" { fail lua.Error.host("image only accepts image blocks, got \"${show(kind)}\"") }
+    let data = match v.get_view("data") {
+        .Some(found) => if found is .Str(_) { show(found) } else { "" },
+        .None => "",
+    }
+    if data.is_empty() { fail lua.Error.host("image expected image block data") }
+    if data.lower().starts_with("data:") { data } else { "data:;base64,$data" }
+}
+
+/// The image type the first bytes of base64 `data` belong to: PNG, JPEG
+/// (but JPEG-LS), GIF or WebP, the formats providers accept inline.
+priv fn image_type(data: str) -> str {
+    if data.starts_with("iVBORw0KGg") { return "image/png" }
+    if data.starts_with("/9j/") && !data.starts_with("/9j/9") { return "image/jpeg" }
+    if data.starts_with("R0lGODdh") || data.starts_with("R0lGODlh") { return "image/gif" }
+    if data.len() >= 16 && data.starts_with("UklG") && data[12..16] == "RUJQ" { return "image/webp" }
+    ""
+}
+
+/// `image(value)`: checks the image and adds it to the script's output.
+/// A provider rejects a whole request over one bad image, so what is not a
+/// base64 image of a known type is refused here. The type is read from the
+/// data, whatever the value declares.
+priv fn show_image(bridge: std.sync.Shared<std.sync.Mutex<ToolBridge>>, v: lua.Value) fails { lua.Error } {
+    let url = image_url(v)?
+    if url.is_empty() { fail lua.Error.host(IMAGE_EXPECTS) }
+    let colon = url.find(":") ?? url.len()
+    let scheme = if colon == url.len() { "" } else { url[0..colon].lower() }
+    if scheme == "http" || scheme == "https" { fail lua.Error.host("remote image URLs are not supported in tool outputs. Pass a base64 data URI instead") }
+    let comma = url.find(",") ?? url.len()
+    let based = false
+    if scheme == "data" && comma < url.len() {
+        let header = url[colon + 1..comma].clone()
+        let parts = header.split(";")
+        for i in 1..parts.len() { if parts[i].lower() == "base64" { based = true } }
+    }
+    if !based { fail lua.Error.host("invalid image output. Pass a base64 data URI instead") }
+    // Line breaks of wrapped base64 are dropped.
+    let data = ""
+    let valid = true
+    let padding: u64 = 0
+    for i in comma + 1..url.len() {
+        let b = url.byte(i)
+        if b == ' ' || b == '\n' || b == '\r' || b == '\t' { continue }
+        let digit = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '+' || b == '/'
+        if b == '=' { padding += 1 } else if !digit || padding > 0 { valid = false }
+        if b < 128 { data.push_byte(b) }
+    }
+    if !valid || padding > 2 || data.len() == padding || data.len() % 4 != 0 { fail lua.Error.host("invalid image output. The image data is not valid base64 (truncated or corrupted?)") }
+    let mime = image_type(data)
+    if mime.is_empty() { fail lua.Error.host("invalid image output. The image data is not a PNG, JPEG, GIF, or WebP image") }
+    let at: u64 = 0
+    std.sync.Shared.with_mutex<ToolBridge, ()>(bridge, { mut b => at = b.images_out.len(); b.images_out.push(move (data.clone(), mime.clone())) })
+    match try emit(bridge, "image", "$at", data.len()) {
+        .Ok(_) => {},
+        .Err(e) => {
+            // Over the limit: the image is not part of the output.
+            std.sync.Shared.with_mutex<ToolBridge, ()>(bridge, { mut b => b.images_out.truncate(at) })
+            fail e
+        },
+    }
+}
+
 /// A script's call into the host (`__cm_*`, see `SCRIPT_PRELUDE`).
-priv fn script_host(name: str, args: Vec<lua.Value>, out: std.sync.Shared<std.sync.Mutex<Vec<str>>>, bridge: std.sync.Shared<std.sync.Mutex<ToolBridge>>) -> Vec<lua.Value> needs { std.sys.Clock } fails { lua.Error } {
+priv fn script_host(name: str, args: Vec<lua.Value>, bridge: std.sync.Shared<std.sync.Mutex<ToolBridge>>) -> Vec<lua.Value> needs { std.sys.Clock } fails { lua.Error } {
     stop_check(bridge)?
     match name {
         "__cm_tools" => [tools_value(bridge)],
@@ -460,9 +609,26 @@ priv fn script_host(name: str, args: Vec<lua.Value>, out: std.sync.Shared<std.sy
             [outcomes[0].value.clone()]
         },
         "__cm_text" => {
-            let line = arg(args, 0)
-            std.sync.Shared.with_mutex<Vec<str>, ()>(out, { mut v => v.push(move line.clone()) })
+            let shown = show(args.get_cloned(0) ?? lua.Value.Nil)
+            emit(bridge, "text", shown, shown.char_count())?
             []
+        },
+        "__cm_console" => {
+            emit_line(bridge, args, " ")?
+            []
+        },
+        "__cm_print" => {
+            emit_line(bridge, args, "\t")?
+            []
+        },
+        "__cm_image" => {
+            show_image(bridge, args.get_cloned(0) ?? lua.Value.Nil)?
+            []
+        },
+        "__cm_exit" => {
+            // Ends the script as a success: what it printed so far is its output.
+            std.sync.Shared.with_mutex<ToolBridge, ()>(bridge, { mut b => b.stop = "exit" })
+            fail lua.Error { kind: .Limit, message: "script stopped: exit" }
         },
         _ => fail lua.Error.host("unknown function $name"),
     }
@@ -699,6 +865,367 @@ pub fn nested_answer(bridge: std.sync.Shared<std.sync.Mutex<ToolBridge>>, ui: st
     bloodpie.tools.Result { text: "[${std.text.join(answers, ",")}]", appended: drafts.clone() }
 }
 
+/// A script as the model sent it, split into its options and its code.
+/// `error` is set when the input cannot be run.
+pub struct ScriptSource {
+    code: str = "",
+    max_output_tokens: u64 = 10000,
+    timeout_ms: u64 = 0,
+    error: str = "",
+}
+
+/// The options prefix a line starts with, if any. Pi's scripts are JavaScript
+/// and write `// @options:`; a Lua comment, `-- @options:`, is the same line.
+priv fn options_prefix(line: str) -> str {
+    let start = line.trim_start()
+    if start.starts_with("-- @options:") { "-- @options:" } else if start.starts_with("// @options:") { "// @options:" } else { "" }
+}
+
+priv fn bad_source(error: str) -> ScriptSource {
+    ScriptSource { error: error.clone() }
+}
+
+/// A count an options field may hold: a whole number from `least` to `most`.
+priv fn option_count(value: std.json.Cursor, least: f64, most: f64) -> Option<u64> fails { std.json.Bad } {
+    if !(value.kind()? is .Number) { return .None }
+    let n = value.as_f64()?
+    if std.f64.is_finite(n) && std.f64.trunc(n) == n && n >= least && n <= most { .Some(n.to_u64()) } else { .None }
+}
+
+/// Reads the JSON object of a script's options line.
+priv fn parse_options(directive: str, code: str) -> ScriptSource {
+    let shape = "@options must be a JSON object with supported fields $OPTIONS_FIELDS"
+    if directive.is_empty() { return bad_source(shape) }
+    if (try std.json.Value.parse(directive)) is .Err(bad) { return bad_source("@options must be valid JSON with supported fields $OPTIONS_FIELDS: ${bad.format()}") }
+    let max_tokens = DEFAULT_MAX_OUTPUT_TOKENS
+    let timeout: u64 = 0
+    let is_object = true
+    let bytes = std.bytes.of_str(directive)
+    let read: Result<str, std.json.Bad> = try {
+        let root = std.json.Cursor.new(bytes.view_of())
+        let problem = ""
+        if !(root.kind()? is .Object) {
+            is_object = false
+        } else {
+            // Every key is checked before any value, as Pi does.
+            let keys = root
+            loop {
+                let .Some(member) = keys.next_field()? else { break }
+                let key = member.key_str()?
+                if problem.is_empty() && key != "max_output_tokens" && key != "timeout_ms" { problem = "@options only supports $OPTIONS_FIELDS; got `$key`" }
+            }
+            let members = root
+            loop {
+                if !problem.is_empty() { break }
+                let .Some(member) = members.next_field()? else { break }
+                if member.key_eq("max_output_tokens") {
+                    match option_count(member.value, 0.0, 9007199254740991.0)? {
+                        .Some(n) => { max_tokens = n },
+                        .None => { problem = "@options field `max_output_tokens` must be a non-negative safe integer" },
+                    }
+                } else {
+                    match option_count(member.value, 1.0, 2147483647.0)? {
+                        .Some(n) => { timeout = n },
+                        .None => { problem = "@options field `timeout_ms` must be a positive integer up to 2147483647" },
+                    }
+                }
+            }
+        }
+        problem
+    }
+    match read {
+        .Ok(problem) => if !is_object { bad_source(shape) } else if problem.is_empty() { ScriptSource { code: code.clone(), max_output_tokens: max_tokens, timeout_ms: timeout } } else { bad_source(problem) },
+        .Err(_) => bad_source(shape),
+    }
+}
+
+/// Splits an optional first line `-- @options: {"max_output_tokens": N,
+/// "timeout_ms": N}` from a script (Pi `parseCodemodeSource`). The line is
+/// replaced by an empty one, so the script's line numbers stay. Empty input,
+/// bad options, and an options line that is not the first line (which would
+/// otherwise be ignored without notice) are errors.
+pub fn parse_source(input: str) -> ScriptSource {
+    if input.trim().is_empty() {
+        return bad_source("Expected Lua source text (non-empty). Provide Lua only, optionally with a first line `-- @options: {\"max_output_tokens\": 1000}`.")
+    }
+    let lines = input.split("\n")
+    for i in 1..lines.len() {
+        let prefix = options_prefix(lines[i])
+        if !prefix.is_empty() { return bad_source("The $prefix line must be the first line of the input; found one on line ${i + 1}") }
+    }
+    let first = lines[0].trim_end()
+    let prefix = options_prefix(first)
+    if prefix.is_empty() { return ScriptSource { code: input.clone() } }
+    let newline = input.find("\n") ?? input.len()
+    let code = input[newline..input.len()].clone()
+    if code.trim().is_empty() { return bad_source("The @options line must be followed by Lua source on subsequent lines") }
+    let start = first.trim_start()
+    parse_options(start[prefix.len()..start.len()].trim(), code)
+}
+
+/// One part of a script's result: text, or an image (base64 `text`, of type `mime`).
+priv struct Piece {
+    image: bool,
+    text: str,
+    mime: str,
+}
+
+priv fn text_piece(text: str) -> Piece {
+    Piece { image: false, text: text.clone(), mime: "" }
+}
+
+/// Lays out a script's output so the model can tell the items apart: with
+/// more than one text item, each starts with a `==> text N/M <==` line.
+/// Console lines follow all other output in one `<console_output>` block.
+priv fn format_output(items: Vec<(str, str)>, images: Vec<(str, str)>) -> Vec<Piece> {
+    let total: u64 = 0
+    for item in items { if item.0 == "text" { total += 1 } }
+    let pieces: Vec<Piece> = []
+    let console: Vec<str> = []
+    let index: u64 = 0
+    for item in items {
+        if item.0 == "image" {
+            let at = std.num.parse_u64(item.1) ?? images.len()
+            if at < images.len() { pieces.push(move Piece { image: true, text: images[at].0.clone(), mime: images[at].1.clone() }) }
+        } else if item.0 == "console" {
+            console.push(move item.1.clone())
+        } else {
+            index += 1
+            pieces.push(move text_piece(if total > 1 { "==> text $index/$total <==\n${item.1}" } else { item.1.clone() }))
+        }
+    }
+    if !console.is_empty() { pieces.push(move text_piece("<console_output>\n${std.text.join(console, "\n")}\n</console_output>")) }
+    pieces
+}
+
+/// Joins adjacent text parts into one, each part starting on its own line.
+priv fn join_text(pieces: Vec<Piece>) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let joined = ""
+    let open = false
+    // Whether the last part that was not empty ended without a line break.
+    let unfinished = false
+    for piece in pieces {
+        if piece.image {
+            if open { out.push(move text_piece(joined)) }
+            joined = ""
+            open = false
+            unfinished = false
+            out.push(move piece.clone())
+            continue
+        }
+        if unfinished {
+            joined.push("\n")
+            unfinished = false
+        }
+        joined.push(piece.text)
+        open = true
+        if !piece.text.is_empty() { unfinished = !piece.text.ends_with("\n") }
+    }
+    if open { out.push(move text_piece(joined)) }
+    out
+}
+
+/// The byte offset of character `chars` of `s`: its length when it is shorter.
+priv fn char_offset(s: str, chars: u64) -> u64 {
+    let seen: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 128 || b >= 192 {
+            if seen == chars { return i }
+            seen += 1
+        }
+    }
+    s.len()
+}
+
+/// Writes a file only this user can read under the temporary directory, named
+/// by its content, and returns `(path, error)`.
+priv fn spill_file(extension: str, bytes: Vec<u8>) -> (str, str) needs { std.sys.Fs } {
+    let digest = std.crypto.sha256(bytes.view_of())
+    let path = "/tmp/pi-codemode-${std.enc.base64_str(digest, .UrlNoPad)[0..12]}$extension"
+    let made = try std.sys.Fs.make_dir_all("/tmp")
+    if made is .Err(e) { return ("", e.kind.message()) }
+    let file = match try std.sys.AtomicFile.create(path, 384) {
+        .Ok(created) => created,
+        .Err(e) => return ("", e.kind.message()),
+    }
+    match try std.sys.AtomicFile.write_all(file, bytes.view_of()) {
+        .Err(e) => {
+            std.sys.AtomicFile.abort(move file)
+            ("", e.kind.message())
+        },
+        .Ok(_) => match try std.sys.AtomicFile.commit(move file) {
+            .Ok(_) => (path, ""),
+            .Err(e) => ("", e.kind.message()),
+        },
+    }
+}
+
+/// Applies the output budget: when the text is longer than `max_tokens`
+/// allows, the text parts become one that keeps the start and the end, and
+/// the images follow it. The whole text is written to a file, whose path is
+/// returned.
+priv fn truncate_output(pieces: Vec<Piece>, max_tokens: u64) -> (Vec<Piece>, str) needs { std.sys.Fs } {
+    let texts: Vec<str> = []
+    for piece in pieces { if !piece.image { texts.push(move piece.text.clone()) } }
+    let combined = std.text.join(texts, "\n")
+    let total = combined.char_count()
+    let budget = std.u64.saturating_mul(max_tokens, CHARS_PER_TOKEN)
+    if texts.is_empty() || total <= budget { return (pieces.clone(), "") }
+    let head_chars = budget / 2
+    let tail_chars = budget - head_chars
+    let removed = total - head_chars - tail_chars
+    let head = combined[0..char_offset(combined, head_chars)].clone()
+    let tail = combined[char_offset(combined, total - tail_chars)..combined.len()].clone()
+    let text = "Warning: truncated output (original token count: ${(total + CHARS_PER_TOKEN - 1) / CHARS_PER_TOKEN})\nTotal output lines: ${combined.count("\n") + 1}\n\n$head…${(removed + CHARS_PER_TOKEN - 1) / CHARS_PER_TOKEN} tokens truncated…$tail"
+    let spilled = spill_file(".txt", std.bytes.of_str(combined))
+    if spilled.0.is_empty() { text.push("\n\n[Could not save the full output: ${spilled.1}]") } else { text.push("\n\n[Full output: ${spilled.0} (read with offset/limit)]") }
+    let out: Vec<Piece> = [text_piece(text)]
+    for piece in pieces { if piece.image { out.push(move piece.clone()) } }
+    (out, spilled.0.clone())
+}
+
+/// A size as Pi prints it: `512B`, `1.5KB`, `2.0MB`.
+priv fn size_text(bytes: u64) -> str {
+    if bytes < 1024 { "${bytes}B" } else if bytes < 1048576 { "${std.text.fmt_f64_fixed(bytes.to_f64() / 1024.0, 1)}KB" } else { "${std.text.fmt_f64_fixed(bytes.to_f64() / 1048576.0, 1)}MB" }
+}
+
+/// Saves each image to a file and puts a line with its path before it: the
+/// model sees the image but has no other way to reach its bytes. An image
+/// shown more than once is saved once.
+priv fn save_images(pieces: Vec<Piece>) -> Vec<Piece> needs { std.sys.Fs } {
+    let out: Vec<Piece> = []
+    let labels: Vec<(str, str)> = []
+    for piece in pieces {
+        if !piece.image {
+            out.push(move piece.clone())
+            continue
+        }
+        let known = ""
+        for l in labels { if l.0 == piece.text { known = l.1.clone() } }
+        if known.is_empty() {
+            let bytes: Vec<u8> = match try std.enc.base64_decode_vec(std.bytes.of_str(piece.text).view_of(), .Standard) {
+                .Ok(decoded) => decoded,
+                .Err(_) => [],
+            }
+            let kind = "${piece.mime}, ${size_text(bytes.len())}"
+            let extension = if piece.mime == "image/png" { ".png" } else if piece.mime == "image/jpeg" { ".jpg" } else if piece.mime == "image/gif" { ".gif" } else { ".webp" }
+            let saved = spill_file(extension, bytes)
+            known = if saved.0.is_empty() { "[Image ($kind) could not be saved: ${saved.1}]" } else { "[Image saved to ${saved.0} ($kind)]" }
+            labels.push(move (piece.text.clone(), known.clone()))
+        }
+        out.push(move text_piece(known))
+        out.push(move piece.clone())
+    }
+    out
+}
+
+/// What the result says of the script's tool calls after a failure.
+priv fn call_summary(calls: Vec<(str, str)>) -> str {
+    if calls.is_empty() { return "No tool calls were made." }
+    let parts: Vec<str> = []
+    for call in calls { parts.push(move "${call.0} (${call.1})") }
+    "Tool calls made before the failure (they are not undone): ${std.text.join(parts, ", ")}"
+}
+
+/// Runs one script the model wrote and frames what it printed (Pi's result:
+/// `Script completed` or `Script failed`, the wall time, then the output).
+/// Its tool calls go over `bridge_in` to the agent, which runs them as it
+/// runs the model's own calls. Without a bridge, as in Pi without a session,
+/// a script has no tools.
+pub fn run_script(code: str, cwd: str, move ui: std.sync.Shared<std.sync.Mutex<UiState>>, move bridge_in: Option<std.sync.Shared<std.sync.Mutex<ToolBridge>>> = .None, home: str = "") -> bloodpie.tools.Result needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, bloodpie.ai.Deltas } {
+    defer std.sync.Shared.release_mutex(move ui)
+    let bridge: std.sync.Shared<std.sync.Mutex<ToolBridge>> = match bridge_in {
+        .Some(b) => { let s2 = b.share(); std.sync.Shared.release_mutex(move b); s2 },
+        .None => std.sync.Shared.new_mutex(ToolBridge {}),
+    }
+    defer std.sync.Shared.release_mutex(move bridge)
+    let started = std.sys.Clock.now()
+    let source = parse_source(code)
+    if !source.error.is_empty() { return bloodpie.tools.Result { text: source.error, is_error: true } }
+    std.sync.Shared.with_mutex<ToolBridge, ()>(bridge, { mut b =>
+        if !home.is_empty() { b.agent_root = home.clone() }
+        if source.timeout_ms > 0 { b.deadline = started + source.timeout_ms * 1_000_000 }
+    })
+    let out = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move out)
+    let store = std.sync.Shared.new_mutex<Vec<(str, str)>>(load_store(cwd))
+    defer std.sync.Shared.release_mutex(move store)
+    let notes = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move notes)
+    let appended = appended_box()
+    defer std.sync.Shared.release_mutex(move appended)
+    let vm = match try lua.Vm.with_limits(lua.Limits { max_steps: SCRIPT_STEPS, max_mem_bytes: SCRIPT_MEMORY }) {
+        .Ok(made) => made,
+        .Err(e) => return bloodpie.tools.Result { text: "Script failed\nWall time 0.0 seconds\nOutput:\nScript error:\nScript sandbox failed: ${e.message}\n\nThe script did not start.", is_error: true },
+    }
+    register_script(mut vm)
+    // The prelude runs as its own chunk, so the script's line numbers are its own.
+    let result: Result<lua.Value, lua.Error> = provide { ToolsHost(out, cwd.clone(), store, notes, ui, bridge, appended), std.sys.SystemStdio } {
+        match try vm.eval_with_host(SCRIPT_PRELUDE) {
+            .Ok(_) => try vm.eval_with_host(source.code),
+            .Err(e) => .Err(e),
+        }
+    }
+    let entries: Vec<(str, str)> = []
+    std.sync.Shared.with_mutex<Vec<(str, str)>, ()>(store, { mut v => for e in v { entries.push(move e.clone()) } })
+    save_store(cwd, entries)
+    let items: Vec<(str, str)> = []
+    let images: Vec<(str, str)> = []
+    let calls: Vec<(str, str)> = []
+    let rows: Vec<str> = []
+    let nested: Vec<str> = []
+    let nested_done = true
+    let stop = ""
+    std.sync.Shared.with_mutex<ToolBridge, ()>(bridge, { mut b =>
+        items = b.items.clone()
+        images = b.images_out.clone()
+        calls = b.calls.clone()
+        rows = b.call_rows.clone()
+        nested = b.nested.clone()
+        nested_done = b.nested_complete
+        stop = b.stop.clone()
+    })
+    // What ended the script: nothing when it ran to its end or called exit().
+    let problem = match result {
+        .Ok(value) => {
+            // A returned value is output like text().
+            if !value.is_nil() { items.push(move ("text", show(value))) }
+            ""
+        },
+        .Err(e) => {
+            if stop == "exit" {
+                ""
+            } else if stop == "aborted" {
+                "Script aborted: Execution aborted"
+            } else if stop == "timeout" {
+                "Script timed out: Execution timed out after ${source.timeout_ms} ms"
+            } else if e.message.starts_with("[string]:") {
+                // A syntax error: the interpreter names the chunk `[string]`.
+                "codemode.lua:${e.message[9..e.message.len()]}"
+            } else if e.message == "script exceeded maximum execution steps" {
+                "${e.message} ($SCRIPT_STEPS): a script cannot run longer between calls. Do heavy work in a tool, such as bash."
+            } else {
+                e.message.clone()
+            }
+        },
+    }
+    let ok = problem.is_empty()
+    let pieces = format_output(items, images)
+    if !ok { pieces.push(move text_piece("Script error:\n$problem\n\n${call_summary(calls)}")) }
+    let cut = truncate_output(join_text(pieces), source.max_output_tokens)
+    // Images are saved after the cut, which moves them behind the text, so
+    // each path stays next to its image and is never cut.
+    let parts = join_text(save_images(cut.0))
+    let texts: Vec<Piece> = []
+    for part in parts { if !part.image { texts.push(move part.clone()) } }
+    let text = "${if ok { "Script completed" } else { "Script failed" }}\nWall time ${std.text.fmt_f64_fixed((std.sys.Clock.now() - started).to_f64() / 1000000000.0, 1)} seconds\nOutput:\n"
+    for part in join_text(texts) { text.push(part.text) }
+    let details = "{\"calls\":[${std.text.join(rows, ",")}]${if cut.1.is_empty() { "" } else { ",\"fullOutputPath\":${quoted(cut.1)}" }}}"
+    bloodpie.tools.Result { text, is_error: !ok, appended: take_appended(appended), nested_calls: nested, nested_complete: nested_done, details, usage: bridge_usage(bridge), images, truncated: !cut.1.is_empty(), full_output_path: cut.1.clone() }
+}
+
 /// Runs `code` as the model's `codemode` call runs: through the agent's tool runner.
 priv fn script_turn(code: str, exts: Vec<bloodpie.ext.Extension> = [], only_tools: Vec<str> = [], abort: Option<std.tasks.CancelToken> = .None) -> bloodpie.ai.Message needs { bloodpie.ai.Classifier, bloodpie.ai.ImageGen, std.sys.Fs, std.sys.Process, http.Client, std.tasks.Tasks, bloodpie.ai.Deltas, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
     let call = bloodpie.ai.Message { role: .Assistant, content: [bloodpie.ai.Content.ToolCall { id: "c1", name: "codemode", arguments: "{\"code\":${quoted(code)}}" }] }
@@ -792,18 +1319,6 @@ test "a script's tool call with invalid arguments is refused" {
     }
 }
 
-test "an aborted turn stops the script before its tool call" {
-    provide { bloodpie.ai.Faux, bloodpie.ai.NoDeltas, std.sys.MemFs, std.sys.Process.Test, std.sys.Dns.Memory, std.sys.Poll.Test, std.sys.TlsRoots.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), std.sys.SystemStdio, std.sys.SystemEnv, bloodpie.ai.FauxClassifier, bloodpie.ai.FauxImageGen } {
-        let src = std.tasks.CancelSource.new()
-        defer std.tasks.CancelSource.close(move src)
-        src.cancel()
-        let reply = script_turn("pcall(tools.write, { path = '/d.txt', content = 'x' })\nreturn 'finished'", [], [], .Some(src.token()))?
-        assert reply.is_error
-        assert !bloodpie.ai.message_text(reply).contains("finished")
-        assert !std.sys.Fs.exists("/d.txt")?
-    }
-}
-
 test "script values cross to JSON and back" {
     assert tool_identifier("my-tool") == "my_tool" && tool_identifier("mcp__docs__search") == "mcp__docs__search"
     assert tool_identifier("7zip") == "_zip" && tool_identifier("") == "_"
@@ -822,4 +1337,215 @@ test "script values cross to JSON and back" {
     let bytes = std.bytes.of_str("{\"a\":[1,null,\"two\"],\"b\":{\"c\":false},\"d\":null}")
     let back = lua_of_json(std.json.Cursor.new(bytes.view_of())) catch { std.json.Bad { .. } => lua.Value.Nil }
     assert (json_of(back) ?? "") == "{\"a\":{\"1\":1,\"3\":\"two\"},\"b\":{\"c\":false}}"
+}
+
+test "a script without a session has no tools" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Fixed, bloodpie.ai.NoDeltas, bloodpie.ai.FauxClassifier } {
+        std.sys.write_text("/a.txt", "lua-was-here")?
+        // Only the agent runs tools (hooks, allowlist, argument check): a
+        // script started without one cannot reach a file.
+        let r = run_script("return tools.read({ path = '/a.txt' })", "/", ui_new(""))
+        assert r.is_error
+        assert r.text.contains("tools.read does not exist.")
+        assert !r.text.contains("lua-was-here")
+        assert r.nested_calls.is_empty()
+        // The host functions extensions use are not globals of a script.
+        let old = run_script("return tools_read('/a.txt')", "/", ui_new(""))
+        assert old.is_error && !old.text.contains("lua-was-here")
+        let raw = run_script("return __cm_call('read', { path = '/a.txt' })", "/", ui_new(""))
+        assert raw.is_error && !raw.text.contains("lua-was-here")
+        let fine = run_script("text('got:' .. #ALL_TOOLS); return 'done'", "/", ui_new(""))
+        assert !fine.is_error
+        assert fine.text.contains("got:0")
+        assert fine.text.contains("done")
+        let num = run_script("text(6 * 7)", "/", ui_new(""))
+        assert num.text.contains("42")
+        let bad = run_script("error('boom')", "/", ui_new(""))
+        assert bad.is_error
+        assert bad.text.contains("Script failed")
+        let put = run_script("store('k', 'persisted-7')", "/", ui_new(""))
+        assert !put.is_error
+        let got = run_script("text('loaded=' .. load('k'))", "/", ui_new(""))
+        assert got.text.contains("loaded=persisted-7")
+    }
+}
+
+test "the options line is read, checked and taken off the script" {
+    let plain = parse_source("return 1")
+    assert plain.error.is_empty() && plain.code == "return 1" && plain.max_output_tokens == 10000 && plain.timeout_ms == 0
+    let both = parse_source("-- @options: {\"max_output_tokens\": 2000, \"timeout_ms\": 30000}\nreturn 1")
+    assert both.error.is_empty() && both.max_output_tokens == 2000 && both.timeout_ms == 30000
+    // The line becomes an empty one, so line numbers stay.
+    assert both.code == "\nreturn 1"
+    // Pi's JavaScript comment form names the same line.
+    let slashes = parse_source("  // @options: {\"timeout_ms\": 5}\r\nreturn 1")
+    assert slashes.error.is_empty() && slashes.timeout_ms == 5 && slashes.code == "\nreturn 1"
+    assert parse_source("  \n ").error == "Expected Lua source text (non-empty). Provide Lua only, optionally with a first line `-- @options: {\"max_output_tokens\": 1000}`."
+    assert parse_source("-- @options:\nreturn 1").error == "@options must be a JSON object with supported fields `max_output_tokens` and `timeout_ms`"
+    assert parse_source("-- @options: [1]\nreturn 1").error == "@options must be a JSON object with supported fields `max_output_tokens` and `timeout_ms`"
+    assert parse_source("-- @options: {oops}\nreturn 1").error.starts_with("@options must be valid JSON with supported fields `max_output_tokens` and `timeout_ms`: ")
+    assert parse_source("-- @options: {\"max_output_tokens\": -1, \"memory\": 1}\nreturn 1").error == "@options only supports `max_output_tokens` and `timeout_ms`; got `memory`"
+    assert parse_source("-- @options: {\"max_output_tokens\": 1.5}\nreturn 1").error == "@options field `max_output_tokens` must be a non-negative safe integer"
+    assert parse_source("-- @options: {\"max_output_tokens\": \"9\"}\nreturn 1").error == "@options field `max_output_tokens` must be a non-negative safe integer"
+    assert parse_source("-- @options: {\"timeout_ms\": 0}\nreturn 1").error == "@options field `timeout_ms` must be a positive integer up to 2147483647"
+    assert parse_source("-- @options: {\"timeout_ms\": 2147483648}\nreturn 1").error == "@options field `timeout_ms` must be a positive integer up to 2147483647"
+    assert parse_source("return 1\n  -- @options: {}\n").error == "The -- @options: line must be the first line of the input; found one on line 2"
+    assert parse_source("return 1\n\n// @options: {}").error == "The // @options: line must be the first line of the input; found one on line 3"
+    assert parse_source("-- @options: {\"timeout_ms\": 5}\n  \n").error == "The @options line must be followed by Lua source on subsequent lines"
+}
+
+test "a script with an options line runs, and a bad one is refused" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Fixed, bloodpie.ai.NoDeltas, bloodpie.ai.FauxClassifier } {
+        let pi_form = run_script("// @options: {\"timeout_ms\": 60000}\nreturn 1 + 1", "/", ui_new(""))
+        assert !pi_form.is_error
+        assert pi_form.text == "Script completed\nWall time 0.0 seconds\nOutput:\n2"
+        let lua_form = run_script("-- @options: {\"max_output_tokens\": 100}\nreturn 'kept'", "/", ui_new(""))
+        assert lua_form.text == "Script completed\nWall time 0.0 seconds\nOutput:\nkept"
+        let bad = run_script("-- @options: {\"max_tokens\": 1}\nreturn 1", "/", ui_new(""))
+        assert bad.is_error && bad.text == "@options only supports `max_output_tokens` and `timeout_ms`; got `max_tokens`"
+        // A syntax error is reported on the script's own line.
+        let syntax = run_script("-- @options: {\"timeout_ms\": 60000}\n\nlocal x = = 1", "/", ui_new(""))
+        assert syntax.is_error && syntax.text.contains("Script error:\ncodemode.lua:3:")
+    }
+}
+
+test "a script over its output budget is cut and saved whole" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Fixed, bloodpie.ai.NoDeltas, bloodpie.ai.FauxClassifier } {
+        let r = run_script("-- @options: {\"max_output_tokens\": 5}\ntext(string.rep('a', 50) .. '\\n' .. string.rep('b', 49))", "/", ui_new(""))
+        assert !r.is_error
+        assert r.text.starts_with("Script completed\nWall time 0.0 seconds\nOutput:\nWarning: truncated output (original token count: 25)\nTotal output lines: 2\n\naaaaaaaaaa…20 tokens truncated…bbbbbbbbbb\n\n[Full output: /tmp/pi-codemode-")
+        assert r.text.ends_with(".txt (read with offset/limit)]")
+        assert r.truncated && r.full_output_path.starts_with("/tmp/pi-codemode-")
+        assert std.sys.Fs.read_text(r.full_output_path)? == "${std.text.repeat("a", 50)}\n${std.text.repeat("b", 49)}"
+        assert r.details == "{\"calls\":[],\"fullOutputPath\":${quoted(r.full_output_path)}}"
+        // Within the default budget of 10000 tokens nothing is cut.
+        let whole = run_script("text(string.rep('x', 40000))", "/", ui_new(""))
+        assert !whole.truncated && !whole.text.contains("Warning: truncated output")
+        let over = run_script("text(string.rep('x', 40001))", "/", ui_new(""))
+        assert over.truncated && over.text.contains("Warning: truncated output (original token count: 10001)")
+    }
+}
+
+test "a script's output is laid out as Pi lays it out" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Fixed, bloodpie.ai.NoDeltas, bloodpie.ai.FauxClassifier } {
+        let r = run_script("text('a')\ntext({ 1, 2 })\nprint('c', 1)\nconsole.log('d', { on = true }, nil, 2.5)\nconsole.error('e')\nreturn { x = 1 }", "/", ui_new(""))
+        assert !r.is_error
+        assert r.text == "Script completed\nWall time 0.0 seconds\nOutput:\n==> text 1/3 <==\na\n==> text 2/3 <==\n[1,2]\n==> text 3/3 <==\n{\"x\":1}\n<console_output>\nc\t1\nd {\"on\":true} nil 2.5\ne\n</console_output>"
+        assert r.details == "{\"calls\":[]}"
+        let one = run_script("text('only')", "/", ui_new(""))
+        assert one.text == "Script completed\nWall time 0.0 seconds\nOutput:\nonly"
+        let empty = run_script("local x = 1", "/", ui_new(""))
+        assert empty.text == "Script completed\nWall time 0.0 seconds\nOutput:\n"
+        // A failed script keeps what it printed.
+        let failed = run_script("text('partial')\nerror('boom')", "/", ui_new(""))
+        assert failed.is_error
+        assert failed.text.starts_with("Script failed\nWall time 0.0 seconds\nOutput:\npartial\nScript error:\n")
+        assert failed.text.contains("boom") && failed.text.ends_with("\n\nNo tool calls were made.")
+        // exit() ends the script as a success, and pcall cannot hold it back.
+        let left = run_script("text('before')\npcall(exit)\ntext('after')", "/", ui_new(""))
+        assert !left.is_error && left.text == "Script completed\nWall time 0.0 seconds\nOutput:\nbefore"
+    }
+}
+
+test "a script past the output limits fails" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Fixed, bloodpie.ai.NoDeltas, bloodpie.ai.FauxClassifier } {
+        let many = run_script("for i = 1, 100001 do pcall(text, 'x') end\ntext('unreachable')", "/", ui_new(""))
+        assert many.is_error
+        assert many.text.contains("Script error:\nscript output exceeded the limit of 16777216 characters or 100000 text(), image(), and console calls. Print a summary instead, or write large data to a file with a tool.\n\nNo tool calls were made.")
+        assert !many.text.contains("unreachable")
+        let big = run_script("local chunk = string.rep('y', 1048576)\nfor i = 1, 17 do console.log(chunk) end", "/", ui_new(""))
+        assert big.is_error && big.text.contains("script output exceeded the limit of 16777216 characters")
+    }
+}
+
+test "a script past its time limit is stopped and keeps its output" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Test, bloodpie.ai.NoDeltas, bloodpie.ai.FauxClassifier } {
+        // Every reading of the clock is 10 ms later than the one before.
+        std.sys.Clock.Test.set_step(std.time.millis(10))
+        let r = run_script("-- @options: {\"timeout_ms\": 55}\ntext('started')\nwhile true do pcall(console.log, 'tick') end", "/", ui_new(""))
+        assert r.is_error
+        assert r.text.contains("Output:\nstarted\n<console_output>\ntick\n")
+        assert r.text.ends_with("Script error:\nScript timed out: Execution timed out after 55 ms\n\nNo tool calls were made.")
+    }
+}
+
+test "aborting a script keeps its output and stops it before the next call" {
+    provide { bloodpie.ai.Faux, bloodpie.ai.NoDeltas, std.sys.MemFs, std.sys.Process.Test, std.sys.Dns.Memory, std.sys.Poll.Test, std.sys.TlsRoots.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), std.sys.SystemStdio, std.sys.SystemEnv, bloodpie.ai.FauxClassifier, bloodpie.ai.FauxImageGen } {
+        // Aborted before it starts: nothing of the script runs.
+        let src = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move src)
+        src.cancel()
+        let early = script_turn("text('never')\ntools.write({ path = '/d.txt', content = 'x' })", [], [], .Some(src.token()))?
+        assert early.is_error
+        assert bloodpie.ai.message_text(early) == "Script failed\nWall time 0.0 seconds\nOutput:\nScript error:\nScript aborted: Execution aborted\n\nNo tool calls were made."
+        // Aborted while its first tool call runs. This loop stands in for the
+        // agent: it answers the call as the agent would and aborts.
+        let bridge = std.sync.Shared.new_mutex(script_bridge("c1", "text('one')\npcall(tools.read, { path = '/a.txt' })\ntext('two')\ntools.write({ path = '/d.txt', content = 'x' })", "/", "", script_tools(bloodpie.tools.declarations(), [])))
+        defer std.sync.Shared.release_mutex(move bridge)
+        let ui = ui_new("")
+        defer std.sync.Shared.release_mutex(move ui)
+        let requests: u64 = 0
+        scope {
+            let task = fork { run_bridged(bridge.share(), ui.share()) }
+            loop {
+                let finished = false
+                let request = ""
+                std.sync.Shared.with_mutex<ToolBridge, ()>(bridge, { mut b =>
+                    finished = b.done
+                    if b.has_request && !b.has_answer {
+                        request = b.request_args.clone()
+                        b.has_request = false
+                    }
+                })
+                if !request.is_empty() {
+                    requests += 1
+                    let batch = nested_batch(bridge, ui, request)
+                    std.sync.Shared.with_mutex<ToolBridge, ()>(bridge, { mut b => b.abort = true })
+                    let answer = nested_answer(bridge, ui, batch, [], [])
+                    std.sync.Shared.with_mutex<ToolBridge, ()>(bridge, { mut b => b.answer = answer.text.clone(); b.has_answer = true })
+                }
+                if finished { break }
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+            std.tasks.Task.join_ok(move task)
+        }
+        let text = ""
+        let details = ""
+        std.sync.Shared.with_mutex<ToolBridge, ()>(bridge, { mut b => text = b.result.clone(); details = b.details.clone() })
+        assert requests == 1
+        assert text == "Script failed\nWall time 0.0 seconds\nOutput:\none\nScript error:\nScript aborted: Execution aborted\n\nTool calls made before the failure (they are not undone): read (cancelled)"
+        assert details.contains("\"id\":\"c1/1\",\"name\":\"read\",\"args\":\"{\\\"path\\\":\\\"/a.txt\\\"}\",\"status\":\"cancelled\"")
+        assert !std.sys.Fs.exists("/d.txt")?
+    }
+}
+
+test "image() takes a checked image into the result" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Fixed, bloodpie.ai.NoDeltas, bloodpie.ai.FauxClassifier } {
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+        // A data URL, an image block and an image_url table; the same image is saved once.
+        let r = run_script("text('see')\nimage('data:image/jpeg;base64,$png')\nimage({ type = 'image', data = '$png', mimeType = 'image/png' })\nimage({ image_url = 'data:;base64,$png' })", "/", ui_new(""))
+        assert !r.is_error
+        assert r.images.len() == 3
+        // The type is read from the data, whatever was declared.
+        assert r.images[0].0 == png && r.images[0].1 == "image/png"
+        let label = r.text["Script completed\nWall time 0.0 seconds\nOutput:\nsee\n".len()..r.text.len()].lines()[0].clone()
+        assert label.starts_with("[Image saved to /tmp/pi-codemode-") && label.ends_with(".png (image/png, 70B)]")
+        assert r.text == "Script completed\nWall time 0.0 seconds\nOutput:\nsee\n$label\n$label\n$label"
+        assert std.sys.Fs.read(label["[Image saved to ".len()..label.find(" (image/png") ?? 0].clone())?.len() == 70
+        let cases: Vec<(str, str)> = [
+            ("image(42)", "image expects a non-empty image URL string, an object with image_url, or an image block { type: \"image\", data, mimeType }"),
+            ("image('')", "image expects a non-empty image URL string, an object with image_url, or an image block { type: \"image\", data, mimeType }"),
+            ("image({ type = 'text', text = 'x' })", "image only accepts image blocks, got \"text\""),
+            ("image({ type = 'image' })", "image expected image block data"),
+            ("image('https://example.com/a.png')", "remote image URLs are not supported in tool outputs. Pass a base64 data URI instead"),
+            ("image('data:image/png,abcd')", "invalid image output. Pass a base64 data URI instead"),
+            ("image('data:image/png;base64,abc')", "invalid image output. The image data is not valid base64 (truncated or corrupted?)"),
+            ("image('data:image/png;base64,aGVsbG8gd29ybGQh')", "invalid image output. The image data is not a PNG, JPEG, GIF, or WebP image"),
+        ]
+        for case in cases {
+            let bad = run_script(case.0, "/", ui_new(""))
+            assert bad.is_error && bad.images.is_empty()
+            assert bad.text.contains("Script error:\n${case.1}\n\nNo tool calls were made.")
+        }
+    }
 }
