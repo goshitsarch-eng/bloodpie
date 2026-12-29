@@ -60,6 +60,8 @@ If the footer shows `faux/faux-1`, the offline test provider is active. Check th
 
 Mouse tracking is off by default so the terminal can highlight text. For mouse-wheel scrolling within Bloodpie, launch `BLOODPIE_MOUSE=1 bloodpie` or `BLOODPIE_MOUSE=1 bloodpie-tui`. With tracking on, many terminals let you select by holding **Shift** while dragging.
 
+**Pick up where you left off:** `bloodpie -c` continues the last session in this folder and `bloodpie -r` lets you choose one. `--session FILE`, `--session-id`, `--fork`, `--name`, `--model`, `--provider` and `--thinking` also open the terminal app. Any other flag, such as `--no-tools` or `--repl`, opens the plain line mode, which honours all of them.
+
 Use `/compact` to summarize older context in a long chat. Use `/new` to start another session and `/resume` to return to a saved one. Sessions live in `~/.bloodpie/agent/sessions` by default. Type `/quit` to exit.
 
 ## Use the shell
