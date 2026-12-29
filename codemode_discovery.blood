@@ -1,0 +1,1853 @@
+namespace bloodpie.codemode
+
+// Tool discovery for code mode: what the model is told up front (the
+// `codemode` prompt section) and the answers of the script functions `api()`,
+// `searchTools()`, `describeTool()` and `describeNamespace()`. It follows Pi's
+// packages/codemode/src/discovery.ts, ranking.ts and declarations.ts.
+//
+// Pi answers in TypeScript. Scripts here are Lua, so a signature reads
+// `tools.name(args: { field: type, optional?: type }) -> result`, comments
+// start with `--`, and `nil`, `any` and `table` stand for `null`, `unknown`
+// and `object`. Everything else (limits, ranking, answer layout) is Pi's.
+
+/// A namespace of tools a script can call: the tools of one MCP server, whose
+/// names start with the namespace's name and `__`.
+pub struct ScriptNamespace {
+    name: str,
+    description: str = "",
+    instructions: str = "",
+}
+
+/// What the discovery functions answer from: the tools a script can call and
+/// the namespaces they belong to (Pi `DiscoveryCatalog`).
+pub struct ScriptCatalog {
+    tools: Vec<bloodpie.ai.ToolDecl> = [],
+    namespaces: Vec<ScriptNamespace> = [],
+}
+
+/// Local `$ref` expansions per drawn schema, so shared definitions cannot blow up the output.
+const MAX_REF_EXPANSIONS: u64 = 32
+/// Largest drawn input type, in characters, before it becomes `any`.
+const INPUT_TYPE_MAX_CHARS: u64 = 16000
+/// Longest property tag; longer ones (large defaults, long patterns) are left out.
+const MAX_TAG_CHARS: u64 = 80
+/// Results of `searchTools()` unless it says `limit`.
+const DEFAULT_SEARCH_LIMIT: u64 = 8
+/// Results of an `api()` search unless it says `limit`.
+const API_SEARCH_LIMIT: u64 = 6
+/// Search results after this many are one line each.
+const FULL_SEARCH_HITS: u64 = 2
+/// A namespace whose signatures are longer than this many characters is shown as an index of its tool names.
+const NAMESPACE_BUDGET: u64 = 6000
+/// Characters of a server's description in its namespace (Pi `MAX_SERVER_DESCRIPTION_CHARS`).
+const SERVER_DESCRIPTION_CHARS: u64 = 250
+
+/// Namespace instructions longer than this are not shown in answers.
+const INSTRUCTIONS_CHARS: u64 = 400
+/// A search hit's description up to this many characters is shown whole.
+const HIT_DESCRIPTION_CHARS: u64 = 600
+/// Characters of a parameter note in a summary.
+const NOTE_CHARS: u64 = 120
+/// Levels of an output type a summary shows before `{…}`.
+const OUTLINE_DEPTH: u64 = 2
+/// The depth limit of a type that is drawn whole.
+const NO_DEPTH_LIMIT: u64 = 1000000
+/// Tools a bare name may mean (`get_me` for `mcp__github__get_me`) are listed up to this many.
+const MAX_NAME_MATCHES: u64 = 5
+/// Characters of the namespace lines of the `codemode` section together.
+const NAMESPACE_LINES_CHARS: i64 = 4096
+const BM25_K1: f64 = 1.2
+const BM25_B: f64 = 0.75
+/// A query term in the name counts this many times its weight: more than any number of mentions in the text.
+const NAME_WEIGHT: f64 = 3.0
+/// A query term in the namespace's text counts this many times its weight.
+const NAMESPACE_WEIGHT: f64 = 0.5
+const STOP_WORDS: str = " a an and are as at be by for from in is it of on or that the this to with "
+const LUA_KEYWORDS: str = " and break do else elseif end false for function if in local nil not or repeat return then true until while "
+
+/// What a call of a tool without an output schema gives a script: its text.
+const TEXT_OUTPUT: str = r##"{"type":"string"}"##
+
+/// The JSON schema of what a call of `tool` gives a script: the output
+/// schema the tool declares (`bash`, `read`, an MCP tool's call result, an
+/// extension tool's `outputSchema`), else a string, the tool's text.
+pub fn output_schema(tool: bloodpie.ai.ToolDecl) -> str {
+    if tool.output_schema.is_empty() { TEXT_OUTPUT } else { tool.output_schema.clone() }
+}
+
+/// What kind of JSON value `raw` is: "object", "array", "string", "bool",
+/// "null" or "number". Empty for no value.
+priv fn json_kind(raw: str) -> str {
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == ' ' || b == '\n' || b == '\t' || b == '\r' { continue }
+        if b == '{' { return "object" }
+        if b == '[' { return "array" }
+        if b == '"' { return "string" }
+        if b == 't' || b == 'f' { return "bool" }
+        if b == 'n' { return "null" }
+        return "number"
+    }
+    ""
+}
+
+/// The members of a JSON object, each as its name and its JSON text, in order.
+priv fn json_members(raw: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if json_kind(raw) != "object" { return out }
+    let bytes = std.bytes.of_str(raw)
+    let _read: Result<(), std.json.Bad> = try {
+        let cur = std.json.Cursor.new(bytes.view_of())
+        loop {
+            let .Some(member) = cur.next_field()? else { break }
+            out.push(move (member.key_str()?, std.text.from_utf8_lossy(member.value.raw()?)))
+        }
+    }
+    out
+}
+
+/// The elements of a JSON array, each as JSON text.
+priv fn json_elements(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if json_kind(raw) != "array" { return out }
+    let bytes = std.bytes.of_str(raw)
+    let _read: Result<(), std.json.Bad> = try {
+        let cur = std.json.Cursor.new(bytes.view_of())
+        loop {
+            let .Some(item) = cur.next_elem()? else { break }
+            out.push(move std.text.from_utf8_lossy(item.raw()?))
+        }
+    }
+    out
+}
+
+/// The JSON text of member `key` of a JSON object; empty when there is none.
+priv fn json_member(raw: str, key: str) -> str {
+    if json_kind(raw) != "object" { return "" }
+    let bytes = std.bytes.of_str(raw)
+    let found: Result<str, std.json.Bad> = try {
+        match std.json.Cursor.new(bytes.view_of()).get_field(key)? {
+            .Some(value) => std.text.from_utf8_lossy(value.raw()?),
+            .None => "",
+        }
+    }
+    match found {
+        .Ok(text) => text,
+        .Err(_) => "",
+    }
+}
+
+/// The text of a JSON string; empty for any other value.
+priv fn json_string(raw: str) -> str {
+    if json_kind(raw) != "string" { return "" }
+    let bytes = std.bytes.of_str(raw)
+    match try std.json.Cursor.new(bytes.view_of()).as_str() {
+        .Ok(text) => text,
+        .Err(_) => "",
+    }
+}
+
+priv fn json_number(raw: str) -> Option<f64> {
+    if json_kind(raw) != "number" { return .None }
+    let bytes = std.bytes.of_str(raw)
+    match try std.json.Cursor.new(bytes.view_of()).as_f64() {
+        .Ok(n) => .Some(n),
+        .Err(_) => .None,
+    }
+}
+
+/// The strings of a JSON array.
+priv fn json_strings(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in json_elements(raw) { if json_kind(item) == "string" { out.push(move json_string(item)) } }
+    out
+}
+
+/// `text` with every run of whitespace as one space, and none at its ends.
+priv fn squashed(text: str) -> str {
+    std.text.join(std.text.split_whitespace(text), " ")
+}
+
+/// The first `chars` characters of `text`.
+priv fn leading_chars(text: str, chars: u64) -> str {
+    text[0..char_offset(text, chars)].clone()
+}
+
+/// `text` within `limit` characters: a longer one ends in `…`.
+priv fn cut_short(text: str, limit: u64) -> str {
+    if text.char_count() <= limit || limit == 0 { return text.clone() }
+    "${leading_chars(text, limit - 1).trim_end()}…"
+}
+
+priv fn without(names: Vec<str>, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for candidate in names { if candidate != name { out.push(move candidate.clone()) } }
+    out
+}
+
+/// Whether a Lua table constructor may write `name` as a bare key.
+priv fn is_lua_name(name: str) -> bool {
+    if name.is_empty() || LUA_KEYWORDS.contains(" $name ") { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let letter = std.text.is_ascii_alpha(b) || b == '_'
+        if !(letter || (i > 0 && std.text.is_ascii_digit(b))) { return false }
+    }
+    true
+}
+
+/// A property's key as a script writes it: `name`, or `["my-name"]`.
+priv fn property_key(name: str) -> str {
+    if is_lua_name(name) { name.clone() } else { "[${quoted(name)}]" }
+}
+
+// --- Ranking (Pi ranking.ts) ---
+
+/// Naive singular form, so `issues` matches `issue` and `searches` matches `search`.
+priv fn stemmed(term: str) -> str {
+    let n = term.len()
+    if n > 4 && term.ends_with("ies") { return "${term[0..n - 3]}y" }
+    if n > 4 && (term.ends_with("ches") || term.ends_with("shes") || term.ends_with("sses") || term.ends_with("xes") || term.ends_with("zes")) { return term[0..n - 2].clone() }
+    if n > 3 && term.ends_with("s") && !term.ends_with("ss") { return term[0..n - 1].clone() }
+    term.clone()
+}
+
+/// The words of `text` as the ranker compares them (Pi `tokenize`):
+/// lowercase, split at everything that is not a letter or a digit and at
+/// identifier boundaries (`threadRead` is `thread read`), without English
+/// stop words, plurals as singulars. Text outside ASCII is split at ASCII
+/// punctuation and spaces only: Pi segments it into words, which matters for
+/// languages written without spaces.
+pub fn search_terms(text: str) -> Vec<str> {
+    let n = text.len()
+    let spaced = ""
+    let from: u64 = 0
+    if n > 1 {
+        for i in 1..n {
+            let before = text.byte(i - 1)
+            let here = text.byte(i)
+            let camel = (std.text.is_ascii_lower(before) || std.text.is_ascii_digit(before)) && std.text.is_ascii_upper(here)
+            let acronym = std.text.is_ascii_upper(before) && std.text.is_ascii_upper(here) && i + 1 < n && std.text.is_ascii_lower(text.byte(i + 1))
+            if camel || acronym {
+                spaced.push(text[from..i])
+                spaced.push(" ")
+                from = i
+            }
+        }
+    }
+    spaced.push(text[from..n])
+    let lowered = spaced.lower()
+    let terms: Vec<str> = []
+    let start: u64 = 0
+    let open = false
+    let end = lowered.len() + 1
+    for i in 0..end {
+        let inside = i < lowered.len() && (lowered.byte(i) >= 128 || std.text.is_ascii_alnum(lowered.byte(i)))
+        if inside && !open {
+            start = i
+            open = true
+        }
+        if !inside && open {
+            open = false
+            let word = lowered[start..i].clone()
+            if STOP_WORDS.contains(" $word ") { continue }
+            terms.push(move if std.text.is_ascii(word) { stemmed(word) } else { word })
+        }
+    }
+    terms
+}
+
+priv fn unique_terms(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for term in search_terms(text) { if !out.contains(term) { out.push(move term.clone()) } }
+    out
+}
+
+/// A name as an exact-name query is compared: lowercase, with every
+/// character an identifier cannot hold as `_`, so `dev-radius` is `dev_radius`.
+priv fn name_key(name: str) -> str {
+    let lowered = name.trim().lower()
+    let out = ""
+    for i in 0..lowered.len() {
+        let b = lowered.byte(i)
+        if b < 128 {
+            if std.text.is_ascii_alnum(b) || b == '_' || b == 36 { out.push_byte(b) } else { out.push("_") }
+        } else if b >= 192 {
+            out.push("_")
+        }
+    }
+    out
+}
+
+/// A tool as the ranker sees it: its name, its text (description and
+/// parameters), and the text of its namespace (Pi `SearchDocument`).
+priv struct SearchDocument {
+    name: str,
+    text: str,
+    namespace_text: str = "",
+}
+
+priv struct SearchMatch {
+    index: u64,
+    score: f64,
+    covered: u64,
+    exact: bool,
+}
+
+/// Whether `a` ranks before `b`: an exact name first, then the one that
+/// matches more of the query's terms, then the higher score.
+priv fn ranks_before(a: SearchMatch, b: SearchMatch) -> bool {
+    if a.exact != b.exact { return a.exact }
+    if a.covered != b.covered { return a.covered > b.covered }
+    a.score > b.score
+}
+
+/// The indexes of the best matches for `query` among `documents`, best first;
+/// ties keep document order (Pi `rankDocuments`). Okapi BM25 over the text,
+/// with the name and the namespace as separate fields:
+/// - a tool that matches more of the query's terms ranks above one that
+///   matches fewer, whatever their scores;
+/// - a term in the name scores more than any number of mentions in the text;
+/// - a tool whose whole local name (after the last `__`) is in the query gets
+///   a bonus worth one more match of every term;
+/// - a query that is exactly a tool's name, or its name after a `__`, ranks
+///   that tool first.
+priv fn rank_documents(query: str, documents: Vec<SearchDocument>, limit: u64) -> Vec<u64> {
+    let query_terms = unique_terms(query)
+    let count = documents.len()
+    if query_terms.is_empty() || count == 0 || limit == 0 { return [] }
+    let name_terms: Vec<Vec<str>> = []
+    let local_terms: Vec<Vec<str>> = []
+    let text_terms: Vec<Vec<str>> = []
+    let namespace_terms: Vec<Vec<str>> = []
+    let total_length: u64 = 0
+    for document in documents {
+        name_terms.push(move unique_terms(document.name))
+        let segments = document.name.split("__")
+        local_terms.push(move unique_terms(segments[segments.len() - 1]))
+        let words = search_terms(document.text)
+        total_length += words.len()
+        text_terms.push(move words)
+        namespace_terms.push(move unique_terms(document.namespace_text))
+    }
+    let average = if total_length == 0 { 1.0 } else { total_length.to_f64() / count.to_f64() }
+    let idf: Vec<f64> = []
+    let bonus: f64 = 0.0
+    for term in query_terms {
+        let frequency: u64 = 0
+        for i in 0..count {
+            if name_terms[i].contains(term) || text_terms[i].contains(term) || namespace_terms[i].contains(term) { frequency += 1 }
+        }
+        let value = std.f64.ln(1.0 + ((count - frequency).to_f64() + 0.5) / (frequency.to_f64() + 0.5))
+        bonus += value
+        idf.push(value)
+    }
+    let exact_query = name_key(query)
+    let matches: Vec<SearchMatch> = []
+    for i in 0..count {
+        // Only the text is length-normalized, so a long name or long
+        // namespace instructions do not lower a tool's score.
+        let norm = BM25_K1 * (1.0 - BM25_B + BM25_B * text_terms[i].len().to_f64() / average)
+        let score: f64 = 0.0
+        let covered: u64 = 0
+        for t in 0..query_terms.len() {
+            let mentions: f64 = 0.0
+            for word in text_terms[i] { if word == query_terms[t] { mentions += 1.0 } }
+            let weight = (if name_terms[i].contains(query_terms[t]) { NAME_WEIGHT } else { 0.0 }) + (if namespace_terms[i].contains(query_terms[t]) { NAMESPACE_WEIGHT } else { 0.0 }) + mentions * (BM25_K1 + 1.0) / (mentions + norm)
+            if weight > 0.0 { covered += 1 }
+            score += idf[t] * weight
+        }
+        if score == 0.0 { continue }
+        let whole_name = !local_terms[i].is_empty()
+        for term in local_terms[i] { if !query_terms.contains(term) { whole_name = false } }
+        if whole_name { score += bonus }
+        let key = name_key(documents[i].name)
+        matches.push(move SearchMatch { index: i, score, covered, exact: key == exact_query || key.ends_with("__$exact_query") })
+    }
+    let picked: Vec<u64> = []
+    let used: Vec<bool> = []
+    while used.len() < matches.len() { used.push(false) }
+    while picked.len() < limit && picked.len() < matches.len() {
+        let best = matches.len()
+        for j in 0..matches.len() {
+            if used[j] { continue }
+            if best == matches.len() || ranks_before(matches[j], matches[best]) { best = j }
+        }
+        used[best] = true
+        picked.push(matches[best].index)
+    }
+    picked
+}
+
+/// Percent-decoded `segment` of a JSON pointer; nothing for a malformed escape.
+priv fn pointer_segment(segment: str) -> Option<str> {
+    if !segment.contains("%") { return .Some(segment.clone()) }
+    let bytes: Vec<u8> = []
+    let i: u64 = 0
+    while i < segment.len() {
+        let b = segment.byte(i)
+        if b != '%' {
+            bytes.push(b)
+            i += 1
+            continue
+        }
+        if i + 2 >= segment.len() { return .None }
+        let parsed: Option<u64> = try std.num.parse_u64_radix(segment[i + 1..i + 3].clone(), 16)
+        let .Some(value) = parsed else { return .None }
+        if value > 255 { return .None }
+        bytes.push(value.to_u8())
+        i += 3
+    }
+    .Some(std.text.from_utf8_lossy(bytes.view_of()))
+}
+
+/// The subschema a local `$ref` (`#`, `#/$defs/Item`) names in `root`. Empty
+/// for remote references and references that name nothing.
+priv fn resolve_ref(reference: str, root: str) -> str {
+    if reference != "#" && !reference.starts_with("#/") { return "" }
+    let current = root.clone()
+    if reference.len() > 2 {
+        let path = reference[2..reference.len()].clone()
+        for segment in path.split("/") {
+            if segment.is_empty() { continue }
+            let .Some(decoded) = pointer_segment(segment) else { return "" }
+            let key = std.text.replace(std.text.replace(decoded, "~1", "/"), "~0", "~")
+            let next = json_member(current, key)
+            if next.is_empty() { return "" }
+            current = next
+        }
+    }
+    let kind = json_kind(current)
+    if kind == "object" || kind == "bool" { current } else { "" }
+}
+
+/// Appends a schema's descriptions and property names, following local
+/// `$ref`s into `root`. `seen` holds the subschemas already reached through a
+/// reference, so recursive and shared definitions are read once.
+priv fn schema_words(schema: str, root: str, mut parts: Vec<str>, mut seen: Vec<str>, depth: u64) {
+    if json_kind(schema) != "object" || depth > 32 { return }
+    let reference = json_member(schema, "$$ref")
+    if json_kind(reference) == "string" {
+        let target = resolve_ref(json_string(reference), root)
+        if json_kind(target) == "object" && !seen.contains(target) {
+            seen.push(move target.clone())
+            schema_words(target, root, mut parts, mut seen, depth + 1)
+        }
+    }
+    let description = json_member(schema, "description")
+    if json_kind(description) == "string" { parts.push(move json_string(description)) }
+    for property in json_members(json_member(schema, "properties")) {
+        parts.push(move property.0.clone())
+        schema_words(property.1, root, mut parts, mut seen, depth + 1)
+    }
+    schema_words(json_member(schema, "items"), root, mut parts, mut seen, depth + 1)
+    for key in ["anyOf", "oneOf", "allOf"] {
+        for variant in json_elements(json_member(schema, key)) { schema_words(variant, root, mut parts, mut seen, depth + 1) }
+    }
+}
+
+/// Search text of a tool: its description and its parameters' names and
+/// descriptions (Pi `toolSearchText`). The ranker reads the name apart.
+priv fn tool_search_text(tool: bloodpie.ai.ToolDecl) -> str {
+    let parts: Vec<str> = [tool.description.clone()]
+    let seen: Vec<str> = [tool.parameters_json.clone()]
+    schema_words(tool.parameters_json, tool.parameters_json, mut parts, mut seen, 0)
+    let kept: Vec<str> = []
+    for part in parts { if !part.trim().is_empty() { kept.push(move part.clone()) } }
+    std.text.join(kept, " ")
+}
+
+// --- The catalog ---
+
+/// The namespace a tool is in: the longest one whose name and `__` start the
+/// tool's name. Empty for a tool in none.
+priv fn namespace_of_tool(catalog: ScriptCatalog, tool: str) -> str {
+    let found = ""
+    for space in catalog.namespaces {
+        if tool.starts_with("${space.name}__") && space.name.len() > found.len() { found = space.name.clone() }
+    }
+    found
+}
+
+priv fn tools_in(catalog: ScriptCatalog, space: str) -> Vec<bloodpie.ai.ToolDecl> {
+    let out: Vec<bloodpie.ai.ToolDecl> = []
+    for tool in catalog.tools { if namespace_of_tool(catalog, tool.name) == space { out.push(move tool.clone()) } }
+    out
+}
+
+/// The `limit` best matches for `query` among the catalog's tools, best first
+/// (Pi `searchCatalog`), among the tools of the namespaces named in `within`
+/// when given. Within namespaces their text is left out: every candidate
+/// shares it, so its words would match every tool instead of telling them
+/// apart.
+pub fn search_catalog(catalog: ScriptCatalog, query: str, limit: u64, within: Option<Vec<str>> = .None) -> Vec<bloodpie.ai.ToolDecl> {
+    let pool: Vec<bloodpie.ai.ToolDecl> = []
+    let documents: Vec<SearchDocument> = []
+    for tool in catalog.tools {
+        let space = namespace_of_tool(catalog, tool.name)
+        let namespace_text = ""
+        if within is .Some(names) {
+            if !names.contains(space) { continue }
+        } else {
+            for candidate in catalog.namespaces {
+                if candidate.name == space { namespace_text = "${candidate.name} ${candidate.description} ${candidate.instructions}" }
+            }
+        }
+        documents.push(move SearchDocument { name: tool.name.clone(), text: tool_search_text(tool), namespace_text })
+        pool.push(move tool.clone())
+    }
+    let found: Vec<bloodpie.ai.ToolDecl> = []
+    for index in rank_documents(query, documents, limit) { found.push(move pool[index].clone()) }
+    found
+}
+
+/// A name as models write it: lowercase, `.` and `/` as `__`, other
+/// characters an identifier cannot hold as `_`, without a leading `mcp__`.
+/// `GitHub`, `mcp__github` and `github` are one name; `github.get_me` is
+/// `github__get_me`.
+priv fn loose_name(name: str) -> str {
+    let id = tool_identifier(std.text.replace(std.text.replace(name.trim(), ".", "__"), "/", "__")).lower()
+    if id.starts_with("mcp__") { id[5..id.len()].clone() } else { id }
+}
+
+/// The namespaces `name` names, in any spelling.
+priv fn find_namespaces(catalog: ScriptCatalog, name: str) -> Vec<ScriptNamespace> {
+    let wanted = loose_name(name)
+    let out: Vec<ScriptNamespace> = []
+    for space in catalog.namespaces { if loose_name(space.name) == wanted { out.push(move space.clone()) } }
+    out
+}
+
+/// The tools `name` names (Pi `findTools`): the tool of that full name in any
+/// spelling (`notes.list` for `notes__list`); else every tool it names with
+/// its namespace in front; else the tools whose name ends in `__<name>`
+/// (`get_me` for `mcp__github__get_me`), so a spelling that fits several
+/// tools shows them all.
+priv fn find_tools(catalog: ScriptCatalog, name: str) -> Vec<bloodpie.ai.ToolDecl> {
+    let wanted = loose_name(name)
+    let named: Vec<bloodpie.ai.ToolDecl> = []
+    for tool in catalog.tools { if loose_name(tool.name) == wanted { named.push(move tool.clone()) } }
+    if !named.is_empty() { return named }
+    for tool in catalog.tools {
+        let space = namespace_of_tool(catalog, tool.name)
+        if !space.is_empty() && wanted == "${loose_name(space)}__${loose_name(tool.name)}" { named.push(move tool.clone()) }
+    }
+    if !named.is_empty() { return named }
+    for tool in catalog.tools {
+        if named.len() < MAX_NAME_MATCHES && loose_name(tool.name).ends_with("__$wanted") { named.push(move tool.clone()) }
+    }
+    named
+}
+
+// --- Types (Pi declarations.ts and the TypeWriter of discovery.ts) ---
+
+/// A titled object type an answer declares once and then names.
+priv struct NamedType {
+    title: str,
+    schema: str,
+    notes: str,
+    text: str,
+}
+
+/// How one schema is drawn.
+priv struct TypeScope {
+    root: str,
+    /// References being expanded on the current path, to stop at recursive types.
+    resolving: Vec<str> = [],
+    expansions: u64 = 0,
+    /// Declarations: whether property comments carry constraint tags.
+    tags: bool = true,
+    /// `api()` answers: "whole", "short" or "none" property notes, and the
+    /// object levels drawn before `{…}`.
+    notes: str = "none",
+    depth_limit: u64 = 1000000,
+}
+
+/// A JSON value as a type: itself, with `nil` for `null`.
+priv fn literal_type(raw: str) -> str {
+    let text = raw.trim()
+    if text == "null" { "nil" } else { text }
+}
+
+priv fn union_type(types: Vec<str>) -> str {
+    let unique: Vec<str> = []
+    for drawn in types { if !unique.contains(drawn) { unique.push(move drawn.clone()) } }
+    if unique.contains("any") { return "any" }
+    if unique.is_empty() { "never" } else { std.text.join(unique, " | ") }
+}
+
+/// Whether a drawn type is a union or intersection at its top level, outside
+/// brackets and string literals.
+priv fn compound_type(drawn: str) -> bool {
+    let depth: i64 = 0
+    let i: u64 = 0
+    while i < drawn.len() {
+        let b = drawn.byte(i)
+        if b == '"' {
+            i += 1
+            while i < drawn.len() && drawn.byte(i) != '"' {
+                if drawn.byte(i) == '\\' { i += 1 }
+                i += 1
+            }
+        } else if b == '{' || b == '(' || b == '[' || b == '<' {
+            depth += 1
+        } else if b == '}' || b == ')' || b == ']' || b == '>' {
+            depth -= 1
+        } else if depth == 0 && (b == '|' || b == '&') {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// `schema` with its `type` replaced by `kind`.
+priv fn with_type(schema: str, kind: str) -> str {
+    let parts: Vec<str> = []
+    for member in json_members(schema) {
+        if member.0 == "type" { parts.push(move "\"type\":$kind") } else { parts.push(move "${quoted(member.0)}:${member.1}") }
+    }
+    "{${std.text.join(parts, ",")}}"
+}
+
+/// The value of a bound keyword of `branch`. Draft-04 and OpenAPI 3.0 make
+/// `minimum`/`maximum` exclusive with a boolean `exclusiveMinimum`/`exclusiveMaximum`.
+priv fn bound_value(branch: str, keyword: str) -> str {
+    let exclusive_low = json_member(branch, "exclusiveMinimum").trim() == "true"
+    let exclusive_high = json_member(branch, "exclusiveMaximum").trim() == "true"
+    if keyword == "minimum" && exclusive_low { return "" }
+    if keyword == "exclusiveMinimum" && exclusive_low { return json_member(branch, "minimum") }
+    if keyword == "maximum" && exclusive_high { return "" }
+    if keyword == "exclusiveMaximum" && exclusive_high { return json_member(branch, "maximum") }
+    json_member(branch, keyword)
+}
+
+/// Constraints of a property that its type cannot express, as tags:
+/// `@integer @minimum 1 @maximum 100 @default 20`. Empty when there are none.
+priv fn constraint_tags(schema: str) -> str {
+    if json_kind(schema) != "object" { return "" }
+    // Optional fields such as Pydantic's `int | None` keep their constraints
+    // in the branch that is not null.
+    let any_of = json_member(schema, "anyOf")
+    let variants = if json_kind(any_of) == "array" { json_elements(any_of) } else { json_elements(json_member(schema, "oneOf")) }
+    let branches: Vec<str> = [schema.clone()]
+    let others: Vec<str> = []
+    for variant in variants { if json_string(json_member(variant, "type")) != "null" { others.push(move variant.clone()) } }
+    if others.len() == 1 && json_kind(others[0]) == "object" { branches.push(move others[0].clone()) }
+    let tags: Vec<str> = []
+    let integer = false
+    for branch in branches {
+        let kind = json_member(branch, "type")
+        if json_string(kind) == "integer" { integer = true }
+        for entry in json_elements(kind) { if json_string(entry) == "integer" { integer = true } }
+    }
+    if integer { tags.push("@integer") }
+    for keyword in ["minimum", "exclusiveMinimum", "maximum", "exclusiveMaximum", "multipleOf", "minLength", "maxLength", "pattern", "format", "minItems", "maxItems"] {
+        let lower = keyword == "minimum" || keyword == "exclusiveMinimum" || keyword == "minLength" || keyword == "minItems"
+        let upper = keyword == "maximum" || keyword == "exclusiveMaximum" || keyword == "maxLength" || keyword == "maxItems"
+        if lower || upper {
+            // Bounds all hold at once: only the largest lower one and the smallest upper one matter.
+            let best = ""
+            let best_number: f64 = 0.0
+            for branch in branches {
+                let value = bound_value(branch, keyword)
+                let .Some(number) = json_number(value) else { continue }
+                if best.is_empty() || (lower && number > best_number) || (upper && number < best_number) {
+                    best = value.trim()
+                    best_number = number
+                }
+            }
+            if !best.is_empty() { tags.push(move "@$keyword $best") }
+            continue
+        }
+        let seen: Vec<str> = []
+        for branch in branches {
+            let value = bound_value(branch, keyword)
+            if seen.contains(value) { continue }
+            seen.push(move value.clone())
+            if json_kind(value) == "number" { tags.push(move "@$keyword ${value.trim()}") }
+            if json_kind(value) == "string" { tags.push(move "@$keyword ${json_string(value)}") }
+        }
+    }
+    for branch in branches {
+        if json_member(branch, "uniqueItems").trim() == "true" && !tags.contains("@uniqueItems") { tags.push("@uniqueItems") }
+    }
+    let fallback = json_member(schema, "default").trim()
+    if !fallback.is_empty() && fallback != "null" { tags.push(move "@default $fallback") }
+    if json_member(schema, "deprecated").trim() == "true" { tags.push("@deprecated") }
+    let kept: Vec<str> = []
+    for tag in tags {
+        if tag.char_count() <= MAX_TAG_CHARS { kept.push(move std.text.replace(std.text.replace(tag, "\r", "\\u000d"), "\n", "\\u000a")) }
+    }
+    std.text.join(kept, " ")
+}
+
+/// The lines of a property's description.
+priv fn description_lines(property: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let description = json_string(json_member(property, "description"))
+    for line in std.text.replace(description, "\r", "\n").lines() {
+        let text = line.trim()
+        if !text.is_empty() { out.push(move text) }
+    }
+    out
+}
+
+/// A property's description as a note after its type, cut to `NOTE_CHARS` in
+/// summaries.
+priv fn property_note(property: str, notes: str) -> str {
+    if notes == "none" { return "" }
+    let description = json_member(property, "description")
+    if json_kind(description) != "string" { return "" }
+    let text = squashed(json_string(description))
+    if text.ends_with(".") { text = text[0..text.len() - 1].clone() }
+    if text.is_empty() { return "" }
+    if notes == "short" { text = cut_short(text, NOTE_CHARS) }
+    " --[[ ${std.text.replace(text, "]]", "] ]")} ]]"
+}
+
+/// An object type of a declaration: on one line (`{ a: string, b?: number }`)
+/// with the properties sorted by name, or one property per line with `--`
+/// comments when a property has a description or constraints its type cannot
+/// express.
+priv fn object_lines(schema: str, mut scope: TypeScope, mut named: Vec<NamedType>) -> str {
+    let properties = json_members(json_member(schema, "properties"))
+    let required = json_strings(json_member(schema, "required"))
+    let names: Vec<str> = []
+    for property in properties { if !names.contains(property.0) { names.push(move property.0.clone()) } }
+    names.sort()
+    let members: Vec<str> = []
+    let comments: Vec<Vec<str>> = []
+    let commented = false
+    for name in names {
+        let property = ""
+        for candidate in properties { if candidate.0 == name { property = candidate.1.clone() } }
+        let optional = if required.contains(name) { "" } else { "?" }
+        members.push(move "${property_key(name)}$optional: ${type_of(property, 0, mut scope, mut named, true)}")
+        let notes = description_lines(property)
+        let tags = if scope.tags { constraint_tags(property) } else { "" }
+        if !tags.is_empty() { notes.push(move tags) }
+        if !notes.is_empty() { commented = true }
+        comments.push(move notes)
+    }
+    let extra: Vec<str> = []
+    let additional = json_member(schema, "additionalProperties").trim()
+    if !additional.is_empty() && additional != "false" {
+        extra.push(move "[string]: ${if additional == "true" { "any" } else { type_of(additional, 0, mut scope, mut named, true) }}")
+    } else if additional.is_empty() && names.is_empty() {
+        extra.push("[string]: any")
+    }
+    if members.is_empty() && extra.is_empty() { return "{}" }
+    if !commented {
+        let all: Vec<str> = []
+        for member in members { all.push(move member.clone()) }
+        for member in extra { all.push(move member.clone()) }
+        return "{ ${std.text.join(all, ", ")} }"
+    }
+    let out: Vec<str> = ["{"]
+    for i in 0..members.len() {
+        for line in comments[i] { out.push(move "  -- $line") }
+        out.push(move "  ${std.text.replace(members[i], "\n", "\n  ")},")
+    }
+    for member in extra { out.push(move "  $member,") }
+    out.push("}")
+    std.text.join(out, "\n")
+}
+
+/// An object type of an `api()` answer, on one line, with property notes. A
+/// nested object schema with a `title` is declared once per answer as
+/// `type <Title> = {...}` and named where it is used; a different schema
+/// under a title already declared is written out.
+priv fn object_line(schema: str, depth: u64, mut scope: TypeScope, mut named: Vec<NamedType>) -> str {
+    let declared_properties = json_member(schema, "properties")
+    let properties = json_members(declared_properties)
+    if properties.is_empty() {
+        let additional = json_member(schema, "additionalProperties")
+        if json_kind(additional) == "object" { return "{ [string]: ${type_of(additional, depth + 1, mut scope, mut named, false)} }" }
+        return if json_kind(declared_properties) == "object" && additional.trim() != "true" { "{}" } else { "table" }
+    }
+    if depth >= scope.depth_limit { return "{…}" }
+    let title = json_string(json_member(schema, "title"))
+    let titled = depth > 0 && scope.depth_limit == NO_DEPTH_LIMIT && is_lua_name(title)
+    let declared = false
+    if titled {
+        for known in named {
+            if known.title != title { continue }
+            declared = true
+            if known.schema == schema && known.notes == scope.notes { return title }
+        }
+    }
+    let required = json_strings(json_member(schema, "required"))
+    let members: Vec<str> = []
+    for property in properties {
+        let optional = if required.contains(property.0) { "" } else { "?" }
+        members.push(move "${property_key(property.0)}$optional: ${type_of(property.1, depth + 1, mut scope, mut named, false)}${property_note(property.1, scope.notes)}")
+    }
+    let text = "{ ${std.text.join(members, ", ")} }"
+    if !titled || declared { return text }
+    named.push(move NamedType { title: title.clone(), schema: schema.clone(), notes: scope.notes.clone(), text })
+    title
+}
+
+priv fn array_type(schema: str, depth: u64, mut scope: TypeScope, mut named: Vec<NamedType>, lines: bool) -> str {
+    let items = json_member(schema, "items")
+    if !items.is_empty() && json_kind(items) != "array" {
+        let item = type_of(items, depth, mut scope, mut named, lines)
+        return if compound_type(item) { "($item)[]" } else { "${item}[]" }
+    }
+    let prefix = json_member(schema, "prefixItems")
+    let tuple = if json_kind(prefix) == "array" { json_elements(prefix) } else { json_elements(items) }
+    if tuple.is_empty() { return "any[]" }
+    let drawn: Vec<str> = []
+    for item in tuple { drawn.push(move type_of(item, depth, mut scope, mut named, lines)) }
+    "{ ${std.text.join(drawn, ", ")} }"
+}
+
+/// A JSON schema as a type. `lines` draws a declaration (objects may take
+/// several lines); otherwise the type is one line of an `api()` answer. Local
+/// references (`#/$defs/...`) resolve against the scope's root; recursive and
+/// remote references are `any`.
+priv fn type_of(raw: str, depth: u64, mut scope: TypeScope, mut named: Vec<NamedType>, lines: bool) -> str {
+    let schema = raw.trim()
+    if schema == "false" { return "never" }
+    if json_kind(schema) != "object" { return "any" }
+    let reference = json_member(schema, "$$ref")
+    if json_kind(reference) == "string" {
+        let name = json_string(reference)
+        if scope.resolving.contains(name) || scope.expansions >= MAX_REF_EXPANSIONS { return "any" }
+        let target = resolve_ref(name, scope.root)
+        if target.is_empty() { return "any" }
+        scope.expansions += 1
+        scope.resolving.push(move name.clone())
+        let drawn = type_of(target, depth, mut scope, mut named, lines)
+        scope.resolving = without(scope.resolving, name)
+        return drawn
+    }
+    let constant = json_member(schema, "const")
+    if !constant.is_empty() { return literal_type(constant) }
+    let options = json_member(schema, "enum")
+    if json_kind(options) == "array" {
+        let drawn: Vec<str> = []
+        for option in json_elements(options) { drawn.push(move literal_type(option)) }
+        return union_type(drawn)
+    }
+    let any_of = json_member(schema, "anyOf")
+    let variants = if json_kind(any_of) == "array" { any_of } else { json_member(schema, "oneOf") }
+    if json_kind(variants) == "array" {
+        let drawn: Vec<str> = []
+        for variant in json_elements(variants) { drawn.push(move type_of(variant, depth, mut scope, mut named, lines)) }
+        return union_type(drawn)
+    }
+    let all_of = json_member(schema, "allOf")
+    if json_kind(all_of) == "array" {
+        let parts: Vec<str> = []
+        for part in json_elements(all_of) {
+            let drawn = type_of(part, depth, mut scope, mut named, lines)
+            if drawn != "any" { parts.push(move if drawn.contains(" | ") { "($drawn)" } else { drawn }) }
+        }
+        return if parts.is_empty() { "any" } else { std.text.join(parts, " & ") }
+    }
+    let kind = json_member(schema, "type")
+    if json_kind(kind) == "array" {
+        let drawn: Vec<str> = []
+        for entry in json_elements(kind) { drawn.push(move type_of(with_type(schema, entry), depth, mut scope, mut named, lines)) }
+        return union_type(drawn)
+    }
+    let name = if !kind.is_empty() {
+        json_string(kind)
+    } else if !json_member(schema, "properties").is_empty() || !json_member(schema, "additionalProperties").is_empty() || !json_member(schema, "required").is_empty() {
+        "object"
+    } else if !json_member(schema, "items").is_empty() || !json_member(schema, "prefixItems").is_empty() {
+        "array"
+    } else {
+        ""
+    }
+    match name {
+        "string" => "string",
+        "number" => "number",
+        "integer" => "number",
+        "boolean" => "boolean",
+        "null" => "nil",
+        "array" => array_type(schema, depth, mut scope, mut named, lines),
+        "object" => if lines { object_lines(schema, mut scope, mut named) } else { object_line(schema, depth, mut scope, mut named) },
+        _ => "any",
+    }
+}
+
+/// A JSON schema as the type of a declaration (Pi `schemaToType`). A result
+/// longer than `max_chars` (when not 0) is drawn again without the constraint
+/// tags, and is `any` if it is still too long.
+priv fn schema_type(schema: str, max_chars: u64 = 0) -> str {
+    let named: Vec<NamedType> = []
+    let scope = TypeScope { root: schema.clone() }
+    let drawn = type_of(schema, 0, mut scope, mut named, true)
+    if max_chars == 0 || drawn.char_count() <= max_chars { return drawn }
+    let plain = TypeScope { root: schema.clone(), tags: false }
+    let untagged = type_of(schema, 0, mut plain, mut named, true)
+    if untagged.char_count() <= max_chars { untagged } else { "any" }
+}
+
+/// A schema as one line of an `api()` answer. Inputs show parameter notes;
+/// outputs show field notes only in full, and summaries outline them.
+priv fn line_type(schema: str, full: bool, input: bool, mut named: Vec<NamedType>) -> str {
+    let notes = if full { "whole" } else if input { "short" } else { "none" }
+    let scope = TypeScope { root: schema.clone(), notes, depth_limit: if input || full { NO_DEPTH_LIMIT } else { OUTLINE_DEPTH } }
+    type_of(schema, 0, mut scope, mut named, false)
+}
+
+/// A tool's declaration: `tools.name(args: T) -> R`, with the name as the
+/// identifier scripts use (Pi `renderToolSignature`).
+priv fn tool_declaration(tool: bloodpie.ai.ToolDecl) -> str {
+    let input = if tool.parameters_json.trim().is_empty() { "any" } else { schema_type(tool.parameters_json, INPUT_TYPE_MAX_CHARS) }
+    "tools.${tool_identifier(tool.name)}(args: $input) -> ${schema_type(output_schema(tool))}"
+}
+
+/// A tool's sample: its description, then its declaration (Pi
+/// `renderToolSample`). `ALL_TOOLS`, `searchTools()` and `describeTool()`
+/// give it, and the `codemode` prompt section shows it.
+pub fn tool_sample(tool: bloodpie.ai.ToolDecl) -> str {
+    "${tool.description.trim()}\n\ncodemode tool declaration:\n```lua\n${tool_declaration(tool)}\n```"
+}
+
+/// The subschema the local `$ref` chain of `schema` names in `root`.
+priv fn followed_ref(schema: str, root: str) -> str {
+    let current = schema.clone()
+    let seen: Vec<str> = []
+    loop {
+        if json_kind(current) != "object" || seen.contains(current) { break }
+        let reference = json_member(current, "$$ref")
+        if json_kind(reference) != "string" { break }
+        let target = resolve_ref(json_string(reference), root)
+        if target.is_empty() { break }
+        seen.push(move current.clone())
+        current = target
+    }
+    current
+}
+
+/// The field names of an object schema, `{ output, exit_code, full_output_path? }`,
+/// with the fields of object-typed fields `depth` levels deep and the value of
+/// `const` fields. Empty for other schemas.
+priv fn output_fields(schema: str, root: str, depth: u64) -> str {
+    let resolved = followed_ref(schema, root)
+    if json_string(json_member(resolved, "type")) != "object" { return "" }
+    let properties = json_member(resolved, "properties")
+    if json_kind(properties) != "object" { return "" }
+    let required = json_strings(json_member(resolved, "required"))
+    let fields: Vec<str> = []
+    for property in json_members(properties) {
+        let constant = json_member(followed_ref(property.1, root), "const")
+        let nested = if !constant.is_empty() {
+            literal_type(constant)
+        } else if depth > 0 {
+            output_fields(property.1, root, depth - 1)
+        } else {
+            ""
+        }
+        let optional = if required.contains(property.0) { "" } else { "?" }
+        fields.push(move if nested.is_empty() { "${property.0}$optional" } else { "${property.0}$optional: $nested" })
+    }
+    "{ ${std.text.join(fields, ", ")} }"
+}
+
+/// The field names of each variant of an `anyOf`/`oneOf` whose variants are
+/// all objects, joined by `|`.
+priv fn output_union_fields(schema: str, root: str) -> str {
+    let resolved = followed_ref(schema, root)
+    let any_of = json_member(resolved, "anyOf")
+    let variants = if json_kind(any_of) == "array" { json_elements(any_of) } else { json_elements(json_member(resolved, "oneOf")) }
+    if variants.is_empty() { return "" }
+    let described: Vec<str> = []
+    for variant in variants {
+        let fields = output_fields(variant, root, 0)
+        if fields.is_empty() { return "" }
+        described.push(move fields)
+    }
+    std.text.join(described, " | ")
+}
+
+/// What a call of `tool` gives a script, in one line (Pi
+/// `describeToolOutput`): the field names of an object, the type when it fits
+/// on one line, or a pointer to `api()`. Empty for a tool that gives its text.
+pub fn tool_output_line(tool: bloodpie.ai.ToolDecl) -> str {
+    let schema = output_schema(tool)
+    let drawn = schema_type(schema)
+    if drawn == "string" { return "" }
+    let fields = output_fields(schema, schema, 1)
+    if fields.is_empty() { fields = output_union_fields(schema, schema) }
+    if !fields.is_empty() { return "`$fields`" }
+    if !drawn.contains("\n") { return "`$drawn`" }
+    "a value; `api(${quoted(tool.name)})` shows its type"
+}
+
+// --- Answers of api() (Pi discovery.ts) ---
+
+/// The first sentence: up to the first period followed by whitespace, or the
+/// first line. "e.g." does not end it.
+priv fn first_sentence(text: str) -> str {
+    let n = text.len()
+    let end = n
+    for i in 0..n {
+        let b = text.byte(i)
+        if b == '\n' {
+            end = i
+            break
+        }
+        if b == '.' && (i + 1 >= n || std.text.is_ascii_space(text.byte(i + 1))) {
+            end = i + 1
+            break
+        }
+    }
+    text[0..end].trim()
+}
+
+/// A tool as `api()` shows it: its description as comments, then
+/// `tools.<id>(args: T) -> R`. `detail` is "summary" (the description's first
+/// sentence, marked `…` when there is more, and outputs two levels deep),
+/// "hit" (a summary with the whole description when it is short, since models
+/// act on a search hit without asking for more) or "full".
+priv fn api_signature(tool: bloodpie.ai.ToolDecl, detail: str, mut named: Vec<NamedType>) -> str {
+    let description = tool.description.trim()
+    let lines: Vec<str> = []
+    if detail == "full" || (detail == "hit" && description.char_count() <= HIT_DESCRIPTION_CHARS) {
+        for line in description.lines() {
+            if !line.trim().is_empty() { lines.push(move "-- ${line.trim_end()}") }
+        }
+    } else {
+        let first = first_sentence(description)
+        if !first.is_empty() { lines.push(move if first.len() < description.len() { "-- $first …" } else { "-- $first" }) }
+    }
+    let full = detail == "full"
+    let input = if tool.parameters_json.trim().is_empty() { "any" } else { line_type(tool.parameters_json, full, true, mut named) }
+    lines.push(move "tools.${tool_identifier(tool.name)}(args: $input) -> ${line_type(output_schema(tool), full, false, mut named)}")
+    std.text.join(lines, "\n")
+}
+
+/// A search hit past the first few: `name(a, b?) — summary`.
+priv fn brief_line(tool: bloodpie.ai.ToolDecl) -> str {
+    let required = json_strings(json_member(tool.parameters_json, "required"))
+    let params: Vec<str> = []
+    for property in json_members(json_member(tool.parameters_json, "properties")) {
+        params.push(move if required.contains(property.0) { property.0.clone() } else { "${property.0}?" })
+    }
+    "${tool_identifier(tool.name)}(${std.text.join(params, ", ")}) — ${first_sentence(tool.description.trim())}"
+}
+
+/// One `api()` answer: its blocks, the namespace headers already shown, and
+/// the named types it declares.
+priv struct ApiAnswer {
+    blocks: Vec<str> = [],
+    headers: Vec<str> = [],
+    named: Vec<NamedType> = [],
+}
+
+/// `-- <namespace>` and its instructions, the first time the answer mentions
+/// the namespace; else empty. Long instructions are left to `describeNamespace()`.
+priv fn answer_header(catalog: ScriptCatalog, mut answer: ApiAnswer, name: str) -> str {
+    if name.is_empty() || answer.headers.contains(name) { return "" }
+    answer.headers.push(move name.clone())
+    let instructions = ""
+    for space in catalog.namespaces { if space.name == name { instructions = squashed(space.instructions) } }
+    if instructions.is_empty() { return "-- $name" }
+    if instructions.char_count() > INSTRUCTIONS_CHARS { return "-- $name (instructions: describeNamespace(${quoted(name)}))" }
+    "-- $name\n-- $instructions"
+}
+
+/// Adds the namespace's tools at `detail` when they fit the budget; whether they did.
+priv fn answer_fits(catalog: ScriptCatalog, mut answer: ApiAnswer, space: str, detail: str) -> bool {
+    let types = answer.named.clone()
+    let shown = answer.headers.contains(space)
+    let parts: Vec<str> = []
+    let header = answer_header(catalog, mut answer, space)
+    if !header.is_empty() { parts.push(move header) }
+    for tool in tools_in(catalog, space) { parts.push(move api_signature(tool, detail, mut types)) }
+    let text = std.text.join(parts, "\n")
+    if text.char_count() > NAMESPACE_BUDGET {
+        if !shown { answer.headers = without(answer.headers, space) }
+        return false
+    }
+    answer.named = types
+    answer.blocks.push(move text)
+    true
+}
+
+/// A namespace: whole documentation when it fits the budget, else its
+/// signatures, else an index of its tools.
+priv fn answer_namespace(catalog: ScriptCatalog, mut answer: ApiAnswer, space: str) {
+    if answer_fits(catalog, mut answer, space, "full") || answer_fits(catalog, mut answer, space, "summary") { return }
+    let tools = tools_in(catalog, space)
+    let prefix = "${space}__"
+    let names: Vec<str> = []
+    for tool in tools { names.push(move tool.name[prefix.len()..tool.name.len()].clone()) }
+    let examples: Vec<str> = []
+    for name in names { if examples.len() < 2 { examples.push(move quoted(name)) } }
+    let parts: Vec<str> = []
+    let header = answer_header(catalog, mut answer, space)
+    if !header.is_empty() { parts.push(move header) }
+    // Spelled out, since models read `api("x", ...)` as a namespace followed by a tool, or by arguments.
+    parts.push(move "-- ${tools.len()} tools, called as tools.${tool_identifier(prefix)}<name>(args). Signatures, several names at once: api(${std.text.join(examples, ", ")}); search: api({ query = \"what you want to do\", namespace = ${quoted(space)} }).")
+    parts.push(move std.text.join(names, ", "))
+    answer.blocks.push(move std.text.join(parts, "\n"))
+}
+
+/// Tools asked for by name, with their whole documentation, under their
+/// namespaces' headers.
+priv fn answer_tools(catalog: ScriptCatalog, mut answer: ApiAnswer, tools: Vec<bloodpie.ai.ToolDecl>) {
+    let parts: Vec<str> = []
+    let types = answer.named.clone()
+    for tool in tools {
+        let header = answer_header(catalog, mut answer, namespace_of_tool(catalog, tool.name))
+        if !header.is_empty() { parts.push(move header) }
+        parts.push(move api_signature(tool, "full", mut types))
+    }
+    answer.named = types
+    answer.blocks.push(move std.text.join(parts, "\n"))
+}
+
+/// The best matches: the first few as signatures, the rest one line each.
+/// Within namespaces small enough to show whole, the namespaces with their
+/// whole documentation instead: as cheap, and a first sentence can leave out
+/// what a call must get right.
+priv fn answer_search(catalog: ScriptCatalog, mut answer: ApiAnswer, query: str, space: Option<str>, limit: u64) {
+    let within: Option<Vec<str>> = .None
+    let place = ""
+    if space is .Some(wanted) {
+        let names: Vec<str> = []
+        for found in find_namespaces(catalog, wanted) { names.push(move found.name.clone()) }
+        if names.is_empty() {
+            answer.blocks.push(move "-- no namespace named ${quoted(wanted)}")
+            return
+        }
+        let probe = ApiAnswer {}
+        let all_fit = true
+        for name in names { if !answer_fits(catalog, mut probe, name, "full") { all_fit = false } }
+        if all_fit {
+            for name in names {
+                let _fits = answer_fits(catalog, mut answer, name, "full")
+            }
+            return
+        }
+        place = " in $wanted"
+        within = .Some(names)
+    }
+    let found: Vec<bloodpie.ai.ToolDecl> = if query.is_empty() { [] } else { search_catalog(catalog, query, limit, within) }
+    if found.is_empty() {
+        answer.blocks.push(move "-- nothing matches ${quoted(query)}$place")
+        return
+    }
+    let lines: Vec<str> = ["-- best matches for ${quoted(query)}$place"]
+    let types = answer.named.clone()
+    for i in 0..found.len() {
+        if i < FULL_SEARCH_HITS {
+            let header = answer_header(catalog, mut answer, namespace_of_tool(catalog, found[i].name))
+            if !header.is_empty() { lines.push(move header) }
+            lines.push(move api_signature(found[i], "hit", mut types))
+        } else {
+            lines.push(move brief_line(found[i]))
+        }
+    }
+    answer.named = types
+    if found.len() > FULL_SEARCH_HITS { lines.push("-- full signatures: api(\"<name>\")") }
+    answer.blocks.push(move std.text.join(lines, "\n"))
+}
+
+/// Member `key` of a script's table; nil when there is none.
+priv fn member_of(value: lua.Value, key: str) -> lua.Value {
+    if value is .Table(entries) {
+        for entry in entries { if entry.key == lua.Value.from_str(key) { return entry.value.clone() } }
+    }
+    lua.Value.Nil
+}
+
+priv fn string_member(value: lua.Value, key: str) -> Option<str> {
+    match member_of(value, key) {
+        .Str(bytes) => .Some(std.text.from_utf8_lossy(bytes)),
+        _ => .None,
+    }
+}
+
+/// `api(...)`: each argument is a namespace (its signatures, or an index of
+/// its tools when large), a tool by name (its whole documentation),
+/// `{ query = ..., namespace = ..., limit = ... }` (a search),
+/// `{ namespace = ... }` (the namespace), or a string that names nothing (a
+/// search for it). A list of names counts as its names. Names may be written
+/// in any spelling.
+pub fn api_answer(catalog: ScriptCatalog, args: Vec<lua.Value>) -> str {
+    let flat: Vec<lua.Value> = []
+    for arg in args {
+        let order: Option<Vec<u64>> = .None
+        if arg is .Table(entries) {
+            if !entries.is_empty() { order = list_order(entries) }
+        }
+        if order is .Some(slots) {
+            if arg is .Table(entries) {
+                for at in slots { flat.push(move entries[at].value.clone()) }
+            }
+        } else {
+            flat.push(move arg.clone())
+        }
+    }
+    let answer = ApiAnswer {}
+    for arg in flat {
+        if arg is .Nil { continue }
+        if arg is .Table(_) {
+            let query = (string_member(arg, "query") ?? "").trim()
+            let space = string_member(arg, "namespace")
+            let limit = match member_of(arg, "limit") {
+                .Num(n) => if n > 0.0 { std.f64.ceil(n).to_u64() } else { API_SEARCH_LIMIT },
+                _ => API_SEARCH_LIMIT,
+            }
+            if !query.is_empty() {
+                answer_search(catalog, mut answer, query, space, limit)
+            } else if space is .Some(wanted) {
+                let found = find_namespaces(catalog, wanted)
+                if found.is_empty() { answer.blocks.push(move "-- no namespace named ${quoted(wanted)}") }
+                for candidate in found { answer_namespace(catalog, mut answer, candidate.name) }
+            } else {
+                answer.blocks.push("-- api() takes tool and namespace names, { query = \"...\", namespace = \"...\", limit = n } and { namespace = \"...\" }")
+            }
+            continue
+        }
+        let name = show(arg)
+        let namespaces = find_namespaces(catalog, name)
+        if !namespaces.is_empty() {
+            for candidate in namespaces { answer_namespace(catalog, mut answer, candidate.name) }
+            continue
+        }
+        let tools = find_tools(catalog, name)
+        if tools.is_empty() {
+            answer.blocks.push(move "-- no namespace or tool named ${quoted(name)}; searching instead")
+            answer_search(catalog, mut answer, name, .None, API_SEARCH_LIMIT)
+        } else {
+            answer_tools(catalog, mut answer, tools)
+        }
+    }
+    let parts: Vec<str> = []
+    for known in answer.named { parts.push(move "type ${known.title} = ${known.text}") }
+    for block in answer.blocks { parts.push(move block.clone()) }
+    std.text.join(parts, "\n\n")
+}
+
+/// `searchTools(query, { limit = n, namespace = "..." })`: the best matches,
+/// each as `{ name, description }` with its declaration.
+pub fn search_tools_value(catalog: ScriptCatalog, args: Vec<lua.Value>) -> lua.Value fails { lua.Error } {
+    let query = args.get_cloned(0) ?? lua.Value.Nil
+    if !(query is .Str(_)) { fail lua.Error.host("searchTools() expects a query string") }
+    let options = args.get_cloned(1) ?? lua.Value.Nil
+    let limit = DEFAULT_SEARCH_LIMIT
+    match member_of(options, "limit") {
+        .Nil => {},
+        .Num(n) => {
+            if n <= 0.0 || std.f64.trunc(n) != n { fail lua.Error.host("searchTools() limit must be a positive integer") }
+            limit = n.to_u64()
+        },
+        _ => fail lua.Error.host("searchTools() limit must be a positive integer"),
+    }
+    let within: Option<Vec<str>> = .None
+    match member_of(options, "namespace") {
+        .Nil => {},
+        .Str(bytes) => {
+            let wanted = std.text.from_utf8_lossy(bytes)
+            if !wanted.is_empty() {
+                let names: Vec<str> = []
+                for found in find_namespaces(catalog, wanted) { names.push(move found.name.clone()) }
+                within = .Some(names)
+            }
+        },
+        _ => fail lua.Error.host("searchTools() namespace must be a string"),
+    }
+    let rows: Vec<lua.Value> = []
+    for tool in search_catalog(catalog, show(query), limit, within) {
+        rows.push(move lua.Value.Table([
+            field("name", move lua.Value.from_str(tool_identifier(tool.name))),
+            field("description", move lua.Value.from_str(tool_sample(tool))),
+        ]))
+    }
+    list(move rows)
+}
+
+/// `describeTool(name)`: the tool's sample, or nil.
+pub fn describe_tool_value(catalog: ScriptCatalog, name: lua.Value) -> lua.Value fails { lua.Error } {
+    if !(name is .Str(_)) { fail lua.Error.host("describeTool() expects a tool name") }
+    let wanted = show(name)
+    for tool in catalog.tools {
+        if tool.name == wanted || tool_identifier(tool.name) == wanted { return lua.Value.from_str(tool_sample(tool)) }
+    }
+    lua.Value.Nil
+}
+
+/// `describeNamespace(name)`: the namespace with its instructions and the
+/// identifiers of its tools, or nil.
+pub fn describe_namespace_value(catalog: ScriptCatalog, name: lua.Value) -> lua.Value fails { lua.Error } {
+    if !(name is .Str(_)) { fail lua.Error.host("describeNamespace() expects a namespace name") }
+    let wanted = show(name)
+    for space in catalog.namespaces {
+        if space.name != wanted && tool_identifier(space.name) != tool_identifier(wanted) { continue }
+        let ids: Vec<lua.Value> = []
+        for tool in tools_in(catalog, space.name) { ids.push(move lua.Value.from_str(tool_identifier(tool.name))) }
+        let entries: Vec<lua.Entry> = [field("name", move lua.Value.from_str(space.name))]
+        if !space.description.is_empty() { entries.push(move field("description", move lua.Value.from_str(space.description))) }
+        if !space.instructions.is_empty() { entries.push(move field("instructions", move lua.Value.from_str(space.instructions))) }
+        entries.push(move field("tools", move list(move ids)))
+        return lua.Value.Table(entries)
+    }
+    lua.Value.Nil
+}
+
+// --- The `codemode` prompt section ---
+
+/// A tool's declaration in the `codemode` section: the group it is listed
+/// under (0 for a tool in no namespace) and its estimated tokens.
+priv struct SectionEntry {
+    name: str,
+    text: str,
+    cost: u64,
+    group: u64,
+}
+
+/// The names of the declarations that fit the budget (Pi
+/// `selectDeclarations`): in each round every group places its cheapest
+/// remaining tool; a group whose next tool does not fit drops out while the
+/// others continue. Every namespace is represented before any is complete.
+priv fn fitting_declarations(groups: Vec<Vec<SectionEntry>>, budget: u64) -> Vec<str> {
+    let queues: Vec<Vec<SectionEntry>> = []
+    for group in groups {
+        // Cheapest first; entries of one cost keep their order.
+        let queue: Vec<SectionEntry> = []
+        let taken: Vec<bool> = []
+        while taken.len() < group.len() { taken.push(false) }
+        while queue.len() < group.len() {
+            let best = group.len()
+            for i in 0..group.len() {
+                if taken[i] { continue }
+                if best == group.len() || group[i].cost < group[best].cost { best = i }
+            }
+            taken[best] = true
+            queue.push(move group[best].clone())
+        }
+        queues.push(move queue)
+    }
+    let next: Vec<u64> = []
+    let active: Vec<bool> = []
+    for queue in queues {
+        next.push(0)
+        active.push(!queue.is_empty())
+    }
+    let shown: Vec<str> = []
+    let remaining = budget
+    loop {
+        let more = false
+        for g in 0..queues.len() {
+            if !active[g] { continue }
+            let cost = queues[g][next[g]].cost
+            if cost > remaining {
+                active[g] = false
+                continue
+            }
+            remaining -= cost
+            shown.push(move queues[g][next[g]].name.clone())
+            next[g] = next[g] + 1
+            if next[g] >= queues[g].len() { active[g] = false } else { more = true }
+        }
+        if !more { break }
+    }
+    shown
+}
+
+/// The `codemode` prompt section (Pi `codemodeSection`): the names of the
+/// catalog's tools without a namespace, then the catalog's namespaces by
+/// name, one line each with its description. Declarations follow (tools
+/// without a namespace first, then each namespace's under its line) as far
+/// as `budget` (estimated tokens) allows, and always for the tools in
+/// `inline`; a tool shown with its declaration is not named. Empty when the
+/// catalog is.
+pub fn codemode_section(catalog: ScriptCatalog, budget: u64, inline: Vec<str> = []) -> str {
+    if catalog.tools.is_empty() && catalog.namespaces.is_empty() { return "" }
+    let names: Vec<str> = []
+    for space in catalog.namespaces { names.push(move space.name.clone()) }
+    names.sort()
+    let all: Vec<SectionEntry> = []
+    for tool in catalog.tools {
+        let id = tool_identifier(tool.name)
+        let heading = if id == tool.name { "### `$id`" } else { "### `$id` (`${tool.name}`)" }
+        let text = "$heading\n${tool_sample(tool).trim()}"
+        let space = namespace_of_tool(catalog, tool.name)
+        let group: u64 = 0
+        for i in 0..names.len() { if names[i] == space { group = i + 1 } }
+        all.push(move SectionEntry { name: tool.name.clone(), cost: (text.char_count() + CHARS_PER_TOKEN - 1) / CHARS_PER_TOKEN, text, group })
+    }
+    let budgeted: Vec<Vec<SectionEntry>> = []
+    for g in 0..names.len() + 1 {
+        let group: Vec<SectionEntry> = []
+        for entry in all { if entry.group == g && !inline.contains(entry.name) { group.push(move entry.clone()) } }
+        budgeted.push(move group)
+    }
+    let shown = fitting_declarations(budgeted, budget)
+    for name in inline { shown.push(move name.clone()) }
+    let lines: Vec<str> = []
+    let unlisted: Vec<str> = []
+    for entry in all {
+        if entry.group != 0 { continue }
+        if shown.contains(entry.name) { lines.push(move "\n${entry.text}\n") } else { unlisted.push(move tool_identifier(entry.name)) }
+    }
+    if !unlisted.is_empty() { lines.push(move "Tools scripts can call: ${std.text.join(unlisted, ", ")}") }
+    if !names.is_empty() { lines.push("Namespaces of tools scripts can call; a namespace is not a tool, api(\"<namespace>\") shows its tools:") }
+    // Descriptions shrink evenly to fit, so hundreds of namespaces do not
+    // flood the prompt; names are always listed. Each description also takes
+    // a ": " separator.
+    let name_chars: i64 = 0
+    for name in names { name_chars += name.char_count().to_i64() + 3 }
+    let per_line = (NAMESPACE_LINES_CHARS - name_chars) / (if names.is_empty() { 1 } else { names.len().to_i64() }) - 2
+    for i in 0..names.len() {
+        let whole = ""
+        for space in catalog.namespaces { if space.name == names[i] { whole = squashed(space.description) } }
+        let summary = if whole.char_count().to_i64() <= per_line {
+            whole
+        } else if per_line > 1 {
+            "${leading_chars(whole, (per_line - 1).to_u64()).trim_end()}…"
+        } else {
+            ""
+        }
+        lines.push(move if summary.is_empty() { "- ${names[i]}" } else { "- ${names[i]}: $summary" })
+        for entry in all { if entry.group == i + 1 && shown.contains(entry.name) { lines.push(move "\n${entry.text}\n") } }
+    }
+    std.text.join(lines, "\n")
+}
+
+/// The tools a script may call when the session's tool list is `only_tools`.
+/// An entry `script:<name>` names a tool scripts may call although requests
+/// do not declare it (the `codemode.mode` setting "only").
+pub fn script_allowlist(only_tools: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for entry in only_tools {
+        let name = entry.trim()
+        out.push(move if name.starts_with("script:") { name[7..name.len()].clone() } else { name })
+    }
+    out
+}
+
+/// Whether `name` is a tool only scripts reach in this session.
+pub fn script_only(only_tools: Vec<str>, name: str) -> bool {
+    for entry in only_tools { if entry.trim() == "script:$name" { return true } }
+    false
+}
+
+/// What the model's direct call of a tool that is not enabled gets. For a
+/// tool only scripts reach it says how to call it (Pi `directCallError`):
+/// models make that call, since the `codemode` section names those tools.
+pub fn direct_call_error(name: str, only_tools: Vec<str>) -> str {
+    if script_only(only_tools, name) {
+        "Tool $name is not available as a direct tool call: call it from a codemode script, as `tools.${tool_identifier(name)}(args)`"
+    } else {
+        "tool not enabled: $name (see --tools)"
+    }
+}
+
+/// A server's namespace (Pi `serverNamespace`): described by its entry's
+/// description, or failing that by the instructions it sent when the
+/// connection opened, in 250 characters at most; the instructions whole.
+priv fn server_namespace(server: str, description: str, instructions: str) -> ScriptNamespace {
+    ScriptNamespace {
+        name: "mcp__${bloodpie.mcp.codemode_name(server)}",
+        description: cut_short(bloodpie.mcp.server_summary(description, instructions), SERVER_DESCRIPTION_CHARS),
+        instructions: instructions.clone(),
+    }
+}
+
+/// The MCP servers of `pool` as namespaces of tools: `mcp__<server>`.
+pub fn script_namespaces(pool: bloodpie.mcp.Pool) -> Vec<ScriptNamespace> {
+    let out: Vec<ScriptNamespace> = []
+    for client in pool.stdio { out.push(move server_namespace(client.server, client.description, client.instructions)) }
+    for client in pool.web { out.push(move server_namespace(client.server, client.description, client.instructions)) }
+    out
+}
+
+/// The widest of some servers' exposures: "direct" before "codemode" before
+/// "deferred"; "hidden" when none of them is one of these.
+priv fn widest_exposure(exposures: Vec<str>) -> str {
+    if exposures.contains("direct") {
+        "direct"
+    } else if exposures.contains("codemode") {
+        "codemode"
+    } else if exposures.contains("deferred") {
+        "deferred"
+    } else {
+        "hidden"
+    }
+}
+
+/// How the three MCP resource tools are offered (Pi `syncResourceTools`): with
+/// the widest exposure among the connected servers whose resources they
+/// reach. "direct": requests declare them. "codemode": scripts call them.
+/// "deferred": `tool_search` finds them. "hidden": no server has resources.
+pub fn resource_exposure(pool: bloodpie.mcp.Pool) -> str {
+    // A hidden server's resources are not reached at all.
+    if !bloodpie.mcp.pool_has_resources(pool) { return "hidden" }
+    let exposures: Vec<str> = []
+    for c in pool.stdio { if c.has_resources { exposures.push(move c.exposure.clone()) } }
+    for c in pool.web { if c.has_resources { exposures.push(move c.exposure.clone()) } }
+    widest_exposure(exposures)
+}
+
+/// A catalog of `tools` with those of `namespaces` that hold one of them.
+pub fn script_catalog(tools: Vec<bloodpie.ai.ToolDecl>, namespaces: Vec<ScriptNamespace>) -> ScriptCatalog {
+    let kept: Vec<ScriptNamespace> = []
+    for space in namespaces {
+        let used = false
+        for tool in tools { if tool.name.starts_with("${space.name}__") { used = true } }
+        let known = false
+        for other in kept { if other.name == space.name { known = true } }
+        if used && !known { kept.push(move space.clone()) }
+    }
+    ScriptCatalog { tools: tools.clone(), namespaces: kept }
+}
+
+/// The `codemode` section of the system prompt, with a blank line before it,
+/// for a session whose requests declare `declared`. `reachable` and
+/// `searchable` are the tools assembled for scripts (`script_allowlist`): the
+/// section lists the tools scripts can call that requests do not declare.
+/// Tools kept out of requests by `codemode.mode` "only" come with their
+/// declarations whatever the budget, since nothing else shows them; MCP
+/// tools reached through scripts are listed by their server. Empty when
+/// `codemode` is not declared or there is nothing to list.
+pub fn prompt_section(declared: Vec<bloodpie.ai.ToolDecl>, reachable: Vec<bloodpie.ai.ToolDecl>, searchable: Vec<bloodpie.ai.ToolDecl>, namespaces: Vec<ScriptNamespace>, budget: u64 = 0) -> str {
+    if find_tool(declared, "codemode") is .None { return "" }
+    let listed: Vec<bloodpie.ai.ToolDecl> = []
+    let inline: Vec<str> = []
+    for tool in script_tools(reachable, searchable) {
+        if find_tool(declared, tool.name) is .Some(_) { continue }
+        if find_tool(reachable, tool.name) is .Some(_) { inline.push(move tool.name.clone()) }
+        listed.push(move tool.clone())
+    }
+    let section = codemode_section(script_catalog(listed, namespaces), budget, inline)
+    if section.is_empty() { "" } else { "\n\n<codemode>\n$section\n</codemode>" }
+}
+
+/// `tools` as requests declare them while `codemode` is among them: a tool
+/// whose call gives a script something other than its text says so in its
+/// description (Pi `describeScriptCall`).
+pub fn with_script_notes(move tools: Vec<bloodpie.ai.ToolDecl>) -> Vec<bloodpie.ai.ToolDecl> {
+    if find_tool(tools, "codemode") is .None { return tools }
+    let out: Vec<bloodpie.ai.ToolDecl> = []
+    for tool in tools {
+        let shape = if tool.name == "codemode" { "" } else { tool_output_line(tool) }
+        if shape.is_empty() {
+            out.push(move tool.clone())
+        } else {
+            let noted = tool.clone()
+            noted.description = "${tool.description.trim()}\n\nCodemode: `tools.${tool_identifier(tool.name)}(args)` returns $shape."
+            out.push(move noted)
+        }
+    }
+    out
+}
+
+// --- Tests ---
+
+priv fn discovery_fixture() -> ScriptCatalog {
+    script_catalog([
+        bloodpie.ai.ToolDecl { name: "bash", description: "Run a command.", parameters_json: r##"{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}"##, output_schema: BASH_OUTPUT },
+        bloodpie.ai.ToolDecl { name: "mcp__github__get_me", description: "Get the signed-in user. Needs no arguments.", parameters_json: r##"{"type":"object","properties":{}}"##, output_schema: MCP_OUTPUT },
+        bloodpie.ai.ToolDecl { name: "mcp__github__search_issues", description: "Search issues and pull requests.", parameters_json: r##"{"type":"object","properties":{"query":{"type":"string","description":"Search text."},"limit":{"type":"integer","minimum":1,"maximum":100,"default":20}},"required":["query"]}"##, output_schema: MCP_OUTPUT },
+        bloodpie.ai.ToolDecl { name: "mcp__notes__list", description: "List the notes.", parameters_json: r##"{"type":"object","properties":{"tag":{"type":"string"}}}"##, output_schema: MCP_OUTPUT },
+    ], [
+        ScriptNamespace { name: "mcp__github", description: "GitHub issues and pull requests" },
+        ScriptNamespace { name: "mcp__notes", instructions: "Notes are per user." },
+        ScriptNamespace { name: "mcp__unused", description: "No tool of it is offered" },
+    ])
+}
+
+priv fn tool_names(tools: Vec<bloodpie.ai.ToolDecl>) -> str {
+    let names: Vec<str> = []
+    for tool in tools { names.push(move tool.name.clone()) }
+    std.text.join(names, " ")
+}
+
+priv fn query_table(members: Vec<(str, lua.Value)>) -> lua.Value {
+    let entries: Vec<lua.Entry> = []
+    for member in members { entries.push(move field(member.0, move member.1.clone())) }
+    lua.Value.Table(entries)
+}
+
+priv fn failure_of(outcome: Result<lua.Value, lua.Error>) -> str {
+    match outcome {
+        .Ok(_) => "",
+        .Err(problem) => problem.message.clone(),
+    }
+}
+
+const MCP_RESULT_LINE: str = r##"{ content: { type: "text", text: string }[], isError?: boolean }"##
+
+/// Output schemas for the tools these tests build by hand: Pi's for `bash`, and
+/// a call result as an MCP tool declares it.
+const BASH_OUTPUT: str = r##"{"type":"object","properties":{"output":{"type":"string","description":"Combined stdout and stderr, possibly truncated"},"truncated":{"type":"boolean"},"full_output_path":{"type":"string","description":"Full output, when truncated"},"full_output_error":{"type":"string","description":"Why the full output could not be saved, when truncated and saving failed"},"exit_code":{"type":"number"},"wall_time_seconds":{"type":"number"}},"required":["output","truncated","exit_code","wall_time_seconds"]}"##
+const MCP_OUTPUT: str = r##"{"type":"object","properties":{"content":{"type":"array","items":{"type":"object","properties":{"type":{"const":"text"},"text":{"type":"string"}},"required":["type","text"]}},"isError":{"type":"boolean"}},"required":["content"]}"##
+
+test "a server's namespace has a short description and the whole instructions" {
+    let named = server_namespace("radius", "Search the docs", "Call search first.")
+    assert named.name == "mcp__radius" && named.description == "Search the docs" && named.instructions == "Call search first."
+    let told = server_namespace("docs", "", "Usage:\n  ${std.text.repeat("word ", 80)}")
+    assert told.description.char_count() == 250 && told.description.ends_with("word…") && told.instructions.char_count() == 409
+    let silent = server_namespace("quiet", "", "")
+    assert silent.description == "" && silent.instructions == ""
+}
+
+test "the resource tools take the widest exposure of their servers" {
+    assert widest_exposure([]) == "hidden" && widest_exposure(["hidden"]) == "hidden"
+    assert widest_exposure(["deferred", "hidden"]) == "deferred"
+    assert widest_exposure(["deferred", "codemode"]) == "codemode"
+    assert widest_exposure(["codemode", "deferred", "direct"]) == "direct"
+}
+
+test "search words are split at identifier boundaries, lowered and stemmed" {
+    assert std.text.join(search_terms("threadRead of the HTTPServer issues"), " ") == "thread read http server issue"
+    assert std.text.join(search_terms("searches queries classes boxes bus"), " ") == "search query class box bus"
+    assert std.text.join(search_terms("mcp__github__get_me"), " ") == "mcp github get me"
+    assert search_terms("the of and").is_empty()
+}
+
+test "tools rank by how much of the query they match, then by where" {
+    // More of the query's terms beats more mentions of one term.
+    let by_coverage = rank_documents("widget gadget", [
+        SearchDocument { name: "alpha", text: "widget widget widget widget" },
+        SearchDocument { name: "beta", text: "widget gadget" },
+    ], 8)
+    assert by_coverage.len() == 2 && by_coverage[0] == 1 && by_coverage[1] == 0
+    // A term in the name beats any number of mentions in the text.
+    let by_name = rank_documents("issue", [
+        SearchDocument { name: "notes", text: "issue issue issue issue issue" },
+        SearchDocument { name: "issue_tracker", text: "tracks things" },
+    ], 8)
+    assert by_name.len() == 2 && by_name[0] == 1
+    // A query that is a tool's name after `__` puts that tool first.
+    let exact = rank_documents("list", [
+        SearchDocument { name: "list_everything_there_is", text: "list list list" },
+        SearchDocument { name: "notes__list", text: "notes" },
+    ], 8)
+    assert exact.len() == 2 && exact[0] == 1
+    // Ties keep document order; the limit cuts the list; nothing matches nothing.
+    let tied = rank_documents("same", [SearchDocument { name: "one", text: "same" }, SearchDocument { name: "two", text: "same" }], 8)
+    assert tied.len() == 2 && tied[0] == 0
+    assert rank_documents("same", [SearchDocument { name: "one", text: "same" }, SearchDocument { name: "two", text: "same" }], 1).len() == 1
+    assert rank_documents("absent", [SearchDocument { name: "one", text: "same" }], 8).is_empty()
+    assert rank_documents("the", [SearchDocument { name: "one", text: "the" }], 8).is_empty()
+}
+
+test "the catalog is searched by name, description, parameters and namespace" {
+    let catalog = discovery_fixture()
+    assert catalog.namespaces.len() == 2
+    // `get_me` matches through its namespace's description only, so it comes second.
+    assert tool_names(search_catalog(catalog, "search issues", 8)) == "mcp__github__search_issues mcp__github__get_me"
+    assert tool_names(search_catalog(catalog, "search issues", 1)) == "mcp__github__search_issues"
+    // A parameter's name finds its tool.
+    assert tool_names(search_catalog(catalog, "command", 8)) == "bash"
+    assert tool_names(search_catalog(catalog, "tag", 8)) == "mcp__notes__list"
+    // Within a namespace only its tools are candidates, and its own text tells nothing apart.
+    assert tool_names(search_catalog(catalog, "list", 8, .Some(["mcp__github"]))) == ""
+    assert tool_names(search_catalog(catalog, "list", 8, .Some(["mcp__notes"]))) == "mcp__notes__list"
+    assert tool_names(search_catalog(catalog, "issues", 8, .Some(["mcp__github"]))) == "mcp__github__search_issues"
+}
+
+test "a schema is drawn as a type scripts can read" {
+    assert schema_type(r##"{"type":"object","properties":{"b":{"type":"number"},"a":{"type":"string"}},"required":["a"]}"##) == "{ a: string, b?: number }"
+    assert schema_type(r##"{"type":"object","properties":{}}"##) == "{ [string]: any }"
+    assert schema_type(r##"{"type":"object","properties":{},"additionalProperties":false}"##) == "{}"
+    assert schema_type(r##"{"type":"object","additionalProperties":{"type":"number"}}"##) == "{ [string]: number }"
+    assert schema_type(r##"{"type":"array","items":{"type":"string"}}"##) == "string[]"
+    assert schema_type(r##"{"type":"array","items":{"enum":["a","b",null]}}"##) == "(\"a\" | \"b\" | nil)[]"
+    assert schema_type(r##"{"type":"array","prefixItems":[{"type":"string"},{"type":"number"}]}"##) == "{ string, number }"
+    assert schema_type(r##"{"type":["string","null"]}"##) == "string | nil"
+    assert schema_type(r##"{"anyOf":[{"type":"integer"},{"type":"boolean"},{"type":"integer"}]}"##) == "number | boolean"
+    assert schema_type(r##"{"allOf":[{"type":"object","properties":{"a":{"type":"string"}}},{"type":"object","properties":{"b":{"type":"number"}}}]}"##) == "{ a?: string } & { b?: number }"
+    assert schema_type(r##"{"const":"image"}"##) == "\"image\""
+    assert schema_type("{}") == "any"
+    assert schema_type("true") == "any"
+    assert schema_type("false") == "never"
+    // A key that is not a Lua name is written as an index.
+    assert schema_type(r##"{"type":"object","properties":{"end":{"type":"number"},"my-key":{"type":"string"}},"additionalProperties":false}"##) == "{ [\"end\"]?: number, [\"my-key\"]?: string }"
+    // Local references are followed; recursive and remote ones are `any`.
+    assert schema_type(r##"{"type":"object","properties":{"item":{"$ref":"#/$defs/Item"}},"required":["item"],"$defs":{"Item":{"type":"object","properties":{"id":{"type":"number"},"next":{"$ref":"#/$defs/Item"}},"required":["id"]}}}"##) == "{ item: { id: number, next?: any } }"
+    assert schema_type(r##"{"type":"object","properties":{"a":{"$ref":"#/definitions/a~1b"},"far":{"$ref":"https://example.test/x.json"}},"definitions":{"a/b":{"type":"boolean"}}}"##) == "{ a?: boolean, far?: any }"
+    // Descriptions and constraints become comment lines, one property per line.
+    let described = schema_type(r##"{"type":"object","properties":{"query":{"type":"string","description":"Search text.\nIn the site's syntax."},"limit":{"type":"integer","minimum":1,"maximum":100,"default":20},"tags":{"type":"array","items":{"type":"string"},"uniqueItems":true,"minItems":1},"when":{"anyOf":[{"type":"string","format":"date-time"},{"type":"null"}],"deprecated":true}},"required":["query"]}"##)
+    assert described == "{\n  -- @integer @minimum 1 @maximum 100 @default 20\n  limit?: number,\n  -- Search text.\n  -- In the site's syntax.\n  query: string,\n  -- @minItems 1 @uniqueItems\n  tags?: string[],\n  -- @format date-time @deprecated\n  when?: string | nil,\n}"
+    // Draft-04 exclusive bounds, and a tag too long to be worth its place.
+    assert constraint_tags(r##"{"type":"number","minimum":0,"exclusiveMinimum":true,"maximum":5}"##) == "@exclusiveMinimum 0 @maximum 5"
+    assert constraint_tags("{\"type\":\"string\",\"pattern\":\"${std.text.repeat("a", 90)}\",\"maxLength\":9}") == "@maxLength 9"
+    // A type past the size limit loses its tags, then becomes `any`.
+    assert schema_type(r##"{"type":"object","properties":{"n":{"type":"integer","minimum":1}}}"##, 30) == "{ n?: number }"
+    assert schema_type(r##"{"type":"object","properties":{"n":{"type":"integer","minimum":1}}}"##, 5) == "any"
+}
+
+test "a tool's sample shows its description and its Lua declaration" {
+    let catalog = discovery_fixture()
+    assert tool_sample(catalog.tools[3]) == "List the notes.\n\ncodemode tool declaration:\n```lua\ntools.mcp__notes__list(args: { tag?: string }) -> { content: { text: string, type: \"text\" }[], isError?: boolean }\n```"
+    let bash = tool_sample(catalog.tools[0])
+    assert bash.starts_with("Run a command.\n\ncodemode tool declaration:\n```lua\ntools.bash(args: { command: string }) -> {\n  exit_code: number,\n")
+    assert bash.contains("  -- Full output, when truncated\n  full_output_path?: string,\n  -- Combined stdout and stderr, possibly truncated\n  output: string,\n  truncated: boolean,\n  wall_time_seconds: number,\n}\n```")
+    // A tool that gives its text has the result `string`; a name that is no identifier is called by its identifier.
+    assert tool_sample(bloodpie.ai.ToolDecl { name: "my-tool", description: " Does it. ", parameters_json: "" }) == "Does it.\n\ncodemode tool declaration:\n```lua\ntools.my_tool(args: any) -> string\n```"
+    // What a call gives a script, in a line.
+    assert tool_output_line(bloodpie.ai.ToolDecl { name: "edit", description: "", parameters_json: "{}" }) == ""
+    // The built-in tools say what they give: the shapes are Pi's.
+    let builtins = bloodpie.tools.declarations()
+    assert tool_output_line(find_tool(builtins, "bash") ?? builtins[0].clone()) == "`{ output, truncated, full_output_path?, full_output_error?, exit_code, wall_time_seconds }`"
+    assert tool_output_line(find_tool(builtins, "read") ?? builtins[1].clone()) == "`string | { data: string, mimeType: string, note: string, type: \"image\" }`"
+    assert tool_output_line(find_tool(builtins, "write") ?? builtins[0].clone()) == ""
+    assert tool_output_line(catalog.tools[3]) == "`{ content, isError? }`"
+    // A tool that declares nothing gives its text, whatever its name.
+    assert tool_output_line(bloodpie.ai.ToolDecl { name: "mcp__notes__plain", description: "", parameters_json: "{}" }) == ""
+    // A tool that declares what it gives is described by that: an extension tool, an MCP tool's call result.
+    let counting = bloodpie.ai.ToolDecl { name: "count_words", description: "Count words", parameters_json: "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}}}", output_schema: "{\"type\":\"object\",\"properties\":{\"count\":{\"type\":\"number\"},\"longest\":{\"type\":\"string\"}},\"required\":[\"count\"]}" }
+    assert tool_output_line(counting) == "`{ count, longest? }`"
+    assert tool_declaration(counting) == "tools.count_words(args: { text?: string }) -> { count: number, longest?: string }"
+    let served = bloodpie.ai.ToolDecl { name: "mcp__notes__find", description: "", parameters_json: "{}", output_schema: "{\"type\":\"object\",\"properties\":{\"content\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}},\"structuredContent\":{\"type\":\"object\",\"properties\":{\"hits\":{\"type\":\"number\"}}},\"isError\":{\"type\":\"boolean\"}},\"required\":[\"content\"]}" }
+    assert tool_output_line(served) == "`{ content, structuredContent?: { hits? }, isError? }`"
+}
+
+test "api() answers with namespaces, tools and searches" {
+    let catalog = discovery_fixture()
+    // A namespace, in any spelling: its instructions and its tools with their whole documentation.
+    let notes = "-- mcp__notes\n-- Notes are per user.\n-- List the notes.\ntools.mcp__notes__list(args: { tag?: string }) -> $MCP_RESULT_LINE"
+    assert api_answer(catalog, [lua.Value.from_str("mcp__notes")]) == notes
+    assert api_answer(catalog, [lua.Value.from_str("Notes")]) == notes
+    assert api_answer(catalog, [query_table([("namespace", lua.Value.from_str("notes"))])]) == notes
+    // A tool by the end of its name; a namespace is named once per answer.
+    let me = "-- mcp__github\n-- Get the signed-in user. Needs no arguments.\ntools.mcp__github__get_me(args: {}) -> $MCP_RESULT_LINE"
+    assert api_answer(catalog, [lua.Value.from_str("get_me")]) == me
+    assert api_answer(catalog, [lua.Value.from_str("github.get_me")]) == me
+    let both = api_answer(catalog, [list([lua.Value.from_str("get_me"), lua.Value.from_str("mcp__github__search_issues")])])
+    assert both == "$me\n\n-- Search issues and pull requests.\ntools.mcp__github__search_issues(args: { query: string --[[ Search text ]], limit?: number }) -> $MCP_RESULT_LINE"
+    // A tool with a structured result shows the notes of its fields.
+    assert api_answer(catalog, [lua.Value.from_str("bash")]) == "-- Run a command.\ntools.bash(args: { command: string }) -> { output: string --[[ Combined stdout and stderr, possibly truncated ]], truncated: boolean, full_output_path?: string --[[ Full output, when truncated ]], full_output_error?: string --[[ Why the full output could not be saved, when truncated and saving failed ]], exit_code: number, wall_time_seconds: number }"
+    // A search: the best matches as signatures.
+    let found = api_answer(catalog, [query_table([("query", lua.Value.from_str("search issues"))])])
+    assert found == "-- best matches for \"search issues\"\n-- mcp__github\n-- Search issues and pull requests.\ntools.mcp__github__search_issues(args: { query: string --[[ Search text ]], limit?: number }) -> $MCP_RESULT_LINE\n-- Get the signed-in user. Needs no arguments.\ntools.mcp__github__get_me(args: {}) -> $MCP_RESULT_LINE"
+    // A search within a namespace small enough to show whole shows the namespace.
+    assert api_answer(catalog, [query_table([("query", lua.Value.from_str("anything")), ("namespace", lua.Value.from_str("notes"))])]) == notes
+    // What names nothing is searched for, and says so.
+    assert api_answer(catalog, [lua.Value.from_str("zebra")]) == "-- no namespace or tool named \"zebra\"; searching instead\n\n-- nothing matches \"zebra\""
+    assert api_answer(catalog, [lua.Value.from_str("command")]) == "-- no namespace or tool named \"command\"; searching instead\n\n-- best matches for \"command\"\n-- Run a command.\ntools.bash(args: { command: string }) -> { output: string, truncated: boolean, full_output_path?: string, full_output_error?: string, exit_code: number, wall_time_seconds: number }"
+    assert api_answer(catalog, [query_table([("namespace", lua.Value.from_str("nope"))])]) == "-- no namespace named \"nope\""
+    assert api_answer(catalog, [query_table([("query", lua.Value.from_str("x")), ("namespace", lua.Value.from_str("nope"))])]) == "-- no namespace named \"nope\""
+    assert api_answer(catalog, [query_table([("limit", lua.Value.Num(3.0))])]) == "-- api() takes tool and namespace names, { query = \"...\", namespace = \"...\", limit = n } and { namespace = \"...\" }"
+    assert api_answer(catalog, []) == ""
+}
+
+test "api() shows a large namespace as an index and long searches in brief" {
+    let tools: Vec<bloodpie.ai.ToolDecl> = []
+    for i in 0..80 {
+        tools.push(move bloodpie.ai.ToolDecl { name: "mcp__big__tool_$i", description: "Does the thing number $i with the widget. More about it follows here.", parameters_json: r##"{"type":"object","properties":{"widget":{"type":"string","description":"The widget to work on"},"count":{"type":"integer"}},"required":["widget"]}"##, output_schema: MCP_OUTPUT })
+    }
+    let catalog = script_catalog(tools, [ScriptNamespace { name: "mcp__big", instructions: std.text.repeat("Long instructions. ", 30) }])
+    let index = api_answer(catalog, [lua.Value.from_str("big")])
+    assert index.starts_with("-- mcp__big (instructions: describeNamespace(\"mcp__big\"))\n-- 80 tools, called as tools.mcp__big__<name>(args). Signatures, several names at once: api(\"tool_0\", \"tool_1\"); search: api({ query = \"what you want to do\", namespace = \"mcp__big\" }).\ntool_0, tool_1, tool_2, ")
+    assert index.ends_with(", tool_79")
+    // A search in it: two signatures (first sentence, `…` for more), the rest one line each.
+    let found = api_answer(catalog, [query_table([("query", lua.Value.from_str("widget thing")), ("namespace", lua.Value.from_str("big")), ("limit", lua.Value.Num(4.0))])])
+    let lines = found.lines()
+    assert lines.len() == 9
+    assert lines[0] == "-- best matches for \"widget thing\" in big"
+    assert lines[1] == "-- mcp__big (instructions: describeNamespace(\"mcp__big\"))"
+    assert lines[2] == "-- Does the thing number 0 with the widget. More about it follows here."
+    assert lines[3] == "tools.mcp__big__tool_0(args: { widget: string --[[ The widget to work on ]], count?: number }) -> $MCP_RESULT_LINE"
+    assert lines[5].starts_with("tools.mcp__big__tool_1(args: ")
+    assert lines[6] == "mcp__big__tool_2(widget, count?) — Does the thing number 2 with the widget."
+    assert lines[7] == "mcp__big__tool_3(widget, count?) — Does the thing number 3 with the widget."
+    assert lines[8] == "-- full signatures: api(\"<name>\")"
+    // A bare name that fits several tools shows up to five of them.
+    let wide = script_catalog([
+        bloodpie.ai.ToolDecl { name: "a__list", description: "A.", parameters_json: "" },
+        bloodpie.ai.ToolDecl { name: "b__list", description: "B.", parameters_json: "" },
+    ], [])
+    assert api_answer(wide, [lua.Value.from_str("list")]) == "-- A.\ntools.a__list(args: any) -> string\n-- B.\ntools.b__list(args: any) -> string"
+}
+
+test "api() declares a titled type once and names it afterwards" {
+    let schema = r##"{"type":"object","properties":{"from":{"$ref":"#/$defs/Point"},"to":{"$ref":"#/$defs/Point"}},"required":["from","to"],"$defs":{"Point":{"title":"Point","type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"}},"required":["x","y"]}}}"##
+    let catalog = script_catalog([bloodpie.ai.ToolDecl { name: "draw", description: "Draw a line.", parameters_json: schema }], [])
+    assert api_answer(catalog, [lua.Value.from_str("draw")]) == "type Point = { x: number, y: number }\n\n-- Draw a line.\ntools.draw(args: { from: Point, to: Point }) -> string"
+}
+
+test "searchTools, describeTool and describeNamespace answer with values" {
+    let catalog = discovery_fixture()
+    let hits = search_tools_value(catalog, [lua.Value.from_str("search issues"), query_table([("limit", lua.Value.Num(1.0))])])?
+    assert (json_of(hits) ?? "") == "[{\"name\":\"mcp__github__search_issues\",\"description\":${quoted(tool_sample(catalog.tools[2]))}}]"
+    let within = search_tools_value(catalog, [lua.Value.from_str("list"), query_table([("namespace", lua.Value.from_str("github"))])])?
+    assert (json_of(within, "{\"type\":\"array\"}") ?? "") == "[]"
+    assert failure_of(try search_tools_value(catalog, [lua.Value.Num(1.0)])) == "searchTools() expects a query string"
+    assert failure_of(try search_tools_value(catalog, [lua.Value.from_str("x"), query_table([("limit", lua.Value.Num(0.0))])])) == "searchTools() limit must be a positive integer"
+    assert failure_of(try search_tools_value(catalog, [lua.Value.from_str("x"), query_table([("limit", lua.Value.Num(1.5))])])) == "searchTools() limit must be a positive integer"
+    assert failure_of(try search_tools_value(catalog, [lua.Value.from_str("x"), query_table([("namespace", lua.Value.Num(5.0))])])) == "searchTools() namespace must be a string"
+    assert describe_tool_value(catalog, lua.Value.from_str("mcp__notes__list"))? == lua.Value.from_str(tool_sample(catalog.tools[3]))
+    assert describe_tool_value(catalog, lua.Value.from_str("nothing"))? == lua.Value.Nil
+    assert failure_of(try describe_tool_value(catalog, lua.Value.Nil)) == "describeTool() expects a tool name"
+    let notes = describe_namespace_value(catalog, lua.Value.from_str("mcp__notes"))?
+    assert (json_of(notes) ?? "") == "{\"name\":\"mcp__notes\",\"instructions\":\"Notes are per user.\",\"tools\":[\"mcp__notes__list\"]}"
+    let github = describe_namespace_value(catalog, lua.Value.from_str("mcp__github"))?
+    assert (json_of(github) ?? "") == "{\"name\":\"mcp__github\",\"description\":\"GitHub issues and pull requests\",\"tools\":[\"mcp__github__get_me\",\"mcp__github__search_issues\"]}"
+    assert describe_namespace_value(catalog, lua.Value.from_str("mcp__unused"))? == lua.Value.Nil
+    assert failure_of(try describe_namespace_value(catalog, lua.Value.Bool(true))) == "describeNamespace() expects a namespace name"
+}
+
+test "the codemode prompt section lists tools and namespaces within its budget" {
+    let catalog = discovery_fixture()
+    let names_only = "Tools scripts can call: bash\nNamespaces of tools scripts can call; a namespace is not a tool, api(\"<namespace>\") shows its tools:\n- mcp__github: GitHub issues and pull requests\n- mcp__notes"
+    assert codemode_section(catalog, 0) == names_only
+    assert codemode_section(ScriptCatalog {}, 100) == ""
+    // A tool listed inline comes with its declaration whatever the budget, and is not named again.
+    let inline = codemode_section(catalog, 0, ["bash"])
+    assert inline.starts_with("\n### `bash`\nRun a command.\n\ncodemode tool declaration:\n```lua\ntools.bash(args: { command: string }) -> {")
+    assert inline.ends_with("```\n\nNamespaces of tools scripts can call; a namespace is not a tool, api(\"<namespace>\") shows its tools:\n- mcp__github: GitHub issues and pull requests\n- mcp__notes")
+    assert !inline.contains("Tools scripts can call:")
+    // With budget to spare every declaration is shown, a namespace's under its line.
+    let all = codemode_section(catalog, 100000)
+    assert !all.contains("Tools scripts can call:")
+    assert all.contains("- mcp__github: GitHub issues and pull requests\n\n### `mcp__github__get_me`\nGet the signed-in user. Needs no arguments.")
+    assert all.contains("- mcp__notes\n\n### `mcp__notes__list`\nList the notes.")
+    // Each round every group places its cheapest remaining tool; a group whose next tool does not fit drops out.
+    let picked = fitting_declarations([
+        [SectionEntry { name: "a", text: "", cost: 5, group: 0 }, SectionEntry { name: "b", text: "", cost: 1, group: 0 }],
+        [SectionEntry { name: "c", text: "", cost: 3, group: 1 }],
+    ], 5)
+    assert std.text.join(picked, " ") == "b c"
+    // Namespace descriptions shrink evenly so that many namespaces do not flood the prompt.
+    let many: Vec<ScriptNamespace> = []
+    let their_tools: Vec<bloodpie.ai.ToolDecl> = []
+    for i in 0..100 {
+        many.push(move ScriptNamespace { name: "mcp__server$i", description: std.text.repeat("words ", 40) })
+        their_tools.push(move bloodpie.ai.ToolDecl { name: "mcp__server${i}__run", description: "Run.", parameters_json: "", output_schema: MCP_OUTPUT })
+    }
+    let crowded = codemode_section(script_catalog(their_tools, many), 0)
+    assert crowded.char_count() < 4300
+    assert crowded.contains("- mcp__server0: words") && crowded.contains("…\n- mcp__server1: ")
+}
+
+test "the prompt section and the notes follow what requests declare" {
+    let builtins = bloodpie.tools.declarations()
+    let read = find_tool(builtins, "read") ?? builtins[0].clone()
+    let bash = find_tool(builtins, "bash") ?? builtins[0].clone()
+    let edit = find_tool(builtins, "edit") ?? builtins[0].clone()
+    // `codemode.mode` "only": requests declare `codemode`, scripts reach the rest.
+    assert std.text.join(script_allowlist(["codemode", "script:read", " script:bash "]), " ") == "codemode read bash"
+    assert script_only(["codemode", "script:read"], "read") && !script_only(["codemode", "script:read"], "codemode") && !script_only(["read"], "read")
+    assert direct_call_error("read", ["codemode", "script:read"]) == "Tool read is not available as a direct tool call: call it from a codemode script, as `tools.read(args)`"
+    assert direct_call_error("write", ["codemode", "script:read"]) == "tool not enabled: write (see --tools)"
+    let hidden = prompt_section([declaration()], [read.clone(), bash.clone(), declaration()], [], [])
+    assert hidden.starts_with("\n\n<codemode>\n\n### `read`\n") && hidden.ends_with("\n</codemode>")
+    assert hidden.contains("### `bash`\n") && hidden.contains("tools.bash(args: {") && !hidden.contains("### `codemode`")
+    // Mode "on": declared tools are not listed again; MCP tools kept for scripts are, by their server.
+    let server_tool = bloodpie.ai.ToolDecl { name: "mcp__notes__list", description: "List the notes.", parameters_json: "", output_schema: MCP_OUTPUT }
+    let listed = prompt_section([read.clone(), declaration()], [read.clone(), declaration()], [server_tool.clone()], [ScriptNamespace { name: "mcp__notes", description: "Notes" }])
+    assert listed == "\n\n<codemode>\nNamespaces of tools scripts can call; a namespace is not a tool, api(\"<namespace>\") shows its tools:\n- mcp__notes: Notes\n</codemode>"
+    assert prompt_section([read.clone(), declaration()], [read.clone(), declaration()], [], []) == ""
+    assert prompt_section([read.clone()], [read.clone(), bash.clone()], [server_tool], []) == ""
+    // Declared tools say what a script's call gives when it is not their text.
+    let noted = with_script_notes([declaration(), bash.clone(), read.clone(), edit.clone()])
+    assert noted[0].description == declaration().description
+    assert noted[1].description == "${bash.description.trim()}\n\nCodemode: `tools.bash(args)` returns `{ output, truncated, full_output_path?, full_output_error?, exit_code, wall_time_seconds }`."
+    assert noted[2].description.ends_with("\n\nCodemode: `tools.read(args)` returns `string | { data: string, mimeType: string, note: string, type: \"image\" }`.")
+    assert noted[3].description == edit.description
+    let plain = with_script_notes([bash.clone(), read.clone()])
+    assert plain[0].description == bash.description && plain[1].description == read.description
+}
