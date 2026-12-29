@@ -82,6 +82,8 @@ Every earlier test used the offline echo provider, so the real wire formats had 
 
 - Esc could not stop a request to a server that had stopped sending; the app stayed busy until the idle timeout, which can be an hour. The terminal and desktop apps also gave no sign that a reply was cut off at the token limit.
 
+- In the desktop app, Chinese, Japanese and Korean text showed as empty boxes, and italics and links appeared as raw markup. The CJK fix picks one font by the locale: under a non-Korean locale, Hangul still shows as boxes if that font lacks it (Droid Sans Fallback does). This is a limit of the UI library's single fallback font, worth reporting upstream.
+
 Not exercised against the real services, and Bedrock's and Google Interactions' framing have unit tests only.
 
 ## File and shell tools
