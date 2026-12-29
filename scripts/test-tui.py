@@ -73,7 +73,8 @@ def compact_when_idle(fd):
     # typed in that moment is not refused: as in Pi it stops what is still
     # running and compacts once that has reported back, so one send is enough.
     os.write(fd, b"/compact\r")
-    wait_for(fd, b"(compacted ")
+    # Pi's box for a compaction.
+    wait_for(fd, b"[compaction]")
 
 
 def run(binary, home, count, track_mouse=False):
@@ -110,7 +111,8 @@ def run(binary, home, count, track_mouse=False):
         os.write(master, b"\x1b[5~")
         wait_for(master, "↓".encode())
         os.write(master, b"\x1b[6~")
-        wait_for(master, b"faux/faux-1")
+        # Back at the end, the last reply is on screen again.
+        wait_for(master, f"question {count - 1}".encode())
         compact_when_idle(master)
         os.write(master, b"after checkpoint\r")
         wait_for_reply(master, sessions, b'faux(faux-1): after checkpoint"')
@@ -223,7 +225,8 @@ def stalled_request(binary, home):
         os.write(master, b"first\r")
         wait_for(master, b"STARTED")
         os.write(master, b"\x1b")
-        wait_for(master, b"(stopped)", timeout=5)
+        # Pi's words for a reply the user stopped.
+        wait_for(master, b"Operation aborted", timeout=5)
         os.write(master, b"again\r")
         wait_for(master, b"SECOND-REPLY", timeout=8)
         assert len(requests) == 2, f"the stopped request was retried: {len(requests)} requests"
