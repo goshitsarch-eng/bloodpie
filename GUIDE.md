@@ -86,6 +86,38 @@ bloodpie --mode json -p "List the test suites"
 
 To drive bloodpie from another program, `--mode rpc` reads JSON commands on standard input. The conversation is saved after each one; `--continue`, `--session <file>`, `--fork <file>` and `--name` work as in print mode, and `--no-session` keeps nothing.
 
+## Drive bloodpie from another program
+
+`bloodpie --mode rpc` speaks Pi's RPC protocol. Each line you write is one command, a JSON object with a `type` and an optional `id`. Each line you read is one JSON object: the response to a command (`"type":"response"`, with the same `id`, the `command`, `success`, and then `data` or `error`), or an event such as `message_update`, `tool_execution_start` or `agent_settled`.
+
+```sh
+python3 scripts/rpc_client.py --bloodpie ./bloodpie --arg=--no-session "Explain this repository"
+```
+
+`scripts/rpc_client.py` is a small reference client that needs only Python. Run it as above for one prompt, or use its `RpcClient` class: `send(command, **members)` returns a response's `data`, `prompt_and_wait(text)` returns when the agent has no work left, and `on_dialog` answers the dialogs an extension opens.
+
+Read commands (`get_state`, `get_messages`, `get_tools` and the like) are answered at once, also while the agent works. A `prompt` sent while the agent works is refused unless it carries `"streamingBehavior":"steer"` or `"followUp"`; wait for `agent_settled` between prompts. The session ends when you close its input, or on SIGTERM (exit code 143) or SIGHUP (129): the work in progress stops and extensions hear `session_shutdown`.
+
+Beyond Pi's commands, these give a host what Pi offers through its SDK:
+
+| Command | Members | `data` in the response |
+| --- | --- | --- |
+| `list_sessions` | `all` (every folder, not only this one), `includeText` | `sessions`: `path`, `id`, `cwd`, `name`, `parentSessionPath`, `created`, `modified`, `messageCount`, `firstMessage`, and `allMessagesText` when asked; most recently used first |
+| `import_session` | `path`, `cwd` (the folder to work in, if the recorded one is gone) | `cancelled`. The file is copied into the session folder, numbered if its name is taken, and opened |
+| `export_jsonl` | `outputPath` (default `session-<time>.jsonl`) | `path` of the file written |
+| `get_system_prompt` | | `systemPrompt` |
+| `get_tools` | | `tools`: `name`, `description`, `parameters`, `active` |
+| `get_active_tools` | | `toolNames` |
+| `set_active_tools` | `toolNames` | `toolNames` now offered to the model, from the next prompt on. Unknown names are ignored, and so are tools ruled out with `--exclude-tools`, `--no-builtin-tools` or `--no-tools` |
+| `reload` | | none. Extensions, prompt templates, skills, context files and settings are read again; refused while the agent works |
+| `emit_event` | `channel`, `data` (any JSON) | none. The message goes to every extension's `on_bus` |
+
+A Lua extension can take part in the protocol:
+
+- **Slash commands.** `function extension_commands() return '[{"name":"deploy","description":"Ship it"}]' end` lists them, and `on_event("command", '{"name":"deploy","args":"now"}')` runs one. `get_commands` lists them first, with `"source":"extension"`. A `prompt` of `/deploy now` runs the command at once and answers `"disposition":"handled"`; nothing goes to the model.
+- **Dialogs.** `ui_confirm(title, message, timeout_ms)`, `ui_input(title, placeholder, timeout_ms)` and `ui_select(title, "a,b,c", timeout_ms)` reach the host as `extension_ui_request` events, which it answers with `extension_ui_response`. With a time limit in milliseconds, a dialog nobody answers resolves itself: `false` for a confirmation, an empty string otherwise. `ui_notify(text, type)` takes `info`, `warning` or `error`, and `ui_set_widget(key, lines, placement)` takes `aboveEditor` or `belowEditor`.
+- **Event bus.** `events_emit(channel, data_json)` sends a message. When the handler that sent it returns, every extension's `on_bus(channel, data_json)` hears it and the host reads `{"type":"extension_event","channel":…,"data":…}`. The host sends with `emit_event`.
+
 ## Open Roam
 
 Run `bloodpie-chord` and open [Roam](http://127.0.0.1:8734/). Create a document, edit it and press **Ctrl+S** or **⌘S** to save. If another tab saves first, copy your changes before reloading.

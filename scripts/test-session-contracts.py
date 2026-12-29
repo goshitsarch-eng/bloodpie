@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -9,6 +10,8 @@ import unittest
 
 
 BINARY = Path(sys.argv[1] if len(sys.argv) > 1 else './bloodpie').resolve()
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from rpc_client import RpcClient, RpcError  # noqa: E402
 
 
 class Contracts(unittest.TestCase):
@@ -24,6 +27,16 @@ class Contracts(unittest.TestCase):
             env={'HOME': str(self.home), 'PWD': str(cwd), 'PATH': '/usr/bin:/bin',
                  'PI_OFFLINE': '1', 'BLOODPIE_HTTP': '0'},
             timeout=15, capture_output=True, text=True, check=check)
+
+    def client(self, *flags, on_dialog=None, cwd=None):
+        """A live RPC session, for exchanges that depend on what came back."""
+        cwd = cwd or self.home
+        client = RpcClient(str(BINARY), ['--offline', *flags], on_dialog=on_dialog, cwd=str(cwd),
+                           env={'HOME': str(self.home), 'PWD': str(cwd), 'PATH': '/usr/bin:/bin',
+                                'PI_OFFLINE': '1', 'BLOODPIE_HTTP': '0'})
+        client.start()
+        self.addCleanup(client.stop)
+        return client
 
     def rpc(self, *commands, flags=()):
         stdin = ''.join(json.dumps(cmd) + '\n' for cmd in commands)
@@ -210,8 +223,11 @@ class Contracts(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         events = [json.loads(line) for line in result.stdout.splitlines()]
         settled = [e for e in events if e['type'] == 'agent_settled']
-        self.assertEqual(len(settled), 1)
-        self.assertEqual(settled[0]['error'], 'session_save_failed')
+        self.assertEqual(settled, [{'type': 'agent_settled', 'aborted': False}])
+        # The failure is an event of its own, the same one RPC mode writes.
+        failed = [e for e in events if e['type'] == 'session_save_failed']
+        self.assertEqual(failed, [{'type': 'session_save_failed', 'sessionFile': str(directory / 'chat.jsonl')}])
+        self.assertLess(events.index(failed[0]), events.index(settled[0]))
         self.assertFalse(list(directory.iterdir()))
 
     @unittest.skipIf(os.geteuid() == 0, 'root bypasses directory write permissions')
@@ -401,30 +417,32 @@ handlers = { probe = function(args) return "fixture-ran" end }
 
     def test_rpc_live_queues(self):
         # Delay the tool round so intake can run before the next model call.
-        start = 'tool:bash sleep 0.5; echo ready'
-        replies = self.rpc(
-            dict(type='set_follow_up_mode', mode='all'),
-            dict(type='prompt', message=start),
-            dict(type='follow_up', message='discard later'),
-            dict(type='steer', message='discard now'),
-            dict(type='get_state'), dict(type='clear_queue'), dict(type='get_state'),
-            dict(type='follow_up', message='later A'),
-            dict(type='follow_up', message='later B'),
-            dict(type='steer', message='first'), dict(type='steer', message='second'),
-            dict(type='get_messages'), dict(type='get_state'), flags=('--no-session',))
-        for i in (2, 3, 7, 8, 9, 10):
-            self.assertEqual(replies[i]['data']['disposition'], 'queued')
-        for i, busy, count in [(4, True, 2), (6, True, 0), (12, False, 0)]:
-            state = replies[i]['data']
-            self.assertEqual(state['isStreaming'], busy)
-            self.assertEqual(state['pendingMessageCount'], count)
-        self.assertEqual(replies[5]['data'], {'steering': ['discard now'],
-                                              'followUp': ['discard later']})
-        messages = replies[11]['data']['messages']
+        start = 'tool:bash sleep 1; echo ready'
+        client = self.client('--no-session')
+        client.send('set_follow_up_mode', mode='all')
+        self.assertEqual(client.send('prompt', message=start)['disposition'], 'started')
+        # A second prompt is refused while the agent works, unless it says how to queue (Pi).
+        with self.assertRaisesRegex(RpcError, 'Agent is already processing'):
+            client.send('prompt', message='not now')
+        self.assertEqual(client.send('follow_up', message='discard later')['disposition'], 'queued')
+        self.assertEqual(client.send('steer', message='discard now')['disposition'], 'queued')
+        # A read is answered at once, during the run.
+        state = client.send('get_state')
+        self.assertEqual((state['isStreaming'], state['pendingMessageCount']), (True, 2))
+        self.assertEqual(client.send('clear_queue'), {'steering': ['discard now'], 'followUp': ['discard later']})
+        state = client.send('get_state')
+        self.assertEqual((state['isStreaming'], state['pendingMessageCount']), (True, 0))
+        for kind, text in [('follow_up', 'later A'), ('follow_up', 'later B'), ('steer', 'first'), ('steer', 'second')]:
+            self.assertEqual(client.send(kind, message=text)['disposition'], 'queued')
+        client.wait_for('agent_settled')
+        messages = client.send('get_messages')['messages']
         self.assertEqual([m['content'][0]['text'] for m in messages if m['role'] == 'user'],
                          [start, 'first', 'second', 'later A', 'later B'])
+        state = client.send('get_state')
+        self.assertEqual((state['isStreaming'], state['pendingMessageCount']), (False, 0))
+        # The first message records the system prompt and the tools (Pi `SystemMessage`).
         self.assertEqual([m['role'] for m in messages],
-                         ['user', 'assistant', 'toolResult', 'user', 'assistant',
+                         ['system', 'user', 'assistant', 'toolResult', 'user', 'assistant',
                           'user', 'assistant', 'user', 'user', 'assistant'])
 
     def cancel_active(self, operation, abort, ready, *args):
@@ -574,7 +592,9 @@ handlers = { probe = function(args) return "fixture-ran" end }
         self.assertIn('second-turn', original.read_text(), 'a turn after switch_session was lost')
         self.assertEqual(self.session_files(), {original})
         # A conversation started over RPC gets one file, which --continue resumes.
-        self.rpc(dict(type='prompt', message='third-turn'), dict(type='prompt', message='fourth-turn'))
+        # A prompt sent while the agent works says how it is queued (Pi).
+        self.rpc(dict(type='prompt', message='third-turn'),
+                 dict(type='prompt', message='fourth-turn', streamingBehavior='followUp'))
         created, = self.session_files() - {original}
         self.assertIn('third-turn', created.read_text())
         self.assertIn('fourth-turn', created.read_text())
@@ -670,9 +690,13 @@ handlers = { probe = function(args) return "fixture-ran" end }
 
     def test_rpc_compaction_shortens_the_conversation_once(self):
         bulk = self.compaction_setup()
-        prompts = [dict(type='prompt', message=m) for m in (bulk, 'second', 'third', 'fourth')]
-        result = self.invoke('--mode', 'rpc', stdin=''.join(json.dumps(p) + '\n' for p in prompts))
-        self.assert_summarised_once(result.stdout)
+        # Each prompt waits for the one before: a prompt sent while the agent
+        # works is refused (Pi), so they cannot all be piped in at once.
+        client = self.client()
+        for message in (bulk, 'second', 'third', 'fourth'):
+            client.prompt_and_wait(message)
+        client.stop()
+        self.assert_summarised_once('\n'.join(json.dumps(e, separators=(',', ':')) for e in client.events))
         messages, = self.rpc(dict(type='get_messages'), flags=('--continue',))
         text = json.dumps(messages['data'])
         self.assertIn('SHORT-SUMMARY', text)
@@ -796,6 +820,191 @@ handlers = { probe = function(args) return "fixture-ran" end }
                         self.project_run(project, (*common, *flag, *args), stdin)
                         self.assertTrue(bodies, 'no request reached the provider')
                         self.assertEqual('INJECTED-' in bodies[0], bool(flag), 'project text in the request')
+
+    def extension(self, name, source):
+        folder = self.home / '.bloodpie/agent/extensions'
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / name).write_text(source)
+
+    def test_rpc_reply_streams_as_block_events(self):
+        client = self.client('--no-session')
+        client.prompt_and_wait('hello there')
+        changes = [e['assistantMessageEvent'] for e in client.events if e['type'] == 'message_update']
+        kinds = [c['type'] for c in changes]
+        self.assertEqual((kinds[0], kinds[-1]), ('text_start', 'text_end'))
+        streamed = ''.join(c['delta'] for c in changes if c['type'] == 'text_delta')
+        final = [e['message'] for e in client.events
+                 if e['type'] == 'message_end' and e['message']['role'] == 'assistant'][-1]
+        self.assertEqual(streamed, final['content'][0]['text'])
+        self.assertEqual(changes[-1]['content'], streamed)
+        self.assertIn('cost', final['usage'])
+        self.assertEqual(client.send('get_last_assistant_text')['text'], streamed)
+        self.assertEqual(client.events[-1], {'type': 'agent_settled', 'aborted': False})
+
+    def test_rpc_tool_run_is_reported_in_full(self):
+        client = self.client('--no-session')
+        client.prompt_and_wait('tool:bash echo ready')
+        calls = [e['assistantMessageEvent'] for e in client.events if e['type'] == 'message_update']
+        for kind in ('toolcall_start', 'toolcall_delta', 'toolcall_end'):
+            self.assertIn(kind, [c['type'] for c in calls])
+        called = next(c for c in calls if c['type'] == 'toolcall_end')['toolCall']
+        start = next(e for e in client.events if e['type'] == 'tool_execution_start')
+        end = next(e for e in client.events if e['type'] == 'tool_execution_end')
+        self.assertEqual((start['toolName'], start['toolCallId'], start['args']),
+                         ('bash', called['id'], called['arguments']))
+        self.assertEqual((end['toolCallId'], end['toolName'], end['isError']), (called['id'], 'bash', False))
+        self.assertIn('ready', end['result']['content'][0]['text'])
+        self.assertIsInstance(end['durationMs'], int)
+        # get_messages returns the same messages, whole.
+        # The first message records the system prompt and the tools (Pi `SystemMessage`).
+        system, user, assistant, result = client.send('get_messages')['messages'][:4]
+        self.assertEqual([m['role'] for m in (system, user, assistant, result)],
+                         ['system', 'user', 'assistant', 'toolResult'])
+        self.assertEqual(user['content'], [{'type': 'text', 'text': 'tool:bash echo ready'}])
+        self.assertGreater(user['timestamp'], 0)
+        self.assertEqual(assistant['content'][-1]['type'], 'toolCall')
+        self.assertEqual((result['toolCallId'], result['toolName'], result['isError']),
+                         (called['id'], 'bash', False))
+        self.assertIn('cost', assistant['usage'])
+
+    def test_rpc_session_stats_are_whole_json_once_a_file_exists(self):
+        client = self.client()
+        client.prompt_and_wait('count me')
+        stats = client.send('get_session_stats')
+        self.assertEqual(stats['sessionFile'], client.send('get_state')['sessionFile'])
+        self.assertTrue(Path(stats['sessionFile']).exists())
+        self.assertEqual((stats['userMessages'], stats['assistantMessages']), (1, 1))
+
+    def test_json_mode_shows_the_stored_header(self):
+        result = self.invoke('--mode', 'json', '-p', 'hello')
+        events = [json.loads(line) for line in result.stdout.splitlines()]
+        session, = self.session_files()
+        self.assertEqual(events[0], json.loads(session.read_text().splitlines()[0]))
+        self.assertEqual(events[0]['type'], 'session')
+
+    def test_rpc_ends_in_order_on_a_signal_or_the_end_of_input(self):
+        self.extension('bye.lua', 'function on_event(name, payload)\n'
+                       '  if name == "session_shutdown" then tools_write("bye.txt", payload) end\nend\n')
+        note = self.home / 'bye.txt'
+        for how, code in [(signal.SIGTERM, 143), (signal.SIGHUP, 129), (None, 0)]:
+            with self.subTest(signal=how):
+                note.unlink(missing_ok=True)
+                client = self.client('--no-session')
+                client.send('get_state')
+                if how:
+                    client.process.send_signal(how)
+                    self.assertEqual(client.process.wait(15), code)
+                else:
+                    self.assertEqual(client.stop(), code)
+                self.assertEqual(json.loads(note.read_text()), {'reason': 'quit'})
+        # A signal also stops the work in progress.
+        note.unlink(missing_ok=True)
+        client = self.client('--no-session')
+        client.send('prompt', message='tool:bash sleep 20; echo late')
+        client.wait_for('tool_execution_start')
+        client.process.send_signal(signal.SIGTERM)
+        self.assertEqual(client.process.wait(10), 143)
+        self.assertEqual(json.loads(note.read_text()), {'reason': 'quit'})
+
+    def test_rpc_extension_command_and_its_dialogs(self):
+        self.extension('deploy.lua', """function extension_commands()
+  return '[{"name":"deploy","description":"Ship it"}]'
+end
+function on_event(name, payload)
+  if name == "command" then
+    if ui_confirm("Deploy?", "Really ship", 300) then ui_notify("shipped", "warning") else ui_notify("kept back") end
+  end
+end
+""")
+        asked = []
+
+        def agree(request):
+            asked.append(request)
+            return {'confirmed': True}
+
+        client = self.client('--no-session', on_dialog=agree)
+        command = client.send('get_commands')['commands'][0]
+        self.assertEqual((command['name'], command['description'], command['source']),
+                         ('deploy', 'Ship it', 'extension'))
+        # The command runs at once and nothing goes to the model.
+        self.assertIsNone(client.prompt_and_wait('/deploy now'))
+        self.assertEqual((asked[0]['method'], asked[0]['title'], asked[0]['timeout']), ('confirm', 'Deploy?', 300))
+        notes = [e for e in client.events if e['type'] == 'extension_ui_request' and e['method'] == 'notify']
+        self.assertEqual((notes[0]['message'], notes[0]['notifyType']), ('shipped', 'warning'))
+        self.assertFalse([e for e in client.events if e['type'] == 'agent_start'])
+        with self.assertRaisesRegex(RpcError, 'cannot be queued'):
+            client.send('steer', message='/deploy')
+        # A dialog nobody answers resolves itself when its time limit passes.
+        silent = self.client('--no-session', on_dialog=lambda request: None)
+        self.assertIsNone(silent.prompt_and_wait('/deploy'))
+        notes = [e for e in silent.events if e['type'] == 'extension_ui_request' and e['method'] == 'notify']
+        self.assertEqual((notes[0]['message'], notes[0]['notifyType']), ('kept back', 'info'))
+
+    def test_rpc_event_bus_joins_host_and_extensions(self):
+        self.extension('relay.lua', 'function on_bus(channel, data)\n'
+                       '  if channel == "host:ping" then events_emit("ext:pong", data) end\nend\n')
+        client = self.client('--no-session')
+        client.send('emit_event', channel='host:ping', data={'n': [1, 'two']})
+        heard = [(e['channel'], e['data']) for e in client.events if e['type'] == 'extension_event']
+        self.assertEqual(heard, [('host:ping', {'n': [1, 'two']}), ('ext:pong', {'n': [1, 'two']})])
+        with self.assertRaisesRegex(RpcError, 'Missing channel'):
+            client.send('emit_event', data=1)
+
+    def test_rpc_host_commands(self):
+        self.invoke('-p', 'earlier-session')
+        earlier, = self.session_files()
+        other = self.home / 'other'
+        other.mkdir()
+        self.invoke('-p', 'elsewhere', cwd=other)
+        client = self.client()
+        # Sessions: this folder's, or all of them, the most recently used first.
+        row, = client.send('list_sessions')['sessions']
+        self.assertEqual((row['path'], row['cwd'], row['firstMessage'], row['messageCount']),
+                         (str(earlier), str(self.home), 'earlier-session', 2))
+        self.assertNotIn('allMessagesText', row)
+        everywhere = client.send('list_sessions', all=True, includeText=True)['sessions']
+        self.assertEqual([r['firstMessage'] for r in everywhere], ['elsewhere', 'earlier-session'])
+        self.assertIn('earlier-session', everywhere[1]['allMessagesText'])
+        # The system prompt and the tools.
+        self.assertIn('bloodpie', client.send('get_system_prompt')['systemPrompt'])
+        tools = {t['name']: t for t in client.send('get_tools')['tools']}
+        self.assertTrue(tools['read']['active'])
+        self.assertFalse(tools['grep']['active'])
+        self.assertEqual(tools['read']['parameters']['type'], 'object')
+        self.assertEqual(set(client.send('get_active_tools')['toolNames']),
+                         {name for name, tool in tools.items() if tool['active']})
+        chosen = client.send('set_active_tools', toolNames=['grep', 'read', 'no-such-tool'])['toolNames']
+        self.assertEqual(set(chosen), {'read', 'grep'})
+        self.assertEqual(client.send('get_active_tools')['toolNames'], chosen)
+        with self.assertRaisesRegex(RpcError, 'toolNames must be an array'):
+            client.send('set_active_tools', toolNames='read')
+        # The selection is in force from the next prompt: bash is no longer offered.
+        client.prompt_and_wait('tool:bash echo must-not-run')
+        ended = [e for e in client.events if e['type'] == 'tool_execution_end']
+        self.assertTrue(ended and all(e['isError'] for e in ended), ended)
+        # Export, then import the copy: it gets a file of its own in the session folder.
+        exported = client.send('export_jsonl', outputPath='out/copy.jsonl')['path']
+        self.assertEqual(exported, str(self.home / 'out/copy.jsonl'))
+        lines = [json.loads(line) for line in Path(exported).read_text().splitlines()]
+        self.assertEqual(lines[0]['type'], 'session')
+        self.assertIn('must-not-run', Path(exported).read_text())
+        self.assertEqual(client.send('import_session', path='out/copy.jsonl'), {'cancelled': False})
+        imported = Path(client.send('get_state')['sessionFile'])
+        self.assertEqual((imported.parent, imported.name), (earlier.parent, 'copy.jsonl'))
+        self.assertIn('must-not-run', json.dumps(client.send('get_messages')))
+        self.assertEqual(client.send('import_session', path=exported), {'cancelled': False})
+        self.assertEqual(Path(client.send('get_state')['sessionFile']).name, 'copy-1.jsonl')
+        # A session that is already in the folder is opened where it is.
+        self.assertEqual(client.send('import_session', path=str(earlier)), {'cancelled': False})
+        self.assertEqual(client.send('get_state')['sessionFile'], str(earlier))
+        with self.assertRaisesRegex(RpcError, 'File not found: .*missing.jsonl'):
+            client.send('import_session', path='missing.jsonl')
+        # Reload picks up an extension added since the start.
+        self.assertEqual(client.send('get_commands')['commands'], [])
+        self.extension('late.lua', "function extension_commands() return '[{\"name\":\"late\"}]' end\n"
+                       'function on_event(name, payload) end\n')
+        client.send('reload')
+        self.assertEqual([c['name'] for c in client.send('get_commands')['commands']], ['late'])
 
 
 if __name__ == '__main__':
