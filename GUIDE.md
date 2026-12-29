@@ -110,6 +110,12 @@ Choose an unused destination. Recovery copies the intact prefix before the first
 
 The read tool accepts regular text files up to 4 MiB and images up to 8 MiB. Grep skips files above 2 MiB, limits context to 100 lines and truncates results at 256 KiB. Narrow the search or split large inputs when these limits are reached.
 
+## Extensions
+
+An extension is a Lua file that adds tools, slash commands, command-line flags and shortcuts, and that can watch or change what the agent does (ask before a dangerous command, rewrite what you type, add to the system prompt). Bloodpie loads the `.lua` files in the `extensions` folder of your settings folder, those of a trusted project (`.bloodpie/extensions`), and any file named with `-e path/to/file.lua`; `--no-extensions` loads only the files named with `-e`. Extensions run with your rights: load only files you trust.
+
+Twenty-three examples are in [examples/extensions](examples/extensions). Try one with `bloodpie -e examples/extensions/permission-gate.lua`. The [extension reference](EXTENSIONS.md) lists every function, event and hook.
+
 ## Background goals (experimental, Linux)
 
 Use a **trusted checkout** with a clean commit or backup. The agent can edit files. The verifier runs with your user permissions. Use a reviewed verifier the agent cannot modify. The limits below are resource controls, not a sandbox. Keep the Python 3.10+ helper `bloodpie-goal.py` and `bloodpie_memory.py` beside the executable. A running systemd user manager (v254+), cgroup v2 with delegated memory and CPU controllers, and a connected model are required. Use `/login` to store credentials; don't put keys in the checklist, command line, or verification output. The user service does not inherit arbitrary terminal environment variables.
