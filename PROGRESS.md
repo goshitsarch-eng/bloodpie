@@ -70,7 +70,7 @@ The sidebar shows how long ago each session was used and lists other projects; c
 
 ## Providers
 
-Every earlier test used the offline echo provider, so the real wire formats had barely run. `scripts/test-providers.py BINARY` now serves all of them from a local server that misbehaves on purpose (39 scenarios). Fixed:
+Every earlier test used the offline echo provider, so the real wire formats had barely run. `scripts/test-providers.py BINARY` now serves all of them from a local server that misbehaves on purpose (40 scenarios). Fixed:
 
 - **Google and Vertex: every tool call failed.** Streamed arguments were never read, and reasoning text was shown as part of the reply.
 - **Two tool calls in one reply were merged** (OpenAI-compatible chat, Mistral, Bedrock): the model saw `unknown tool: bashbash`.
@@ -79,6 +79,8 @@ Every earlier test used the offline echo provider, so the real wire formats had 
 - A retried request printed the partial reply again. Print mode now writes only the final reply when its output is piped.
 
 - A conversation too long for the model ended the turn, and every turn after it, until `/compact`. Older history is now summarized and the request sent again, within the window.
+
+- Esc could not stop a request to a server that had stopped sending; the app stayed busy until the idle timeout, which can be an hour. The terminal and desktop apps also gave no sign that a reply was cut off at the token limit.
 
 Not exercised against the real services, and Bedrock's and Google Interactions' framing have unit tests only.
 
