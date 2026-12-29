@@ -45,7 +45,7 @@ Still read from a project without trust, judged low risk: `AGENTS.md`/`CLAUDE.md
 | `bloodpie-tui` | 2.53 → 2.03 GiB | 12 → 9 s | 9.15 → 8.85 MB |
 | `bloodpie-chord` | 0.74 → 0.73 GiB | 4 → 4 s | 2.58 → 2.58 MB |
 
-Type check 14 s / 1.6 GiB. Unit tests: 114 at the baseline, 145 now, plus 16 for the desktop app. Session contracts, provider scenarios, 24 offline scenarios, model picker, login and a 1,003-turn terminal session all pass.
+Type check 14 s / 1.6 GiB. Unit tests: 114 at the baseline, 149 now, plus 18 for the desktop app. Session contracts, provider scenarios, 24 offline scenarios, model picker, login and a 1,003-turn terminal session all pass.
 
 `BLOOD_JOBS=1 BLOOD_THREADS=1 BLOOD_WORKERS=1` builds `bloodpie` with a 5.8 GiB peak, at more than twice the time. What is left is inherent size: 26k functions, with only `agent.run_tools` and `agent.run_hosted_traced` still compiled twice.
 
@@ -62,6 +62,8 @@ Type check 14 s / 1.6 GiB. Unit tests: 114 at the baseline, 145 now, plus 16 for
 ## Desktop app (`gui/`)
 
 A native window over the same core as the terminal UI. Clicks and keys become terminal events handled by `tuiapp.handle_event`, and worker messages go through `tuiapp.step`, so commands, pickers, steering and sign-in are not written twice. Build with `python3 scripts/build-gui.py` (assembles a workspace under `dist/`; the root package stays standalone).
+
+The release packages carry IBM Plex in `fonts/` beside the program. Without it, a system without Plex drew the tool marks and list arrows as empty boxes. The window has no colour fonts, so emoji are shown as plain marks; copying gives the original.
 
 The sidebar shows how long ago each session was used and lists other projects; clicking one, or `/open DIR`, opens it in a new window with its own trust decision.
 
@@ -95,6 +97,7 @@ Every earlier test used the offline echo provider, so the real wire formats had 
 
 - When a session could not be saved (another process had changed it, or the file was not writable), RPC clients were told only on stderr and print mode dropped the finished reply. RPC now emits `session_save_failed`; print mode writes the reply and exits 1. The process that lost the race still saves nothing further to that file; `/clone` keeps its conversation.
 
+- A long message scrolled sideways in the terminal's input, pasted line breaks were lost, the mouse wheel recalled earlier prompts over the draft, and in both apps Up on a wrapped message did the same. The input wraps, keeps pasted lines, and the arrows move by the rows shown.
 - The terminal and desktop apps rewrote a session's header as id `h`, folder `.`, so `-c` and `--session-id` could never find what they had written. They now keep it.
 - Any argument made `bloodpie` open the plain line mode, and `bloodpie-tui` ignored its arguments. The terminal app now opens for `-c`, `-r`, `--session`, `--session-id`, `--fork`, `--name`, `--model`, `--provider` and `--thinking`; other flags keep line mode.
 
@@ -172,7 +175,7 @@ Last release: `ce4abf8`, x86-64 and ARM64 (2026-12-29). Unit tests 145 and deskt
 
 ## Known limits from Blood 0.0.25 `ui` on Linux
 
-No screen reader support, no input method under Wayland, no horizontal scrolling, no file dialogs (`ui.desktop` returns `Unsupported`), triangle edges not antialiased.
+No colour emoji, no screen reader support, no input method under Wayland, no horizontal scrolling, no file dialogs (`ui.desktop` returns `Unsupported`), triangle edges not antialiased.
 
 ## Needs the owner
 
