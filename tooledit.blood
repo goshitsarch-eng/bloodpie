@@ -1,0 +1,681 @@
+/// The `edit` and `write` tools (Pi `edit.ts`, `edit-diff.ts`, `write.ts`) and the lock that
+/// keeps two writers of one file apart (Pi `file-mutation-queue.ts`).
+namespace bloodpie.tools
+
+/// One replacement the model asked for.
+priv struct EditPair { old_text: str, new_text: str }
+
+/// One replacement placed in the text: where it starts, how much it replaces, and which of
+/// the model's edits it came from.
+priv struct Placed { index: u64, len: u64, new_text: str, edit: u64 = 0 }
+
+/// What applying a call's edits gave: the text before (line endings as `\n`), the text after,
+/// and where each replacement went. `error` is the answer for the model when it did not work.
+priv struct Applied { base: str = "", next: str = "", placed: Vec<Placed> = [], error: str = "" }
+
+priv fn to_lf(text: str) -> str {
+    if !text.contains("\r") { return text.clone() }
+    text.replace("\r\n", "\n").replace("\r", "\n")
+}
+
+/// Whitespace to JavaScript's `trimEnd`.
+priv fn js_space(u: u64) -> bool {
+    (u >= 9 && u <= 13) || u == 32 || u == 160 || u == 5760 || (u >= 8192 && u <= 8202) || u == 8232 || u == 8233 || u == 8239 || u == 8287 || u == 12288 || u == 65279
+}
+
+/// The plain character a typographic quote, dash or space stands for.
+priv fn plain_char(u: u64) -> u64 {
+    if u >= 8216 && u <= 8219 { return 39 }
+    if u >= 8220 && u <= 8223 { return 34 }
+    if (u >= 8208 && u <= 8213) || u == 8722 { return 45 }
+    if u == 160 || (u >= 8194 && u <= 8202) || u == 8239 || u == 8287 || u == 12288 { return 32 }
+    u
+}
+
+/// How long JavaScript says a string is (UTF-16 units).
+priv fn utf16_len(s: str) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() { n += if c.to_u64() >= 65536 { 2 } else { 1 } }
+    n
+}
+
+priv fn utf8_len(u: u64) -> u64 {
+    if u < 128 { 1 } else if u < 2048 { 2 } else if u < 65536 { 3 } else { 4 }
+}
+
+/// Pi `normalizeForFuzzyMatch`: each line without its trailing whitespace, and typographic
+/// quotes, dashes and spaces as their plain twins. Pi also folds compatibility characters
+/// (NFKC) first; Blood's library has no Unicode normalization, so those must match as written.
+priv fn fuzzy_norm(text: str) -> str {
+    let out = ""
+    let n = text.len()
+    let at: u64 = 0
+    loop {
+        let nl = std.text.find_byte_in(text, at, n, '\n')
+        let line = text[at..nl].clone()
+        let end: u64 = 0
+        for pair in line.char_indices() {
+            let u = pair.1.to_u64()
+            if !js_space(u) { end = pair.0 + utf8_len(u) }
+        }
+        let kept = line[0..end].clone()
+        if kept.is_ascii() {
+            out.push(kept)
+        } else {
+            for c in kept.chars() {
+                let u = plain_char(c.to_u64())
+                if u < 128 { out.push_byte(u.to_u8()) } else { out.push_char(c) }
+            }
+        }
+        if nl == n { break }
+        out.push("\n")
+        at = nl + 1
+    }
+    out
+}
+
+/// Each line of `content` with its ending, as byte ranges.
+priv fn lines_with_endings(content: str) -> Vec<(u64, u64)> {
+    let spans: Vec<(u64, u64)> = []
+    let n = content.len()
+    let at: u64 = 0
+    while at < n {
+        let nl = std.text.find_byte_in(content, at, n, '\n')
+        let end = if nl < n { nl + 1 } else { n }
+        spans.push((at, end))
+        at = end
+    }
+    spans
+}
+
+/// `content` with each placed replacement applied; `placed` ascends and `offset` is where
+/// `content` starts in the text the indexes count from.
+priv fn apply_placed(content: str, placed: Vec<Placed>, offset: u64) -> str {
+    let out = ""
+    let pos: u64 = 0
+    for p in placed {
+        let start = p.index - offset
+        out.push(content[pos..start].clone())
+        out.push(p.new_text.clone())
+        pos = start + p.len
+    }
+    out.push(content[pos..content.len()].clone())
+    out
+}
+
+/// The line range `[first, last)` a replacement touches.
+priv fn touched_lines(lines: Vec<(u64, u64)>, p: Placed) -> Option<(u64, u64)> {
+    let end = p.index + p.len
+    let first = std.u64.MAX
+    for i in 0..lines.len() {
+        if p.index >= lines[i].0 && p.index < lines[i].1 {
+            first = i
+            break
+        }
+    }
+    if first == std.u64.MAX { return .None }
+    let last = first
+    while last < lines.len() && lines[last].1 < end { last += 1 }
+    if last >= lines.len() { return .None }
+    .Some((first, last + 1))
+}
+
+/// Pi `widenReplacementsToLines`: an edit matched in the normalized text replaces whole lines
+/// of the original, so a line no edit touches keeps its own spaces and quotes.
+priv fn widen_to_lines(original: str, base: str, placed: Vec<Placed>) -> Applied {
+    let original_lines = lines_with_endings(original)
+    let base_lines = lines_with_endings(base)
+    if original_lines.len() != base_lines.len() {
+        return Applied { error: "Cannot preserve unchanged lines because the base content has a different line count." }
+    }
+    let out: Vec<Placed> = []
+    let i: u64 = 0
+    while i < placed.len() {
+        let .Some(range) = touched_lines(base_lines, placed[i].clone()) else {
+            return Applied { error: "Replacement range is outside the base content." }
+        }
+        let first = range.0
+        let last = range.1
+        let group: Vec<Placed> = [placed[i].clone()]
+        i += 1
+        while i < placed.len() {
+            let .Some(more) = touched_lines(base_lines, placed[i].clone()) else {
+                return Applied { error: "Replacement range is outside the base content." }
+            }
+            if more.0 >= last { break }
+            if more.1 > last { last = more.1 }
+            group.push(placed[i].clone())
+            i += 1
+        }
+        let from = base_lines[first].0
+        let to = base_lines[last - 1].1
+        let start = original_lines[first].0
+        out.push(Placed { index: start, len: original_lines[last - 1].1 - start, new_text: apply_placed(base[from..to].clone(), group, from) })
+    }
+    Applied { placed: out }
+}
+
+/// Pi `applyEditsToNormalizedContent`. Every edit is matched against the text as it was, not
+/// one after another: exactly where it stands first, and only if that fails with the
+/// trailing-space and typographic differences smoothed out.
+priv fn apply_edits(content: str, edits: Vec<EditPair>, path: str) -> Applied {
+    let many = edits.len() > 1
+    let wanted: Vec<EditPair> = []
+    for e in edits { wanted.push(EditPair { old_text: to_lf(e.old_text.clone()), new_text: to_lf(e.new_text.clone()) }) }
+    for i in 0..wanted.len() {
+        if wanted[i].old_text.is_empty() {
+            return Applied { error: if many { "edits[$i].oldText must not be empty in $path." } else { "oldText must not be empty in $path." } }
+        }
+    }
+    let smooth = fuzzy_norm(content)
+    let fuzzy = false
+    for e in wanted {
+        if !content.contains(e.old_text.clone()) && smooth.contains(fuzzy_norm(e.old_text.clone())) { fuzzy = true }
+    }
+    let base = if fuzzy { smooth.clone() } else { content.clone() }
+    let placed: Vec<Placed> = []
+    for i in 0..wanted.len() {
+        let old = wanted[i].old_text.clone()
+        let smooth_old = fuzzy_norm(old.clone())
+        let exact = base.find(old.clone()) ?? std.u64.MAX
+        let at = if exact != std.u64.MAX { exact } else { base.find(smooth_old.clone()) ?? std.u64.MAX }
+        if at == std.u64.MAX {
+            return Applied { error: if many { "Could not find edits[$i] in $path. The oldText must match exactly including all whitespace and newlines." } else { "Could not find the exact text in $path. The old text must match exactly including all whitespace and newlines." } }
+        }
+        // Text that is only spaces smooths to nothing, which JavaScript's split finds between
+        // every two characters: Pi answers that it is not unique, and so does this.
+        let times = if smooth_old.is_empty() { utf16_len(smooth) - (if smooth.is_empty() { 0 } else { 1 }) } else { count_occurrences(smooth, smooth_old) }
+        if times > 1 {
+            return Applied { error: if many { "Found $times occurrences of edits[$i] in $path. Each oldText must be unique. Please provide more context to make it unique." } else { "Found $times occurrences of the text in $path. The text must be unique. Please provide more context to make it unique." } }
+        }
+        placed.push(Placed { index: at, len: if exact != std.u64.MAX { old.len() } else { smooth_old.len() }, new_text: wanted[i].new_text.clone(), edit: i })
+    }
+    placed.sort_by { a, b => a.index.cmp(b.index) }
+    for i in 1..placed.len() {
+        if placed[i - 1].index + placed[i - 1].len > placed[i].index {
+            return Applied { error: "edits[${placed[i - 1].edit}] and edits[${placed[i].edit}] overlap in $path. Merge them into one edit or target disjoint regions." }
+        }
+    }
+    let final_placed = placed
+    if fuzzy {
+        let widened = widen_to_lines(content, base, final_placed)
+        if !widened.error.is_empty() { return widened }
+        final_placed = widened.placed.clone()
+    }
+    let next = apply_placed(content, final_placed.clone(), 0)
+    if next == content {
+        return Applied { error: if many { "No changes made to $path. The replacements produced identical content." } else { "No changes made to $path. The replacement produced identical content. This might indicate an issue with special characters or the text not existing as expected." } }
+    }
+    Applied { base: content.clone(), next, placed: final_placed }
+}
+
+/// The line ending in use where `offset` falls in `content` (Pi `getLineEndingAt`).
+priv fn ending_at(content: str, offset: u64) -> str {
+    let n = content.len()
+    let feed = std.text.find_byte_in(content, if offset < n { offset } else { n }, n, '\n')
+    if feed == n {
+        // No newline after: the last one before, if any.
+        let before = content[0..(if offset < n { offset } else { n })].rfind("\n") ?? std.u64.MAX
+        if before == std.u64.MAX { return if content.contains("\r") { "\r" } else { "\n" } }
+        feed = before
+    }
+    if feed > 0 && content.byte(feed - 1) == '\r' { "\r\n" } else { "\n" }
+}
+
+/// Maps an offset in the `\n` text to the file as it is on disk: every `\r\n` before it is
+/// one byte longer there. Offsets must be asked for in ascending order.
+priv struct CrlfMap { before: u64 = 0, next: u64 }
+
+priv fn CrlfMap.at(mut m: CrlfMap, original: str, offset: u64) -> u64 {
+    while m.next != std.u64.MAX && m.next - m.before < offset {
+        m.before += 1
+        m.next = std.text.find_from(original, "\r\n", m.next + 2) ?? std.u64.MAX
+    }
+    offset + m.before
+}
+
+/// A part ending in a lone `\r` followed by one starting with `\n` must stay two line breaks.
+priv fn push_part(mut out: str, part: str) {
+    if part.is_empty() { return }
+    if out.ends_with("\r") && part.starts_with("\n") { out.push("\n") }
+    out.push(part.clone())
+}
+
+/// Pi `applyReplacementsToOriginal`: the replacements, placed against the `\n` text, applied to
+/// the file as it is on disk, so every line no edit touches keeps its `\r\n` or `\r`, and new
+/// lines take the ending of the line they start on.
+priv fn apply_to_original(original: str, placed: Vec<Placed>) -> str {
+    let out = ""
+    let map = CrlfMap { next: original.find("\r\n") ?? std.u64.MAX }
+    let pos: u64 = 0
+    for p in placed {
+        let start = map.at(original, p.index)
+        push_part(mut out, original[pos..start].clone())
+        let ending = ending_at(original, start)
+        push_part(mut out, if ending == "\n" { p.new_text.clone() } else { p.new_text.replace("\n", ending) })
+        pos = map.at(original, p.index + p.len)
+    }
+    push_part(mut out, original[pos..original.len()].clone())
+    out
+}
+
+priv fn pad_num(n: u64, width: u64) -> str {
+    let digits = "$n"
+    if digits.len() >= width { digits } else { "${std.text.repeat(" ", width - digits.len())}$digits" }
+}
+
+/// The lines of `text` without their newlines, for a diff.
+priv fn diff_lines_of(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for span in line_spans(text) { out.push(text[span.0..span.1].clone()) }
+    out
+}
+
+/// A run of lines in a diff: kept (0), removed (1) or added (2); `a` and `b` are where it
+/// starts in the old and the new lines.
+priv struct Part { kind: u8, a: u64, b: u64, n: u64 }
+
+/// The runs of a line diff in the order Pi's diff library gives them: unchanged runs between
+/// the changes, and removed lines before the added ones that replace them.
+priv fn diff_parts(old_lines: u64, edits: Vec<diff.Edit>) -> Vec<Part> {
+    let parts: Vec<Part> = []
+    let ai: u64 = 0
+    let bi: u64 = 0
+    for e in edits {
+        if e.op is .Equal { continue }
+        let gap = if e.op is .Delete { if e.a_start > ai { e.a_start - ai } else { 0 } } else if e.b_start > bi { e.b_start - bi } else { 0 }
+        if gap > 0 {
+            parts.push(Part { kind: 0, a: ai, b: bi, n: gap })
+            ai += gap
+            bi += gap
+        }
+        if e.op is .Delete {
+            parts.push(Part { kind: 1, a: ai, b: bi, n: e.a_len })
+            ai += e.a_len
+        } else {
+            parts.push(Part { kind: 2, a: ai, b: bi, n: e.b_len })
+            bi += e.b_len
+        }
+    }
+    if ai < old_lines { parts.push(Part { kind: 0, a: ai, b: bi, n: old_lines - ai }) }
+    for i in 1..parts.len() {
+        if parts[i - 1].kind == 2 && parts[i].kind == 1 { parts.swap(i - 1, i) }
+    }
+    parts
+}
+
+/// What an edit changed, the way Pi shows it (`generateDiffString`): `+12 new`, `-12 old`,
+/// ` 12 same`, four lines around each change and ` ...` where lines are left out. Answers the
+/// diff and the first changed line of the new file (0 when nothing changed).
+priv fn display_diff(before: str, after: str) -> (str, u64) {
+    let a = diff_lines_of(before)
+    let b = diff_lines_of(after)
+    let count_a = std.text.count(before, "\n") + 1
+    let count_b = std.text.count(after, "\n") + 1
+    let width = std.text.decimal_len(if count_a > count_b { count_a } else { count_b })
+    let skip = " ${std.text.repeat(" ", width)} ..."
+    let parts = diff_parts(a.len(), diff.diff_lines(std.bytes.of_str(before.clone()).view_of(), std.bytes.of_str(after.clone()).view_of()))
+    let out: Vec<str> = []
+    let old_no: u64 = 1
+    let new_no: u64 = 1
+    let first_changed: u64 = 0
+    let after_change = false
+    for i in 0..parts.len() {
+        let p = parts[i].clone()
+        if p.kind == 1 {
+            if first_changed == 0 { first_changed = new_no }
+            for k in 0..p.n { out.push("-${pad_num(old_no + k, width)} ${a[p.a + k]}") }
+            old_no += p.n
+            after_change = true
+            continue
+        }
+        if p.kind == 2 {
+            if first_changed == 0 { first_changed = new_no }
+            for k in 0..p.n { out.push("+${pad_num(new_no + k, width)} ${b[p.b + k]}") }
+            new_no += p.n
+            after_change = true
+            continue
+        }
+        let before_change = i + 1 < parts.len()
+        // How many lines to show after the change before this run, and before the one after it.
+        let lead: u64 = if !after_change { 0 } else if before_change && p.n <= 8 { p.n } else if p.n < 4 { p.n } else { 4 }
+        let rest = p.n - lead
+        let trail: u64 = if !before_change || (after_change && p.n <= 8) { 0 } else if rest < 4 { rest } else { 4 }
+        for k in 0..lead { out.push(" ${pad_num(old_no + k, width)} ${a[p.a + k]}") }
+        if (after_change || before_change) && lead + trail < p.n { out.push(skip.clone()) }
+        for k in (p.n - trail)..p.n { out.push(" ${pad_num(old_no + k, width)} ${a[p.a + k]}") }
+        old_no += p.n
+        new_no += p.n
+        after_change = false
+    }
+    (std.text.join(out, "\n"), first_changed)
+}
+
+/// The details of an edit result (Pi `EditToolDetails`): the diff to show, a unified patch,
+/// and the first changed line.
+priv fn edit_details(path: str, before: str, after: str) -> str {
+    let shown = display_diff(before, after)
+    let patch_bytes = diff.format_unified(std.bytes.of_str(before.clone()).view_of(), std.bytes.of_str(after.clone()).view_of(), path, path, 4)
+    let patch = std.text.from_utf8_lossy(patch_bytes.view_of())
+    let out = "{\"diff\":${json_quote(shown.0.clone())},\"patch\":${json_quote(patch)}"
+    if shown.1 > 0 { out.push(",\"firstChangedLine\":${shown.1}") }
+    out.push("}")
+    out
+}
+
+priv fn single_edit(c: std.json.Cursor) -> bool fails { std.json.Bad } {
+    if !(c.kind()? is .Object) { return false }
+    let was = c.get_field("oldText")?
+    let now = c.get_field("newText")?
+    if was is .Some(o) && now is .Some(n) { o.kind()? is .Str && n.kind()? is .Str } else { false }
+}
+
+priv fn raw_json(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    std.text.from_utf8_lossy(c.raw()?)
+}
+
+/// The `edits` of a call as a JSON array, in the shapes models send (Pi
+/// `prepareEditArguments`): an array, an array written as a string, or one edit on its own.
+priv fn edits_array(args: str) -> str fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(args.clone())
+    let root = std.json.Cursor.new(bytes.view_of())
+    let given = root.get_field("edits")?
+    let array = "[]"
+    if given is .Some(e) {
+        if e.kind()? is .Str {
+            let inner = e.as_str()?
+            let parsed = edits_inside(inner)
+            array = if parsed.is_empty() { raw_json(e)? } else { parsed }
+        } else if single_edit(e)? {
+            array = "[${raw_json(e)?}]"
+        } else {
+            array = raw_json(e)?
+        }
+    }
+    // The older shape: one oldText/newText pair beside the path.
+    let was = root.get_field("oldText")?
+    let now = root.get_field("newText")?
+    if was is .Some(o) && now is .Some(n) && o.kind()? is .Str && n.kind()? is .Str {
+        let pair = "{\"oldText\":${raw_json(o)?},\"newText\":${raw_json(n)?}}"
+        let inner = array.trim()
+        let is_array = inner.starts_with("[") && inner.ends_with("]")
+        let body = if is_array { inner[1..inner.len() - 1].trim() } else { "" }
+        array = if body.is_empty() { "[$pair]" } else { "[$body,$pair]" }
+    }
+    array
+}
+
+/// A string that holds JSON: an array as it is, one edit as an array of one, else "".
+priv fn edits_inside(text: str) -> str {
+    let made: Option<str> = try {
+        let bytes = std.bytes.of_str(text.clone())
+        let cur = std.json.Cursor.new(bytes.view_of())
+        if cur.kind()? is .Array { raw_json(cur)? } else if single_edit(cur)? { "[${raw_json(cur)?}]" } else { "" }
+    }
+    made ?? ""
+}
+
+/// Arguments in the shape the tool's schema describes, whatever shape the model sent (Pi
+/// `prepareArguments`). Only `edit` has other shapes; everything else passes through.
+pub fn prepare_arguments(name: str, args: str) -> str {
+    if name != "edit" { return args.clone() }
+    let made: Option<str> = try {
+        let bytes = std.bytes.of_str(args.clone())
+        let root = std.json.Cursor.new(bytes.view_of())
+        let path = match root.get_field("path")? { .Some(p) => "\"path\":${raw_json(p)?},".clone(), .None => "" }
+        "{$path\"edits\":${edits_array(args)?}}"
+    }
+    made ?? args.clone()
+}
+
+/// The replacements of a prepared call; none when `edits` is not a list of them.
+priv fn edit_pairs(args: str) -> Vec<EditPair> {
+    let pairs: Option<Vec<EditPair>> = try {
+        let bytes = std.bytes.of_str(args.clone())
+        let root = std.json.Cursor.new(bytes.view_of())
+        let arr = root.field("edits")?
+        let out: Vec<EditPair> = []
+        loop (i: u64 = 0) {
+            let item: Option<std.json.Cursor> = try arr.index(i)
+            let .Some(e) = item else { break }
+            out.push(EditPair { old_text: e.field("oldText")?.as_str()?, new_text: e.field("newText")?.as_str()? })
+            continue(i + 1)
+        }
+        out
+    }
+    pairs ?? []
+}
+
+/// Where a chain of symlinks ends.
+priv fn link_target(path: str) -> str needs { std.sys.Fs } {
+    loop (at: str = path.clone(), hops: u64 = 0) {
+        if hops >= 16 { break at }
+        let next: Option<str> = try std.sys.Fs.read_link(at.clone())
+        let .Some(to) = next else { break at }
+        let slash = at.rfind("/") ?? std.u64.MAX
+        continue(if to.starts_with("/") || slash == std.u64.MAX { to } else { "${at[0..slash]}/$to" }, hops + 1)
+    }
+}
+
+priv fn try_lock(fd: std.os.Fd, how: std.os.FlockMode) -> bool needs { std.sys.Fs } {
+    let done: Option<bool> = try {
+        std.sys.Fs.lock(fd, how)?
+        true
+    }
+    done ?? false
+}
+
+/// Whether `fd` is still the file `path` names.
+priv fn same_file(fd: std.os.Fd, path: str) -> bool needs { std.sys.Fs } {
+    let held: Option<std.sys.Stat> = try std.sys.Fs.stat_fd(fd)
+    let named: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path.clone()))
+    let .Some(a) = held else { return true }
+    let .Some(b) = named else { return true }
+    a.inode == b.inode && a.inode_hi == b.inode_hi && a.dev == b.dev
+}
+
+/// One writer at a time per file (Pi's file mutation queue): tool calls of one reply run on
+/// several threads, and two edits of the same file would each read it, change it and write it
+/// back, the second undoing the first. The lock is on the file itself, so nothing is left
+/// behind. A write replaces the file with a new one, so a waiter can wake up holding the lock
+/// of a file that is no longer the one the path names: it looks again and waits on that one.
+/// A file that does not exist yet, or a filesystem without locks, answers `.None`: the write
+/// goes ahead unguarded.
+priv fn lock_file(path: str) -> Option<std.os.Fd> needs { std.sys.Fs } {
+    loop (tries: u64 = 0) {
+        if tries >= 64 { break .None }
+        let opened: Option<std.os.Fd> = try std.sys.Fs.open(path, .Read)
+        let .Some(fd) = opened else { break .None }
+        if !try_lock(fd, .Exclusive) {
+            std.sys.Fs.close_quiet(move fd)
+            break .None
+        }
+        if same_file(fd, path) { break .Some(fd) }
+        let _freed = try_lock(fd, .Unlock)
+        std.sys.Fs.close_quiet(move fd)
+        continue(tries + 1)
+    }
+}
+
+priv fn unlock_file(move lock: Option<std.os.Fd>) needs { std.sys.Fs } {
+    let .Some(fd) = lock else { return }
+    let _freed = try_lock(fd, .Unlock)
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// Writes `text` where `target` stands, making the folders above it. Answers Node's wording of
+/// what went wrong, or "".
+priv fn write_target(target: str, text: str) -> str needs { std.sys.Fs } {
+    try {
+        let slash = target.rfind("/") ?? 0
+        if slash > 0 { std.sys.Fs.make_dir_all(target[0..slash].clone())? }
+        std.sys.write_text(target.clone(), text)?
+        ""
+    } catch {
+        std.sys.IoError { kind, .. } => node_error(kind, "open", target.clone()),
+    }
+}
+
+/// Pi `write`: the file with exactly this content, folders made as needed. A symlink keeps
+/// pointing at its file (replacing the link would turn it into a copy).
+priv fn run_write(args: str, ctx: Ctx) -> Result needs { std.sys.Fs } {
+    let path = arg_str(args.clone(), "path")
+    let abs = absolute(ctx, path.clone())
+    if abs.starts_with("~") { return fail_text("~ is not expanded here; give the full path: $path") }
+    let target = link_target(abs)
+    let lock = lock_file(target.clone())
+    let failed = if std.tasks.scope_cancelled() { "Operation aborted" } else { write_target(target, arg_str(args, "content")) }
+    unlock_file(move lock)
+    if failed.is_empty() { Result { text: "Successfully wrote to $path" } } else { fail_text(failed) }
+}
+
+/// The edit itself, with the file locked: read, place every replacement, write.
+priv fn edit_locked(target: str, shown: str, edits: Vec<EditPair>) -> Result needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(target.clone()) catch {
+        std.sys.IoError { kind, .. } => return fail_text("Could not edit file: $shown. Error code: ${node_code(kind)}."),
+    }
+    let raw = std.text.from_utf8_lossy(bytes.view_of())
+    let bom = if raw.starts_with(std.text.from_scalar(65279)) { std.text.from_scalar(65279) } else { "" }
+    let content = raw[bom.len()..raw.len()].clone()
+    let normalized = to_lf(content.clone())
+    let done = apply_edits(normalized.clone(), edits.clone(), shown.clone())
+    if !done.error.is_empty() { return fail_text(done.error.clone()) }
+    let details = edit_details(shown.clone(), done.base.clone(), done.next.clone())
+    if std.tasks.scope_cancelled() { return fail_text("Operation aborted") }
+    let body = if content == normalized { done.next.clone() } else { apply_to_original(content, done.placed.clone()) }
+    let failed = write_target(target, "$bom$body")
+    if !failed.is_empty() { return fail_text(failed) }
+    Result { text: "Successfully replaced ${edits.len()} block(s) in $shown.", details }
+}
+
+/// Pi `edit`: one or more exact replacements in a file, all matched against the file as it was.
+priv fn run_edit(args: str, ctx: Ctx) -> Result needs { std.sys.Fs } {
+    let prepared = prepare_arguments("edit", args)
+    let path = arg_str(prepared.clone(), "path")
+    let edits = edit_pairs(prepared)
+    if edits.is_empty() { return fail_text("Edit tool input is invalid. edits must contain at least one replacement.") }
+    let found = find_path(path, ctx)
+    if found.abs.starts_with("~") { return fail_text("~ is not expanded here; give the full path: ${found.shown}") }
+    if found.missing { return fail_text("Could not edit file: ${found.shown}. Error code: ENOENT.") }
+    let target = link_target(found.abs.clone())
+    let lock = lock_file(target.clone())
+    let out = edit_locked(target, found.shown.clone(), edits)
+    unlock_file(move lock)
+    out
+}
+
+test "edit: every replacement is matched against the file as it was" {
+    let two = apply_edits("alpha\nbeta\ngamma\n", [EditPair { old_text: "alpha", new_text: "beta" }, EditPair { old_text: "beta", new_text: "delta" }], "f.txt")
+    // Applied one after another the first result would be edited again; Pi edits the original.
+    assert two.error.is_empty() && two.next == "beta\ndelta\ngamma\n"
+    let overlap = apply_edits("one two three", [EditPair { old_text: "one two", new_text: "x" }, EditPair { old_text: "two three", new_text: "y" }], "f.txt")
+    assert overlap.error == "edits[0] and edits[1] overlap in f.txt. Merge them into one edit or target disjoint regions."
+    let twice = apply_edits("b b", [EditPair { old_text: "b", new_text: "x" }], "f.txt")
+    assert twice.error == "Found 2 occurrences of the text in f.txt. The text must be unique. Please provide more context to make it unique."
+    let absent = apply_edits("abc", [EditPair { old_text: "z", new_text: "x" }], "f.txt")
+    assert absent.error == "Could not find the exact text in f.txt. The old text must match exactly including all whitespace and newlines."
+    let absent_two = apply_edits("abc", [EditPair { old_text: "a", new_text: "x" }, EditPair { old_text: "z", new_text: "x" }], "f.txt")
+    assert absent_two.error == "Could not find edits[1] in f.txt. The oldText must match exactly including all whitespace and newlines."
+    let empty = apply_edits("abc", [EditPair { old_text: "", new_text: "x" }], "f.txt")
+    assert empty.error == "oldText must not be empty in f.txt."
+    let same = apply_edits("abc", [EditPair { old_text: "b", new_text: "b" }], "f.txt")
+    assert same.error == "No changes made to f.txt. The replacement produced identical content. This might indicate an issue with special characters or the text not existing as expected."
+}
+
+test "edit: a near match is found, and untouched lines keep their own characters" {
+    let curly = std.text.from_scalar(8217)
+    let text = "say it${curly}s fine   \nkeep ${curly}this${curly}  \nlast\n"
+    // The model wrote a plain apostrophe and no trailing spaces.
+    let done = apply_edits(text.clone(), [EditPair { old_text: "say it's fine\n", new_text: "say it is fine\n" }], "f.txt")
+    assert done.error.is_empty()
+    assert done.next == "say it is fine\nkeep ${curly}this${curly}  \nlast\n"
+    assert fuzzy_norm("a  \n${std.text.from_scalar(8220)}q${std.text.from_scalar(8221)} ${std.text.from_scalar(8212)} b${std.text.from_scalar(160)}c\t") == "a\n\"q\" - b c"
+}
+
+test "edit: line endings and the byte order mark survive" {
+    let crlf = "one\r\ntwo\r\nthree\r\n"
+    let done = apply_edits(to_lf(crlf), [EditPair { old_text: "two\n", new_text: "2\n2b\n" }], "f.txt")
+    assert apply_to_original(crlf, done.placed.clone()) == "one\r\n2\r\n2b\r\nthree\r\n"
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        let bom = std.text.from_scalar(65279)
+        std.sys.write_text("/b.txt", "${bom}first\r\nsecond\r\n")?
+        let r = execute("edit", "{\"path\":\"/b.txt\",\"edits\":[{\"oldText\":\"second\",\"newText\":\"2nd\"}]}", "/")?
+        assert r.text == "Successfully replaced 1 block(s) in /b.txt."
+        assert std.sys.Fs.read_text("/b.txt")? == "${bom}first\r\n2nd\r\n"
+    }
+}
+
+test "edit: the result carries Pi's diff, a patch and the first changed line" {
+    let before = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nl12\n"
+    let after = before.replace("l6\n", "six\n")
+    let shown = display_diff(before, after.clone())
+    assert shown.1 == 6
+    assert shown.0 == "    ...\n  2 l2\n  3 l3\n  4 l4\n  5 l5\n- 6 l6\n+ 6 six\n  7 l7\n  8 l8\n  9 l9\n 10 l10\n    ..."
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.write_text("/f.txt", before)?
+        let r = execute("edit", "{\"path\":\"/f.txt\",\"edits\":[{\"oldText\":\"l6\",\"newText\":\"six\"},{\"oldText\":\"l12\",\"newText\":\"twelve\"}]}", "/")?
+        assert r.text == "Successfully replaced 2 block(s) in /f.txt."
+        assert r.details.contains("\"firstChangedLine\":6") && r.details.contains("\"diff\":\"") && r.details.contains("--- /f.txt\\n+++ /f.txt\\n@@")
+        assert std.sys.Fs.read_text("/f.txt")? == after.replace("l12", "twelve")
+        let gone = execute("edit", "{\"path\":\"/nope.txt\",\"edits\":[{\"oldText\":\"a\",\"newText\":\"b\"}]}", "/")?
+        assert gone.is_error && gone.text == "Could not edit file: /nope.txt. Error code: ENOENT."
+        let none = execute("edit", "{\"path\":\"/f.txt\",\"edits\":[]}", "/")?
+        assert none.is_error && none.text == "Edit tool input is invalid. edits must contain at least one replacement."
+    }
+}
+
+test "edit: the shapes models send are all understood" {
+    let legacy = prepare_arguments("edit", "{\"path\":\"a.txt\",\"oldText\":\"x\",\"newText\":\"y\"}")
+    assert legacy == "{\"path\":\"a.txt\",\"edits\":[{\"oldText\":\"x\",\"newText\":\"y\"}]}"
+    let as_text = prepare_arguments("edit", "{\"path\":\"a.txt\",\"edits\":\"[{\\\"oldText\\\":\\\"x\\\",\\\"newText\\\":\\\"y\\\"}]\"}")
+    assert as_text == "{\"path\":\"a.txt\",\"edits\":[{\"oldText\":\"x\",\"newText\":\"y\"}]}"
+    let single = prepare_arguments("edit", "{\"path\":\"a.txt\",\"edits\":{\"oldText\":\"x\",\"newText\":\"y\"}}")
+    assert single == "{\"path\":\"a.txt\",\"edits\":[{\"oldText\":\"x\",\"newText\":\"y\"}]}"
+    let both = prepare_arguments("edit", "{\"path\":\"a.txt\",\"edits\":[{\"oldText\":\"p\",\"newText\":\"q\"}],\"oldText\":\"x\",\"newText\":\"y\"}")
+    assert both == "{\"path\":\"a.txt\",\"edits\":[{\"oldText\":\"p\",\"newText\":\"q\"},{\"oldText\":\"x\",\"newText\":\"y\"}]}"
+    assert prepare_arguments("read", "{\"path\":\"a.txt\"}") == "{\"path\":\"a.txt\"}"
+    let decl = declarations()
+    let schema = ""
+    for d in decl { if d.name == "edit" { schema = d.parameters_json.clone() } }
+    assert bloodpie.schema.validate(schema.clone(), legacy).is_empty()
+    assert !bloodpie.schema.validate(schema, "{\"path\":\"a.txt\",\"oldText\":\"x\",\"newText\":\"y\"}").is_empty()
+}
+
+test "edits of one file queue up instead of undoing each other" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("bloodpie-edit")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let file = "${dir.path()}/shared.txt"
+        let body = ""
+        for i in 0..24 { body.push("slot $i;\n") }
+        std.sys.write_text(file.clone(), body)?
+        // The way the agent runs the tool calls of one reply: workers taking calls off a queue.
+        let queue = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move queue)
+        for i in 0..24 {
+            let args = "{\"path\":${json_quote(file)},\"edits\":[{\"oldText\":\"slot $i;\",\"newText\":\"done $i;\"}]}"
+            std.sync.Shared.with_mutex<Vec<str>, ()>(queue, { mut v => v.push(args.clone()) })
+        }
+        scope {
+            let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+            let wi: u64 = 0
+            while wi < 8 {
+                tasks.push(move fork {
+                    loop {
+                        let job: Vec<str> = []
+                        std.sync.Shared.with_mutex<Vec<str>, ()>(queue, { mut v =>
+                            if !v.is_empty() { let top = v[v.len() - 1].clone(); let _rm = try v.remove(v.len() - 1); job.push(move top) }
+                        })
+                        if job.is_empty() { break }
+                        let _r = execute("edit", job[0].clone(), ".") catch { std.sys.IoError { .. } => fail_text("io") }
+                    }
+                })
+                wi += 1
+            }
+            for t in move tasks { std.tasks.Task.join_ok(move t) }
+        }
+        let after = std.sys.Fs.read_text(file)?
+        for i in 0..24 { assert after.contains("done $i;") }
+        assert !after.contains("slot")
+    }
+}

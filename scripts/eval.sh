@@ -53,7 +53,7 @@ check json-mode  '"type":"agent_settled"'      "$("$BIN" --no-session --mode jso
 check json-deltas '"type":"message_update"'    "$("$BIN" --no-session --mode json "hi")"
 check bash-tool  "tool-result: 42"              "$("$BIN" --no-session -p 'tool:bash echo 42')"
 check read-tool  "tool-result: alpha"          "$("$BIN" --no-session -p 'tool:read data.txt')"
-check edit-diff  "+gamma"                      "$("$BIN" --no-session -p 'tool:call edit {"path":"data.txt","oldText":"beta","newText":"gamma"}')"
+check edit-tool  "Successfully replaced 1 block(s) in data.txt." "$("$BIN" --no-session -p 'tool:call edit {"path":"data.txt","oldText":"beta","newText":"gamma"}')"
 python3 "$ROOT/scripts/fake_llama.py" &
 LLAMA_PID=$!
 sleep 1
