@@ -88,6 +88,19 @@ class Mock(BaseHTTPRequestHandler):
         key = self.path.split("/")[1] + ":" + name
         with lock:
             hits[key] = hits.get(key, 0) + 1
+        sent = json.dumps(body)
+        if "Too-long history" in sent or name == "overflow":
+            reply = None
+            if "## Goal" in sent:
+                reply = "SUMMARY OF EARLIER WORK"
+            elif name == "overflow" and "(session summary)" in sent:
+                reply = "AFTER SUMMARY"
+            elif name == "overflow":
+                return self.plain(400, json.dumps({"error": {"code": "context_length_exceeded",
+                                                            "message": "maximum context length is 500 tokens"}}))
+            if reply:
+                return self.sse([{"choices": [{"delta": {"content": reply}, "finish_reason": None}]},
+                                 {"choices": [{"delta": {}, "finish_reason": "stop"}]}])
         try:
             {"a": self.anthropic, "o": self.openai, "r": self.responses_api, "g": self.google}[kind](name, body, hits[key])
         except (BrokenPipeError, ConnectionResetError):
@@ -290,8 +303,16 @@ def main():
 
         with ThreadPoolExecutor(len(PLANS)) as pool:
             list(pool.map(run, PLANS))
+        # A conversation the provider will not take is summarised and sent again.
+        for prompt, extra in (("plain Too-long history " + "word " * 3000, []), ("overflow openai:overflow", ["--continue"])):
+            r = subprocess.run([binary, "--model", "openai/mock", *extra, "-p", prompt], cwd=home, env=env,
+                               capture_output=True, text=True, timeout=90, stdin=subprocess.DEVNULL)
+        if r.returncode != 0 or r.stdout.strip() != "AFTER SUMMARY":
+            failures.append(f"overflow recovery: exit {r.returncode}, {r.stdout.strip()!r} {r.stderr.strip()!r}")
+        elif hits.get("openai:overflow") != 2:
+            failures.append(f"overflow recovery: {hits.get('openai:overflow')} requests, wanted refusal then retry")
     server.shutdown()
-    total = sum(len(p) for p in PLANS.values())
+    total = sum(len(p) for p in PLANS.values()) + 1
     for failure in sorted(failures):
         print("FAIL", failure)
     print(f"{total - len(failures)}/{total} provider scenarios passed")

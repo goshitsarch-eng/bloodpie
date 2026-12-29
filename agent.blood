@@ -718,7 +718,24 @@ pub fn run_hosted_traced(model: bloodpie.ai.Model, system: str, history: Vec<blo
         }
         bloodpie.ai.Deltas.event("message_start", pending_json(eff_model.clone(), bloodpie.cli.now_ms()))
         for d in bloodpie.ext.emit(exts, "message_start", "{\"role\":\"assistant\"}", cwd, .Some(ui_state.share())) { drafts_all.push(move d.clone()) }
-        let reply = stream_retrying(eff_model, st.system, bloodpie.ai.context_messages(st.messages), round_tools(tools, loaded_box), bloodpie.ai.Options { thinking: eff_level, api_key: api_key.clone(), abort, thinking_budgets, session_id: session_id.clone() }, retry_attempts, retry_delay_ms, retry_max_delay_ms)?
+        let reply = match try stream_retrying(eff_model, st.system, bloodpie.ai.context_messages(st.messages), round_tools(tools, loaded_box), bloodpie.ai.Options { thinking: eff_level, api_key: api_key.clone(), abort, thinking_budgets, session_id: session_id.clone() }, retry_attempts, retry_delay_ms, retry_max_delay_ms) {
+            .Ok(r) => r,
+            .Err(e) => {
+                // The size estimate fell short: summarize older history once and ask
+                // again. This turn's own messages are kept.
+                if compacted.0 > 0 || !compact_on || seeded < 2 || !is_overflow_error(e.message.clone()) { fail e }
+                let held = bloodpie.ai.estimate_tokens(st.messages.clone())
+                let keep = if keep_recent < held / 2 { keep_recent } else { held / 2 }
+                let cut = overflow_cut(st.messages.clone(), seeded - 1, keep)
+                if cut == 0 { fail e }
+                bloodpie.ai.Deltas.event("compaction_start", "{\"reason\":\"overflow\"}")
+                compacted = summarize_prefix(eff_model.clone(), mut st.messages, cut, tokens_before)?
+                seeded = seeded - cut + 1
+                bloodpie.ext.emit(exts, "session_compact", "{\"summary\":\"${bloodpie.rpc.esc(compacted.1.clone())}\",\"tokensBefore\":$tokens_before,\"dropped\":$cut}", cwd, .Some(ui_state.share()))
+                bloodpie.ai.Deltas.event("compaction_end", "{\"reason\":\"overflow\",\"result\":{\"summary\":\"${bloodpie.rpc.esc(compacted.1.clone())}\",\"firstKeptEntryId\":\"\",\"tokensBefore\":$tokens_before},\"aborted\":false,\"willRetry\":true}")
+                stream_retrying(eff_model, st.system, bloodpie.ai.context_messages(st.messages), round_tools(tools, loaded_box), bloodpie.ai.Options { thinking: eff_level, api_key: api_key.clone(), abort, thinking_budgets, session_id: session_id.clone() }, retry_attempts, retry_delay_ms, retry_max_delay_ms)?
+            },
+        }
         if abort is .Some(tok) && tok.is_cancelled() { fail bloodpie.ai.ProviderError { message: "aborted" } }
         reply.thinking_level = { let n2 = bloodpie.ai.effort_name(eff_level); if n2.is_empty() { "off".clone() } else { n2 } }
         reply.api = bloodpie.ai.api_name(eff_model.api)
@@ -942,7 +959,20 @@ pub fn file_ops_details(messages: Vec<bloodpie.ai.Message>) -> str {
 
 fn retryable_error_text(message: str) -> bool {
     let m = message.lower()
+    // A rejected request is rejected again, whatever numbers its text holds.
+    if is_overflow_error(m.clone()) { return false }
+    if m.starts_with("provider 4") && !m.starts_with("provider 429") && !m.starts_with("provider 408") { return false }
     for pat in ["429", "500", "502", "503", "504", "overloaded", "rate limit", "rate_limit", "timeout", "timed out", "connection", "temporarily", "unavailable", "ended without", "http:"] {
+        if m.contains(pat.clone()) { return true }
+    }
+    false
+}
+
+/// Whether a provider refused a request because the conversation is too long,
+/// in any of the wordings the supported providers use.
+pub fn is_overflow_error(message: str) -> bool {
+    let m = message.lower()
+    for pat in ["context_length_exceeded", "context length", "context window", "context limit", "prompt is too long", "input is too long", "input token count", "maximum prompt length", "available context size", "reduce the length of the messages", "request_too_large", "provider 413"] {
         if m.contains(pat.clone()) { return true }
     }
     false
@@ -1047,6 +1077,15 @@ pub fn summarize(model: bloodpie.ai.Model, dropped: Vec<bloodpie.ai.Message>, fo
 }
 
 /// Summarize and also return the summary call's usage (compaction-cost notices).
+/// `text` within `limit` bytes: its opening (what was asked) and its end (the
+/// latest work), without the middle.
+fn ends_of(text: str, limit: u64) -> str {
+    if text.len() <= limit { return text.clone() }
+    let head = text.floor_char_boundary(limit / 4)
+    let tail = text.floor_char_boundary(text.len() - limit / 4 * 3)
+    "${text[0..head]}\n[... the middle of the conversation is left out ...]\n${text[tail..text.len()]}"
+}
+
 pub fn summarize_with_usage(model: bloodpie.ai.Model, dropped: Vec<bloodpie.ai.Message>, focus: str, reason: str = "threshold") -> (str, bloodpie.ai.Usage, str) needs { bloodpie.ai.Transport, bloodpie.ai.Deltas, std.sys.Clock } fails { bloodpie.ai.ProviderError } {
     let transcript = ""
     for m in dropped {
@@ -1054,8 +1093,20 @@ pub fn summarize_with_usage(model: bloodpie.ai.Model, dropped: Vec<bloodpie.ai.M
         transcript.push("[$role] ${bloodpie.ai.message_text(m.clone())}\n")
     }
     let extra = if focus.is_empty() { "" } else { " Focus: $focus" }
-    let ask: Vec<bloodpie.ai.Message> = [bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text("${summary_format_prompt()}$extra\n\n$transcript")] }]
-    let reply = summarizing_complete(model, ask, "\"source\":\"compaction\",\"reason\":\"$reason\"")?
+    // The summary request has to fit too: about half the window, and less again
+    // if the provider still refuses (the window may be smaller than listed).
+    let limit = (if model.context_window > 0 { model.context_window } else { 128000 }) * 2
+    let attempt: u64 = 0
+    let reply = loop {
+        let ask: Vec<bloodpie.ai.Message> = [bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text("${summary_format_prompt()}$extra\n\n${ends_of(transcript.clone(), limit)}")] }]
+        match try summarizing_complete(model.clone(), ask, "\"source\":\"compaction\",\"reason\":\"$reason\"") {
+            .Ok(r) => break r,
+            .Err(e) => if attempt >= 2 || !is_overflow_error(e.message.clone()) { fail e },
+        }
+        attempt += 1
+        limit /= 4
+        continue
+    }
     let ops = file_ops(dropped.clone())
     ("${bloodpie.ai.message_text(reply.clone())}${file_ops_text(ops.0.clone(), ops.1.clone())}", reply.usage.clone(), if ops.0.is_empty() && ops.1.is_empty() { "".clone() } else { file_ops_json(ops.0, ops.1) })
 }
@@ -1175,6 +1226,23 @@ pub fn run_buffered(model: bloodpie.ai.Model, system: str, history: Vec<bloodpie
     last
 }
 
+/// Where to cut a conversation the provider refused: keep only what fits
+/// `keep_tokens`, counted back from the end, and at most from `prompt` on. The
+/// message that crosses the limit is summarized too, unlike `compact_cut`.
+fn overflow_cut(messages: Vec<bloodpie.ai.Message>, prompt: u64, keep_tokens: u64) -> u64 {
+    let size: u64 = 0
+    let i = prompt
+    while i < messages.len() { size += bloodpie.ai.estimate_message(messages[i].clone()); i += 1 }
+    let cut = prompt
+    while cut > 0 && size + bloodpie.ai.estimate_message(messages[cut - 1].clone()) <= keep_tokens {
+        size += bloodpie.ai.estimate_message(messages[cut - 1].clone())
+        cut -= 1
+    }
+    // A provider cannot replay an orphaned tool result.
+    while cut < prompt && messages[cut].role is .ToolResult { cut += 1 }
+    cut
+}
+
 /// Compaction cut point (Pi): walk backwards keeping ~keep_tokens; returns first kept index.
 pub fn compact_cut(messages: Vec<bloodpie.ai.Message>, keep_tokens: u64) -> u64 {
     let acc: u64 = 0
@@ -1190,6 +1258,22 @@ pub fn compact_cut(messages: Vec<bloodpie.ai.Message>, keep_tokens: u64) -> u64 
         i -= 1
     }
     0
+}
+
+test "an oversized request is recognised and not retried" {
+    for said in ["provider 400: {\"code\":\"context_length_exceeded\"}", "provider 400: prompt is too long: 205000 tokens > 200000 maximum", "Your input exceeds the context window of this model", "provider 413: too big"] {
+        assert is_overflow_error(said.clone()) && !retryable_error_text(said.clone())
+    }
+    assert !retryable_error_text("provider 400: max_tokens must be at most 5000")
+    assert retryable_error_text("provider 429: slow down") && retryable_error_text("provider 500: oops")
+    assert ends_of("0123456789abcdef", 8).starts_with("01") && ends_of("0123456789abcdef", 8).ends_with("abcdef")
+    let said: Vec<bloodpie.ai.Message> = [
+        bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text(std.text.repeat("long ", 4000))] },
+        bloodpie.ai.Message { role: .Assistant, content: [bloodpie.ai.Content.Text("ok")] },
+        bloodpie.ai.Message { role: .User, content: [bloodpie.ai.Content.Text("next")] },
+    ]
+    // The one large message goes; the reply after it and the new prompt stay.
+    assert overflow_cut(said, 2, 1000) == 1
 }
 
 test "session env lines" {
