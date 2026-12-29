@@ -143,8 +143,10 @@ class Contracts(unittest.TestCase):
         self.assertFalse(list(self.home.rglob('*.jsonl')))
 
     def test_rpc_clone_no_session(self):
+        # As in Pi, a session that is not saved is cloned in memory: it works and writes nothing.
         reply, = self.rpc({'type': 'clone'}, flags=('--no-session',))
-        self.assertFalse(reply['success'])
+        self.assertTrue(reply['success'])
+        self.assertEqual(reply['data'], {'cancelled': False})
         self.assertFalse(list(self.home.rglob('*.jsonl')))
 
     def test_clone_creates_distinct_snapshots(self):
@@ -176,11 +178,18 @@ class Contracts(unittest.TestCase):
     def test_failed_clone_keeps_active_session(self):
         blocked = self.home / 'regular-file'
         blocked.touch()
-        before, clone, after = self.rpc({'type': 'get_state'}, {'type': 'clone'},
-                                        {'type': 'get_state'}, flags=('--session-dir', blocked))
+        # As in Pi, a session without a conversation is cloned in memory and writes nothing,
+        # so a prompt comes first: then the clone has something to save, and cannot.
+        _, before, clone, after = self.rpc({'type': 'prompt', 'message': 'kept'}, {'type': 'get_state'}, {'type': 'clone'},
+                                           {'type': 'get_state'}, flags=('--session-dir', blocked))
         self.assertFalse(clone['success'])
         self.assertIn('save', clone['error'])
-        self.assertEqual(before['data'], after['data'])
+        # The first state may be read while the prompt is still being answered, so
+        # the comparison is of what a clone would change: which session this is.
+        def identity(state):
+            return {key: state['data'].get(key) for key in ('sessionFile', 'sessionId', 'sessionName')}
+        self.assertEqual(identity(before), identity(after))
+        self.assertEqual(after['data']['messageCount'], 2)
         self.assertFalse(list(self.home.rglob('*.jsonl')))
 
     def test_new_session_resets_identity(self):

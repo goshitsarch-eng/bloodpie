@@ -267,7 +267,9 @@ def continued_session(binary, home):
     header = path.read_text().splitlines()[0]
     assert json.loads(header)["cwd"] == home, header
     # Records the terminal app does not show, such as labels, must survive it.
-    label = json.dumps({"type": "label", "id": "keep-me", "parentId": "1", "targetId": "1",
+    # As Pi writes it: a label hangs off the entry before it, and names its target.
+    last = json.loads(path.read_text().splitlines()[-1])["id"]
+    label = json.dumps({"type": "label", "id": "keep-me", "parentId": last, "targetId": "1",
                         "label": "bookmark", "timestamp": "2026-01-01T00:00:00.000Z"})
     with path.open("a") as file:
         file.write(label + "\n")
