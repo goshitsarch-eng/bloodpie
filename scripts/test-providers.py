@@ -98,6 +98,9 @@ class Mock(BaseHTTPRequestHandler):
             elif name == "overflow":
                 return self.plain(400, json.dumps({"error": {"code": "context_length_exceeded",
                                                             "message": "maximum context length is 500 tokens"}}))
+            if reply and not body.get("stream"):
+                return self.plain(200, json.dumps({"choices": [{"message": {"role": "assistant", "content": reply},
+                                                                "finish_reason": "stop"}]}))
             if reply:
                 return self.sse([{"choices": [{"delta": {"content": reply}, "finish_reason": None}]},
                                  {"choices": [{"delta": {}, "finish_reason": "stop"}]}])
