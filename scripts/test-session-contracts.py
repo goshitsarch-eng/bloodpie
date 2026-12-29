@@ -623,6 +623,14 @@ handlers = { probe = function(args) return "fixture-ran" end }
         for expected in ('BASH-MARKER', 'TOOL-OUTPUT', '"tool_use"', '"tool_result"'):
             self.assertIn(expected, bodies[0])
 
+    def test_rpc_honours_the_compaction_setting(self):
+        settings = self.home / '.bloodpie/agent/settings.json'
+        settings.parent.mkdir(parents=True)
+        for enabled in (False, True):
+            settings.write_text(json.dumps(dict(compaction=dict(enabled=enabled))))
+            state, = self.rpc(dict(type='get_state'), flags=('--no-session',))
+            self.assertEqual(state['data']['autoCompactionEnabled'], enabled)
+
     def test_rpc_no_session_writes_nothing(self):
         self.rpc(dict(type='prompt', message='unsaved-turn'), dict(type='set_session_name', name='unsaved-name'),
                  flags=('--no-session',))
