@@ -16,7 +16,7 @@ cp /usr/local/lib/libwgpu_native.so "$out/"
 # The desktop app's own fonts, with their licence, so it looks the same where
 # they are not installed.
 mkdir -p "$out/fonts"
-for font in IBMPlexSans-Regular IBMPlexSans-SemiBold IBMPlexMono-Regular; do
+for font in IBMPlexSans-Regular IBMPlexSans-SemiBold IBMPlexSans-Italic IBMPlexMono-Regular; do
     cp "/usr/share/fonts/truetype/ibm-plex/$font.ttf" "$out/fonts/"
 done
 cp /usr/share/doc/fonts-ibm-plex/copyright "$out/fonts/LICENSE-IBM-Plex"

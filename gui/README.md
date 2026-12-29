@@ -31,6 +31,12 @@ The screenshots were taken against a local stand-in for a model provider.
   (`general`, `models`, `accounts`, `project`, `shortcuts`, `about`).
 - `--screenshot` renders one frame to a PNG without opening a window, then exits.
 - `BLOODPIE_HTTP=0` runs offline, as for the terminal program.
+- `BLOODPIE_DESKTOP_SCRIPT=FILE` plays input from a file before the screenshot
+  is taken, one step a line: `type TEXT`, `key NAME` (`enter`, `esc`, `tab`,
+  `up`, `ctrl+o`, `alt+enter`…), `paste TEXT`, `wait` (until the reply ends),
+  `sleep MS`, `open N` (entry N), `pageup`, `pagedown`, `earlier`, `latest`,
+  `followup`, `restore`, `send`, `stop`, and `shoot` (take the picture now,
+  while a reply runs).
 
 ## Wayland
 
@@ -67,9 +73,63 @@ where there is one (`gio trash` or `trash`); otherwise its file is removed.
 `/resume` lists saved sessions from every project and narrows as you type. In a
 window too narrow for the sidebar, **Sessions** opens that list.
 
-Under the composer, **Add file** starts an `@file` mention, **Commands** lists
-the slash commands, **Send** sends, and while a reply runs **Stop** ends it and
-**Queue** adds a follow-up.
+## The conversation
+
+The transcript scrolls with the wheel, PageUp and PageDown. It stays at the
+newest entry until you scroll away; **Jump to latest** above the composer goes
+back. A long session shows its newest entries, with **Show earlier messages**
+at the top for the rest.
+
+- **Replies** are drawn as Markdown: headings, bold, italic, struck-out text,
+  inline code, links (a click opens the browser), bullet, numbered and task
+  lists (a numbered list counts on from its first number), quotes, rules, tables with wrapping cells, and code blocks with
+  syntax colours and their own **Copy**. **Copy** under a reply takes all of
+  it, as does Ctrl+Shift+C.
+- **Your messages** are drawn as Markdown too. One that called a skill shows
+  `[skill] name`; a click, or Ctrl+O, shows the skill's text.
+- **Thinking** is a block you open and close with a click; Ctrl+T shows or
+  hides all of it, leaving the line `Thinking...`.
+- **Tool calls** are rows with a mark (running, done, failed), the tool and
+  what it was asked, a count of lines or of added and removed lines, and a
+  timer. A row shows the first lines of its output (the last ones for a
+  command), as many as Pi shows, and a file that was read is its header only;
+  a click on the row, or Ctrl+O for all rows, shows everything, the arguments,
+  **Copy output** and, for a file, **Open file**. An edit is a diff with line numbers, coloured rows and
+  the changed words marked. Reading a skill shows as `[skill] name`, an
+  instruction file as `read resource` and Bloodpie's own documentation as
+  `read docs`. A running call shows its arguments as soon as it starts. Images a tool returns, and images sent
+  with a prompt, are shown.
+- `!command` output is a row of its own; `!!command` is marked as not sent to
+  the model.
+- An error is a red card that says what failed, and after how many attempts;
+  a retry counts down and says why; compaction and branch summaries are cards
+  that open to show the summary.
+- The app's own word about a setting ("thinking blocks: hidden") is a faint
+  line, and the next one takes its place.
+
+## The composer
+
+Under the composer, **@ File** starts a file mention, **/ Commands** lists the
+slash commands, **Paste** pastes text, files and pictures, **Thinking** steps
+the thinking level, and **Undo** and **Redo** appear when there is something
+to take back. **Send** sends. While a reply runs there are three buttons:
+**Steer** sends the draft into the running reply, **Queue** keeps it until the
+reply has finished, **Stop** ends the reply.
+
+- Typing `@` lists the project's files, hidden ones too, leaving out what
+  `.gitignore` names; typing more narrows the list by name. `/` lists the
+  commands. Up, Down, PageUp, PageDown and the wheel move in the list, Tab or
+  a click takes a choice, Esc closes it. Tab with no `@` completes a path.
+- Messages sent while a reply runs wait in a list above the composer, each
+  with **Edit** and **Remove**; **Edit all** or Alt+Up puts them back in the
+  composer. Stopping the reply does the same, so nothing typed is lost.
+- A paste of more than ten lines or a thousand characters shows as
+  `[paste #1 +12 lines]` until it is sent; Backspace removes it whole. Copied
+  files are pasted as their paths, a copied picture as the path of a file
+  holding it (needs `wl-paste` or `xclip`).
+- A draft that starts with `!` is a shell command, and the composer says so.
+- A draft longer than eight rows scrolls, with a count of the rows above and
+  below.
 
 ## Settings
 
@@ -102,21 +162,30 @@ the refusal. Either can be changed later under Settings, Project.
 
 | Key | Action |
 |---|---|
-| Enter | Send. While a reply is running, queue a follow-up |
-| Shift+Enter | New line |
-| Alt+Enter | Steer the running reply (new line when idle) |
-| Esc | Stop the reply, close a picker, or (twice) open the session tree |
-| Up, Down | Recall earlier prompts; move in a multi-line draft |
-| Tab | Complete a command or `@file`; matches show as you type `@` |
+| Enter | Send. While a reply is running, steer it |
+| Alt+Enter | While a reply is running, queue a follow-up (new line when idle) |
+| Shift+Enter, Ctrl+J | New line |
+| Esc | Close the list of choices, stop the reply (what waited goes back in the composer), or (twice) open the session tree |
+| Alt+Up | Take back the messages that wait |
+| Up, Down | Move in a multi-line draft; at its first or last row, recall earlier prompts |
+| Tab | Take the highlighted command or file; complete a path |
+| Ctrl+Z, Ctrl+- / Ctrl+Shift+Z | Undo / redo in the composer |
+| Ctrl+A, X, V | Select all, cut, paste. Ctrl+C copies the selection; with none it stops the reply or clears the draft |
+| Ctrl+Shift+C | Copy the last reply |
+| Ctrl+Left, Ctrl+Right, Alt+B, Alt+F | Move by words |
+| Home, End, Ctrl+E / Ctrl+Home, Ctrl+End | Start and end of the line / of the draft |
+| Ctrl+Backspace, Ctrl+W, Alt+D, Ctrl+Delete | Delete a word |
+| Ctrl+K, Ctrl+U | Delete to the end / the start of the line |
+| Ctrl+Y, Alt+Y | Put back what was deleted; step through earlier deletions |
+| Ctrl+] then a character | Jump to its next place (Ctrl+Alt+]: the one before) |
 | Ctrl+O | Show or hide all of every tool call's output |
-| Ctrl+A, C, X, V | Select all, copy, cut, paste in the composer |
+| Ctrl+T | Show or hide thinking |
+| PageUp, PageDown | Scroll the transcript, or a draft longer than eight rows |
 | Ctrl+, | Settings |
 | Ctrl+Shift+O | Open a project |
 | Ctrl+L | Choose a model |
 | Ctrl+P, Ctrl+Shift+P | Cycle models |
 | Shift+Tab | Cycle the thinking level |
-| Ctrl+T | Show or hide thinking |
-| PageUp, PageDown | Scroll the transcript |
 
 Shortcuts follow your `keybindings.json`, as in the terminal UI.
 
@@ -189,6 +258,12 @@ These come from Blood 0.0.25's `ui` library on Linux: no screen-reader support,
 no input method under Wayland, no horizontal scrolling and no file dialogs.
 
 In this app: transcript text cannot be selected with the mouse (use the Copy
-button under a reply). There is no system file dialog, so folders are chosen on
+buttons under a reply, on a code block, on a tool call's output and on an
+error). Files cannot be dropped on the window: the library delivers no drop
+events on Linux, so use **Paste**, `@` or Tab. The clipboard is read as text
+by the library; copied files and pictures are read with `wl-paste` or `xclip`
+when one is installed. Italic text needs IBM Plex Sans Italic (shipped in the
+release packages; found through fontconfig in a source build) and is upright
+without it. A Mermaid block is shown as its source, and LaTeX as written; HTML is shown as text, without its comments. There is no system file dialog, so folders are chosen on
 the app's own project screen. GitHub Copilot and Google AI Ultra sign in from a
 terminal (`bloodpie auth login NAME`); the Accounts tab copies the command.
