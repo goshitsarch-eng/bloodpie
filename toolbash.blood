@@ -1,0 +1,815 @@
+/// The `bash` tool and the runner behind the user's `!` commands (Pi `bash.ts`,
+/// `output-accumulator.ts`, `bash-executor.ts`, `utils/ansi.ts`). A command's two streams are
+/// read as one, in the order they were written; its output is handed on while it runs; and a
+/// long output is saved in full to a private file in the temp folder.
+namespace bloodpie.tools
+
+/// The time a running command goes by, in nanoseconds from some fixed moment. A caller
+/// without a clock (the script bridge, the env daemon) gets one that stands still, and the
+/// runner then goes by the time it spent waiting.
+priv shareable service Ticks {
+    fn now() -> u64
+}
+
+priv layer WallTicks: Ticks needs { std.sys.Clock } {
+    fn now() -> u64 { std.sys.Clock.now() }
+}
+
+priv layer NoTicks: Ticks {
+    fn now() -> u64 { 0 }
+}
+
+/// The file a long output is saved to in full (Pi `output-files.ts`): in the temp folder,
+/// under a random name, readable by the user alone, and never a file that was already there.
+/// It is opened anew for each block that is added, so nothing stays open while a command runs.
+priv struct Saved { path: str = "", error: str = "" }
+
+priv fn Saved.tried(s: Saved) -> bool {
+    !s.path.is_empty() || !s.error.is_empty()
+}
+
+/// Makes `path` for this user alone (mode 0600, decimal 384), and only if no such file is
+/// there. Answers whether it was made, whether the name was taken, and Node's wording of any
+/// other failure.
+priv fn create_private(path: str) -> (bool, bool, str) needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path.clone()), .CreateNew, 384) catch {
+        std.sys.IoError { kind, .. } => return (false, kind is .Exists, node_error(kind, "open", path.clone())),
+    }
+    std.sys.Fs.close_quiet(move fd)
+    (true, false, "")
+}
+
+/// Adds `bytes` to the end of the file. Answers Node's wording of what went wrong, or "".
+priv fn append_private(path: str, bytes: [u8]) -> str needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path.clone()), .Append, 384) catch {
+        std.sys.IoError { kind, .. } => return node_error(kind, "open", path.clone()),
+    }
+    let failed = ""
+    std.sys.Fs.write_all(fd, bytes) catch { std.sys.IoError { kind, .. } => { failed = node_error(kind, "write", "") } }
+    std.sys.Fs.close_quiet(move fd)
+    failed
+}
+
+priv fn Saved.start(mut s: Saved, dir: str) needs { std.sys.Fs, Ticks } {
+    if s.tried() { return }
+    let base = if dir.is_empty() { "/tmp" } else { dir.clone() }
+    for attempt in 0..8 {
+        let seed = std.sys.Fs.temp_seed("pi-bash")
+        let digest = std.crypto.sha256(std.bytes.of_str("${seed.0}:${seed.1}:${std.sync.next_unique_id()}:${Ticks.now()}:$attempt").view_of())
+        let hex = std.enc.hex_32(digest)
+        let path = "$base/pi-bash-${hex[0..16]}.log"
+        let made = create_private(path)
+        if made.0 {
+            s.path = path
+            return
+        }
+        if !made.1 {
+            s.error = made.2.clone()
+            return
+        }
+    }
+    s.error = "EEXIST: file already exists, open '$base'"
+}
+
+priv fn Saved.write(mut s: Saved, bytes: [u8]) needs { std.sys.Fs } {
+    if s.path.is_empty() || bytes.len() == 0 { return }
+    let failed = append_private(s.path, bytes)
+    if failed.is_empty() { return }
+    // Pi drops a file it could not finish and says why.
+    let _gone: Option<()> = try std.sys.Fs.remove(s.path.clone())
+    s.path = ""
+    s.error = failed
+}
+
+/// How much of `b` ends on a whole character: one cut off by the end of a block is left for
+/// the next block.
+priv fn whole_chars(b: [u8]) -> u64 {
+    let n = b.len()
+    let back: u64 = 1
+    while back <= 3 && back <= n {
+        let x = b[n - back]
+        if (x & 192) != 128 {
+            let need: u64 = if x >= 240 { 4 } else if x >= 224 { 3 } else if x >= 192 { 2 } else { 1 }
+            return if need > back { n - back } else { n }
+        }
+        back += 1
+    }
+    n
+}
+
+/// The characters of a text and where each starts, with the text's length as a last entry.
+priv struct Chars { cp: Vec<u64>, at: Vec<u64> }
+
+priv fn chars_of(s: str) -> Chars {
+    let cp: Vec<u64> = []
+    let at: Vec<u64> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let c = cp_at(s, i)
+        at.push(i)
+        cp.push(c.0)
+        i += c.1
+    }
+    at.push(s.len())
+    Chars { cp, at }
+}
+
+priv fn is_digit(u: u64) -> bool { u >= 48 && u <= 57 }
+
+/// How many digits stand at `j`, up to `most`.
+priv fn digit_run(c: Vec<u64>, j: u64, most: u64) -> u64 {
+    let k: u64 = 0
+    while k < most && j + k < c.len() && is_digit(c[j + k]) { k += 1 }
+    k
+}
+
+/// The last byte of a control sequence: `[\dA-PR-TZcf-nq-uy=><~]`.
+priv fn is_final(u: u64) -> bool {
+    is_digit(u) || (u >= 65 && u <= 80) || (u >= 82 && u <= 84) || u == 90 || u == 99 || (u >= 102 && u <= 110) || (u >= 113 && u <= 117) || u == 121 || (u >= 60 && u <= 62) || u == 126
+}
+
+/// What may stand between the introducer and the parameters: `[[\]()#;?]`.
+priv fn is_mid(u: u64) -> bool {
+    u == 91 || u == 93 || u == 40 || u == 41 || u == 35 || u == 59 || u == 63
+}
+
+/// Where a control sequence ends whose parameters start at `from`: `\d{1,4}(?:[;:]\d{0,4})*`,
+/// then a final byte. 0 when there is none. Pi's regex gives digits back when no final byte
+/// follows them, and a digit is itself a final byte, so the last digit read then ends it.
+priv fn csi_end(c: Vec<u64>, from: u64) -> u64 {
+    let n = c.len()
+    let j = from
+    let lead = digit_run(c, j, 4)
+    if lead > 0 {
+        j += lead
+        while j < n && (c[j] == 59 || c[j] == 58) { j += 1 + digit_run(c, j + 1, 4) }
+    }
+    if j < n && is_final(c[j]) { return j + 1 }
+    let q = j
+    while q > from && !is_digit(c[q - 1]) { q -= 1 }
+    if q > from { q } else { 0 }
+}
+
+/// How many characters the escape sequence at `i` takes, 0 when there is none (Pi `ansiRegex`):
+/// an OSC up to its terminator, or a control sequence. `no_osc_end` remembers that no OSC
+/// terminator follows, so a text full of unfinished ones is not scanned again and again.
+priv fn ansi_len(c: Vec<u64>, i: u64, mut no_osc_end: bool) -> u64 {
+    let n = c.len()
+    if c[i] != 27 && c[i] != 155 { return 0 }
+    if c[i] == 27 && i + 1 < n && c[i + 1] == 93 && !no_osc_end {
+        let j = i + 2
+        while j < n {
+            if c[j] == 7 || c[j] == 156 { return j + 1 - i }
+            if c[j] == 27 && j + 1 < n && c[j + 1] == 92 { return j + 2 - i }
+            j += 1
+        }
+        no_osc_end = true
+    }
+    // A private prefix (<, =, >) right after a real introducer.
+    let after: u64 = if c[i] == 155 { i + 1 } else if i + 1 < n && c[i + 1] == 91 { i + 2 } else { 0 }
+    if after > 0 && after < n && c[after] >= 60 && c[after] <= 62 {
+        let end = csi_end(c, after + 1)
+        if end > 0 { return end - i }
+    }
+    let mids: u64 = 0
+    while i + 1 + mids < n && is_mid(c[i + 1 + mids]) { mids += 1 }
+    loop {
+        let end = csi_end(c, i + 1 + mids)
+        if end > 0 { return end - i }
+        if mids == 0 { break }
+        mids -= 1
+    }
+    0
+}
+
+/// Pi `stripAnsi`: the text without colour, cursor and title sequences.
+priv fn strip_ansi(text: str) -> str {
+    if !text.contains(std.text.from_scalar(27)) && !text.contains(std.text.from_scalar(155)) { return text.clone() }
+    let ch = chars_of(text)
+    let n = ch.cp.len()
+    let out = ""
+    let kept_from: u64 = 0
+    let no_osc_end = false
+    let i: u64 = 0
+    while i < n {
+        let len = ansi_len(ch.cp, i, mut no_osc_end)
+        if len == 0 {
+            i += 1
+            continue
+        }
+        out.push(text[ch.at[kept_from]..ch.at[i]].clone())
+        i += len
+        kept_from = i
+    }
+    out.push(text[ch.at[kept_from]..ch.at[n]].clone())
+    out
+}
+
+/// Whether everything from `j` to the end is parameters and nothing else.
+priv fn params_to_end(c: Vec<u64>, from: u64) -> bool {
+    let n = c.len()
+    if from >= n { return true }
+    let lead = digit_run(c, from, 4)
+    if lead == 0 { return false }
+    let j = from + lead
+    while j < n {
+        if c[j] != 59 && c[j] != 58 { return false }
+        j += 1 + digit_run(c, j + 1, 4)
+    }
+    true
+}
+
+/// Whether the text from character `p` to its end is an escape sequence that has started
+/// but not ended: an OSC without its terminator, or a control sequence without its final byte.
+priv fn unfinished_from(c: Vec<u64>, p: u64) -> bool {
+    let n = c.len()
+    if c[p] != 27 && c[p] != 155 { return false }
+    if c[p] == 27 && p + 1 < n && c[p + 1] == 93 {
+        let open = true
+        for j in (p + 2)..n {
+            if c[j] == 7 || c[j] == 156 || (c[j] == 27 && j + 1 < n && c[j + 1] == 92) { open = false }
+        }
+        if open { return true }
+    }
+    let after: u64 = if c[p] == 155 { p + 1 } else if p + 1 < n && c[p + 1] == 91 { p + 2 } else { 0 }
+    if after > 0 && after < n && c[after] >= 60 && c[after] <= 62 && params_to_end(c, after + 1) { return true }
+    let j = p + 1
+    while j < n && is_mid(c[j]) { j += 1 }
+    params_to_end(c, j)
+}
+
+/// Pi `splitIncompleteAnsiSuffix`: where an escape sequence cut off by the end of a block
+/// starts, so it can wait for the rest; the text's length when nothing is cut off. Only the
+/// last 256 characters are looked at.
+priv fn ansi_split(text: str) -> u64 {
+    if !text.contains(std.text.from_scalar(27)) && !text.contains(std.text.from_scalar(155)) { return text.len() }
+    let ch = chars_of(text)
+    let n = ch.cp.len()
+    for p in (if n > 256 { n - 256 } else { 0 })..n {
+        if unfinished_from(ch.cp, p) { return ch.at[p] }
+    }
+    text.len()
+}
+
+/// Pi `sanitizeBinaryOutput` and the removal of `\r`: control characters other than tab and
+/// newline go, and so do the three interlinear annotation characters (U+FFF9 to U+FFFB).
+priv fn clean_output(text: str) -> str {
+    let n = text.len()
+    let out = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        let drop: u64 = if b < 32 && b != 9 && b != 10 { 1 } else if b == 239 && i + 2 < n && text.byte(i + 1) == 191 && text.byte(i + 2) >= 185 && text.byte(i + 2) <= 187 { 3 } else { 0 }
+        if drop == 0 {
+            i += 1
+            continue
+        }
+        out.push(text[from..i].clone())
+        i += drop
+        from = i
+    }
+    if from == 0 { return text.clone() }
+    out.push(text[from..n].clone())
+    out
+}
+
+/// A command's output as it arrives. For the bash tool (Pi `OutputAccumulator`): the last
+/// stretch of it, how many lines and bytes there were in all, and the file with all of it.
+/// For the user's `!` (Pi `executeBashWithOperations`): the same, as cleaned text.
+priv struct Capture {
+    user: bool,
+    tmp_dir: str,
+    saved: Saved = Saved {},
+    total: u64 = 0,
+    // The bash tool: raw bytes.
+    tail: std.bytes.Bytes,
+    tail_at_line_start: bool = true,
+    /// Everything so far, until the file is opened.
+    held: std.bytes.Bytes,
+    whole_lines: u64 = 0,
+    line_bytes: u64 = 0,
+    open_line: bool = false,
+    // The user's `!`: text without escape sequences and control characters.
+    kept: str = "",
+    dropped: bool = false,
+    /// An escape sequence the last block cut off.
+    pending: str = "",
+    /// A character the last block cut off.
+    carry: std.bytes.Bytes,
+}
+
+priv fn Capture.new(user: bool, tmp_dir: str) -> Capture {
+    Capture { user, tmp_dir: tmp_dir.clone(), tail: std.bytes.Bytes.new(), held: std.bytes.Bytes.new(), carry: std.bytes.Bytes.new() }
+}
+
+priv fn Capture.total_lines(c: Capture) -> u64 {
+    c.whole_lines + (if c.open_line { 1 } else { 0 })
+}
+
+/// Opens the file for the full output and writes into it what was held until now.
+priv fn Capture.save(mut c: Capture) needs { std.sys.Fs, Ticks } {
+    if c.saved.tried() { return }
+    c.saved.start(c.tmp_dir)
+    if c.user {
+        c.saved.write(std.bytes.of_str(c.kept.clone()).view_of())
+    } else {
+        c.saved.write(c.held.view_of())
+        c.held.clear()
+    }
+}
+
+/// The user's `!`: a stretch of text, cleaned, added to what is kept.
+priv fn Capture.add_text(mut c: Capture, raw: str) needs { std.sys.Fs, Ticks } {
+    let text = clean_output(strip_ansi(raw))
+    if text.is_empty() { return }
+    if c.total > DEFAULT_MAX_BYTES { c.save() }
+    if c.saved.tried() { c.saved.write(std.bytes.of_str(text.clone()).view_of()) }
+    c.kept.push(text)
+    // Pi keeps about 100KB of the end; the rest is in the file.
+    if c.kept.len() > DEFAULT_MAX_BYTES * 4 {
+        let cut = c.kept.len() - DEFAULT_MAX_BYTES * 2
+        while !c.kept.is_char_boundary(cut) { cut += 1 }
+        c.kept = c.kept[cut..c.kept.len()].clone()
+        c.dropped = true
+    }
+}
+
+/// One block of output, as read from the command.
+priv fn Capture.add(mut c: Capture, data: [u8]) needs { std.sys.Fs, Ticks } {
+    let n = data.len()
+    if n == 0 { return }
+    c.total += n
+    if c.user {
+        c.carry.push_bytes(data)
+        let whole = whole_chars(c.carry.view_of())
+        let text = "${c.pending}${std.text.from_utf8_lossy(c.carry.view_of()[0..whole])}"
+        c.carry.consume(whole)
+        let split = ansi_split(text)
+        c.pending = text[split..text.len()].clone()
+        c.add_text(text[0..split].clone())
+        return
+    }
+    c.tail.push_bytes(data)
+    if c.tail.len() > DEFAULT_MAX_BYTES * 4 { c.shorten() }
+    let newlines: u64 = 0
+    let last: u64 = 0
+    let at: u64 = 0
+    loop {
+        let nl = std.bytes.find_byte(data, at, n, '\n')
+        if nl == n { break }
+        newlines += 1
+        last = nl
+        at = nl + 1
+    }
+    if newlines == 0 {
+        c.line_bytes += n
+        c.open_line = true
+    } else {
+        c.whole_lines += newlines
+        c.line_bytes = n - last - 1
+        c.open_line = c.line_bytes > 0
+    }
+    if c.saved.tried() || c.total > DEFAULT_MAX_BYTES || c.total_lines() > DEFAULT_MAX_LINES {
+        c.save()
+        c.saved.write(data)
+    } else {
+        c.held.push_bytes(data)
+    }
+}
+
+/// Cuts the kept tail back to 100KB, on a character, noting whether it still starts a line.
+priv fn Capture.shorten(mut c: Capture) {
+    let n = c.tail.len()
+    let keep = DEFAULT_MAX_BYTES * 2
+    if n <= keep { return }
+    let start = n - keep
+    let at_line = false
+    {
+        let view = c.tail.view_of()
+        while start < n && (view[start] & 192) == 128 { start += 1 }
+        at_line = view[start - 1] == '\n'
+    }
+    c.tail_at_line_start = at_line
+    c.tail.consume(start)
+}
+
+/// The end of the output as the model gets it, with Pi's account of what was cut. `last`
+/// says the command is over, so a character cut off at the end is not waited for.
+priv fn Capture.snapshot(mut c: Capture, last: bool) -> Truncation needs { std.sys.Fs, Ticks } {
+    let text = ""
+    {
+        let view = c.tail.view_of()
+        let end = if last { view.len() } else { whole_chars(view) }
+        text = std.text.from_utf8_lossy(view[0..end])
+    }
+    let shown = text.clone()
+    if !c.tail_at_line_start {
+        let nl = text.find("\n") ?? std.u64.MAX
+        if nl != std.u64.MAX { shown = text[nl + 1..text.len()].clone() }
+        if shown.trim().is_empty() { shown = text.clone() }
+    }
+    let cut = truncate_tail(shown, DEFAULT_MAX_LINES, DEFAULT_MAX_BYTES)
+    let truncated = c.total_lines() > DEFAULT_MAX_LINES || c.total > DEFAULT_MAX_BYTES
+    cut.by = if !truncated { "" } else if !cut.by.is_empty() { cut.by.clone() } else if c.total > DEFAULT_MAX_BYTES { "bytes" } else { "lines" }
+    cut.truncated = truncated
+    cut.total_lines = c.total_lines()
+    cut.total_bytes = c.total
+    if truncated { c.save() }
+    cut
+}
+
+/// `"fullOutputPath":…` or `"fullOutputError":…` for a result's details, "" when no file was
+/// asked for.
+priv fn Capture.file_detail(c: Capture) -> str {
+    if !c.saved.error.is_empty() { return "\"fullOutputError\":${json_quote(c.saved.error.clone())}" }
+    if !c.saved.path.is_empty() { return "\"fullOutputPath\":${json_quote(c.saved.path.clone())}" }
+    ""
+}
+
+/// The bash tool's text and details for a finished command (Pi `formatOutput`): the output,
+/// `empty` when there was none, and a notice saying which lines are shown and where all of
+/// them are.
+priv fn Capture.answer(c: Capture, cut: Truncation, empty: str) -> (str, str) {
+    let text = if cut.content.is_empty() { empty.clone() } else { cut.content.clone() }
+    if !cut.truncated { return (text, "") }
+    let full = if !c.saved.error.is_empty() { "Could not save the full output: ${c.saved.error}" } else { "Full output: ${c.saved.path}" }
+    let first = if cut.total_lines + 1 > cut.output_lines { cut.total_lines + 1 - cut.output_lines } else { 1 }
+    if cut.last_line_partial {
+        text.push("\n\n[Showing last ${format_size(cut.output_bytes)} of line $first (line is ${format_size(c.line_bytes)}). $full]")
+    } else if cut.by == "lines" {
+        text.push("\n\n[Showing lines $first-${cut.total_lines} of ${cut.total_lines}. $full]")
+    } else {
+        text.push("\n\n[Showing lines $first-${cut.total_lines} of ${cut.total_lines} (${format_size(DEFAULT_MAX_BYTES)} limit). $full]")
+    }
+    let file = c.file_detail()
+    (text, if file.is_empty() { "{\"truncation\":${cut.json()}}" } else { "{\"truncation\":${cut.json()},$file}" })
+}
+
+/// A running command's output handed on as `tool_execution_update` events: at once when
+/// 100ms have passed since the last one, else as soon as they have (Pi's throttle).
+priv struct Updates { on: bool = false, head: str = "", dirty: bool = false, last: u64 = 0 }
+
+priv fn Updates.send(mut up: Updates, mut out: Capture, last: bool) needs { std.sys.Fs, Ticks, bloodpie.ai.Deltas } {
+    if !up.on || !up.dirty { return }
+    up.dirty = false
+    up.last = Ticks.now()
+    let cut = out.snapshot(last)
+    let details: Vec<str> = []
+    if cut.truncated { details.push("\"truncation\":${cut.json()}") }
+    let file = out.file_detail()
+    if !file.is_empty() { details.push(file) }
+    bloodpie.ai.Deltas.event("tool_execution_update", "${up.head}\"partialResult\":{\"content\":[{\"type\":\"text\",\"text\":${json_quote(cut.content.clone())}}],\"details\":{${std.text.join(details, ",")}}}}")
+}
+
+/// How a command ended.
+priv struct Ended {
+    /// The shell's exit code; a signal counts as 128 plus its number; -1 when there is none.
+    code: i64 = -1,
+    aborted: bool = false,
+    timed_out: bool = false,
+    /// The shell itself was gone before the deadline; something it started kept writing.
+    shell_left: bool = false,
+    shell_left_after_ms: u64 = 0,
+    failed: str = "",
+}
+
+priv fn exit_number(e: std.sys.Exit) -> i64 {
+    match e {
+        .Code(c) => c.to_i64(),
+        .Signal(n) => 128 + n.to_i64(),
+        _ => -1,
+    }
+}
+
+/// Runs `line` in the shell and feeds its output to `out` as it comes. Standard error is
+/// merged into standard output by the system, so the two arrive in the order they were
+/// written. The run ends when the shell has exited and its output is closed, or has been
+/// quiet for 100ms: a program the shell left running in the background is not waited for and
+/// not killed. A timeout or a cancelled turn kills the shell and everything it started.
+priv fn run_command(line: str, ctx: Ctx, timeout_ms: u64, mut out: Capture, mut up: Updates) -> Ended needs { std.sys.Fs, std.sys.Process, Ticks, bloodpie.ai.Deltas } {
+    let cmd = std.sys.command(ctx.shell.clone())
+    cmd.args = ["-c", line.clone()]
+    if !ctx.cwd.is_empty() && ctx.cwd != "." { cmd.cwd = ctx.cwd.clone() }
+    let deadline = timeout_ms * 1_000_000
+    // The library's own limit, a little later than ours: it is what ends a command that never
+    // stops writing when there is no clock to go by.
+    if timeout_ms > 0 { cmd.timeout_ns = deadline + 2_000_000_000 }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true }) catch {
+        std.sys.IoError { kind, .. } => return Ended { failed: node_error(kind, "spawn", ctx.shell.clone()) },
+    }
+    let slice: u64 = 20_000_000
+    let started = Ticks.now()
+    let waited: u64 = 0
+    let block = std.bytes.Bytes.new()
+    let pipe_open = true
+    let exited = false
+    let quiet_since: u64 = 0
+    let end = Ended {}
+    loop {
+        let ticked = Ticks.now() - started
+        let now = if ticked > waited { ticked } else { waited }
+        if std.tasks.scope_cancelled() {
+            end.aborted = true
+            break
+        }
+        if timeout_ms > 0 && now >= deadline {
+            end.timed_out = true
+            break
+        }
+        if exited && (!pipe_open || now - quiet_since >= 100_000_000) { break }
+        let ran_out = false
+        if pipe_open {
+            block.clear()
+            let broke = false
+            let got = child.read_stdout_within(mut block, slice) catch {
+                std.sys.IoError { kind, .. } => {
+                    if kind is .TimedOut { ran_out = true } else { broke = true }
+                    0
+                },
+            }
+            if got > 0 {
+                out.add(block.view_of())
+                quiet_since = now
+                up.dirty = true
+            } else if !ran_out && !(broke && std.tasks.scope_cancelled()) {
+                pipe_open = false
+            }
+        } else {
+            // It closed its output and is still running.
+            let gone = child.wait_within(slice) catch {
+                std.sys.IoError { .. } => {
+                    ran_out = true
+                    .None
+                },
+            }
+            if gone is .None { ran_out = true }
+        }
+        if ran_out { waited += slice }
+        if !exited {
+            let status = child.try_wait() catch { std.sys.IoError { .. } => .None }
+            if status is .Some(e) {
+                exited = true
+                end.code = exit_number(e)
+                end.shell_left_after_ms = now / 1_000_000
+                quiet_since = now
+            }
+        }
+        if up.dirty && Ticks.now() - up.last >= 100_000_000 { up.send(mut out, false) }
+    }
+    if end.aborted || end.timed_out {
+        end.shell_left = end.timed_out && exited
+        std.sys.IoChild.abort(move child)
+    } else if pipe_open {
+        // Something the shell started still holds its output open: it is left running.
+        match std.sys.IoChild.detach(move child) {
+            std.Result.Ok { .. } => {},
+            std.Result.Err { error: std.sys.IoDetachError { child: still, error: _ } } => std.sys.IoChild.abort(move still),
+        }
+    } else {
+        let _reaped: Option<std.sys.Output> = try std.sys.IoChild.close(move child)
+    }
+    end
+}
+
+/// A number of seconds the way JavaScript prints it: whole numbers without a fraction.
+priv fn js_seconds(x: f64) -> str {
+    if x == std.f64.floor(x) { return "${x.to_u64()}" }
+    let text = std.text.fmt_f64_fixed(x, 6)
+    while text.ends_with("0") { text = text[0..text.len() - 1].clone() }
+    if text.ends_with(".") { text = text[0..text.len() - 1].clone() }
+    text
+}
+
+/// The whole command line: the session's variables, the configured prefix, the command.
+priv fn shell_line(command: str, ctx: Ctx) -> str {
+    let exports = export_prefix(ctx.session_env)
+    if ctx.cmd_prefix.is_empty() { "$exports$command" } else { "$exports${ctx.cmd_prefix}\n$command" }
+}
+
+priv fn with_status(text: str, status: str) -> str {
+    if text.is_empty() { status.clone() } else { "$text\n\n$status" }
+}
+
+/// Pi `bash`: runs a command and answers with its output, the end of it when it is long.
+priv fn run_bash(args: str, ctx: Ctx) -> Result needs { std.sys.Fs, std.sys.Process, Ticks, bloodpie.ai.Deltas } {
+    let command = arg_str(args.clone(), "command")
+    let up = Updates { on: !ctx.call_id.is_empty() }
+    if up.on {
+        let given = args.trim()
+        up.head = "{\"toolCallId\":${json_quote(ctx.call_id.clone())},\"toolName\":\"bash\",\"args\":${if given.starts_with("{") && given.ends_with("}") { given } else { "{}" }},"
+        bloodpie.ai.Deltas.event("tool_execution_update", "${up.head}\"partialResult\":{\"content\":[]}}")
+    }
+    let timeout = arg_num(args, "timeout")
+    let timeout_ms: u64 = 0
+    if timeout is .Some(t) {
+        if !std.f64.is_finite(t) || !(t > 0.0) { return fail_text("Invalid timeout: must be a finite number of seconds") }
+        if t * 1000.0 > 2147483647.0 { return fail_text("Invalid timeout: maximum is 2147483.647 seconds") }
+        timeout_ms = (t * 1000.0).to_u64()
+        if timeout_ms == 0 { timeout_ms = 1 }
+    }
+    if std.tasks.scope_cancelled() { return Result { text: "Command aborted", is_error: true, exit_code: -1 } }
+    if !ctx.cwd.is_empty() && ctx.cwd != "." {
+        let there = std.sys.Fs.exists(ctx.cwd.clone()) catch { std.sys.IoError { .. } => true }
+        if !there { return fail_text("Working directory does not exist: ${ctx.cwd}\nCannot execute bash commands.") }
+    }
+    let out = Capture.new(false, ctx.tmp_dir)
+    let end = run_command(shell_line(command, ctx), ctx, timeout_ms, mut out, mut up)
+    up.send(mut out, true)
+    let cut = out.snapshot(true)
+    if !end.failed.is_empty() { return fail_text(end.failed.clone()) }
+    if end.aborted {
+        return Result { text: with_status(out.answer(cut, "").0, "Command aborted"), is_error: true, exit_code: -1, truncated: cut.truncated, full_output_path: out.saved.path.clone() }
+    }
+    if end.timed_out {
+        let status = "Command timed out after ${js_seconds(timeout ?? 0.0)} seconds"
+        if end.shell_left {
+            let tenths = (end.shell_left_after_ms + 50) / 100
+            let after = if tenths % 10 == 0 { "${tenths / 10}" } else { "${tenths / 10}.${tenths % 10}" }
+            status.push(". The shell exited with code ${end.code} after $after seconds, but background processes it started kept writing output until the timeout.")
+        }
+        return Result { text: with_status(out.answer(cut, "").0, status), is_error: true, exit_code: -1, truncated: cut.truncated, full_output_path: out.saved.path.clone() }
+    }
+    let said = out.answer(cut, "(no output)")
+    if end.code < 0 { return Result { text: with_status(said.0, "Command terminated without an exit code"), is_error: true, exit_code: -1, truncated: cut.truncated, full_output_path: out.saved.path.clone() } }
+    Result {
+        text: if end.code == 0 { said.0.clone() } else { with_status(said.0, "Command exited with code ${end.code}") },
+        is_error: end.code != 0,
+        exit_code: end.code,
+        truncated: cut.truncated,
+        full_output_path: out.saved.path.clone(),
+        details: said.1.clone(),
+    }
+}
+
+/// A command the user typed after `!` (Pi `executeBash`): run like the bash tool's, but what
+/// it printed is cleaned for the session, with colour and cursor sequences, control
+/// characters and carriage returns taken out. `raw` is that output, its end when it is long;
+/// `text` adds what Pi shows under it: `(exit N)`, `(cancelled)`, and where the full output is.
+pub fn user_bash(command: str, cwd: str, shell: str, prefix: str = "", tmp_dir: str = "") -> Result needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let ctx = Ctx { cwd: cwd.clone(), shell: shell.clone(), cmd_prefix: prefix.clone(), tmp_dir: tmp_dir.clone() }
+    provide { WallTicks, bloodpie.ai.NoDeltas } { run_user_bash(command, ctx) }
+}
+
+priv fn run_user_bash(command: str, ctx: Ctx) -> Result needs { std.sys.Fs, std.sys.Process, Ticks, bloodpie.ai.Deltas } {
+    if !ctx.cwd.is_empty() && ctx.cwd != "." {
+        let there = std.sys.Fs.exists(ctx.cwd.clone()) catch { std.sys.IoError { .. } => true }
+        if !there { return fail_text("Working directory does not exist: ${ctx.cwd}\nCannot execute bash commands.") }
+    }
+    let out = Capture.new(true, ctx.tmp_dir)
+    let up = Updates {}
+    let end = run_command(shell_line(command, ctx), ctx, 0, mut out, mut up)
+    if !end.failed.is_empty() { return fail_text(end.failed.clone()) }
+    // What the last block held back, now that nothing more comes.
+    let rest = "${out.pending}${std.text.from_utf8_lossy(out.carry.view_of())}"
+    out.pending = ""
+    out.add_text(rest)
+    let cut = truncate_tail(out.kept, DEFAULT_MAX_LINES, DEFAULT_MAX_BYTES)
+    if cut.truncated { out.save() }
+    let output = if cut.truncated { cut.content.clone() } else { out.kept.clone() }
+    let truncated = out.dropped || cut.truncated
+    let notes: Vec<str> = []
+    if end.aborted {
+        notes.push("(cancelled)")
+    } else if end.code != 0 {
+        notes.push("(exit ${end.code})")
+    }
+    if truncated {
+        notes.push(if !out.saved.path.is_empty() { "Output truncated. Full output: ${out.saved.path}" } else if !out.saved.error.is_empty() { "Output truncated. Could not save the full output: ${out.saved.error}" } else { "Output truncated" })
+    }
+    let text = output.clone()
+    for note in notes {
+        if !text.is_empty() && !text.ends_with("\n") { text.push("\n") }
+        text.push(note)
+    }
+    Result { text, raw: output, is_error: end.aborted || end.code != 0, exit_code: if end.aborted { -1 } else { end.code }, truncated, full_output_path: out.saved.path.clone() }
+}
+
+/// Collects events, for tests.
+priv layer SeenDeltas(seen: std.sync.Shared<std.sync.Mutex<Vec<str>>>): bloodpie.ai.Deltas {
+    fn delta(text: str) {}
+    fn event(kind: str, text: str) {
+        std.sync.Shared.with_mutex<Vec<str>, ()>(seen, { mut v => v.push("$kind $text") })
+    }
+}
+
+test "bash: both streams in order, and Pi's words for no output and for failure" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, bloodpie.ai.NoDeltas } {
+        let dir = std.test.TempDir.with_prefix("bloodpie-bash")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let ctx = Ctx { cwd: dir.path(), tmp_dir: dir.path() }
+        let mixed = run("bash", "{\"command\":\"echo one; echo two >&2; echo three\"}", ctx)?
+        assert mixed.text == "one\ntwo\nthree\n" && !mixed.is_error && mixed.exit_code == 0
+        assert run("bash", "{\"command\":\"true\"}", ctx)?.text == "(no output)"
+        let failed = run("bash", "{\"command\":\"echo oops; exit 3\"}", ctx)?
+        assert failed.is_error && failed.exit_code == 3 && failed.text == "oops\n\n\nCommand exited with code 3"
+        assert run("bash", "{\"command\":\"exit 1\"}", ctx)?.text == "(no output)\n\nCommand exited with code 1"
+        assert run("bash", "{\"command\":\"kill -9 $$$$\"}", ctx)?.text == "(no output)\n\nCommand exited with code 137"
+        // The configured prefix goes on its own line before the command.
+        let prefixed = run("bash", "{\"command\":\"echo $$GREETING\"}", Ctx { cwd: dir.path(), cmd_prefix: "GREETING=hello", session_env: ["PI_MODEL=m1"] })?
+        assert prefixed.text == "hello\n"
+        assert run("bash", "{\"command\":\"echo $$PI_MODEL\"}", Ctx { cwd: dir.path(), session_env: ["PI_MODEL=m1"] })?.text == "m1\n"
+        let nowhere = run("bash", "{\"command\":\"true\"}", Ctx { cwd: "${dir.path()}/gone" })?
+        assert nowhere.is_error && nowhere.text == "Working directory does not exist: ${dir.path()}/gone\nCannot execute bash commands."
+    }
+}
+
+test "bash: timeouts, and a background program that is neither waited for nor killed" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, bloodpie.ai.NoDeltas } {
+        let dir = std.test.TempDir.with_prefix("bloodpie-bash")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let ctx = Ctx { cwd: dir.path(), tmp_dir: dir.path() }
+        let began = std.sys.Clock.now()
+        let slow = run("bash", "{\"command\":\"echo start; sleep 20\",\"timeout\":0.3}", ctx)?
+        assert slow.is_error && slow.text == "start\n\n\nCommand timed out after 0.3 seconds"
+        assert std.sys.Clock.now() - began < 5_000_000_000
+        assert run("bash", "{\"command\":\"true\",\"timeout\":0}", ctx)?.text == "Invalid timeout: must be a finite number of seconds"
+        assert run("bash", "{\"command\":\"true\",\"timeout\":3000000}", ctx)?.text == "Invalid timeout: maximum is 2147483.647 seconds"
+        // The shell is done at once; what it left running writes a file two seconds later.
+        let before = std.sys.Clock.now()
+        let left = run("bash", "{\"command\":\"(sleep 2; echo late > late.txt) & echo now\"}", ctx)?
+        assert left.text == "now\n" && !left.is_error
+        assert std.sys.Clock.now() - before < 1_500_000_000
+        // A second command waits for what the first one left running.
+        let later = run("bash", "{\"command\":\"i=0; while [ ! -s late.txt ] && [ $$i -lt 100 ]; do sleep 0.1; i=$$((i+1)); done; cat late.txt\"}", ctx)?
+        assert later.text == "late\n"
+        // A background program that never stops writing is ended by the timeout, and Pi says so.
+        // (The loop ends by itself after a few seconds, whatever happens to the test.)
+        let noisy = run("bash", "{\"command\":\"(i=0; while [ $$i -lt 400 ]; do echo tick; sleep 0.01; i=$$((i+1)); done) & echo started\",\"timeout\":0.5}", ctx)?
+        assert noisy.is_error && noisy.text.contains("started\n") && noisy.text.contains("tick\n")
+        assert noisy.text.contains("\n\nCommand timed out after 0.5 seconds. The shell exited with code 0 after ")
+        assert noisy.text.ends_with(" seconds, but background processes it started kept writing output until the timeout.")
+    }
+}
+
+test "bash: a long output is cut to its end and saved whole in a private file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, bloodpie.ai.NoDeltas } {
+        let dir = std.test.TempDir.with_prefix("bloodpie-bash")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let ctx = Ctx { cwd: dir.path(), tmp_dir: dir.path() }
+        let long = run("bash", "{\"command\":\"seq 1 5000\"}", ctx)?
+        let path = long.full_output_path.clone()
+        assert long.text.starts_with("3001\n3002\n") && long.text.ends_with("\n4999\n5000\n\n[Showing lines 3001-5000 of 5000. Full output: $path]")
+        assert path.starts_with("${dir.path()}/pi-bash-") && path.ends_with(".log") && path.len() == dir.path().len() + 29
+        let mode = std.sys.Fs.stat(path.clone())?.mode
+        assert (mode & 511) == 384
+        let whole = std.sys.Fs.read_text(path.clone())?
+        assert whole.starts_with("1\n2\n3\n") && whole.ends_with("4999\n5000\n")
+        assert long.details.contains("\"truncatedBy\":\"lines\"") && long.details.contains("\"totalLines\":5000") && long.details.contains("\"fullOutputPath\":${json_quote(path)}")
+        let wide = run("bash", "{\"command\":\"head -c 200000 /dev/zero | tr '\\\\0' x\"}", ctx)?
+        assert wide.text.contains("\n\n[Showing last 50.0KB of line 1 (line is 195.3KB). Full output: ")
+        let bytes = run("bash", "{\"command\":\"for i in 1 2 3 4 5 6 7 8 9 10 11 12; do head -c 9999 /dev/zero | tr '\\\\0' y; echo; done\"}", ctx)?
+        assert bytes.text.contains("\n\n[Showing lines 8-12 of 12 (50.0KB limit). Full output: ")
+        // A short output leaves no file behind.
+        let short = run("bash", "{\"command\":\"echo hi\"}", ctx)?
+        assert short.full_output_path.is_empty() && short.details.is_empty()
+    }
+}
+
+test "bash: output is handed on while the command runs" {
+    let seen = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move seen)
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, SeenDeltas(seen) } {
+        let dir = std.test.TempDir.with_prefix("bloodpie-bash")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let r = run("bash", "{\"command\":\"printf a; sleep 0.4; printf b\"}", Ctx { cwd: dir.path(), tmp_dir: dir.path(), call_id: "call-1" })?
+        assert r.text == "ab"
+    }
+    let events: Vec<str> = []
+    std.sync.Shared.with_mutex<Vec<str>, ()>(seen, { mut v => for e in v { events.push(e.clone()) } })
+    let head = "tool_execution_update {\"toolCallId\":\"call-1\",\"toolName\":\"bash\",\"args\":{\"command\":\"printf a; sleep 0.4; printf b\"},\"partialResult\":"
+    assert events.len() >= 3
+    // First an empty update, then the output so far, then all of it, before the tool answers.
+    assert events[0] == "${head}{\"content\":[]}}"
+    assert events[1] == "${head}{\"content\":[{\"type\":\"text\",\"text\":\"a\"}],\"details\":{}}}"
+    assert events[events.len() - 1] == "${head}{\"content\":[{\"type\":\"text\",\"text\":\"ab\"}],\"details\":{}}}"
+}
+
+test "user shell commands: escape sequences, control characters and carriage returns are taken out" {
+    let esc = std.text.from_scalar(27)
+    let bel = std.text.from_scalar(7)
+    assert strip_ansi("${esc}[31mred${esc}[0m plain") == "red plain"
+    assert strip_ansi("${esc}]0;title${bel}text") == "text" && strip_ansi("${esc}]8;;http://x${esc}\\link") == "link"
+    assert strip_ansi("${esc}[<35;59;1Mmouse") == "mouse" && strip_ansi("${esc}(Bset") == "set" && strip_ansi("${std.text.from_scalar(155)}1;2Hpos") == "pos"
+    // As in Pi's regex, a digit can end a sequence that has no other final byte.
+    assert strip_ansi("${esc}[5x") == "x" && strip_ansi("no escapes") == "no escapes"
+    assert clean_output("a\r\nb${std.text.from_scalar(0)}${bel}c\td${std.text.from_scalar(65529)}e") == "a\nbc\tde"
+    // A sequence cut off by the end of a block waits for the rest.
+    assert ansi_split("abc${esc}[3") == 3 && ansi_split("abc${esc}[31m") == 8 && ansi_split("x${esc}]0;tit") == 1 && ansi_split("abc${esc}") == 3
+    assert whole_chars(b"ab\xc3") == 2 && whole_chars(b"ab\xc3\xa9") == 4 && whole_chars(b"\xe2\x82") == 0
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("bloodpie-bash")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let coloured = user_bash("printf '\\033[1;32mgreen\\033[0m\\r\\nbell\\a \\000nul\\n'", dir.path(), "sh")
+        assert coloured.raw == "green\nbell nul\n" && coloured.text == "green\nbell nul\n" && coloured.exit_code == 0
+        let failed = user_bash("echo no; exit 2", dir.path(), "sh")
+        assert failed.raw == "no\n" && failed.text == "no\n(exit 2)" && failed.exit_code == 2
+        let prefixed = user_bash("echo $$X", dir.path(), "sh", "X=set")
+        assert prefixed.raw == "set\n"
+        let long = user_bash("seq 1 30000", dir.path(), "sh", "", dir.path())
+        assert long.truncated && long.raw.starts_with("28001\n") && long.raw.ends_with("29999\n30000") && long.raw.len() <= 51200
+        assert long.full_output_path.starts_with("${dir.path()}/pi-bash-")
+        assert long.text.ends_with("30000\nOutput truncated. Full output: ${long.full_output_path}")
+        assert std.sys.Fs.read_text(long.full_output_path.clone())?.starts_with("1\n2\n3\n")
+    }
+}
