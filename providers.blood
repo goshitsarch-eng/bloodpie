@@ -51,14 +51,194 @@ pub fn openai_tools_json(tools: Vec<bloodpie.ai.ToolDecl>, strict: bool = false,
 /// Detected thinking format (Pi detectCompat) when models.json sets none.
 fn detected_thinking_format(model: bloodpie.ai.Model) -> str {
     if !model.thinking_format.is_empty() { return model.thinking_format.clone() }
-    if model.provider == "deepseek" || model.provider == "ant-ling" || model.base_url.contains("api.deepseek.com") { return "deepseek" }
+    if model.provider == "deepseek" || model.provider == "ant-ling" || model.base_url.lower().contains("deepseek.com") { return "deepseek" }
     if model.provider == "zai" || model.provider == "zai-coding-cn" || model.base_url.contains("bigmodel") { return "zai" }
     if model.provider == "together" || model.base_url.contains("together") { return "together" }
     if model.provider == "openrouter" || model.base_url.contains("openrouter") { return "openrouter" }
     "openai"
 }
 
-pub fn openai_completions_json(model: bloodpie.ai.Model, system: str, messages: Vec<bloodpie.ai.Message>, tools_json: str = "", effort: str = "", max_tokens: u64 = 0, cache_key: str = "", custom_names: Vec<str> = [], opts: bloodpie.ai.Options = bloodpie.ai.Options {}) -> str {
+pub fn is_openrouter_model(model: bloodpie.ai.Model) -> bool {
+    model.provider == "openrouter" || model.base_url.lower().contains("openrouter.ai")
+}
+
+priv fn valid_nonneg_cost(v: f64) -> bool {
+    v == v && v >= 0.0 && v <= 1000000000.0
+}
+
+/// Pi `applyOpenRouterReportedCost`: returns OpenRouter's billed total in micro-dollars
+/// when the usage object carries complete, valid accounting (`cost`, `is_byok`, `cost_details`).
+pub fn openrouter_reported_cost_micro(usage_raw: str) -> Option<u64> {
+    let u = bloodpie.modelsfile.jparse(usage_raw)
+    if !u.is_object() { return .None }
+    let .Some(cost) = bloodpie.modelsfile.jnum(u.clone(), "cost") else { return .None }
+    if !valid_nonneg_cost(cost) { return .None }
+    let .Some(is_byok) = bloodpie.modelsfile.jbool(u.clone(), "is_byok") else { return .None }
+    if !is_byok {
+        return .Some((cost * 1000000.0 + 0.5).to_u64())
+    }
+    let .Some(details) = bloodpie.modelsfile.jget(u, "cost_details") else { return .None }
+    if !details.is_object() { return .None }
+    let upstream: f64 = match bloodpie.modelsfile.jnum(details.clone(), "upstream_inference_cost") {
+        .Some(uc) => uc,
+        .None => {
+            let .Some(pc) = bloodpie.modelsfile.jnum(details.clone(), "upstream_inference_prompt_cost") else { return .None }
+            let .Some(cc) = bloodpie.modelsfile.jnum(details, "upstream_inference_completions_cost") else { return .None }
+            if !valid_nonneg_cost(pc) || !valid_nonneg_cost(cc) { return .None }
+            pc + cc
+        },
+    }
+    if !valid_nonneg_cost(upstream) { return .None }
+    .Some(((cost + upstream) * 1000000.0 + 0.5).to_u64())
+}
+
+priv fn apply_openrouter_cost_to_usage(model: bloodpie.ai.Model, usage_raw: str, mut u: bloodpie.ai.Usage) {
+    if !is_openrouter_model(model) { return }
+    if openrouter_reported_cost_micro(usage_raw) is .Some(total_micro) {
+        u.cost_total_micro = total_micro
+        u.cost_from_provider = true
+    }
+}
+
+/// Pi `repairJson` (utils/json-parse.ts): escapes raw control chars inside JSON
+/// strings and doubles backslashes before invalid escape characters.
+pub fn repair_json(json: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let in_str = false
+    let i: u64 = 0
+    while i < json.len() {
+        let b = json.byte(i)
+        if !in_str {
+            out.push_byte(b)
+            if b == 34u8 { in_str = true }
+            i += 1
+            continue
+        }
+        if b == 34u8 {
+            out.push_byte(b)
+            in_str = false
+            i += 1
+            continue
+        }
+        if b == 92u8 {
+            if i + 1 >= json.len() {
+                out.push_str("\\\\")
+                i += 1
+                continue
+            }
+            let nb = json.byte(i + 1)
+            if nb == 117u8 && i + 6 <= json.len() {
+                let hex_ok = true
+                for k in (i + 2)..(i + 6) {
+                    let hb = json.byte(k)
+                    let ok = (hb >= 48u8 && hb <= 57u8) || (hb >= 65u8 && hb <= 70u8) || (hb >= 97u8 && hb <= 102u8)
+                    if !ok { hex_ok = false }
+                }
+                if hex_ok {
+                    out.push_str(json[i..i + 6].clone())
+                    i += 6
+                    continue
+                }
+            }
+            let valid_esc = nb == 34u8 || nb == 92u8 || nb == 47u8 || nb == 98u8 || nb == 102u8 || nb == 110u8 || nb == 114u8 || nb == 116u8
+            if valid_esc {
+                out.push_byte(92u8)
+                out.push_byte(nb)
+                i += 2
+                continue
+            }
+            out.push_str("\\\\")
+            i += 1
+            continue
+        }
+        if b < 32u8 {
+            if b == 8u8 { out.push_str("\\b") }
+            else if b == 12u8 { out.push_str("\\f") }
+            else if b == 10u8 { out.push_str("\\n") }
+            else if b == 13u8 { out.push_str("\\r") }
+            else if b == 9u8 { out.push_str("\\t") }
+            else {
+                let digits = "0123456789abcdef"
+                out.push_str("\\u00")
+                out.push_byte(digits.byte((b / 16u8).to_u64()))
+                out.push_byte(digits.byte((b % 16u8).to_u64()))
+            }
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() catch { std.Malformed { .. } => json.clone() }
+}
+
+priv fn maybe_repair_tool_args(args: str) -> str {
+    if args.trim().is_empty() { return args.clone() }
+    let ok = match try std.json.decode<std.json.Value>(args.clone()) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    if ok { return args.clone() }
+    let fixed = repair_json(args.clone())
+    if fixed == args { return args.clone() }
+    let fixed_ok = match try std.json.decode<std.json.Value>(fixed.clone()) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    if fixed_ok { fixed } else { args }
+}
+
+/// Pi `appendOpenAIReasoningDetail`: merge consecutive `reasoning.text` or
+/// `reasoning.summary` deltas sharing the same (or unset) `index`, while keeping
+/// `reasoning.encrypted` and differently indexed entries discrete.
+priv fn append_reasoning_detail(mut details: Vec<str>, raw: str) {
+    let cur = bloodpie.modelsfile.jparse(raw.clone())
+    if !cur.is_object() { return }
+    let dtype = bloodpie.modelsfile.jstr(cur.clone(), "type") ?? ""
+    if dtype != "reasoning.text" && dtype != "reasoning.summary" && dtype != "reasoning.encrypted" { return }
+    if dtype == "reasoning.text" && bloodpie.modelsfile.jstr(cur.clone(), "text") is .None {
+        let sig = bloodpie.modelsfile.jstr(cur.clone(), "signature") ?? ""
+        if sig.is_empty() { return }
+        cur = bloodpie.modelsfile.jset(cur, "text", bloodpie.modelsfile.jtext(""))
+    } else if dtype == "reasoning.text" && !(bloodpie.modelsfile.jget(cur.clone(), "text") is .Some(_)) {
+        return
+    }
+    if dtype == "reasoning.summary" && bloodpie.modelsfile.jstr(cur.clone(), "summary") is .None { return }
+    if dtype == "reasoning.encrypted" && bloodpie.modelsfile.jstr(cur.clone(), "data") is .None { return }
+    if !details.is_empty() && (dtype == "reasoning.text" || dtype == "reasoning.summary") {
+        let li = details.len() - 1
+        let prev = bloodpie.modelsfile.jparse(details[li].clone())
+        let ptype = bloodpie.modelsfile.jstr(prev.clone(), "type") ?? ""
+        let cidx = bloodpie.modelsfile.jnum(cur.clone(), "index")
+        let pidx = bloodpie.modelsfile.jnum(prev.clone(), "index")
+        let same_idx = match (cidx, pidx) { (.Some(a), .Some(b)) => a == b, _ => true }
+        if same_idx && ptype == dtype {
+            if dtype == "reasoning.text" {
+                let merged_t = "${bloodpie.modelsfile.jstr(prev.clone(), "text") ?? ""}${bloodpie.modelsfile.jstr(cur.clone(), "text") ?? ""}"
+                prev = bloodpie.modelsfile.jset(prev, "text", bloodpie.modelsfile.jtext(merged_t))
+                let psig = bloodpie.modelsfile.jstr(prev.clone(), "signature") ?? ""
+                let csig = bloodpie.modelsfile.jstr(cur.clone(), "signature") ?? ""
+                if psig.is_empty() && !csig.is_empty() { prev = bloodpie.modelsfile.jset(prev, "signature", bloodpie.modelsfile.jtext(csig)) }
+            } else {
+                let merged_s = "${bloodpie.modelsfile.jstr(prev.clone(), "summary") ?? ""}${bloodpie.modelsfile.jstr(cur.clone(), "summary") ?? ""}"
+                prev = bloodpie.modelsfile.jset(prev, "summary", bloodpie.modelsfile.jtext(merged_s))
+            }
+            if bloodpie.modelsfile.jget(prev.clone(), "id") is .None {
+                if bloodpie.modelsfile.jget(cur.clone(), "id") is .Some(idv) { prev = bloodpie.modelsfile.jset(prev, "id", idv) }
+            }
+            if (bloodpie.modelsfile.jstr(prev.clone(), "format") ?? "").is_empty() {
+                if bloodpie.modelsfile.jstr(cur.clone(), "format") is .Some(fv) { if !fv.is_empty() { prev = bloodpie.modelsfile.jset(prev, "format", bloodpie.modelsfile.jtext(fv)) } }
+            }
+            if bloodpie.modelsfile.jget(prev.clone(), "index") is .None {
+                if bloodpie.modelsfile.jget(cur.clone(), "index") is .Some(iv) { prev = bloodpie.modelsfile.jset(prev, "index", iv) }
+            }
+            details[li] = prev.encode()
+            return
+        }
+    }
+    details.push(move cur.encode())
+}
+
+pub fn openai_completions_json(model: bloodpie.ai.Model, system: str, messages: Vec<bloodpie.ai.Message>, tools_json: str = "", effort: str = "", max_tokens: u64 = 0, cache_key: str = "", custom_names: Vec<str> = [], opts: bloodpie.ai.Options = bloodpie.ai.Options {}, retention: str = "") -> str {
     // Pi thinking formats per provider dialect (compat.thinkingFormat).
     let fmt = detected_thinking_format(model.clone())
     let off_map = { let v = ""; let oi: u64 = 0; while oi < model.thinking_map_keys.len() { if model.thinking_map_keys[oi] == "off" { v = model.thinking_map_vals.get_cloned(oi) ?? "" }; oi += 1 }; v }
@@ -80,7 +260,11 @@ pub fn openai_completions_json(model: bloodpie.ai.Model, system: str, messages: 
     } else if fmt == "qwen" {
         if effort.is_empty() { ",\"enable_thinking\":false".clone() } else { ",\"enable_thinking\":true,\"reasoning_effort\":\"${esc(effort.clone())}\"".clone() }
     } else if fmt == "deepseek" {
-        if !effort.is_empty() { ",\"thinking\":{\"type\":\"enabled\"},\"reasoning_effort\":\"${esc(effort.clone())}\"".clone() } else if off_hidden { "".clone() } else { ",\"thinking\":{\"type\":\"disabled\"}".clone() }
+        let is_xiaomi = model.provider.starts_with("xiaomi") || model.base_url.lower().contains("xiaomimimo.com")
+        let sends_effort = bloodpie.modelsfile.compat_bool(model.compat, "supportsReasoningEffort") ?? !is_xiaomi
+        if !effort.is_empty() {
+            if sends_effort { ",\"thinking\":{\"type\":\"enabled\"},\"reasoning_effort\":\"${esc(effort.clone())}\"".clone() } else { ",\"thinking\":{\"type\":\"enabled\"}" }
+        } else if off_hidden { "" } else { ",\"thinking\":{\"type\":\"disabled\"}" }
     } else if fmt == "openrouter" {
         if !effort.is_empty() { ",\"reasoning\":{\"effort\":\"${esc(effort.clone())}\"}".clone() } else if off_hidden { "".clone() } else { ",\"reasoning\":{\"effort\":\"${esc(if off_map.is_empty() { "none".clone() } else { off_map.clone() })}\"}".clone() }
     } else if fmt == "together" {
@@ -95,11 +279,11 @@ pub fn openai_completions_json(model: bloodpie.ai.Model, system: str, messages: 
         if no_effort { "".clone() } else if !effort.is_empty() { ",\"reasoning_effort\":\"${esc(effort.clone())}\"".clone() } else if !off_map.is_empty() { ",\"reasoning_effort\":\"${esc(off_map.clone())}\"".clone() } else { "".clone() }
     }
     // Pi compat: some hosts only accept the legacy max_tokens field.
-    let legacy_max = model.provider == "deepseek" || model.provider == "ant-ling" || model.provider == "zai" || model.provider == "zai-coding-cn" || model.provider.starts_with("moonshotai") || model.provider == "together" || model.provider == "nvidia" || model.provider == "cloudflare-ai-gateway" || model.base_url.contains("chutes.ai")
+    let legacy_max = model.provider == "deepseek" || model.provider == "ant-ling" || model.provider == "zai" || model.provider == "zai-coding-cn" || model.provider.starts_with("moonshotai") || model.provider == "together" || model.provider == "nvidia" || model.provider == "cloudflare-ai-gateway" || model.base_url.contains("chutes.ai") || model.base_url.lower().contains("deepseek.com")
     let max_json = if max_tokens == 0 { "" } else if legacy_max { ",\"max_tokens\":$max_tokens" } else { ",\"max_completion_tokens\":$max_tokens" }
     let out = "{\"model\":\"${esc(bloodpie.ai.wire_model_id(model.clone()))}\"$effort_json$max_json,\"messages\":["
     // The developer role is OpenAI's own; other hosts get system.
-    let sys_role = if model.reasoning && (model.provider == "openai" || model.base_url.contains("api.openai.com")) { "developer" } else { "system" }
+    let sys_role = if model.reasoning && (model.provider == "openai" || model.base_url.lower().contains("api.openai.com")) { "developer" } else { "system" }
     let mid_system = bloodpie.modelsfile.compat_bool(model.compat, "supportsMidConvoSystemMessages") ?? false
     out.push("{\"role\":\"$sys_role\",\"content\":\"${esc(system)}\"}")
     let pending_imgs: Vec<str> = []
@@ -147,8 +331,19 @@ pub fn openai_completions_json(model: bloodpie.ai.Model, system: str, messages: 
             }
         }
         // DeepSeek requires reasoning_content on assistant messages (Pi
-        // requiresReasoningContentOnAssistantMessages).
-        let rc_json = if role == "assistant" && model.reasoning && (fmt == "deepseek" || model.id.lower().contains("deepseek-v4") || model.id.lower().starts_with("kimi-k3")) {
+        // requiresReasoningContentOnAssistantMessages); OpenRouter reasoning_details
+        // arrays stored in `signature` replay verbatim in order.
+        let rdetails_json = ""
+        if role == "assistant" {
+            for c in m.content {
+                match c {
+                    .Thinking { signature, .. } => if rdetails_json.is_empty() && signature.trim().starts_with("[") { rdetails_json = signature.trim().clone() },
+                    _ => {}
+                }
+            }
+        }
+        let rd_frag = if rdetails_json.is_empty() { "".clone() } else { ",\"reasoning_details\":$rdetails_json".clone() }
+        let rc_json = if rdetails_json.is_empty() && role == "assistant" && model.reasoning && (fmt == "deepseek" || model.id.lower().contains("deepseek-v4") || model.id.lower().starts_with("kimi-k3")) {
             let tt: Vec<str> = []
             for c in m.content { match c { .Thinking { text, .. } => if !text.trim().is_empty() { tt.push(move text.clone()) }, _ => {} } }
             ",\"reasoning_content\":\"${esc(std.text.join(tt, "\n"))}\"".clone()
@@ -167,19 +362,29 @@ pub fn openai_completions_json(model: bloodpie.ai.Model, system: str, messages: 
             let has_uimg = false
             for u in uimgs { if u.contains("image_url") { has_uimg = true } }
             if has_uimg {
-                out.push(",{\"role\":\"$role\",\"content\":[${std.text.join(uimgs, ",")}]$rc_json}")
+                out.push(",{\"role\":\"$role\",\"content\":[${std.text.join(uimgs, ",")}]$rc_json$rd_frag}")
             } else {
-                out.push(",{\"role\":\"$role\",\"content\":\"${esc(bloodpie.ai.message_text(m.clone()))}\"$rc_json}")
+                out.push(",{\"role\":\"$role\",\"content\":\"${esc(bloodpie.ai.message_text(m.clone()))}\"$rc_json$rd_frag}")
             }
         } else {
-            out.push(",{\"role\":\"$role\",\"content\":\"${esc(bloodpie.ai.message_text(m.clone()))}\"$rc_json,\"tool_calls\":[$calls]}")
+            out.push(",{\"role\":\"$role\",\"content\":\"${esc(bloodpie.ai.message_text(m.clone()))}\"$rc_json$rd_frag,\"tool_calls\":[$calls]}")
         }
     }
     if !pending_imgs.is_empty() {
         out.push(",{\"role\":\"user\",\"content\":[${std.text.join(pending_imgs.clone(), ",")}]}")
     }
     out.push("]")
-    out.push(tools_json.clone())
+    let has_tool_hist = false
+    for hm in messages {
+        if hm.role is .ToolResult { has_tool_hist = true }
+        for hc in hm.content { if hc is .ToolCall { .. } { has_tool_hist = true } }
+    }
+    let req_tools_hist = bloodpie.modelsfile.compat_bool(model.compat, "requiresToolsWithToolHistory") ?? false
+    if !tools_json.is_empty() {
+        out.push(tools_json.clone())
+    } else if req_tools_hist && has_tool_hist {
+        out.push(",\"tools\":[]")
+    }
     if bloodpie.ai.has_temperature(opts.clone()) { out.push(",\"temperature\":${opts.temperature}") }
     if opts.top_p is .Some(tp) { out.push(",\"top_p\":$tp") }
     if opts.top_k is .Some(tk) { out.push(",\"top_k\":$tk") }
@@ -193,8 +398,11 @@ pub fn openai_completions_json(model: bloodpie.ai.Model, system: str, messages: 
         }
     }
     if model.tool_stream && !tools_json.is_empty() { out.push(",\"tool_stream\":true") }
-    if model.provider == "openai" {
-        if !cache_key.is_empty() { out.push(",\"prompt_cache_key\":\"${esc(cache_key)}\"") }
+    let eff_ret = if !opts.cache_retention.is_empty() { opts.cache_retention.clone() } else { retention.clone() }
+    let is_openai_direct = model.provider == "openai" || model.base_url.lower().contains("api.openai.com")
+    if is_openai_direct && eff_ret != "none" {
+        if !cache_key.is_empty() { out.push(",\"prompt_cache_key\":\"${esc(bloodpie.modelsfile.clamp_cache_key(cache_key))}\"") }
+        if eff_ret == "long" { out.push(",\"prompt_cache_retention\":\"24h\"") }
     }
     out.push("}")
     out
@@ -535,7 +743,7 @@ priv fn inject_block_cache_control(block: str, cache_frag: str) -> str {
     "${block[0..block.len() - 1]}$cache_frag}"
 }
 
-pub fn anthropic_json(model: bloodpie.ai.Model, system: str, messages: Vec<bloodpie.ai.Message>, max_tokens: u64, tools: Vec<bloodpie.ai.ToolDecl> = [], thinking_budget: u64 = 0, retention: str = "", level: bloodpie.ai.ThinkingLevel = bloodpie.ai.ThinkingLevel.Off, opts: bloodpie.ai.Options = bloodpie.ai.Options {}) -> str {
+pub fn anthropic_json(model: bloodpie.ai.Model, system: str, messages: Vec<bloodpie.ai.Message>, max_tokens: u64, tools: Vec<bloodpie.ai.ToolDecl> = [], thinking_budget: u64 = 0, retention: str = "", level: bloodpie.ai.ThinkingLevel = bloodpie.ai.ThinkingLevel.Off, opts: bloodpie.ai.Options = bloodpie.ai.Options {}, disable_preferred_strict: bool = false) -> str {
     let mid_system = midconvo_system_ok(model.clone())
     let effort_markers = midconvo_effort_ok(model.clone()) && !(level is .Off) && model.reasoning
     let thinking_on = !(level is .Off) && (thinking_budget > 0 || model.adaptive_thinking || model.reasoning)
@@ -628,7 +836,7 @@ pub fn anthropic_json(model: bloodpie.ai.Model, system: str, messages: Vec<blood
         mi += 1
     }
     out.push("]")
-    out.push(anthropic_tools_json(tools.clone(), retention.clone(), !model.no_eager_streaming, strict_ok(model.clone())))
+    out.push(anthropic_tools_json(tools.clone(), retention.clone(), !model.no_eager_streaming, strict_ok(model.clone()) && !disable_preferred_strict))
     if !opts.tool_choice.is_empty() && !tools.is_empty() {
         let named = bloodpie.ai.tool_choice_name(opts.tool_choice.clone())
         if !named.is_empty() {
@@ -1038,6 +1246,13 @@ priv fn responses_tool_output(model: bloodpie.ai.Model, m: bloodpie.ai.Message) 
     "[${std.text.join(parts, ",")}]"
 }
 
+/// Whether a Responses model ID is GPT-5.6+ / GPT-6+ (uses `prompt_cache_options.ttl: "30m"`).
+priv fn is_gpt_5_6_plus(id: str) -> bool {
+    let l = id.lower()
+    if l.starts_with("gpt-6") || l.starts_with("gpt-7") || l.starts_with("gpt-8") || l.starts_with("gpt-9") { return true }
+    l.starts_with("gpt-5.6") || l.starts_with("gpt-5.7") || l.starts_with("gpt-5.8") || l.starts_with("gpt-5.9")
+}
+
 /// OpenAI Responses payload (also Azure/Codex responses).
 pub fn responses_json(model: bloodpie.ai.Model, system: str, messages: Vec<bloodpie.ai.Message>, tools_json: str = "", effort: str = "", max_tokens: u64 = 0, retention: str = "", cache_key: str = "", custom_names: Vec<str> = [], opts: bloodpie.ai.Options = bloodpie.ai.Options {}) -> str {
     let mid_system = bloodpie.modelsfile.compat_bool(model.compat, "supportsMidConvoSystemMessages") ?? false
@@ -1045,11 +1260,34 @@ pub fn responses_json(model: bloodpie.ai.Model, system: str, messages: Vec<blood
     let base_effort = if mid_effort { "medium" } else { effort.clone() }
     let reason_json = if base_effort.is_empty() { "" } else { ",\"reasoning\":{\"effort\":\"$base_effort\",\"summary\":\"auto\"},\"include\":[\"reasoning.encrypted_content\"]" }
     let max_json = if model.api == .OpenaiCodexResponses || max_tokens == 0 { "" } else { ",\"max_output_tokens\":${if max_tokens < 16 { 16 } else { max_tokens }}" }
-    let retention_json = if model.api == .OpenaiCodexResponses { ",\"store\":false" } else if retention == "long" { ",\"prompt_cache_retention\":\"24h\"" } else { "" }
+    let eff_retention = if !opts.cache_retention.is_empty() { opts.cache_retention.clone() } else { retention.clone() }
+    let explicit_cache = bloodpie.modelsfile.compat_bool(model.compat, "supportsExplicitPromptCacheMode") ?? (model.api == .OpenaiResponses && is_gpt_5_6_plus(model.id.clone()))
+    let retention_json = if model.api == .OpenaiCodexResponses {
+        ",\"store\":false"
+    } else if explicit_cache {
+        if eff_retention == "none" {
+            ",\"store\":false,\"prompt_cache_options\":{\"mode\":\"explicit\"}"
+        } else if eff_retention == "long" {
+            ",\"store\":false,\"prompt_cache_options\":{\"ttl\":\"30m\"}"
+        } else {
+            ",\"store\":false"
+        }
+    } else if eff_retention == "long" {
+        ",\"store\":false,\"prompt_cache_retention\":\"24h\""
+    } else {
+        ",\"store\":false"
+    }
+    let verbosity_json = if model.api == .OpenaiCodexResponses {
+        let v = if opts.text_verbosity.is_empty() { "low" } else { opts.text_verbosity.clone() }
+        ",\"text\":{\"verbosity\":\"${esc(v)}\"}".clone()
+    } else { "" }
+    let tier_json = if !opts.service_tier.is_empty() && (model.api == .OpenaiResponses || model.api == .OpenaiCodexResponses) {
+        ",\"service_tier\":\"${esc(opts.service_tier)}\"".clone()
+    } else { "" }
     let temp_json = if bloodpie.ai.has_temperature(opts.clone()) { ",\"temperature\":${opts.temperature}" } else { "" }
     let top_p_json = match opts.top_p { .Some(tp) => ",\"top_p\":$tp", .None => "" }
     let inst_role = if model.reasoning { "developer" } else { "system" }
-    let out = "{\"model\":\"${esc(bloodpie.ai.wire_model_id(model.clone()))}\",\"instructions\":\"${esc(system)}\"$reason_json$max_json$retention_json$temp_json$top_p_json,\"input\":["
+    let out = "{\"model\":\"${esc(bloodpie.ai.wire_model_id(model.clone()))}\",\"instructions\":\"${esc(system)}\"$reason_json$max_json$retention_json$verbosity_json$tier_json$temp_json$top_p_json,\"input\":["
     let first = true
     let msg_idx: u64 = 0
     for m in messages {
@@ -1150,8 +1388,8 @@ pub fn responses_json(model: bloodpie.ai.Model, system: str, messages: Vec<blood
             out.push(",\"tool_choice\":\"${esc(mapped)}\"")
         }
     }
-    if model.provider == "openai" {
-        if !cache_key.is_empty() { out.push(",\"prompt_cache_key\":\"${esc(cache_key)}\"") }
+    if eff_retention != "none" && (model.provider == "openai" || model.api == .AzureOpenaiResponses || model.api == .OpenaiCodexResponses) {
+        if !cache_key.is_empty() { out.push(",\"prompt_cache_key\":\"${esc(bloodpie.modelsfile.clamp_cache_key(cache_key))}\"") }
     }
     out.push("}")
     out
@@ -1168,9 +1406,46 @@ fn raw_field(c: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
     }
 }
 
+priv fn raw_cursor_str(c: std.json.Cursor) -> Option<str> {
+    try { std.bytes.to_str(std.json.Cursor.raw(c))? }
+}
+
+/// Pi `formatGooglePromptBlockError`: reports `promptFeedback.blockReason`,
+/// optional `blockReasonMessage`, and `safetyRatings`.
+pub fn format_google_prompt_block_error(provider_name: str, feedback_raw: str) -> str {
+    let fb = bloodpie.modelsfile.jparse(feedback_raw)
+    if !fb.is_object() { return "" }
+    let reason = bloodpie.modelsfile.jstr(fb.clone(), "blockReason") ?? ""
+    if reason.is_empty() { return "" }
+    let parts: Vec<str> = ["$provider_name prompt blocked: $reason"]
+    let msg = bloodpie.modelsfile.jstr(fb.clone(), "blockReasonMessage") ?? ""
+    if !msg.is_empty() { parts.push(move msg) }
+    let ratings: Vec<str> = []
+    if bloodpie.modelsfile.jget(fb, "safetyRatings") is .Some(sr) {
+        for r in bloodpie.modelsfile.jitems(sr) {
+            let cat = bloodpie.modelsfile.jstr(r.clone(), "category") ?? ""
+            if cat.is_empty() { continue }
+            let prob = bloodpie.modelsfile.jstr(r, "probability") ?? ""
+            ratings.push(move if prob.is_empty() { cat } else { "$cat ($prob)".clone() })
+        }
+    }
+    if !ratings.is_empty() {
+        let label = if ratings.len() == 1 { "Safety rating" } else { "Safety ratings" }
+        parts.push(move "$label: ${std.text.join(ratings, ", ")}".clone())
+    }
+    std.text.join(parts, ". ")
+}
+
 /// Parse a Google Gemini response (text parts + function calls).
-pub fn parse_google_response(body: Vec<u8>) -> bloodpie.ai.Message fails { std.json.Bad } {
+pub fn parse_google_response(body: Vec<u8>, provider_name: str = "Google") -> bloodpie.ai.Message fails { std.json.Bad } {
     let root = std.json.Cursor.new(body.view_of())
+    if root.get_field("promptFeedback")? is .Some(pf) {
+        let pf_raw = raw_cursor_str(pf) ?? ""
+        let blocked = format_google_prompt_block_error(provider_name, pf_raw)
+        if !blocked.is_empty() {
+            return bloodpie.ai.Message { role: .Assistant, content: [], stop: .Error, error_message: blocked }
+        }
+    }
     let parts = root.field("candidates")?.index(0)?.field("content")?.field("parts")?
     let content: Vec<bloodpie.ai.Content> = []
     loop (n: u64 = 0) {
@@ -1272,7 +1547,21 @@ pub fn parse_openai_response(body: Vec<u8>) -> bloodpie.ai.Message fails { std.j
     let msg = root.field("choices")?.index(0)?.field("message")?
     let content: Vec<bloodpie.ai.Content> = []
     let rtext = msg.opt_str("reasoning_content")? ?? (msg.opt_str("reasoning")? ?? "")
-    if !rtext.is_empty() { content.push(move bloodpie.ai.Content.Thinking { text: rtext, signature: "" }) }
+    let rdetails: Vec<str> = []
+    if msg.get_field("reasoning_details")? is .Some(rd_arr) {
+        loop (di: u64 = 0) {
+            if di > 64 { break }
+            let .Ok(elem) = try rd_arr.index(di) else { break }
+            let eraw = raw_cursor_str(elem) ?? ""
+            if !eraw.is_empty() { append_reasoning_detail(mut rdetails, eraw) }
+            continue(di + 1)
+        }
+    }
+    if !rdetails.is_empty() {
+        content.push(move bloodpie.ai.Content.Thinking { text: rtext, signature: "[${std.text.join(rdetails, ",")}]" })
+    } else if !rtext.is_empty() {
+        content.push(move bloodpie.ai.Content.Thinking { text: rtext, signature: "" })
+    }
     let text = msg.opt_str("content")? ?? ""
     if !text.is_empty() { content.push(move bloodpie.ai.Content.Text(text)) }
     if msg.get_field("tool_calls")? is .Some(calls) {
@@ -1299,11 +1588,26 @@ pub fn parse_openai_response(body: Vec<u8>) -> bloodpie.ai.Message fails { std.j
     let usage = root.get_field("usage")?
     let u = match usage {
         .Some(uc) => {
-            let cached = match uc.get_field("prompt_tokens_details")? {
-                .Some(pd) => pd.opt_u64("cached_tokens")? ?? 0,
+            let prompt_tokens = uc.opt_u64("prompt_tokens")? ?? 0
+            let out_tokens = uc.opt_u64("completion_tokens")? ?? 0
+            let pd_opt = uc.get_field("prompt_tokens_details")?
+            let cached_opt: Option<u64> = match pd_opt.clone() {
+                .Some(pd) => pd.opt_u64("cached_tokens")?,
+                .None => .None,
+            }
+            let cached = match cached_opt {
+                .Some(c) => c,
+                .None => uc.opt_u64("prompt_cache_hit_tokens")? ?? (uc.opt_u64("cached_tokens")? ?? 0),
+            }
+            let cache_write = match pd_opt {
+                .Some(pd) => pd.opt_u64("cache_write_tokens")? ?? 0,
                 .None => 0,
             }
-            bloodpie.ai.Usage { input: uc.opt_u64("prompt_tokens")? ?? 0, output: uc.opt_u64("completion_tokens")? ?? 0, cache_read: cached, total: uc.opt_u64("total_tokens")? ?? 0, reasoning: match uc.get_field("completion_tokens_details")? { .Some(cd) => cd.opt_u64("reasoning_tokens")? ?? 0, .None => 0 } }
+            let input = if prompt_tokens > cached + cache_write { prompt_tokens - cached - cache_write } else { 0 }
+            let sum = input + out_tokens + cached + cache_write
+            let total = if sum > 0 { sum } else { uc.opt_u64("total_tokens")? ?? 0 }
+            let reas = match uc.get_field("completion_tokens_details")? { .Some(cd) => cd.opt_u64("reasoning_tokens")? ?? 0, .None => 0 }
+            bloodpie.ai.Usage { input, output: out_tokens, cache_read: cached, cache_write, total, reasoning: reas }
         },
         .None => bloodpie.ai.Usage {},
     }
@@ -1739,7 +2043,19 @@ pub fn start_upkeep(root: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process,
 
 /// The environment names whose values requests need.
 fn fact_names() -> Vec<str> {
-    ["CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_GATEWAY_ID", "AZURE_OPENAI_API_VERSION", "PI_RADIUS_GATEWAY", "AWS_REGION", "AWS_BEDROCK_FORCE_CACHE"]
+    ["CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_GATEWAY_ID", "AZURE_OPENAI_API_VERSION", "PI_RADIUS_GATEWAY", "AWS_REGION", "AWS_DEFAULT_REGION", "AWS_PROFILE", "AWS_BEDROCK_FORCE_CACHE", "AWS_BEDROCK_SKIP_AUTH", "AWS_BEDROCK_FORCE_HTTP1", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_BEARER_TOKEN_BEDROCK"]
+}
+
+/// `keys` with the provider's stored credential `env` entries placed ahead of
+/// ambient environment facts (Pi credential-scoped `env`).
+fn with_stored_env(keys: Vec<(str, str)>, root: str, provider: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    for name in fact_names() {
+        let stored = bloodpie.config.auth_env_in(root, provider, name.clone())
+        if !stored.is_empty() { out.push(move ("env:$name".clone(), stored)) }
+    }
+    for kv in keys { out.push(move (kv.0.clone(), kv.1.clone())) }
+    out
 }
 
 /// `keys` with the provider's stored credential in place of its entry,
@@ -1906,7 +2222,30 @@ fn request_keys(keys: Vec<(str, str)>, root: str, model: bloodpie.ai.Model, opts
         return out
     }
     let entry = bloodpie.config.auth_entry_in(root.clone(), model.provider.clone())
-    if entry.0.is_empty() { return keys.clone() }
+    if entry.0.is_empty() {
+        let scoped = with_stored_env(keys, root, model.provider.clone())
+        if model.provider == "amazon-bedrock" {
+            let s_bearer = bloodpie.config.auth_env_in(root.clone(), "amazon-bedrock", "AWS_BEARER_TOKEN_BEDROCK")
+            let s_ak = bloodpie.config.auth_env_in(root.clone(), "amazon-bedrock", "AWS_ACCESS_KEY_ID")
+            let s_sk = bloodpie.config.auth_env_in(root.clone(), "amazon-bedrock", "AWS_SECRET_ACCESS_KEY")
+            let s_tok = bloodpie.config.auth_env_in(root.clone(), "amazon-bedrock", "AWS_SESSION_TOKEN")
+            let s_reg = { let r1 = fact(scoped.clone(), "AWS_REGION"); if !r1.is_empty() { r1 } else { fact(scoped.clone(), "AWS_DEFAULT_REGION") } }
+            let eff_reg = if !s_reg.is_empty() { s_reg } else { let ar = bedrock_creds(raw_key(keys, "amazon-bedrock")).3; if ar.is_empty() { "us-east-1" } else { ar } }
+            if !s_bearer.is_empty() {
+                let out: Vec<(str, str)> = []
+                for kv in scoped { if kv.0 != "amazon-bedrock" { out.push(move (kv.0.clone(), kv.1.clone())) } }
+                out.push(move ("amazon-bedrock", "bearer|$s_bearer||$eff_reg".clone()))
+                return out
+            }
+            if !s_ak.is_empty() && !s_sk.is_empty() {
+                let out: Vec<(str, str)> = []
+                for kv in scoped { if kv.0 != "amazon-bedrock" { out.push(move (kv.0.clone(), kv.1.clone())) } }
+                out.push(move ("amazon-bedrock", "$s_ak|$s_sk|$s_tok|$eff_reg".clone()))
+                return out
+            }
+        }
+        return scoped
+    }
     if entry.1.is_empty() && stored_key_unresolved(keys, root, model.provider) {
         fail bloodpie.ai.ProviderError { message: "The stored key for ${model.provider} did not resolve: its command failed or printed nothing, or it names an environment variable that is not set. Correct it (bloodpie auth login ${model.provider}) and start bloodpie again." }
     }
@@ -2036,9 +2375,108 @@ priv fn bedrock_cache_point(retention: str) -> str {
     if retention == "long" { "{\"cachePoint\":{\"type\":\"default\",\"ttl\":\"1h\"}}" } else { "{\"cachePoint\":{\"type\":\"default\"}}" }
 }
 
+/// Pi `strictToolRejectionReason` (api/strict-tool-rejections.ts).
+pub fn strict_tool_rejection_reason(message: str) -> str {
+    if message.contains("The compiled grammar is too large") || message.contains("Too many strict tools (") || message.contains("Schemas contains too many parameters with union types (") {
+        return "strict_tool_limits_exceeded"
+    }
+    if message.contains("is not supported, because it is not a JSON Schema keyword") {
+        return "strict_tool_schema_unsupported"
+    }
+    ""
+}
+
+priv fn has_preferred_strict_tools(model: bloodpie.ai.Model, tools: Vec<bloodpie.ai.ToolDecl>) -> bool {
+    let ok = if model.api == .AnthropicMessages {
+        strict_ok(model.clone())
+    } else if model.api == .BedrockConverseStream {
+        bloodpie.modelsfile.compat_bool(model.compat, "supportsStrictMode") == .Some(true)
+    } else {
+        false
+    }
+    if !ok { return false }
+    for t in tools { if t.strict_prefer { return true } }
+    false
+}
+
+/// Extract region from an AWS Bedrock inference-profile ARN (`arn:aws...:bedrock:<region>:...`).
+pub fn bedrock_arn_region(model_id: str) -> str {
+    let l = model_id.lower()
+    if !l.starts_with("arn:aws") { return "" }
+    let parts = l.split(":")
+    if parts.len() < 4 { return "" }
+    if parts[2] != "bedrock" { return "" }
+    let reg = parts[3].clone()
+    if reg.is_empty() { "" } else { reg }
+}
+
+/// Extract region from a standard `bedrock-runtime(-fips).<region>.amazonaws.com(.cn)` URL.
+pub fn standard_bedrock_endpoint_region(base_url: str) -> str {
+    if base_url.is_empty() { return "" }
+    let host = url_host(base_url).lower()
+    let rest = if host.starts_with("bedrock-runtime-fips.") {
+        host[21..host.len()].clone()
+    } else if host.starts_with("bedrock-runtime.") {
+        host[16..host.len()].clone()
+    } else {
+        return ""
+    }
+    let dot = rest.find(".") ?? rest.len()
+    let reg = rest[0..dot].clone()
+    let suffix = rest[dot..rest.len()].clone()
+    if !reg.is_empty() && (suffix == ".amazonaws.com" || suffix == ".amazonaws.com.cn") { reg } else { "" }
+}
+
+/// Pi `shouldUseExplicitBedrockEndpoint`: only pin standard Bedrock URLs when no
+/// region or ambient `AWS_PROFILE` is configured; always preserve custom endpoints.
+pub fn should_use_explicit_bedrock_endpoint(base_url: str, configured_region: str, has_ambient_profile: bool) -> bool {
+    let ep_region = standard_bedrock_endpoint_region(base_url)
+    if ep_region.is_empty() { return true }
+    configured_region.is_empty() && !has_ambient_profile
+}
+
+priv const BEDROCK_DATA_RETENTION_DOCS_URL: str = "https://docs.aws.amazon.com/bedrock/latest/userguide/data-retention.html"
+
+priv fn bedrock_error_prefix(code: str) -> str {
+    match code {
+        "InternalServerException" => "Internal server error",
+        "ModelStreamErrorException" => "Model stream error",
+        "ValidationException" => "Validation error",
+        "ThrottlingException" => "Throttling error",
+        "ServiceUnavailableException" => "Service unavailable",
+        _ => code.clone(),
+    }
+}
+
+/// Pi `formatBedrockError` + `appendBedrockFailureDiagnostic` (modeled error code,
+/// `x-amzn-requestid`, HTTP status, and data retention docs link).
+pub fn format_bedrock_error(status: u16, headers: http.ClientHeaders, body: str) -> str {
+    let code = headers.get("x-amzn-errortype") ?? ""
+    if code.contains(":") { let at = code.find(":") ?? code.len(); code = code[0..at].trim().clone() }
+    if code.is_empty() {
+        let jv = bloodpie.modelsfile.jparse(body.clone())
+        let ty = bloodpie.modelsfile.jstr(jv, "__type") ?? ""
+        if !ty.is_empty() {
+            let cut = ty.find("#") ?? 0
+            code = if cut > 0 { ty[cut + 1..ty.len()].trim().clone() } else { ty.trim().clone() }
+            if code.contains(":") { let at = code.find(":") ?? code.len(); code = code[0..at].trim().clone() }
+        }
+    }
+    let req_id_raw = (headers.get("x-amzn-requestid") ?? "").trim().clone()
+    let req_id = if req_id_raw.len() <= 200 { req_id_raw } else { "" }
+    let core = if !body.is_empty() { body.clone() } else { "HTTP $status" }
+    let hint = if core.lower().contains("data retention mode") { " See $BEDROCK_DATA_RETENTION_DOCS_URL for supported data retention modes.".clone() } else { "" }
+    let base = if !code.is_empty() { "${bedrock_error_prefix(code.clone())}: $core$hint" } else { "provider $status: $core$hint" }
+    let meta: Vec<str> = []
+    if !code.is_empty() { meta.push(move "status=$status".clone()); meta.push(move "errorCode=$code".clone()) }
+    if !req_id.is_empty() { meta.push(move "requestId=$req_id".clone()) }
+    if meta.is_empty() { base } else { "$base [${std.text.join(meta, ", ")}]" }
+}
+
 priv fn is_bedrock_claude(model: bloodpie.ai.Model) -> bool {
     let idl = model.id.lower()
-    idl.contains("anthropic.claude") || idl.contains("anthropic/claude") || idl.contains("claude")
+    let namel = model.name.lower()
+    idl.contains("anthropic.claude") || idl.contains("anthropic/claude") || idl.contains("claude") || namel.contains("anthropic.claude") || namel.contains("anthropic/claude") || namel.contains("claude")
 }
 
 pub fn bedrock_json(model: bloodpie.ai.Model, system: str, messages: Vec<bloodpie.ai.Message>, tools: Vec<bloodpie.ai.ToolDecl> = [], thinking_budget: u64 = 0, max_tokens: u64 = 0, level: bloodpie.ai.ThinkingLevel = bloodpie.ai.ThinkingLevel.Off, retention: str = "", force_cache: bool = false, opts: bloodpie.ai.Options = bloodpie.ai.Options {}) -> str {
@@ -2149,10 +2587,12 @@ pub fn bedrock_json(model: bloodpie.ai.Model, system: str, messages: Vec<bloodpi
         out.push("{\"role\":\"${msg_roles[mi]}\",\"content\":[${std.text.join(msg_blocks[mi].clone(), ",")}]}")
         mi += 1
     }
-    let inf_parts = "\"maxTokens\":${if max_tokens > 0 { max_tokens } else { model.max_tokens }}"
-    if bloodpie.ai.has_temperature(opts.clone()) { inf_parts.push(",\"temperature\":${opts.temperature}") }
-    if opts.top_p is .Some(tp) { inf_parts.push(",\"topP\":$tp") }
-    out.push("],\"inferenceConfig\":{$inf_parts}")
+    let eff_max = if max_tokens > 0 { max_tokens } else if anth { model.max_tokens } else { 0 }
+    let inf_items: Vec<str> = []
+    if eff_max > 0 { inf_items.push(move "\"maxTokens\":$eff_max".clone()) }
+    if bloodpie.ai.has_temperature(opts.clone()) { inf_items.push(move "\"temperature\":${opts.temperature}".clone()) }
+    if opts.top_p is .Some(tp) { inf_items.push(move "\"topP\":$tp".clone()) }
+    out.push("],\"inferenceConfig\":{${std.text.join(inf_items, ",")}}")
     if !tools.is_empty() && opts.tool_choice != "none" {
         let decls: Vec<str> = []
         for t in tools { decls.push(move "{\"toolSpec\":{\"name\":\"${esc(t.name.clone())}\",\"description\":\"${esc(t.description.clone())}\",\"inputSchema\":{\"json\":${t.parameters_json}}}}") }
@@ -2174,6 +2614,8 @@ pub fn bedrock_json(model: bloodpie.ai.Model, system: str, messages: Vec<bloodpi
     }
     let bthink = bedrock_thinking_fragment(model.clone(), if level is .Off && thinking_budget > 0 { bloodpie.ai.ThinkingLevel.High } else { level }, thinking_budget)
     if !bthink.is_empty() { out.push(bthink) }
+    let rm = opts.request_metadata.trim().clone()
+    if !rm.is_empty() && rm.starts_with("{") { out.push(",\"requestMetadata\":$rm") }
     out.push("}")
     out
 }
@@ -2319,7 +2761,8 @@ pub fn vertex_creds(key: str) -> (str, str, str) {
 /// `x-goog-api-key`, rather than an access token: a key is one value, and
 /// Google's access tokens start with "ya29.".
 pub fn vertex_api_key(key: str) -> bool {
-    !key.is_empty() && !key.contains("|") && !key.starts_with("ya29.")
+    let eff = bloodpie.vertex.effective_api_key(key.clone())
+    !eff.is_empty() && !eff.contains("|") && !eff.starts_with("ya29.")
 }
 
 pub fn vertex_url(model: bloodpie.ai.Model, key: str, streaming: bool) -> str {
@@ -2495,11 +2938,11 @@ pub fn google_thinking_fragment(model: bloodpie.ai.Model, level: bloodpie.ai.Thi
 }
 
 /// Rough context size for max-token clamping: message estimate plus
-/// system + tool declaration characters at the same 4 chars/token.
+/// system + tool declaration characters at Pi's 3.5 chars/token (`ceil`).
 pub fn estimate_context_tokens(system: str, messages: Vec<bloodpie.ai.Message>, tools: Vec<bloodpie.ai.ToolDecl>) -> u64 {
     let extra: u64 = system.len()
     for t in tools { extra += t.name.len() + t.description.len() + t.parameters_json.len() }
-    bloodpie.ai.estimate_tokens(messages) + extra / 4
+    bloodpie.ai.estimate_tokens(messages) + if extra == 0 { 0 } else { (extra * 2 + 6) / 7 }
 }
 
 fn sampling_merge_from(src: str, mut keys: Vec<str>, mut vals: Vec<str>) {
@@ -2721,7 +3164,8 @@ pub fn transform_messages(move messages: Vec<bloodpie.ai.Message>, model: bloodp
             continue
         }
         if !(m.role is .Assistant) { stage2.push(move m); continue }
-        let same = m.provider == model.provider && m.api == target_api && m.response_model == model.id
+        let msg_model = if m.configured_model.is_empty() { m.response_model.clone() } else { m.configured_model.clone() }
+        let same = m.provider == model.provider && m.api == target_api && msg_model == model.id
         let foreign = m.provider != model.provider || m.api != target_api
         let content: Vec<bloodpie.ai.Content> = []
         for c in m.content {
@@ -2783,7 +3227,7 @@ pub fn transform_messages(move messages: Vec<bloodpie.ai.Message>, model: bloodp
     out
 }
 
-fn build_request(keys: Vec<(str, str)>, model: bloodpie.ai.Model, system: str, messages_in: Vec<bloodpie.ai.Message>, tools: Vec<bloodpie.ai.ToolDecl>, opts: bloodpie.ai.Options, streaming: bool, amzdate: str = "", datestamp: str = "", timeout_ms: u64 = 3600000, idle_ms: u64 = 0, retention: str = "", headers_ms: u64 = 0) -> http.ClientRequest needs { std.sys.Clock } fails { bloodpie.ai.ProviderError } {
+fn build_request(keys: Vec<(str, str)>, model: bloodpie.ai.Model, system: str, messages_in: Vec<bloodpie.ai.Message>, tools: Vec<bloodpie.ai.ToolDecl>, opts: bloodpie.ai.Options, streaming: bool, amzdate: str = "", datestamp: str = "", timeout_ms: u64 = 3600000, idle_ms: u64 = 0, retention: str = "", headers_ms: u64 = 0, disable_preferred_strict: bool = false) -> http.ClientRequest needs { std.sys.Clock } fails { bloodpie.ai.ProviderError } {
     let identity = bloodpie.identity.headers(model.clone(), opts.clone())
     let messages = bloodpie.modelsfile.shape_messages(transform_messages(messages_in.clone(), model.clone()), model)
     if model.provider == "azure" && model.base_url.is_empty() { fail bloodpie.ai.ProviderError { message: "Azure OpenAI base URL is required. Set AZURE_OPENAI_BASE_URL or AZURE_OPENAI_RESOURCE_NAME, or pass azureBaseUrl, azureResourceName, or model.baseUrl." } }
@@ -2804,7 +3248,8 @@ fn build_request(keys: Vec<(str, str)>, model: bloodpie.ai.Model, system: str, m
     if model.api == .OpenaiCodexResponses && bloodpie.oauth.codex_account(key).is_empty() {
         fail bloodpie.ai.ProviderError { message: "Sign in to ChatGPT with /login openai-codex or bloodpie auth login openai-codex" }
     }
-    if key.is_empty() && !loopback {
+    let bedrock_skip_auth = model.api == .BedrockConverseStream && fact(keys.clone(), "AWS_BEDROCK_SKIP_AUTH") == "1"
+    if key.is_empty() && !loopback && !bedrock_skip_auth {
         // Vertex credentials that are there but incomplete: say what is missing, as Pi does.
         let vertex_problem = if model.provider == "google-vertex" { fact(keys.clone(), "VERTEX_PROBLEM") } else { "" }
         if !vertex_problem.is_empty() { fail bloodpie.ai.ProviderError { message: vertex_problem } }
@@ -2816,11 +3261,11 @@ fn build_request(keys: Vec<(str, str)>, model: bloodpie.ai.Model, system: str, m
     let est_input = estimate_context_tokens(system.clone(), messages.clone(), tools.clone())
     let anthropic_max = bloodpie.ai.clamp_max_tokens_to_context(model.context_window, est_input, if level_on && !model.adaptive_thinking { adj.0 } else if opts.max_tokens > 0 { opts.max_tokens } else { model.max_tokens })
     let anthropic_budget: u64 = if !level_on || anthropic_max <= 1024 { 0 } else if adj.1 > anthropic_max - 1024 { anthropic_max - 1024 } else { adj.1 }
-    let bedrock_max = bloodpie.ai.clamp_max_tokens_to_context(model.context_window, est_input, if opts.max_tokens > 0 { opts.max_tokens } else { model.max_tokens })
+    let bedrock_max: u64 = if opts.max_tokens > 0 { bloodpie.ai.clamp_max_tokens_to_context(model.context_window, est_input, opts.max_tokens) } else if is_bedrock_claude(model.clone()) { bloodpie.ai.clamp_max_tokens_to_context(model.context_window, est_input, model.max_tokens) } else { 0 }
     let capped: u64 = if opts.max_tokens > 0 { bloodpie.ai.clamp_max_tokens_to_context(model.context_window, est_input, opts.max_tokens) } else { 0 }
     let bedrock_budget: u64 = if level_on { bloodpie.ai.adjust_max_tokens(0, model.max_tokens, opts.thinking, opts.thinking_budgets).1 } else { 0 }
     let body = match model.api {
-        .AnthropicMessages => anthropic_json(model.clone(), system.clone(), messages.clone(), anthropic_max, tools.clone(), if model.adaptive_thinking { 0 } else { anthropic_budget }, eff_retention.clone(), opts.thinking, opts.clone()),
+        .AnthropicMessages => anthropic_json(model.clone(), system.clone(), messages.clone(), anthropic_max, tools.clone(), if model.adaptive_thinking { 0 } else { anthropic_budget }, eff_retention.clone(), opts.thinking, opts.clone(), disable_preferred_strict),
         .GoogleGenerativeAi => google_json(model.clone(), system.clone(), messages.clone(), tools.clone(), google_thinking_fragment(model.clone(), opts.thinking, opts.thinking_budgets), capped, opts.clone(), strict_ok(model.clone())),
         .GoogleVertex => google_json(model.clone(), system.clone(), messages.clone(), tools.clone(), google_thinking_fragment(model.clone(), opts.thinking, opts.thinking_budgets), capped, opts.clone(), strict_ok(model.clone())),
         .BedrockConverseStream => bedrock_json(model.clone(), system.clone(), messages.clone(), tools.clone(), bedrock_budget, bedrock_max, opts.thinking, eff_retention.clone(), bedrock_force_cache, opts.clone()),
@@ -2828,9 +3273,9 @@ fn build_request(keys: Vec<(str, str)>, model: bloodpie.ai.Model, system: str, m
         .AzureOpenaiResponses => responses_json(model.clone(), system.clone(), messages.clone(), responses_tools_json(tools.clone(), strict_ok(model.clone()), grammar_ok(model.clone())), effort.clone(), capped, eff_retention.clone(), opts.session_id.clone(), if grammar_ok(model.clone()) { let cn: Vec<str> = []; for t in tools { if !t.grammar.is_empty() { cn.push(move t.name.clone()) } }; cn } else { move [] }, opts.clone()),
         .OpenaiCodexResponses => responses_json(model.clone(), system.clone(), messages.clone(), responses_tools_json(tools.clone(), strict_ok(model.clone()), grammar_ok(model.clone())), effort.clone(), capped, eff_retention.clone(), opts.session_id.clone(), if grammar_ok(model.clone()) { let cn: Vec<str> = []; for t in tools { if !t.grammar.is_empty() { cn.push(move t.name.clone()) } }; cn } else { move [] }, opts.clone()),
         .GoogleInteractions => interactions_json(model.clone(), system.clone(), messages.clone(), tools.clone(), if level_on { if opts.thinking is .Max { "high".clone() } else { effort.clone() } } else { "".clone() }, capped),
-        .MistralConversations => mistral_json(model.clone(), system.clone(), messages.clone(), tools.clone(), effort.clone(), capped, streaming, opts.clone()),
+        .MistralConversations => mistral_json(model.clone(), system.clone(), messages.clone(), tools.clone(), effort.clone(), capped, streaming, opts.clone(), eff_retention.clone(), opts.session_id.clone()),
         .PiMessages => pi_messages_json(model.clone(), system.clone(), messages.clone(), tools.clone(), if level_on { bloodpie.ai.effort_name(opts.thinking) } else { "" }, capped, eff_retention.clone(), opts.session_id.clone()),
-        _ => openai_completions_json(model.clone(), system.clone(), messages.clone(), openai_tools_json(tools.clone(), strict_ok(model.clone()), grammar_completions_ok(model.clone())), effort.clone(), capped, opts.session_id.clone(), if grammar_completions_ok(model.clone()) { let cn: Vec<str> = []; for t in tools { if !t.grammar.is_empty() { cn.push(move t.name.clone()) } }; cn } else { move [] }, opts.clone()),
+        _ => openai_completions_json(model.clone(), system.clone(), messages.clone(), openai_tools_json(tools.clone(), strict_ok(model.clone()), grammar_completions_ok(model.clone())), effort.clone(), capped, opts.session_id.clone(), if grammar_completions_ok(model.clone()) { let cn: Vec<str> = []; for t in tools { if !t.grammar.is_empty() { cn.push(move t.name.clone()) } }; cn } else { move [] }, opts.clone(), eff_retention.clone()),
     }
     if model.image_max_per_message > 0 {
         for mm in messages {
@@ -2854,18 +3299,31 @@ fn build_request(keys: Vec<(str, str)>, model: bloodpie.ai.Model, system: str, m
         b.push(body[1..body.len()].clone())
         b
     } else { body }
+    let compat_tools: Vec<bloodpie.ai.ToolDecl> = if disable_preferred_strict && model.api == .BedrockConverseStream {
+        let ct: Vec<bloodpie.ai.ToolDecl> = []
+        for t in tools { let tc = t.clone(); tc.strict_prefer = false; ct.push(move tc) }
+        ct
+    } else {
+        tools.clone()
+    }
     // What models.json states in `compat` and `samplingParams` is applied to the finished body.
-    let wire = bloodpie.modelsfile.apply_compat(wire, model, bloodpie.modelsfile.Facts { level: if level_on { bloodpie.ai.effort_name(opts.thinking) } else { "" }, effort: effort.clone(), budget: if level_on { bloodpie.ai.adjust_max_tokens(0, model.max_tokens, opts.thinking, opts.thinking_budgets).1 } else { 0 }, session_id: opts.session_id.clone(), retention: eff_retention.clone() }, tools)
+    let wire = bloodpie.modelsfile.apply_compat(wire, model, bloodpie.modelsfile.Facts { level: if level_on { bloodpie.ai.effort_name(opts.thinking) } else { "" }, effort: effort.clone(), budget: if level_on { bloodpie.ai.adjust_max_tokens(0, model.max_tokens, opts.thinking, opts.thinking_budgets).1 } else { 0 }, session_id: opts.session_id.clone(), retention: eff_retention.clone() }, compat_tools)
     let model = bloodpie.modelsfile.with_session_headers(model, opts.session_id)
     let vertex_key = if model.api == .GoogleVertex { let raw = raw_key(keys.clone(), model.provider.clone()); if opts.api_key.is_empty() && raw.contains("|") { raw } else { key.clone() } } else { "" }
+    let bedrock_cfg_region = { let r1 = fact(keys.clone(), "AWS_REGION"); if !r1.is_empty() { r1 } else { fact(keys.clone(), "AWS_DEFAULT_REGION") } }
+    let bedrock_has_profile = !fact(keys.clone(), "AWS_PROFILE").is_empty()
+    let bedrock_arn_reg = bedrock_arn_region(model.id.clone())
+    let bedrock_use_explicit = !model.base_url.is_empty() && should_use_explicit_bedrock_endpoint(model.base_url.clone(), bedrock_cfg_region.clone(), bedrock_has_profile)
+    let bedrock_ep_reg = if bedrock_use_explicit { standard_bedrock_endpoint_region(model.base_url.clone()) } else { "" }
+    let bedrock_creds_reg = bedrock_creds(bedrock_key.clone()).3.clone()
+    let bedrock_region = if !bedrock_arn_reg.is_empty() { bedrock_arn_reg } else if !bedrock_cfg_region.is_empty() { bedrock_cfg_region } else if !bedrock_ep_reg.is_empty() { bedrock_ep_reg } else if !bedrock_creds_reg.is_empty() { bedrock_creds_reg } else { "us-east-1".clone() }
     let url = if model.api == .GoogleVertex {
         vertex_url(model.clone(), vertex_key.clone(), streaming)
     } else if streaming && model.api == .GoogleGenerativeAi {
         endpoint(model.clone())?.replace(":generateContent", ":streamGenerateContent?alt=sse")
     } else if model.api == .BedrockConverseStream {
-        // Region comes from the credential chain, not the catalog default.
-        let region_v = bedrock_creds(bedrock_key.clone()).3.clone()
-        let base = if model.base_url.is_empty() { "https://bedrock-runtime.${if region_v.is_empty() { "us-east-1".clone() } else { region_v }}.amazonaws.com".clone() } else if model.base_url.ends_with("/") { model.base_url[0..model.base_url.len() - 1].clone() } else { model.base_url.clone() }
+        // Region precedence (Pi): ARN-embedded > configured AWS_REGION/AWS_DEFAULT_REGION > explicit endpoint > credentials > us-east-1.
+        let base = if !bedrock_use_explicit { "https://bedrock-runtime.$bedrock_region.amazonaws.com".clone() } else if model.base_url.ends_with("/") { model.base_url[0..model.base_url.len() - 1].clone() } else { model.base_url.clone() }
         "$base/model/${model.id}/${if streaming { "converse-stream" } else { "converse" }}".clone()
     } else if model.api == .AzureOpenaiResponses {
         // Pi resolveAzureConfig: AZURE_OPENAI_API_VERSION, "v1" by default. The stored
@@ -2881,8 +3339,12 @@ fn build_request(keys: Vec<(str, str)>, model: bloodpie.ai.Model, system: str, m
     // Client identity goes on first: every header set below replaces it (Pi `getIdentityHeaders`).
     for h in identity { match try req.clone().with_header(h.0.clone(), h.1.clone()) { .Ok(named) => req = named, .Err(_) => {} } }
     if model.api == .BedrockConverseStream {
-        let creds = bedrock_creds(bedrock_key.clone())
-        if creds.0 == "bearer" {
+        let creds = if bedrock_skip_auth {
+            ("dummy-access-key", "dummy-secret-key", "", bedrock_region.clone())
+        } else {
+            bedrock_creds(bedrock_key.clone())
+        }
+        if !bedrock_skip_auth && creds.0 == "bearer" {
             return try {
                 req.with_bearer(creds.1.clone())?
             } catch {
@@ -2890,10 +3352,8 @@ fn build_request(keys: Vec<(str, str)>, model: bloodpie.ai.Model, system: str, m
             }
         }
         if creds.0.is_empty() { fail bloodpie.ai.ProviderError { message: "bedrock: set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY (or AWS_PROFILE / AWS_BEARER_TOKEN_BEDROCK)" } }
-        let host = if model.base_url.is_empty() { "bedrock-runtime.${creds.3}.amazonaws.com".clone() } else { url_host(url.clone()) }
-        // Pi derives the signing region from the endpoint host when the
-        // model pins one (eu.* inference-profile ids live in eu-central-1).
-        let sign_region = if !model.base_url.is_empty() && host.starts_with("bedrock-runtime.") { let rest = host[16..host.len()].clone(); let dot = rest.find(".") ?? rest.len(); rest[0..dot].clone() } else { creds.3.clone() }
+        let host = if !bedrock_use_explicit { "bedrock-runtime.$bedrock_region.amazonaws.com".clone() } else { url_host(url.clone()) }
+        let sign_region = bedrock_region.clone()
         let auth = sigv4_authorization("POST", host.clone(), if streaming { "/model/${model.id}/converse-stream" } else { "/model/${model.id}/converse" }, "", wire.clone(), sign_region, "bedrock", creds.0.clone(), creds.1.clone(), amzdate.clone(), datestamp.clone())
         return try {
             let r = req.with_header("Authorization", auth)?.with_header("X-Amz-Date", amzdate.clone())?.with_header("X-Amz-Content-Sha256", sha256_hex(std.bytes.of_str(wire.clone())))?
@@ -2929,7 +3389,12 @@ fn build_request(keys: Vec<(str, str)>, model: bloodpie.ai.Model, system: str, m
         // Pi cloudflare-auth: the gateway takes its own key in its own
         // header; the upstream's Authorization and x-api-key are not sent.
         let r4 = req.with_header("cf-aig-authorization", "Bearer $key") catch { _ => fail bloodpie.ai.ProviderError { message: "invalid auth header" } }
-        if model.api == .AnthropicMessages { r4.with_header("anthropic-version", "2023-06-01") catch { _ => fail bloodpie.ai.ProviderError { message: "invalid auth header" } } } else { r4 }
+        let r5 = if model.api == .AnthropicMessages { r4.with_header("anthropic-version", "2023-06-01") catch { _ => fail bloodpie.ai.ProviderError { message: "invalid auth header" } } } else { r4 }
+        let has_aff = false
+        for hk in model.hdr_keys { if hk.lower() == "x-session-affinity" { has_aff = true } }
+        if model.api == .AnthropicMessages && !opts.session_id.is_empty() && model.session_affinity != "off" && !has_aff {
+            r5.with_header("x-session-affinity", opts.session_id.clone()) catch { _ => fail bloodpie.ai.ProviderError { message: "invalid auth header" } }
+        } else { r5 }
     } else {
         try {
             match model.api {
@@ -2981,6 +3446,14 @@ fn build_request(keys: Vec<(str, str)>, model: bloodpie.ai.Model, system: str, m
                 },
                 .GoogleGenerativeAi => if model.auth_bearer { req.with_bearer(key.clone())? } else { req.with_header("x-goog-api-key", key.clone())? },
                 .GoogleVertex => if vertex_api_key(vertex_key.clone()) { req.with_header("x-goog-api-key", vertex_key.clone())? } else { req.with_bearer(vertex_creds(vertex_key.clone()).0)? },
+                .MistralConversations => {
+                    let r1 = req.with_bearer(key.clone())?
+                    let has_aff = false
+                    for hk in model.hdr_keys { if hk.lower() == "x-affinity" { has_aff = true } }
+                    if eff_retention != "none" && !opts.session_id.is_empty() && !has_aff {
+                        r1.with_header("x-affinity", opts.session_id.clone())?
+                    } else { r1 }
+                },
                 .PiMessages => req.with_bearer(key.clone())?.with_header("Accept", "text/event-stream")?,
                 _ => req.with_bearer(key.clone())?,
             }
@@ -3091,10 +3564,11 @@ pub fn retry_delay_for_response(headers: http.ClientHeaders, retry_index: u64, r
 fn http_complete(keys: Vec<(str, str)>, model: bloodpie.ai.Model, system: str, messages: Vec<bloodpie.ai.Message>, tools: Vec<bloodpie.ai.ToolDecl>, opts: bloodpie.ai.Options, retry_max: u64 = 2, retry_delay_ms: u64 = 500, timeout_ms: u64 = 3600000, idle_ms: u64 = 0, retention: str = "", root: str = "", headers_ms: u64 = 0, max_retry_delay_ms: u64 = 60000) -> bloodpie.ai.Message needs { std.sys.Fs, http.Client, std.sys.Clock, bloodpie.ai.Deltas, std.sys.Process } fails { bloodpie.ai.ProviderError } {
     let max_tries = opts.max_retries ?? retry_max
     let api_key2 = opts.api_key.clone()
+    let disable_strict = false
     let resp = loop (n: u64 = 0) {
         let now = amz_now()
         let opts2 = bloodpie.ai.Options { api_key: api_key2.clone(), ..opts.clone() }
-        let req = build_request(keys.clone(), model.clone(), system.clone(), messages.clone(), tools.clone(), opts2, false, now.0, now.1, timeout_ms, idle_ms, retention.clone(), headers_ms)?
+        let req = build_request(keys.clone(), model.clone(), system.clone(), messages.clone(), tools.clone(), opts2, false, now.0, now.1, timeout_ms, idle_ms, retention.clone(), headers_ms, disable_strict)?
         let r = http.Client.execute(req) catch {
             e => fail bloodpie.ai.ProviderError { message: "http: ${http.ClientError.describe(e)}" },
         }
@@ -3103,6 +3577,20 @@ fn http_complete(keys: Vec<(str, str)>, model: bloodpie.ai.Model, system: str, m
             if !renewed.is_empty() {
                 api_key2 = renewed
                 continue(n + 1)
+            }
+        }
+        if r.status == 400 && !disable_strict && has_preferred_strict_tools(model, tools) {
+            let err_opt: Option<str> = try { std.text.from_utf8(r.body.clone())? }
+            let err_preview = err_opt ?? "(binary error body)"
+            let is_strict_err = if model.api == .AnthropicMessages {
+                err_preview.contains("invalid_request_error") && !strict_tool_rejection_reason(err_preview).is_empty()
+            } else {
+                let et = r.headers.get("x-amzn-errortype") ?? ""
+                (et.contains("ValidationException") || err_preview.contains("ValidationException")) && !strict_tool_rejection_reason(err_preview).is_empty()
+            }
+            if is_strict_err {
+                disable_strict = true
+                continue(n)
             }
         }
         if n < max_tries && should_retry_response(r.status, r.headers.clone()) {
@@ -3116,32 +3604,48 @@ fn http_complete(keys: Vec<(str, str)>, model: bloodpie.ai.Model, system: str, m
     }
     if resp.status >= 400 {
         let text = std.text.from_utf8(resp.body.clone()) catch { std.Malformed { .. } => "(binary error body)" }
+        if model.api == .BedrockConverseStream {
+            fail bloodpie.ai.ProviderError { message: format_bedrock_error(resp.status, resp.headers.clone(), text) }
+        }
         fail bloodpie.ai.ProviderError { message: "provider ${resp.status}: $text" }
     }
-    bloodpie.ai.stamp_provenance(parse_buffered(model.clone(), resp.body.clone())?, model.clone())
+    let parsed_msg = bloodpie.ai.stamp_provenance(parse_buffered(model.clone(), resp.body.clone())?, model.clone())
+    if !opts.service_tier.is_empty() {
+        parsed_msg.usage = bloodpie.ai.apply_service_tier_cost(model.clone(), opts.service_tier.clone(), bloodpie.ai.usage_with_cost(bloodpie.modelsfile.pricing_model(model.clone(), parsed_msg.response_model.clone()), parsed_msg.usage))
+    }
+    parsed_msg
 }
 
 /// Parse a complete (non-streamed) provider response body by API family.
 pub fn parse_buffered(model: bloodpie.ai.Model, body: Vec<u8>) -> bloodpie.ai.Message fails { bloodpie.ai.ProviderError } {
-    try {
-        match model.api {
-            .AnthropicMessages => parse_anthropic_response(body.clone())?,
-            .GoogleGenerativeAi => parse_google_response(body.clone())?,
-            .GoogleVertex => parse_google_response(body.clone())?,
-            .BedrockConverseStream => parse_bedrock_response(body.clone())?,
-            .OpenaiResponses => parse_responses_response(body.clone())?,
-            .AzureOpenaiResponses => parse_responses_response(body.clone())?,
-            .OpenaiCodexResponses => parse_responses_response(body.clone())?,
-            .MistralConversations => parse_mistral_response(body.clone())?,
-            _ => parse_openai_response(body.clone())?,
-        }
+    let raw_msg = bloodpie.ai.stamp_provenance(match model.api {
+        .AnthropicMessages => parse_anthropic_response(body.clone())?,
+        .GoogleGenerativeAi => parse_google_response(body.clone())?,
+        .GoogleVertex => parse_google_response(body.clone(), "Google Vertex")?,
+        .BedrockConverseStream => parse_bedrock_response(body.clone())?,
+        .OpenaiResponses => parse_responses_response(body.clone())?,
+        .AzureOpenaiResponses => parse_responses_response(body.clone())?,
+        .OpenaiCodexResponses => parse_responses_response(body.clone())?,
+        .MistralConversations => parse_mistral_response(body.clone())?,
+        _ => parse_openai_response(body.clone())?,
     } catch {
         std.json.Bad { .. } => fail bloodpie.ai.ProviderError { message: "unparseable provider response" },
+    }, model.clone())
+    if is_openrouter_model(model.clone()) {
+        let or_raw: Option<str> = try {
+            let root = std.json.Cursor.new(body.view_of())
+            match root.get_field("usage")? {
+                .Some(uc) => raw_cursor_str(uc) ?? "",
+                .None => "",
+            }
+        }
+        apply_openrouter_cost_to_usage(model, or_raw ?? "", mut raw_msg.usage)
     }
+    raw_msg
 }
 
 /// Streaming accumulator for SSE deltas (pure; unit-tested with recorded events).
-pub struct SseAcc { tool_index: u64 = 0, problem: str = "", text: str = "", tool_id: str = "", tool_name: str = "", tool_namespace: str = "", tool_args: str = "", done: bool = false, in_tokens: u64 = 0, out_tokens: u64 = 0, cache_read: u64 = 0, cache_write: u64 = 0, thinking_text: str = "", thinking_sig: str = "", status: str = "", calls: Vec<bloodpie.ai.Content> = [], cache_write_1h: u64 = 0, reasoning: u64 = 0, resp_model: str = "", resp_id: str = "", reasoning_items: Vec<str> = [], reasoning_texts: Vec<str> = [], custom_tool: bool = false, block_start: u64 = 0 }
+pub struct SseAcc { tool_index: u64 = 0, problem: str = "", text: str = "", tool_id: str = "", tool_name: str = "", tool_namespace: str = "", tool_args: str = "", done: bool = false, in_tokens: u64 = 0, out_tokens: u64 = 0, cache_read: u64 = 0, cache_write: u64 = 0, thinking_text: str = "", thinking_sig: str = "", status: str = "", calls: Vec<bloodpie.ai.Content> = [], cache_write_1h: u64 = 0, reasoning: u64 = 0, resp_model: str = "", resp_id: str = "", reasoning_items: Vec<str> = [], reasoning_texts: Vec<str> = [], reasoning_details: Vec<str> = [], custom_tool: bool = false, block_start: u64 = 0, raw_stop_reason: str = "", or_usage_raw: str = "" }
 
 /// Mistral 9-char tool-call id derivation (Pi deriveMistralToolCallId).
 pub fn mistral_tool_call_id(id: str) -> str {
@@ -3181,7 +3685,7 @@ fn mistral_tool_result_text(text: str, has_images: bool, supports: bool, is_erro
 
 /// Mistral conversations payload (Pi mistral-conversations: /v1/chat/completions
 /// with camelCase fields, thinking chunks, 9-char tool ids via transform).
-pub fn mistral_json(model: bloodpie.ai.Model, system: str, messages: Vec<bloodpie.ai.Message>, tools: Vec<bloodpie.ai.ToolDecl>, effort: str = "", max_tokens: u64 = 0, stream_flag: bool = true, opts: bloodpie.ai.Options = bloodpie.ai.Options {}) -> str {
+pub fn mistral_json(model: bloodpie.ai.Model, system: str, messages: Vec<bloodpie.ai.Message>, tools: Vec<bloodpie.ai.ToolDecl>, effort: str = "", max_tokens: u64 = 0, stream_flag: bool = true, opts: bloodpie.ai.Options = bloodpie.ai.Options {}, retention: str = "", cache_key: str = "") -> str {
     let has_map = !model.thinking_map_keys.is_empty()
     let effort_json = if has_map {
         let v = if effort.is_empty() { let mv = ""; let oi: u64 = 0; while oi < model.thinking_map_keys.len() { if model.thinking_map_keys[oi] == "off" { mv = model.thinking_map_vals.get_cloned(oi) ?? "" }; oi += 1 }; mv } else { effort.clone() }
@@ -3203,8 +3707,10 @@ pub fn mistral_json(model: bloodpie.ai.Model, system: str, messages: Vec<bloodpi
             ",\"toolChoice\":\"${esc(opts.tool_choice.clone())}\"".clone()
         }
     } else { "" }
+    let eff_retention = if !opts.cache_retention.is_empty() { opts.cache_retention.clone() } else { retention.clone() }
+    let key_json = if eff_retention != "none" && !cache_key.is_empty() { ",\"prompt_cache_key\":\"${esc(bloodpie.modelsfile.clamp_cache_key(cache_key))}\"".clone() } else { "" }
     let mid_system = bloodpie.modelsfile.compat_bool(model.compat, "supportsMidConvoSystemMessages") ?? false
-    let out = "{\"model\":\"${esc(bloodpie.ai.wire_model_id(model.clone()))}\",\"stream\":$stream_flag$effort_json$max_json$temp_json$top_p_json$tools_json$choice_json,\"messages\":["
+    let out = "{\"model\":\"${esc(bloodpie.ai.wire_model_id(model.clone()))}\",\"stream\":$stream_flag$effort_json$max_json$temp_json$top_p_json$key_json$tools_json$choice_json,\"messages\":["
     let first = true
     if !system.trim().is_empty() {
         out.push("{\"role\":\"system\",\"content\":\"${esc(system)}\"}")
@@ -3404,9 +3910,13 @@ pub fn sse_mistral_event(mut acc: SseAcc, data: str) -> str {
         }
         let choice = root.field("choices")?.index(0)?
         let fr = choice.opt_str("finish_reason")? ?? ""
-        if !fr.is_empty() { acc.done = true }
+        if !fr.is_empty() {
+            acc.done = true
+            acc.raw_stop_reason = fr.clone()
+        }
         if fr == "length" || fr == "model_length" { acc.status = "incomplete" }
-        if fr == "error" { acc.problem = "the model stopped with an error" }
+        else if fr == "error" { acc.problem = "the model stopped with an error" }
+        else if !fr.is_empty() && fr != "stop" && fr != "tool_calls" { acc.problem = "Provider finish_reason: $fr" }
         let delta = choice.field("delta")?
         let out = ""
         match delta.get_field("content")? {
@@ -3485,25 +3995,54 @@ pub fn sse_openai_event(mut acc: SseAcc, data: str) -> str {
         if acc.resp_model.is_empty() { acc.resp_model = root.opt_str("model")? ?? "" }
         if acc.resp_id.is_empty() { acc.resp_id = root.opt_str("id")? ?? "" }
         if root.get_field("usage")? is .Some(uc) {
-            acc.in_tokens = uc.opt_u64("prompt_tokens")? ?? acc.in_tokens
+            let prompt_tokens = uc.opt_u64("prompt_tokens")? ?? acc.in_tokens
             acc.out_tokens = uc.opt_u64("completion_tokens")? ?? acc.out_tokens
-            if uc.get_field("prompt_tokens_details")? is .Some(pd) {
-                acc.cache_read = pd.opt_u64("cached_tokens")? ?? acc.cache_read
+            let pd_opt = uc.get_field("prompt_tokens_details")?
+            let cached_opt: Option<u64> = match pd_opt.clone() {
+                .Some(pd) => pd.opt_u64("cached_tokens")?,
+                .None => .None,
             }
+            let cached = match cached_opt {
+                .Some(c) => c,
+                .None => uc.opt_u64("prompt_cache_hit_tokens")? ?? (uc.opt_u64("cached_tokens")? ?? acc.cache_read),
+            }
+            let cache_write = match pd_opt {
+                .Some(pd) => pd.opt_u64("cache_write_tokens")? ?? acc.cache_write,
+                .None => acc.cache_write,
+            }
+            acc.cache_read = cached
+            acc.cache_write = cache_write
+            acc.in_tokens = if prompt_tokens > cached + cache_write { prompt_tokens - cached - cache_write } else { 0 }
             if uc.get_field("completion_tokens_details")? is .Some(cd) {
                 acc.reasoning = cd.opt_u64("reasoning_tokens")? ?? acc.reasoning
             }
+            if raw_cursor_str(uc) is .Some(ur) { acc.or_usage_raw = ur }
         }
         let choice = root.field("choices")?.index(0)?
         let finish = choice.opt_str("finish_reason")? ?? ""
-        if !finish.is_empty() { acc.done = true }
+        if !finish.is_empty() {
+            acc.done = true
+            acc.raw_stop_reason = finish.clone()
+        }
         if finish == "length" { acc.status = "incomplete" }
+        else if !finish.is_empty() && finish != "stop" && finish != "end" && finish != "tool_calls" && finish != "function_call" {
+            acc.problem = "Provider finish_reason: $finish"
+        }
         let delta = choice.field("delta")?
         // Reasoning deltas (DeepSeek reasoning_content, llama.cpp/OpenRouter
         // reasoning) accumulate as thinking, never as visible text.
         let rc = delta.opt_str("reasoning_content")? ?? ""
         let rs = delta.opt_str("reasoning")? ?? ""
         if !rc.is_empty() { acc.thinking_text.push(rc) } else if !rs.is_empty() { acc.thinking_text.push(rs) }
+        if delta.get_field("reasoning_details")? is .Some(rd_arr) {
+            loop (di: u64 = 0) {
+                if di > 64 { break }
+                let .Ok(elem) = try rd_arr.index(di) else { break }
+                let eraw = raw_cursor_str(elem) ?? ""
+                if !eraw.is_empty() { append_reasoning_detail(mut acc.reasoning_details, eraw) }
+                continue(di + 1)
+            }
+        }
         let t = delta.opt_str("content")? ?? ""
         if !t.is_empty() { acc.text.push(t.clone()) }
         if delta.get_field("tool_calls")? is .Some(calls) {
@@ -3535,7 +4074,7 @@ pub fn sse_openai_event(mut acc: SseAcc, data: str) -> str {
 // Finalize each tool separately so adjacent calls cannot share arguments.
 fn finish_stream_call(mut acc: SseAcc) {
     if acc.tool_name.is_empty() { return }
-    let arguments = if acc.custom_tool { "{\"code\":\"${esc(acc.tool_args)}\"}" } else if acc.tool_args.is_empty() { "{}" } else { acc.tool_args.clone() }
+    let arguments = if acc.custom_tool { "{\"code\":\"${esc(acc.tool_args)}\"}" } else if acc.tool_args.is_empty() { "{}" } else { maybe_repair_tool_args(acc.tool_args.clone()) }
     acc.calls.push(move bloodpie.ai.Content.ToolCall { id: acc.tool_id.clone(), name: acc.tool_name.clone(), arguments, tool_namespace: acc.tool_namespace.clone() })
     acc.tool_name = ""
     acc.tool_id = ""
@@ -3671,7 +4210,7 @@ pub fn sse_responses_event(mut acc: SseAcc, data: str) -> str {
 }
 
 /// Google Gemini SSE chunks (each is a generateContent fragment; text is incremental).
-pub fn sse_google_event(mut acc: SseAcc, data: str) -> str {
+pub fn sse_google_event(mut acc: SseAcc, data: str, provider_name: str = "Google") -> str {
     try {
         let root = std.json.Cursor.new(std.bytes.of_str(data.clone()).view_of())
         if root.get_field("usageMetadata")? is .Some(um) {
@@ -3682,13 +4221,19 @@ pub fn sse_google_event(mut acc: SseAcc, data: str) -> str {
             acc.out_tokens = (um.opt_u64("candidatesTokenCount")? ?? 0) + (um.opt_u64("thoughtsTokenCount")? ?? 0)
         }
         if stream_error(root)? is .Some(message) { acc.problem = message; return "" }
+        if root.get_field("promptFeedback")? is .Some(pf) {
+            let pf_raw = raw_cursor_str(pf) ?? ""
+            let blocked = format_google_prompt_block_error(provider_name, pf_raw)
+            if !blocked.is_empty() { acc.problem = blocked; acc.done = true; return "" }
+        }
         if acc.resp_id.is_empty() { acc.resp_id = root.opt_str("responseId")? ?? "" }
         let candidate = root.field("candidates")?.index(0)?
         // Read first: the last chunk may carry a reason and no content.
         let finish = candidate.opt_str("finishReason")? ?? ""
         if !finish.is_empty() {
             acc.done = true
-            if finish == "MAX_TOKENS" { acc.status = "incomplete" }
+            acc.raw_stop_reason = finish.clone()
+            if finish == "MAX_TOKENS" || finish == "CONTINUATION" { acc.status = "incomplete" }
             else if finish != "STOP" { acc.problem = "the model stopped early: $finish" }
         }
         let parts = candidate.field("content")?.field("parts")?
@@ -3866,7 +4411,13 @@ pub fn sse_bedrock_event(mut acc: SseAcc, ev_type: str, payload: str) -> str {
             ""
         } else if ev_type == "messageStop" {
             acc.done = true
-            if (root.opt_str("stopReason")? ?? "") == "max_tokens" { acc.status = "incomplete" }
+            let reason = root.opt_str("stopReason")? ?? ""
+            acc.raw_stop_reason = reason.clone()
+            if reason == "max_tokens" || reason == "model_context_window_exceeded" {
+                acc.status = "incomplete"
+            } else if reason != "end_turn" && reason != "stop_sequence" && reason != "tool_use" && !reason.is_empty() {
+                acc.problem = "Provider stopped with: $reason"
+            }
             ""
         } else if ev_type == "metadata" {
             if root.get_field("usage")? is .Some(uc) {
@@ -3910,9 +4461,24 @@ pub fn sse_anthropic_event(mut acc: SseAcc, data: str) -> str {
         } else if kind == "message_delta" {
             if root.get_field("delta")? is .Some(change) {
                 let why = change.opt_str("stop_reason")? ?? ""
-                if !why.is_empty() { acc.done = true }
+                if !why.is_empty() {
+                    acc.done = true
+                    acc.raw_stop_reason = why.clone()
+                }
                 if why == "max_tokens" || why == "model_context_window_exceeded" { acc.status = "incomplete" }
-                if why == "refusal" { acc.problem = "the model declined to answer (stop reason: refusal)" }
+                else if why == "refusal" {
+                    let explanation = match change.get_field("stop_details")? {
+                        .Some(sd) => sd.opt_str("explanation")? ?? "",
+                        .None => "",
+                    }
+                    acc.problem = if explanation.is_empty() { "The model refused to complete the request" } else { explanation }
+                } else if why == "sensitive" {
+                    acc.problem = "Provider stopped with: sensitive"
+                } else if why == "schema_enforcement_failed" {
+                    acc.problem = "Claude's output did not match a strict schema (schema_enforcement_failed); the request can be sent again"
+                } else if !why.is_empty() && why != "end_turn" && why != "pause_turn" && why != "stop_sequence" && why != "tool_use" {
+                    acc.problem = "Unhandled stop reason: $why"
+                }
             }
             if root.get_field("usage")? is .Some(uc) {
                 let o = uc.opt_u64("output_tokens")? ?? 0
@@ -3921,6 +4487,7 @@ pub fn sse_anthropic_event(mut acc: SseAcc, data: str) -> str {
                 acc.cache_read = uc.opt_u64("cache_read_input_tokens")? ?? acc.cache_read
                 acc.cache_write = uc.opt_u64("cache_creation_input_tokens")? ?? acc.cache_write
                 if uc.get_field("cache_creation")? is .Some(cc2) { acc.cache_write_1h = cc2.opt_u64("ephemeral_1h_input_tokens")? ?? acc.cache_write_1h }
+                if raw_cursor_str(uc) is .Some(ur) { acc.or_usage_raw = ur }
             }
             ""
         } else if kind == "content_block_start" {
@@ -4159,11 +4726,13 @@ pub fn sse_finish(acc: SseAcc) -> bloodpie.ai.Message {
             content.push(move bloodpie.ai.Content.Thinking { text: rtext, signature: item_json.clone() })
             ri += 1
         }
+    } else if !acc.reasoning_details.is_empty() {
+        content.push(move bloodpie.ai.Content.Thinking { text: acc.thinking_text.clone(), signature: "[${std.text.join(acc.reasoning_details.clone(), ",")}]" })
     } else if !acc.thinking_text.is_empty() || !acc.thinking_sig.is_empty() { content.push(move bloodpie.ai.Content.Thinking { text: acc.thinking_text.clone(), signature: acc.thinking_sig.clone() }) }
     if !acc.text.is_empty() { content.push(move bloodpie.ai.Content.Text(acc.text.clone())) }
     for c in acc.calls { content.push(move c.clone()) }
     if !acc.tool_name.is_empty() {
-        content.push(move bloodpie.ai.Content.ToolCall { id: acc.tool_id.clone(), name: acc.tool_name.clone(), arguments: if acc.custom_tool { "{\"code\":\"${esc(acc.tool_args.clone())}\"}".clone() } else { acc.tool_args.clone() }, tool_namespace: acc.tool_namespace.clone() })
+        content.push(move bloodpie.ai.Content.ToolCall { id: acc.tool_id.clone(), name: acc.tool_name.clone(), arguments: if acc.custom_tool { "{\"code\":\"${esc(acc.tool_args.clone())}\"}".clone() } else { maybe_repair_tool_args(acc.tool_args.clone()) }, tool_namespace: acc.tool_namespace.clone() })
     }
     let has_call = !acc.calls.is_empty() || !acc.tool_name.is_empty()
     bloodpie.ai.Message { role: .Assistant, content, response_model: acc.resp_model.clone(), response_id: acc.resp_id.clone(), stop: if acc.status == "incomplete" { .Length } else if has_call { .ToolUse } else { .Stop }, usage: bloodpie.ai.Usage { input: acc.in_tokens, output: acc.out_tokens, cache_read: acc.cache_read, cache_write: acc.cache_write, total: acc.in_tokens + acc.out_tokens + acc.cache_read + acc.cache_write, cache_write_1h: acc.cache_write_1h, reasoning: acc.reasoning } }
@@ -4259,8 +4828,9 @@ fn http_stream(keys: Vec<(str, str)>, model: bloodpie.ai.Model, system: str, mes
     // Retry the open on retryable statuses / x-should-retry before any bytes stream (Pi retry semantics).
     let max_tries = opts.max_retries ?? retry_max
     let new_key = opts.api_key.clone()
+    let disable_strict = false
     let parts = loop (n: u64 = 0) {
-        let req = build_request(keys.clone(), model.clone(), system.clone(), messages.clone(), tools.clone(), bloodpie.ai.Options { api_key: new_key.clone(), ..opts.clone() }, true, "", "", timeout_ms, idle_ms, retention.clone(), headers_ms)?
+        let req = build_request(keys.clone(), model.clone(), system.clone(), messages.clone(), tools.clone(), bloodpie.ai.Options { api_key: new_key.clone(), ..opts.clone() }, true, "", "", timeout_ms, idle_ms, retention.clone(), headers_ms, disable_strict)?
         let candidate = http.Client.open(req) catch {
             e => fail bloodpie.ai.ProviderError { message: "http: ${http.ClientError.describe(e)}" },
         }
@@ -4280,6 +4850,32 @@ fn http_stream(keys: Vec<(str, str)>, model: bloodpie.ai.Model, system: str, mes
                 },
             }
         }
+        if opened_parts.0 == 400 && !disable_strict && has_preferred_strict_tools(model, tools) {
+            let err_preview = ""
+            let eh = opened_parts.2
+            loop (k: u64 = 0) {
+                let chunk = match try http.Client.read_body(mut eh, 4096) { .Ok(c) => c, .Err(_) => break }
+                let part_opt: Option<str> = try { std.text.from_utf8(chunk.data.clone())? }
+                if part_opt is .Some(part) { err_preview.push(part) }
+                if chunk.done || k > 16 { break }
+                continue(k + 1)
+            }
+            http.BodyHandle.close_quiet(move eh)
+            let is_strict_err = if model.api == .AnthropicMessages {
+                err_preview.contains("invalid_request_error") && !strict_tool_rejection_reason(err_preview).is_empty()
+            } else {
+                let et = opened_parts.1.get("x-amzn-errortype") ?? ""
+                (et.contains("ValidationException") || err_preview.contains("ValidationException")) && !strict_tool_rejection_reason(err_preview).is_empty()
+            }
+            if is_strict_err {
+                disable_strict = true
+                continue(n)
+            }
+            if model.api == .BedrockConverseStream {
+                fail bloodpie.ai.ProviderError { message: format_bedrock_error(opened_parts.0, opened_parts.1.clone(), err_preview) }
+            }
+            fail bloodpie.ai.ProviderError { message: "provider ${opened_parts.0}: $err_preview" }
+        }
         if n < max_tries && should_retry_response(opened_parts.0, opened_parts.1.clone()) {
             http.BodyHandle.close_quiet(move opened_parts.2)
             let now_ms = (std.sys.Clock.wall().ns / 1000000).to_u64()
@@ -4290,6 +4886,7 @@ fn http_stream(keys: Vec<(str, str)>, model: bloodpie.ai.Model, system: str, mes
         break opened_parts
     }
     let status = parts.0
+    let resp_headers = parts.1
     let handle = parts.2
     if status >= 400 {
         let err_text = ""
@@ -4300,6 +4897,9 @@ fn http_stream(keys: Vec<(str, str)>, model: bloodpie.ai.Model, system: str, mes
             continue(n + 1)
         }
         http.BodyHandle.close_quiet(move handle)
+        if model.api == .BedrockConverseStream {
+            fail bloodpie.ai.ProviderError { message: format_bedrock_error(status, resp_headers, err_text) }
+        }
         fail bloodpie.ai.ProviderError { message: "provider $status: ${if model.api == .PiMessages { pi_error_text(err_text) } else { err_text }}" }
     }
     let acc = SseAcc {}
@@ -4326,7 +4926,7 @@ fn http_stream(keys: Vec<(str, str)>, model: bloodpie.ai.Model, system: str, mes
             if is_bedrock {
                 for b in chunk.data { raw.push(move b) }
                 let parsed = parse_eventstream(raw.slice(fed, raw.len()), mut acc)
-                stream_step(mut track, acc, model)
+                stream_step(mut track, acc, model, opts.service_tier)
                 fed += parsed.1
             } else {
                 let ok = parser.feed(buf, fed, buf.len(), { ev =>
@@ -4334,13 +4934,13 @@ fn http_stream(keys: Vec<(str, str)>, model: bloodpie.ai.Model, system: str, mes
                         .AnthropicMessages => sse_anthropic_event(mut acc, ev.data.clone()),
                         .OpenaiCompletions => sse_openai_event(mut acc, ev.data.clone()),
                         .GoogleGenerativeAi => sse_google_event(mut acc, ev.data.clone()),
-                        .GoogleVertex => sse_google_event(mut acc, ev.data.clone()),
+                        .GoogleVertex => sse_google_event(mut acc, ev.data.clone(), "Google Vertex"),
                         .GoogleInteractions => sse_interactions_event(mut acc, ev.data.clone()),
                         .MistralConversations => sse_mistral_event(mut acc, ev.data.clone()),
                         .PiMessages => sse_pi_event(mut acc, ev.data.clone()),
                         _ => sse_responses_event(mut acc, ev.data.clone()),
                     }
-                    stream_step(mut track, acc, model)
+                    stream_step(mut track, acc, model, opts.service_tier)
                     true
                 }) catch { http.BadReply { .. } => false }
                 fed = buf.len()
@@ -4373,7 +4973,13 @@ fn http_stream(keys: Vec<(str, str)>, model: bloodpie.ai.Model, system: str, mes
     }
     // A dropped connection must not pass for a short answer.
     if !aborted && !acc.done && bloodpie.modelsfile.expects_finish_reason(model) { fail bloodpie.ai.ProviderError { message: "stream ended without a complete reply" } }
-    let fin = bloodpie.ai.stamp_provenance(sse_finish(acc), model.clone())
+    let fin = bloodpie.ai.stamp_provenance(sse_finish(acc.clone()), model.clone())
+    if is_openrouter_model(model.clone()) && !acc.or_usage_raw.is_empty() {
+        apply_openrouter_cost_to_usage(model.clone(), acc.or_usage_raw.clone(), mut fin.usage)
+    }
+    if !opts.service_tier.is_empty() && !fin.usage.cost_from_provider {
+        fin.usage = bloodpie.ai.apply_service_tier_cost(model.clone(), opts.service_tier.clone(), bloodpie.ai.usage_with_cost(bloodpie.modelsfile.pricing_model(model.clone(), fin.response_model.clone()), fin.usage))
+    }
     if aborted { fin.stop = .Aborted }
     if !aborted { bloodpie.stream.publish_end(mut track, acc.thinking_text, acc.text, fin.clone()) }
     fin
@@ -4381,8 +4987,13 @@ fn http_stream(keys: Vec<(str, str)>, model: bloodpie.ai.Model, system: str, mes
 
 /// Reports what one provider event added to the reply (Pi stream events), for
 /// every provider family alike.
-fn stream_step(mut track: bloodpie.stream.Track, acc: SseAcc, model: bloodpie.ai.Model) needs { bloodpie.ai.Deltas } {
-    let usage = bloodpie.ai.usage_with_cost(bloodpie.modelsfile.pricing_model(model.clone(), acc.resp_model.clone()), bloodpie.ai.Usage { input: acc.in_tokens, output: acc.out_tokens, cache_read: acc.cache_read, cache_write: acc.cache_write, cache_write_1h: acc.cache_write_1h, reasoning: acc.reasoning })
+fn stream_step(mut track: bloodpie.stream.Track, acc: SseAcc, model: bloodpie.ai.Model, service_tier: str = "") needs { bloodpie.ai.Deltas } {
+    let raw_u = bloodpie.ai.Usage { input: acc.in_tokens, output: acc.out_tokens, cache_read: acc.cache_read, cache_write: acc.cache_write, cache_write_1h: acc.cache_write_1h, reasoning: acc.reasoning }
+    if is_openrouter_model(model.clone()) && !acc.or_usage_raw.is_empty() {
+        apply_openrouter_cost_to_usage(model.clone(), acc.or_usage_raw.clone(), mut raw_u)
+    }
+    let priced = bloodpie.ai.usage_with_cost(bloodpie.modelsfile.pricing_model(model.clone(), acc.resp_model.clone()), raw_u)
+    let usage = if !service_tier.is_empty() && !priced.cost_from_provider { bloodpie.ai.apply_service_tier_cost(model.clone(), service_tier, priced) } else { priced }
     bloodpie.stream.publish(mut track, acc.thinking_text, acc.text, acc.tool_id, acc.tool_name, acc.tool_args, acc.calls, usage)
 }
 
@@ -4629,7 +5240,7 @@ test "max tokens wire fields" {
     assert gj.contains("\"generationConfig\":{\"thinkingConfig\":{\"thinkingBudget\":7},\"maxOutputTokens\":42}")
     let bm = bloodpie.ai.Model { id: "amazon.nova-x", name: "N", provider: "amazon-bedrock", api: .BedrockConverseStream, max_tokens: 8192 }
     assert bedrock_json(bm.clone(), "s", msgs.clone(), [], 0, 123).contains("\"maxTokens\":123")
-    assert bedrock_json(bm.clone(), "s", msgs.clone()).contains("\"maxTokens\":8192")
+    assert !bedrock_json(bm.clone(), "s", msgs.clone()).contains("\"maxTokens\"")
 }
 
 test "thinking signatures parse and replay" {
@@ -4680,12 +5291,12 @@ test "usage parsing buffered and streamed" {
     let _d3 = sse_anthropic_event(mut acc, "{\"type\":\"message_delta\",\"usage\":{\"output_tokens\":4}}")
     let fin = sse_finish(acc)
     assert fin.usage.input == 10 && fin.usage.output == 4 && fin.usage.cache_read == 90 && fin.usage.total == 109
-    // streamed: completions usage-only final chunk
+    // streamed: completions usage-only final chunk (prompt_tokens includes cached_tokens)
     let acc2 = SseAcc {}
     let _e1 = sse_openai_event(mut acc2, "{\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}")
     let _e2 = sse_openai_event(mut acc2, "{\"choices\":[],\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":9,\"total_tokens\":59,\"prompt_tokens_details\":{\"cached_tokens\":44}}}")
     let fin2 = sse_finish(acc2)
-    assert fin2.usage.input == 50 && fin2.usage.output == 9 && fin2.usage.cache_read == 44
+    assert fin2.usage.input == 6 && fin2.usage.output == 9 && fin2.usage.cache_read == 44 && fin2.usage.total == 59
 }
 
 test "thinking wire params" {
@@ -6354,5 +6965,179 @@ test "Anthropic workload identity federation exchanges JWT and omits OAuth beta 
         assert req.headers.get("authorization") == .Some("Bearer sk-ant-oat01-wif-token")
         assert !(req.headers.get("anthropic-beta") ?? "").contains("oauth-2025-04-20")
         assert !(req.headers.get("anthropic-beta") ?? "").contains("claude-code-20250219")
+    }
+}
+
+test "providersfix: completions usage, OpenRouter cost, cache keys, store:false, reasoning_details, relay replay, refusal and JSON repair" {
+    // G21 / C-95 / E-87: cache_write_tokens, prompt_cache_hit_tokens, top-level cached_tokens.
+    let ds_buf = parse_openai_response(std.bytes.of_str("{\"choices\":[{\"message\":{\"content\":\"ok\"}}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20,\"prompt_cache_hit_tokens\":60}}"))?
+    assert ds_buf.usage.input == 40 && ds_buf.usage.cache_read == 60 && ds_buf.usage.output == 20 && ds_buf.usage.total == 120
+    let kimi_acc = SseAcc {}
+    let _k1 = sse_openai_event(mut kimi_acc, "{\"choices\":[],\"usage\":{\"prompt_tokens\":80,\"completion_tokens\":10,\"cached_tokens\":30,\"prompt_tokens_details\":{\"cache_write_tokens\":15}}}")
+    let kimi_msg = sse_finish(kimi_acc)
+    assert kimi_msg.usage.input == 35 && kimi_msg.usage.cache_read == 30 && kimi_msg.usage.cache_write == 15 && kimi_msg.usage.total == 90
+    // B-10 / B-43: OpenRouter reported cost (non-BYOK and BYOK).
+    assert openrouter_reported_cost_micro("{\"cost\":0.0125,\"is_byok\":false}") == .Some(12500)
+    assert openrouter_reported_cost_micro("{\"cost\":0.001,\"is_byok\":true,\"cost_details\":{\"upstream_inference_cost\":0.02}}") == .Some(21000)
+    assert openrouter_reported_cost_micro("{\"cost\":0.001,\"is_byok\":true,\"cost_details\":{\"upstream_inference_cost\":null,\"upstream_inference_prompt_cost\":0.004,\"upstream_inference_completions_cost\":0.006}}") == .Some(11000)
+    let or_model = bloodpie.ai.Model { id: "anthropic/claude-x", name: "OR", provider: "openrouter", api: .OpenaiCompletions, base_url: "https://openrouter.ai/api/v1" }
+    let or_parsed = parse_buffered(or_model, std.bytes.of_str("{\"choices\":[{\"message\":{\"content\":\"hi\"}}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"cost\":0.05,\"is_byok\":false}}"))?
+    assert or_parsed.usage.cost_from_provider && or_parsed.usage.cost_total_micro == 50000
+    // C-44 / E-13 / E-165 / D-201 / D-146 / E-103 / B-228 / E-187.
+    let long_key = "0123456789012345678901234567890123456789012345678901234567890123EXTRA"
+    let clamped = "0123456789012345678901234567890123456789012345678901234567890123"
+    let oai_r = bloodpie.ai.Model { id: "gpt-5.6-sol", name: "G56", provider: "openai", api: .OpenaiResponses }
+    let r56 = responses_json(oai_r, "sys", [], "", "", 0, "long", long_key.clone(), [], bloodpie.ai.Options { service_tier: "priority" })
+    assert r56.contains("\"store\":false") && r56.contains("\"prompt_cache_options\":{\"ttl\":\"30m\"}") && !r56.contains("prompt_cache_retention") && r56.contains("\"service_tier\":\"priority\"") && r56.contains("\"prompt_cache_key\":\"$clamped\"")
+    let az_r = bloodpie.ai.Model { id: "gpt-5", name: "AZ", provider: "azure", api: .AzureOpenaiResponses }
+    assert responses_json(az_r, "sys", [], "", "", 0, "", long_key.clone()).contains("\"store\":false")
+    let codex_m = bloodpie.ai.Model { id: "gpt-5.4", name: "C", provider: "openai-codex", api: .OpenaiCodexResponses }
+    let cx = responses_json(codex_m, "sys", [], "", "", 0, "", long_key.clone(), [], bloodpie.ai.Options { service_tier: "flex" })
+    assert cx.contains("\"store\":false") && cx.contains("\"text\":{\"verbosity\":\"low\"}") && cx.contains("\"service_tier\":\"flex\"")
+    let oai_c = bloodpie.ai.Model { id: "gpt-5-mini", name: "O", provider: "openai", api: .OpenaiCompletions, base_url: "https://API.OPENAI.COM/v1" }
+    let cc = openai_completions_json(oai_c, "sys", [], "", "", 0, long_key.clone(), [], bloodpie.ai.Options {}, "long")
+    assert cc.contains("\"prompt_cache_retention\":\"24h\"") && cc.contains("\"prompt_cache_key\":\"$clamped\"")
+    let mm = bloodpie.ai.Model { id: "mistral-medium-latest", name: "M", provider: "mistral", api: .MistralConversations, base_url: "https://api.mistral.ai/v1" }
+    assert mistral_json(mm.clone(), "sys", [], [], "", 0, true, bloodpie.ai.Options {}, "short", long_key.clone()).contains("\"prompt_cache_key\":\"$clamped\"")
+    provide { std.sys.Clock.Fixed } {
+        let mreq = build_request([("mistral", "mk")], mm, "sys", [], [], bloodpie.ai.Options { session_id: "ms-1" }, true)?
+        assert mreq.headers.get("x-affinity") == .Some("ms-1")
+        // B-165: Cloudflare AI Gateway /anthropic emits x-session-affinity.
+        let cfgw = bloodpie.ai.Model { provider: "cloudflare-ai-gateway", id: "claude-sonnet-4-5", name: "C", api: .AnthropicMessages, base_url: "https://gateway.ai.cloudflare.com/v1/{CLOUDFLARE_ACCOUNT_ID}/{CLOUDFLARE_GATEWAY_ID}/anthropic" }
+        let creq = build_request([("env:CLOUDFLARE_ACCOUNT_ID", "acct"), ("env:CLOUDFLARE_GATEWAY_ID", "gw"), ("cloudflare-ai-gateway", "cf-key")], cfgw, "sys", [], [], bloodpie.ai.Options { session_id: "cf-s1" }, true)?
+        assert creq.headers.get("x-session-affinity") == .Some("cf-s1")
+    }
+    // C-119: case-insensitive DeepSeek URL detection.
+    let ds_ci = bloodpie.ai.Model { id: "custom-ds", name: "D", provider: "custom", api: .OpenaiCompletions, base_url: "https://API.DEEPSEEK.COM/v1", reasoning: true }
+    assert detected_thinking_format(ds_ci.clone()) == "deepseek"
+    assert openai_completions_json(ds_ci, "sys", [], "", "high", 77).contains("\"max_tokens\":77")
+    // E-15 (companion to catalogfix): Xiaomi MiMo uses deepseek format for thinking/reasoning_content without reasoning_effort.
+    let xm = bloodpie.ai.Model { id: "mimo-v2.6-pro", name: "MiMo", provider: "xiaomi", api: .OpenaiCompletions, base_url: "https://api.xiaomimimo.com/v1", reasoning: true, thinking_format: "deepseek" }
+    let xm_hist: Vec<bloodpie.ai.Message> = [bloodpie.ai.Message { role: .Assistant, content: [bloodpie.ai.Content.Thinking { text: "step" }, bloodpie.ai.Content.Text("ans")] }]
+    let xm_wire = openai_completions_json(xm, "sys", xm_hist, "", "high")
+    assert xm_wire.contains("\"thinking\":{\"type\":\"enabled\"}") && !xm_wire.contains("reasoning_effort") && xm_wire.contains("\"reasoning_content\":\"step\"")
+    let ds_no_eff = bloodpie.ai.Model { id: "ds", name: "DS", provider: "deepseek", api: .OpenaiCompletions, reasoning: true, compat: "{\"supportsReasoningEffort\":false}" }
+    let ds_no_eff_wire = openai_completions_json(ds_no_eff, "sys", [], "", "high")
+    assert ds_no_eff_wire.contains("\"thinking\":{\"type\":\"enabled\"}") && !ds_no_eff_wire.contains("reasoning_effort")
+    // A-169: requiresToolsWithToolHistory emits empty tools array when history has tool calls/results.
+    let th_model = bloodpie.ai.Model { id: "m", name: "M", provider: "custom", api: .OpenaiCompletions, compat: "{\"requiresToolsWithToolHistory\":true}" }
+    let th_msgs: Vec<bloodpie.ai.Message> = [bloodpie.ai.Message { role: .ToolResult, content: [bloodpie.ai.Content.Text("ok")], tool_call_id: "c1", tool_name: "read" }]
+    assert openai_completions_json(th_model, "sys", th_msgs).contains("\"tools\":[]")
+    // C-94 / D-138: reasoning_details streamed delta merging + encrypted entry + verbatim replay.
+    let rd_acc = SseAcc {}
+    let _r1 = sse_openai_event(mut rd_acc, "{\"choices\":[{\"delta\":{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"ab\",\"index\":0}]}}]}")
+    let _r2 = sse_openai_event(mut rd_acc, "{\"choices\":[{\"delta\":{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"cd\",\"index\":0,\"signature\":\"s1\"},{\"type\":\"reasoning.encrypted\",\"data\":\"ENC\",\"id\":\"e1\"}]}}]}")
+    let rd_msg = sse_finish(rd_acc)
+    let rd_wire = openai_completions_json(or_model, "sys", [rd_msg])
+    assert rd_wire.contains("\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"abcd\",\"index\":0,\"signature\":\"s1\"},{\"type\":\"reasoning.encrypted\",\"data\":\"ENC\",\"id\":\"e1\"}]")
+    // C-21: relay keeps signed thinking when configured_model matches even if response_model differs.
+    let am = bloodpie.ai.Model { id: "claude-sonnet-4-5", name: "S", provider: "anthropic", api: .AnthropicMessages }
+    let relay_msg = bloodpie.ai.Message { role: .Assistant, provider: "anthropic", api: "anthropic-messages", configured_model: "claude-sonnet-4-5", response_model: "claude-sonnet-4-5-relay", content: [bloodpie.ai.Content.Thinking { text: "t", signature: "sig" }] }
+    let kept_relay = transform_messages([relay_msg], am)
+    assert kept_relay[0].content.len() == 1
+    // D-183: Anthropic refusal stop_details explanation.
+    let ref_acc = SseAcc {}
+    let _rf = sse_anthropic_event(mut ref_acc, "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\",\"stop_details\":{\"explanation\":\"Policy block: disallowed content\"}}}")
+    assert ref_acc.problem == "Policy block: disallowed content"
+    // E-150: repair_json escapes raw control chars and invalid backslash escapes.
+    let repaired = repair_json("{\"cmd\":\"echo a\\qb\nline\"}")
+    assert repaired == "{\"cmd\":\"echo a\\\\qb\\nline\"}"
+    let fix_acc = SseAcc { tool_id: "t1", tool_name: "bash", tool_args: "{\"command\":\"a\\qb\nline\"}" }
+    let fix_msg = sse_finish(fix_acc)
+    match fix_msg.content[0] {
+        .ToolCall { arguments, .. } => assert arguments == "{\"command\":\"a\\\\qb\\nline\"}",
+        _ => assert false,
+    }
+    // G16 / E-213: vertex_api_key rejects placeholder and sentinel keys.
+    assert !vertex_api_key("<authenticated>") && !vertex_api_key("gcp-vertex-credentials")
+}
+
+test "providersfix: Bedrock ARN/region/diagnostics/maxTokens/metadata/skipAuth, strict retries, Google promptFeedback and credential env" {
+    // E-151 / D-198 / E-92: ARN region beats env/endpoint; application profile matches name for Claude.
+    assert bedrock_arn_region("arn:aws:bedrock:eu-central-1:123456789012:inference-profile/eu.anthropic.claude-sonnet-4-5") == "eu-central-1"
+    assert bedrock_arn_region("arn:aws-us-gov:bedrock:us-gov-west-1:123456789012:application-inference-profile/abc") == "us-gov-west-1"
+    assert standard_bedrock_endpoint_region("https://bedrock-runtime.eu-west-1.amazonaws.com") == "eu-west-1"
+    assert standard_bedrock_endpoint_region("https://vpc-proxy.example.com").is_empty()
+    assert !should_use_explicit_bedrock_endpoint("https://bedrock-runtime.us-east-1.amazonaws.com", "eu-central-1", false)
+    assert should_use_explicit_bedrock_endpoint("https://vpc-proxy.example.com", "eu-central-1", false)
+    let app_prof = bloodpie.ai.Model { id: "arn:aws:bedrock:eu-central-1:123456789012:application-inference-profile/xyz", name: "Claude Sonnet 4.5", provider: "amazon-bedrock", api: .BedrockConverseStream, max_tokens: 4096 }
+    assert is_bedrock_claude(app_prof.clone())
+    // E-162 + G33: Claude keeps model maxTokens; Nova omits maxTokens when unset; requestMetadata emitted.
+    let claude_b = bedrock_json(app_prof.clone(), "sys", [], [], 0, 0, .Off, "", false, bloodpie.ai.Options { request_metadata: "{\"env\":\"prod\"}" })
+    assert claude_b.contains("\"maxTokens\":4096") && claude_b.contains("\"requestMetadata\":{\"env\":\"prod\"}")
+    // D-53: Bedrock unhandled stopReason surfaces error; model_context_window_exceeded marks incomplete.
+    let bs1 = SseAcc {}
+    let _b1 = sse_bedrock_event(mut bs1, "messageStop", "{\"stopReason\":\"guardrail_intervened\"}")
+    assert bs1.done && bs1.problem == "Provider stopped with: guardrail_intervened"
+    let bs2 = SseAcc {}
+    let _b2 = sse_bedrock_event(mut bs2, "messageStop", "{\"stopReason\":\"model_context_window_exceeded\"}")
+    assert bs2.done && bs2.status == "incomplete" && bs2.problem.is_empty()
+    // C-150 / D-180: Bedrock modeled error code, x-amzn-requestid, and data-retention docs URL.
+    let bh = http.ClientHeaders.new()
+    bh.set("x-amzn-errortype", "ValidationException:http://internal")?
+    bh.set("x-amzn-requestid", "req-aws-123")?
+    let berr = format_bedrock_error(400, bh, "data retention mode 'default' is not available for this model")
+    assert berr.contains("Validation error:") && berr.contains("errorCode=ValidationException") && berr.contains("requestId=req-aws-123") && berr.contains("https://docs.aws.amazon.com/bedrock/latest/userguide/data-retention.html")
+    // C-183: unmapped terminal stop reasons record raw_stop_reason and report an error.
+    let uo = SseAcc {}
+    let _uo1 = sse_openai_event(mut uo, "{\"choices\":[{\"delta\":{},\"finish_reason\":\"content_filter\"}]}")
+    assert uo.raw_stop_reason == "content_filter" && uo.problem == "Provider finish_reason: content_filter"
+    let ua = SseAcc {}
+    let _ua1 = sse_anthropic_event(mut ua, "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"mystery_stop\"}}")
+    assert ua.raw_stop_reason == "mystery_stop" && ua.problem == "Unhandled stop reason: mystery_stop"
+    // E-151 / G33: ARN region overrides AWS_REGION; AWS_BEDROCK_SKIP_AUTH signs with dummy creds.
+    provide { std.sys.Clock.Fixed } {
+        let req_arn = build_request([("amazon-bedrock", "ak|sk||us-east-1"), ("env:AWS_REGION", "us-west-2")], app_prof.clone(), "sys", [], [], bloodpie.ai.Options {}, false, "20261229T000000Z", "20261229")?
+        assert req_arn.url.contains("bedrock-runtime.eu-central-1.amazonaws.com") && (req_arn.headers.get("authorization") ?? "").contains("/eu-central-1/bedrock/")
+        let skip_model = bloodpie.ai.Model { id: "amazon.nova-pro", name: "Nova", provider: "amazon-bedrock", api: .BedrockConverseStream }
+        let req_skip = build_request([("env:AWS_BEDROCK_SKIP_AUTH", "1"), ("env:AWS_REGION", "ap-southeast-1")], skip_model, "sys", [], [], bloodpie.ai.Options {}, false, "20261229T000000Z", "20261229")?
+        assert req_skip.url.contains("bedrock-runtime.ap-southeast-1.amazonaws.com") && (req_skip.headers.get("authorization") ?? "").contains("Credential=dummy-access-key/")
+    }
+    // B-116 / B-53: strict-tool rejection detection and single non-strict retry (Anthropic + Bedrock).
+    assert strict_tool_rejection_reason("The compiled grammar is too large") == "strict_tool_limits_exceeded"
+    assert strict_tool_rejection_reason("tools.x: property 'nullable' is not supported, because it is not a JSON Schema keyword.") == "strict_tool_schema_unsupported"
+    assert strict_tool_rejection_reason("unrelated error").is_empty()
+    let strict_tool = bloodpie.ai.ToolDecl { name: "read", description: "r", parameters_json: "{\"type\":\"object\",\"properties\":{\"p\":{\"type\":\"string\"}},\"required\":[\"p\"]}", strict_prefer: true }
+    let anth = bloodpie.ai.Model { id: "claude-sonnet-4-5", name: "S", provider: "anthropic", api: .AnthropicMessages, base_url: "https://api.anthropic.com" }
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, bloodpie.ai.NoDeltas, std.sys.MemFs, std.sys.Process.Test } {
+        http.ClientStubCtrl.on_post("/v1/messages", 400, "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Too many strict tools (25 > 20)\"}}")
+        let err = match try http_complete([("anthropic", "sk-test")], anth, "sys", [], [strict_tool.clone()], bloodpie.ai.Options {}, 0) {
+            .Ok(_) => "",
+            .Err(e) => e.message.clone(),
+        }
+        assert err.contains("Too many strict tools")
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 2
+        if sent[0].body is .Json { data: b0 } { assert b0.contains("\"strict\":true") } else { assert false }
+        if sent[1].body is .Json { data: b1 } { assert !b1.contains("\"strict\":true") } else { assert false }
+    }
+    // B-53: Bedrock ValidationException strict-tool limit retries once non-strict.
+    let bed_strict = bloodpie.ai.Model { id: "us.anthropic.claude-sonnet-4-5", name: "Claude", provider: "amazon-bedrock", api: .BedrockConverseStream, base_url: "https://bedrock-runtime.us-east-1.amazonaws.com", compat: "{\"supportsStrictMode\":true}" }
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, bloodpie.ai.NoDeltas, std.sys.MemFs, std.sys.Process.Test } {
+        http.ClientStubCtrl.on_post("/model/us.anthropic.claude-sonnet-4-5/converse", 400, "{\"__type\":\"ValidationException\",\"message\":\"The compiled grammar is too large\"}")
+        let berr2 = match try http_complete([("amazon-bedrock", "ak|sk||us-east-1")], bed_strict, "sys", [], [strict_tool], bloodpie.ai.Options {}, 0) {
+            .Ok(_) => "",
+            .Err(e) => e.message.clone(),
+        }
+        assert berr2.contains("Validation error:") && berr2.contains("The compiled grammar is too large")
+        let bsent = http.ClientStubCtrl.requests()
+        assert bsent.len() == 2
+        if bsent[0].body is .Json { data: b0 } { assert b0.contains("\"strict\":true") } else { assert false }
+        if bsent[1].body is .Json { data: b1 } { assert !b1.contains("\"strict\":true") } else { assert false }
+    }
+    // A-123: Google promptFeedback blockReason and safetyRatings (buffered and streamed).
+    let pf_body = "{\"promptFeedback\":{\"blockReason\":\"SAFETY\",\"blockReasonMessage\":\"Blocked by policy\",\"safetyRatings\":[{\"category\":\"HARM_CATEGORY_DANGEROUS_CONTENT\",\"probability\":\"HIGH\"}]}}"
+    let pg = parse_google_response(std.bytes.of_str(pf_body.clone()), "Google")?
+    assert pg.stop is .Error && pg.error_message == "Google prompt blocked: SAFETY. Blocked by policy. Safety rating: HARM_CATEGORY_DANGEROUS_CONTENT (HIGH)"
+    let ga = SseAcc {}
+    let _g1 = sse_google_event(mut ga, pf_body, "Google Vertex")
+    assert ga.done && ga.problem == "Google Vertex prompt blocked: SAFETY. Blocked by policy. Safety rating: HARM_CATEGORY_DANGEROUS_CONTENT (HIGH)"
+    // D-8 / D-120 / D-161: credential-scoped env works in request_keys even without a literal `key`.
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        std.sys.Fs.make_dir_all("/agent")?
+        bloodpie.signin.save_key("/agent", "amazon-bedrock", [("AWS_ACCESS_KEY_ID", "ak-scoped"), ("AWS_SECRET_ACCESS_KEY", "sk-scoped"), ("AWS_REGION", "eu-west-2")])?
+        let bm = bloodpie.ai.Model { id: "amazon.nova-pro", name: "Nova", provider: "amazon-bedrock", api: .BedrockConverseStream }
+        let rk = request_keys([], "/agent", bm, bloodpie.ai.Options {})?
+        assert raw_key(rk.clone(), "amazon-bedrock") == "ak-scoped|sk-scoped||eu-west-2" && fact(rk, "AWS_REGION") == "eu-west-2"
     }
 }
