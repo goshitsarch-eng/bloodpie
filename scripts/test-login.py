@@ -50,6 +50,8 @@ def run(binary, home, provider):
     auth = root / "auth.json"
     other = {"opaque": {"keep": [1, "two"]}, "version": 1}
     auth.write_text(json.dumps(other, indent=2) + "\n")
+    # C-96 (Pi #auth-storage): rewriting an existing auth.json preserves its mode.
+    initial_auth_mode = auth.stat().st_mode & 0o777
     catalog = {"models": [{"id": "local-test", "name": "Local", "provider": "fixture",
                            "api": "anthropic-messages", "base_url": f"http://127.0.0.1:{provider.server_port}"}]}
     (root / "catalog.json").write_text(json.dumps(catalog))
@@ -90,7 +92,7 @@ def run(binary, home, provider):
         expect(b"Pasted")
         os.write(master, b"\r")
         expect(b"Saved anthropic")
-        assert auth.stat().st_mode & 0o777 == 0o600
+        assert (auth.stat().st_mode & 0o777) == (initial_auth_mode | 0o600)
         saved = json.loads(auth.read_text())
         assert saved["anthropic"]["key"] == KEY and saved["opaque"] == other["opaque"]
         os.write(master, b"/login openai\r")

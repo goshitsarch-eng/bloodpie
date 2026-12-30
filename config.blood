@@ -922,6 +922,30 @@ pub fn valid_api_key(key: str) -> bool {
     true
 }
 
+/// Permission bits to apply when rewriting an existing credential file: keep
+/// administrator-managed bits intact while ensuring owner rw (`0600`). When
+/// the file does not exist or the filesystem tracks no mode bits (`0`), use
+/// `0600` (C-96).
+pub fn preserved_file_mode(existing_mode: u16) -> u32 {
+    let perms = existing_mode.to_u32() & 511
+    if perms == 0 { 384 } else { perms | 384 }
+}
+
+/// Atomically rewrite a credential file preserving its existing permission
+/// bits (at least `0600`, C-96).
+pub fn write_private_preserving_mode(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path.clone()))
+    let mode: u32 = match st {
+        .Some(s) => preserved_file_mode(s.mode),
+        .None => 384,
+    }
+    let file = std.sys.AtomicFile.create(path, mode)?
+    match try std.sys.AtomicFile.write_all(file, std.bytes.of_str(text).view_of()) {
+        .Err(e) => { std.sys.AtomicFile.abort(move file); fail e },
+        .Ok(_) => std.sys.AtomicFile.commit(move file)?,
+    }
+}
+
 /// Stage credentials and transcripts with owner-only permissions (0600).
 pub fn write_private(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let file = std.sys.AtomicFile.create(path, 384)?
@@ -935,12 +959,15 @@ pub fn write_private(path: str, text: str) needs { std.sys.Fs } fails { std.sys.
 // and retain opaque fields belonging to other providers.
 fn edit_auth(root: str, provider: str, replacement: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     let path = "$root/auth.json"
+    // Resolve symlinks so aliases of auth.json share one lock and rewrite the
+    // target instead of replacing the symlink (B-33, Pi #11655).
+    let real_path = std.sys.Fs.resolve(path.clone()) catch { std.sys.IoError { .. } => path.clone() }
     // Lock a stable sibling: atomic replacement changes the data inode.
-    let guard = std.sys.Fs.open("$path.lock", .ReadWriteCreateNoFollow)?
+    let guard = std.sys.Fs.open("$real_path.lock", .ReadWriteCreateNoFollow)?
     defer { let _ = try std.sys.Fs.close(move guard) }
     std.sys.Fs.lock(guard, .Exclusive)?
-    let invalid = std.sys.IoError { kind: .Invalid, path: path.clone() }
-    let existing = std.sys.Fs.read_text(path) catch {
+    let invalid = std.sys.IoError { kind: .Invalid, path: real_path.clone() }
+    let existing = std.sys.Fs.read_text(real_path.clone()) catch {
         std.sys.IoError { kind: .NotFound, .. } => "{}",
         std.Malformed { .. } => fail invalid,
         e => fail e,
@@ -970,7 +997,7 @@ fn edit_auth(root: str, provider: str, replacement: str) -> bool needs { std.sys
     if !replacement.is_empty() { parts.push(move replacement.clone()) }
     else if !found { return false }
     let next = "{${std.text.join(parts, ",")}}\n"
-    write_private(path, next)?
+    write_private_preserving_mode(real_path, next)?
     true
 }
 
@@ -1165,4 +1192,39 @@ test "a project's list cannot undo the command line's built-in switches" {
     assert disabled_builtins(all_off).contains("codemode") && disabled_builtins(all_off).contains("mcp")
     let one_on = bloodpie.cli.launch_settings(Settings { project_extensions: ["-builtin:mcp", "-builtin:codemode"] }, bloodpie.cli.parse_args(["-e", "builtin:mcp"]))
     assert !disabled_builtins(one_on.clone()).contains("mcp") && disabled_builtins(one_on).contains("codemode")
+}
+
+test "auth rewrite preserves mode bits (at least 0600) and resolves symlinks (C-96, B-33)" {
+    assert preserved_file_mode(0) == 384
+    assert preserved_file_mode(384) == 384
+    assert preserved_file_mode(416) == 416
+    assert preserved_file_mode(432) == 432
+    assert preserved_file_mode(256) == 384
+    assert preserved_file_mode(0o100640) == 416
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/real")?
+        std.sys.Fs.make_dir_all("/linkdir")?
+        std.sys.write_text("/real/auth.json", "{\"openai\":{\"type\":\"api_key\",\"key\":\"old\"}}")?
+        std.sys.Fs.symlink("/real/auth.json", "/linkdir/auth.json")?
+        upsert_auth_entry_in("/linkdir", "groq", "\"groq\":{\"type\":\"api_key\",\"key\":\"gsk-new\"}")?
+        assert std.sys.Fs.exists("/real/auth.json.lock")?
+        assert !(std.sys.Fs.exists("/linkdir/auth.json.lock")?)
+        let body = std.sys.Fs.read_text("/real/auth.json")?
+        assert body.contains("\"openai\"") && body.contains("\"groq\"")
+    }
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("bloodpie-auth-mode")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let auth = "$dir/auth.json"
+        std.sys.write_text(auth.clone(), "{\"openai\":{\"type\":\"api_key\",\"key\":\"old\"}}")?
+        let _ = std.sys.Process.run(std.sys.argv_command(["chmod", "0640", auth.clone()]))?
+        upsert_auth_entry_in(dir.clone(), "groq", "\"groq\":{\"type\":\"api_key\",\"key\":\"gsk\"}")?
+        let st640 = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(auth.clone()))?
+        assert (st640.mode.to_u32() & 511) == 416
+        let _ = std.sys.Process.run(std.sys.argv_command(["chmod", "0400", auth.clone()]))?
+        upsert_auth_entry_in(dir, "mistral", "\"mistral\":{\"type\":\"api_key\",\"key\":\"mk\"}")?
+        let st600 = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(auth))?
+        assert (st600.mode.to_u32() & 511) == 384
+    }
 }

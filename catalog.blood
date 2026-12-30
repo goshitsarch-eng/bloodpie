@@ -495,6 +495,34 @@ pub fn parse_openrouter_user_models(text: str) -> Vec<bloodpie.ai.Model> {
     out
 }
 
+/// HTTP status codes considered transient for idempotent management requests
+/// (Pi `management-http.ts`: 408, 425, 429, 500, 502, 503, 504).
+pub fn is_retryable_status(status: u16) -> bool {
+    status == 408 || status == 425 || status == 429 || status == 500 || status == 502 || status == 503 || status == 504
+}
+
+/// Executes an idempotent management HTTP request with up to `max_attempts`
+/// tries (default 3, matching Pi `fetchWithRetry` with `maxRetries: 2`).
+pub fn http_execute_with_retry(req: http.ClientRequest, max_attempts: u64 = 3) -> Result<http.ClientResponse, http.ClientError> needs { http.Client } {
+    let limit: u64 = if max_attempts == 0 { 1 } else { max_attempts }
+    loop (attempt: u64 = 0) {
+        match try http.Client.execute(req) {
+            .Ok(resp) => {
+                if attempt + 1 < limit && is_retryable_status(resp.status) {
+                    continue(attempt + 1)
+                }
+                break .Ok(resp)
+            },
+            .Err(e) => {
+                if attempt + 1 < limit {
+                    continue(attempt + 1)
+                }
+                break .Err(e)
+            },
+        }
+    }
+}
+
 /// Refresh the OpenRouter per-key catalog cache (best-effort; Pi refreshes
 /// interactively and serves print/RPC from the cache). True on success.
 pub fn openrouter_refresh(home: str) -> bool needs { std.sys.Env, std.sys.Fs, http.Client } {
@@ -503,7 +531,7 @@ pub fn openrouter_refresh(home: str) -> bool needs { std.sys.Env, std.sys.Fs, ht
     if key.is_empty() { return false }
     let req = http.ClientRequest.get("https://openrouter.ai/api/v1/models/user")
     let req = match try req.with_bearer(key.clone()) { .Ok(r2) => r2, .Err(_) => return false }
-    match try http.Client.execute(req) {
+    match http_execute_with_retry(req, 3) {
         .Ok(resp) => {
             if resp.status >= 400 { return false }
             let body = std.bytes.to_str(resp.body.clone()) catch { _ => "" }
@@ -804,12 +832,70 @@ priv fn remote_body_path(root: str, provider: str) -> str {
     "$root/catalog-cache/$provider.json"
 }
 
-priv fn load_remote_meta(root: str, provider: str) -> RemoteMeta needs { std.sys.Fs } {
-    let raw: Option<str> = try std.sys.Fs.read_text(remote_meta_path(root, provider))
+pub fn remote_overlay_meta_path(root: str) -> str {
+    "$root/catalog-remote.meta.json"
+}
+
+pub fn llama_cache_path(root: str) -> str {
+    "$root/catalog-cache/llama.cpp.json"
+}
+
+/// Whether a remote catalog timestamp is strictly newer than the bundled
+/// catalog's generation timestamp (Pi `remote-catalog-provider.ts:isNewer`).
+/// When `local_ms == 0`, the bundled catalog carries no generation timestamp
+/// and any remote overlay is allowed.
+pub fn remote_overlay_is_newer(remote_ms: u64, local_ms: u64) -> bool {
+    local_ms == 0 || (remote_ms > 0 && remote_ms > local_ms)
+}
+
+/// Extract an optional catalog generation timestamp (epoch ms) from a
+/// catalog JSON object (`generated_at_ms` integer or HTTP-date `generated_at` /
+/// `generatedAt`). Returns `0` when absent or unparseable.
+pub fn bundled_generated_ms_in(json: str) -> u64 {
+    if !json.trim().starts_with("{") { return 0 }
+    let found: Option<u64> = try {
+        let cur = std.json.Cursor.new(std.bytes.of_str(json).view_of())
+        let num = cur.opt_u64("generated_at_ms")? ?? 0
+        if num > 0 { return num }
+        let raw_date = cur.opt_str("generated_at")? ?? (cur.opt_str("generatedAt")? ?? "")
+        if raw_date.is_empty() { return 0 }
+        match http.parse_date(raw_date) {
+            .Some(ts) => (ts.ns / 1000000).to_u64(),
+            .None => 0,
+        }
+    }
+    found ?? 0
+}
+
+/// Generation timestamp of the first readable shipped `catalog.json`, or `0`.
+pub fn bundled_generated_ms(agent_root: str) -> u64 needs { std.sys.Fs } {
+    for path in catalog_paths(agent_root) {
+        let text: Option<str> = try std.sys.Fs.read_text(path)
+        if text is .Some(body) && !body.is_empty() {
+            return bundled_generated_ms_in(body)
+        }
+    }
+    0
+}
+
+priv fn response_last_modified_ms(resp: http.ClientResponse, body: str) -> u64 {
+    let hdr_ms: u64 = match resp.headers.get("last-modified") {
+        .Some(lm) => match http.parse_date(lm) { .Some(ts) => (ts.ns / 1000000).to_u64(), .None => 0 },
+        .None => 0,
+    }
+    if hdr_ms > 0 { hdr_ms } else { bundled_generated_ms_in(body) }
+}
+
+priv fn load_remote_meta_file(path: str) -> RemoteMeta needs { std.sys.Fs } {
+    let raw: Option<str> = try std.sys.Fs.read_text(path)
     match raw {
         .Some(text) => std.json.decode<RemoteMeta>(text) catch { std.json.Bad { .. } => RemoteMeta {} },
         .None => RemoteMeta {},
     }
+}
+
+priv fn load_remote_meta(root: str, provider: str) -> RemoteMeta needs { std.sys.Fs } {
+    load_remote_meta_file(remote_meta_path(root, provider))
 }
 
 priv fn save_remote_meta(root: str, provider: str, meta: RemoteMeta) needs { std.sys.Fs } {
@@ -817,14 +903,162 @@ priv fn save_remote_meta(root: str, provider: str, meta: RemoteMeta) needs { std
     let _w: Option<()> = try std.sys.write_text(remote_meta_path(root, provider), std.json.encode(meta))
 }
 
+/// Read the single-file remote catalog overlay (`catalog-remote.json`),
+/// refusing to apply it if `local_generated_ms` is newer (D-7).
+pub fn load_remote_overlay_file(root: str, local_generated_ms: u64) -> Vec<bloodpie.ai.Model> needs { std.sys.Fs } {
+    let cache = "$root/catalog-remote.json"
+    let raw: Option<str> = try std.sys.Fs.read_text(cache)
+    let .Some(text) = raw else { return [] }
+    if text.is_empty() { return [] }
+    let meta = load_remote_meta_file(remote_overlay_meta_path(root))
+    let effective_ms = if meta.last_modified_ms > 0 { meta.last_modified_ms } else { bundled_generated_ms_in(text.clone()) }
+    if !remote_overlay_is_newer(effective_ms, local_generated_ms) { return [] }
+    decode_catalog(text) catch { std.json.Bad { .. } => [] }
+}
+
+/// Persist the single-file remote catalog overlay unless it is older than the
+/// bundled catalog (`local_generated_ms`) or an already cached overlay (D-7).
+/// Returns true when the overlay was written.
+pub fn save_remote_overlay_if_newer(root: str, text: str, remote_ms: u64, etag: str, local_generated_ms: u64) -> bool needs { std.sys.Fs } {
+    if !remote_overlay_is_newer(remote_ms, local_generated_ms) { return false }
+    let prev = load_remote_meta_file(remote_overlay_meta_path(root.clone()))
+    if remote_ms > 0 && prev.last_modified_ms > 0 && remote_ms < prev.last_modified_ms { return false }
+    match try std.sys.Fs.make_dir_all(root.clone()) {
+        .Ok(_) => {},
+        .Err(_) => return false,
+    }
+    match try std.sys.write_text("$root/catalog-remote.json", text) {
+        .Ok(_) => {},
+        .Err(_) => return false,
+    }
+    match try std.sys.write_text(remote_overlay_meta_path(root), std.json.encode(RemoteMeta { etag: etag.clone(), last_modified_ms: remote_ms, checked_at_ms: 0 })) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn model_to_entry(m: bloodpie.ai.Model) -> Entry {
+    Entry {
+        id: m.id.clone(),
+        name: m.name.clone(),
+        provider: m.provider.clone(),
+        api: bloodpie.ai.api_name(m.api),
+        base_url: m.base_url.clone(),
+        context_window: m.context_window,
+        max_tokens: m.max_tokens,
+        reasoning: m.reasoning,
+        thinking_format: m.thinking_format.clone(),
+        no_eager_streaming: m.no_eager_streaming,
+        no_reasoning_replay: m.no_reasoning_replay,
+        allow_empty_signature: m.allow_empty_signature,
+        compat_image_input: m.compat_image_input.clone(),
+        image_optin: m.image_optin.clone(),
+        thinking_budget_field: m.thinking_budget_field.clone(),
+        tool_stream: m.tool_stream,
+        session_affinity: m.session_affinity.clone(),
+        strict_mode: m.strict_mode,
+        fallback_models: m.fallback_models.clone(),
+        max_request_bytes: m.max_request_bytes,
+        image_max_per_request: m.image_max_per_request,
+        image_max_per_message: m.image_max_per_message,
+        hdr_keys: m.hdr_keys.clone(),
+        hdr_vals: m.hdr_vals.clone(),
+        input_micro: m.cost.input_micro,
+        output_micro: m.cost.output_micro,
+        cache_read_micro: m.cost.cache_read_micro,
+        cache_write_micro: m.cost.cache_write_micro,
+        image_output_micro: m.cost.image_output_micro,
+        tier_above: m.cost.tier_above.clone(),
+        tier_in: m.cost.tier_in.clone(),
+        tier_out: m.cost.tier_out.clone(),
+        tier_cr: m.cost.tier_cr.clone(),
+        tier_cw: m.cost.tier_cw.clone(),
+        prompt_cache_short: m.prompt_cache_short,
+        prompt_cache_long: m.prompt_cache_long,
+        adaptive_thinking: m.adaptive_thinking,
+        effort_xhigh: m.effort_xhigh,
+        effort_max: m.effort_max,
+        temp_unsupported: m.temp_unsupported,
+        thinking_map_keys: m.thinking_map_keys.clone(),
+        thinking_map_vals: m.thinking_map_vals.clone(),
+        thinking_hidden: m.thinking_hidden.clone(),
+        sampling_params: m.sampling_params.clone(),
+        sampling_level_keys: m.sampling_level_keys.clone(),
+        sampling_level_vals: m.sampling_level_vals.clone(),
+        image_max_w: m.image_max_w,
+        image_max_h: m.image_max_h,
+        image_max_bytes: m.image_max_bytes,
+        rank: m.rank,
+        label: m.label.clone(),
+        input_images: m.input_images,
+        output_text: m.output_text,
+    }
+}
+
+/// Load the persisted llama.cpp router model catalog (C-199).
+pub fn load_llama_cache(root: str) -> Vec<bloodpie.ai.Model> needs { std.sys.Fs } {
+    load_file(llama_cache_path(root))
+}
+
+/// Persist the llama.cpp router model catalog so models remain listed before
+/// the first successful refresh and unloaded models retain thinking levels.
+pub fn save_llama_cache(root: str, models: Vec<bloodpie.ai.Model>) -> bool needs { std.sys.Fs } {
+    let entries: Vec<Entry> = []
+    for m in models { entries.push(move model_to_entry(m.clone())) }
+    match try std.sys.Fs.make_dir_all("$root/catalog-cache") {
+        .Ok(_) => {},
+        .Err(_) => return false,
+    }
+    match try std.sys.write_text(llama_cache_path(root), std.json.encode(entries)) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+/// Carry forward previously discovered thinking capabilities for unloaded
+/// llama.cpp models that currently report none (Pi docs/llama-cpp.md).
+pub fn merge_llama_thinking_from_cache(fresh: Vec<bloodpie.ai.Model>, cached: Vec<bloodpie.ai.Model>) -> Vec<bloodpie.ai.Model> {
+    let out: Vec<bloodpie.ai.Model> = []
+    for m in fresh {
+        let next = m.clone()
+        if !next.reasoning && next.thinking_map_keys.is_empty() {
+            for prev in cached {
+                if prev.id == next.id && (prev.reasoning || !prev.thinking_map_keys.is_empty()) {
+                    next.reasoning = prev.reasoning
+                    next.thinking_format = prev.thinking_format.clone()
+                    next.thinking_map_keys = prev.thinking_map_keys.clone()
+                    next.thinking_map_vals = prev.thinking_map_vals.clone()
+                    next.thinking_hidden = prev.thinking_hidden.clone()
+                    break
+                }
+            }
+        }
+        out.push(move next)
+    }
+    out
+}
+
+/// Return live llama.cpp router models (persisting them on success) or fall
+/// back to the last persisted catalog when offline or unreachable (C-199).
+pub fn llama_catalog_or_cache(root: str, server: str, api_key: str, allow_network: bool) -> Vec<bloodpie.ai.Model> needs { std.sys.Fs, http.Client } {
+    let cached = load_llama_cache(root.clone())
+    if !allow_network || server.is_empty() { return cached }
+    let live = bloodpie.llama.catalog_models(server, api_key)
+    if live.is_empty() { return cached }
+    let merged = merge_llama_thinking_from_cache(live, cached)
+    let _saved = save_llama_cache(root, merged.clone())
+    merged
+}
+
 /// Fetch one provider's remote catalog overlay with conditional requests
-/// (`If-None-Match`), a 4-hour freshness interval, and `Last-Modified`
-/// comparison against `local_generated_ms` (Pi `withRemoteCatalog`).
-/// Returns the overlay models (from fresh fetch or cached body when newer).
+/// (`If-None-Match`), a 4-hour freshness interval, 3-attempt bounded HTTP
+/// retry, and `Last-Modified` comparison against `local_generated_ms`
+/// (Pi `withRemoteCatalog`). Returns the overlay models (from fresh fetch or
+/// cached body when newer).
 pub fn refresh_provider_catalog(root: str, provider: str, base_url: str, now_ms: u64, allow_network: bool, force: bool = false, local_generated_ms: u64 = 0) -> Vec<bloodpie.ai.Model> needs { std.sys.Fs, http.Client } {
     let meta = load_remote_meta(root.clone(), provider.clone())
     let cached_models = load_file(remote_body_path(root.clone(), provider.clone()))
-    let newer_cached = local_generated_ms == 0 || (meta.last_modified_ms > 0 && meta.last_modified_ms > local_generated_ms)
+    let newer_cached = remote_overlay_is_newer(meta.last_modified_ms, local_generated_ms)
     let fallback: Vec<bloodpie.ai.Model> = if newer_cached { cached_models.clone() } else { [] }
     if !allow_network { return fallback }
     if !force && meta.checked_at_ms > 0 && meta.last_modified_ms > 0 && now_ms >= meta.checked_at_ms && now_ms - meta.checked_at_ms < REMOTE_CATALOG_REFRESH_INTERVAL_MS {
@@ -838,7 +1072,7 @@ pub fn refresh_provider_catalog(root: str, provider: str, base_url: str, now_ms:
     if !cached_models.is_empty() && !meta.etag.is_empty() {
         if (try req.clone().with_header("if-none-match", meta.etag.clone())) is .Ok(r_inm) { req = r_inm }
     }
-    match try http.Client.execute(req) {
+    match http_execute_with_retry(req, 3) {
         .Ok(resp) => {
             if resp.status == 304 && !cached_models.is_empty() {
                 save_remote_meta(root, provider, RemoteMeta { etag: meta.etag.clone(), last_modified_ms: meta.last_modified_ms, checked_at_ms: now_ms })
@@ -858,40 +1092,51 @@ pub fn refresh_provider_catalog(root: str, provider: str, base_url: str, now_ms:
                 .Err(_) => return fallback,
             }
             if text.is_empty() { return fallback }
-            let lm_ms: u64 = match resp.headers.get("last-modified") {
-                .Some(lm) => match http.parse_date(lm) { .Some(ts) => (ts.ns / 1000000).to_u64(), .None => 0 },
-                .None => 0,
-            }
+            let lm_ms = response_last_modified_ms(resp.clone(), text.clone())
             let etag = resp.headers.get("etag") ?? ""
             let parsed = decode_catalog(text.clone()) catch { std.json.Bad { .. } => return fallback }
+            // Never overwrite a newer bundled catalog or newer cached overlay with a stale response (D-7).
+            if !remote_overlay_is_newer(lm_ms, local_generated_ms) {
+                save_remote_meta(root, provider, RemoteMeta { etag: meta.etag.clone(), last_modified_ms: meta.last_modified_ms, checked_at_ms: now_ms })
+                return []
+            }
+            if lm_ms > 0 && meta.last_modified_ms > 0 && lm_ms < meta.last_modified_ms {
+                save_remote_meta(root, provider, RemoteMeta { etag: meta.etag.clone(), last_modified_ms: meta.last_modified_ms, checked_at_ms: now_ms })
+                return fallback
+            }
             let _dir: Option<()> = try std.sys.Fs.make_dir_all("$root/catalog-cache")
             let _w: Option<()> = try std.sys.write_text(remote_body_path(root.clone(), provider.clone()), text)
             save_remote_meta(root, provider, RemoteMeta { etag, last_modified_ms: lm_ms, checked_at_ms: now_ms })
-            if local_generated_ms == 0 || (lm_ms > 0 && lm_ms > local_generated_ms) { parsed } else { [] }
+            parsed
         },
         .Err(_) => fallback,
     }
 }
 
 /// Remote catalog overlay (Pi fetches live catalogs from pi.dev): skips all
-/// network calls when `offline` or `PI_OFFLINE=1`. Includes live llama.cpp
-/// router models when enabled. When `BLOODPIE_CATALOG_URL` is set, fetches
-/// that single-file overlay; otherwise serves cached overlays (refreshed via
+/// network calls when `offline` or `PI_OFFLINE=1`. Includes live or cached
+/// llama.cpp router models when configured. When `BLOODPIE_CATALOG_URL` is
+/// set, fetches that single-file overlay with retry and refuses stale
+/// overlays; otherwise serves cached overlays (refreshed via
 /// `refresh_provider_catalog`).
 pub fn remote_overlay(move base: Vec<bloodpie.ai.Model>, home: str, offline: bool = false) -> Vec<bloodpie.ai.Model> needs { std.sys.Env, std.sys.Fs, http.Client, std.sys.Stdio } {
-    let no_net = offline || (std.sys.Env.var("PI_OFFLINE") ?? "") == "1" || (std.sys.Env.var("PI_OFFLINE") ?? "") == "true"
+    let no_net = offline || bloodpie.cli.truthy(std.sys.Env.var_non_empty("BLOODPIE_OFFLINE") ?? std.sys.Env.var("PI_OFFLINE") ?? "")
+    let no_remote_http = no_net || (std.sys.Env.var("BLOODPIE_HTTP") ?? "") == "0"
+    let root = bloodpie.config.agent_dir("", home.clone())
     // llama.cpp dynamic catalog (Pi's llama provider): live router models
-    // join the catalog when a server is configured (skipped when offline).
-    let llama_server = if no_net || bloodpie.config.disabled_builtins(bloodpie.config.load_settings(home.clone())).contains("llama.cpp") { "".clone() } else { bloodpie.llama.configured_server(home.clone()) }
+    // persisted to catalog-cache/llama.cpp.json; cached models load offline.
+    // BLOODPIE_HTTP=0 only switches LLM turns to the echo provider, not local llama.cpp.
+    let llama_disabled = bloodpie.config.disabled_builtins(bloodpie.config.load_settings(home.clone())).contains("llama.cpp")
+    let llama_server = if llama_disabled { "" } else { bloodpie.llama.configured_server(home.clone()) }
     if !llama_server.is_empty() {
-        let lkey = bloodpie.config.auth_key(home.clone(), "llama.cpp")
-        for lm in bloodpie.llama.catalog_models(llama_server, lkey) { base.push(move lm.clone()) }
+        let lkey = if no_net { "" } else { bloodpie.config.auth_key(home.clone(), "llama.cpp") }
+        for lm in llama_catalog_or_cache(root, llama_server, lkey, !no_net) { base.push(move lm.clone()) }
     }
-    let root = bloodpie.config.agent_dir("", home)
+    let local_ms = bundled_generated_ms(root)
     let url = std.sys.Env.var("BLOODPIE_CATALOG_URL") ?? ""
     if url.is_empty() {
         let base_override = std.sys.Env.var("BLOODPIE_CATALOG_BASE_URL") ?? ""
-        let allow_net = !no_net && !base_override.is_empty()
+        let allow_net = !no_remote_http && !base_override.is_empty()
         let feed = if base_override.is_empty() { REMOTE_CATALOG_BASE_URL } else { base_override }
         let out = base
         let seen: Vec<str> = []
@@ -899,24 +1144,27 @@ pub fn remote_overlay(move base: Vec<bloodpie.ai.Model>, home: str, offline: boo
             if !seen.contains(m.provider) {
                 let prov = m.provider.clone()
                 seen.push(move prov.clone())
-                let overlay = refresh_provider_catalog(root, prov, feed, 0, allow_net)
+                let overlay = refresh_provider_catalog(root, prov, feed, 0, allow_net, false, local_ms)
                 if !overlay.is_empty() { out = merge(out, overlay) }
             }
         }
         return out
     }
-    let cache = "$root/catalog-remote.json"
-    if no_net { return merge(base, load_file(cache)) }
-    match try http.Client.execute(http.ClientRequest.get(url.clone())) {
+    if no_remote_http { return merge(base, load_remote_overlay_file(root, local_ms)) }
+    match http_execute_with_retry(http.ClientRequest.get(url.clone()), 3) {
         .Ok(resp) => {
             let text = resp.text() catch { _ => "" }
             if resp.status < 400 && !text.is_empty() {
-                let _w = try std.sys.write_text(cache, text.clone())
+                let lm_ms = response_last_modified_ms(resp.clone(), text.clone())
+                let etag = resp.headers.get("etag") ?? ""
+                if !save_remote_overlay_if_newer(root.clone(), text.clone(), lm_ms, etag, local_ms) {
+                    return merge(base, load_remote_overlay_file(root, local_ms))
+                }
                 return merge(base, try { decode_catalog(text)? } catch { _ => [] })
             }
-            merge(base, load_file(cache))
+            merge(base, load_remote_overlay_file(root, local_ms))
         },
-        .Err(_) => merge(base, load_file(cache)),
+        .Err(_) => merge(base, load_remote_overlay_file(root, local_ms)),
     }
 }
 
@@ -942,5 +1190,69 @@ test "per-provider remote catalog honours 4h interval, ETag 304 and offline" {
         let reval = refresh_provider_catalog("/agent", "openai", "https://pi.dev", 1000000 + REMOTE_CATALOG_REFRESH_INTERVAL_MS + 1, true)
         assert reval.len() == 1 && http.ClientStubCtrl.request_count() == 2
         assert http.ClientStubCtrl.requests()[1].headers.get("if-none-match") == .Some("\"v1\"")
+    }
+}
+
+test "stale remote catalog never overwrites newer bundled or cached catalog (D-7)" {
+    let newer_body = "[{\"id\":\"fresh-1\",\"name\":\"Fresh\",\"provider\":\"openai\",\"api\":\"openai-responses\",\"context_window\":128000}]"
+    let older_body = "[{\"id\":\"stale-1\",\"name\":\"Stale\",\"provider\":\"openai\",\"api\":\"openai-responses\",\"context_window\":128000}]"
+    assert remote_overlay_is_newer(200, 100) && !remote_overlay_is_newer(100, 200) && !remote_overlay_is_newer(100, 100)
+    assert !remote_overlay_is_newer(0, 100) && remote_overlay_is_newer(0, 0)
+    assert bundled_generated_ms_in("{\"generated_at_ms\":1700000000000,\"models\":[]}") == 1700000000000
+    assert bundled_generated_ms_in("{\"generated_at\":\"Wed, 21 Oct 2026 07:28:00 GMT\",\"models\":[]}") > 0
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        std.sys.Fs.make_dir_all("/agent")?
+        // Bundled timestamp newer than remote Last-Modified: remote is refused and cache stays untouched.
+        let old_hdrs = http.ClientHeaders.new()
+        old_hdrs.set("last-modified", "Wed, 21 Oct 2026 07:28:00 GMT")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(http.Method.Get, http.StubMatch.Any, 200, old_hdrs, std.bytes.of_str(older_body)))
+        let refused = refresh_provider_catalog("/agent", "openai", "https://pi.dev", 5000, true, true, 9999999999999)
+        assert refused.is_empty()
+        assert !(std.sys.Fs.exists(remote_body_path("/agent", "openai")) ?? false)
+        // Single-file overlay: newer persists, older is rejected and does not overwrite.
+        assert save_remote_overlay_if_newer("/agent", newer_body, 2000, "\"e2\"", 1000)
+        assert !save_remote_overlay_if_newer("/agent", older_body, 500, "\"e1\"", 1000)
+        assert !save_remote_overlay_if_newer("/agent", older_body, 1500, "\"e1\"", 1000)
+        let kept = load_remote_overlay_file("/agent", 1000)
+        assert kept.len() == 1 && kept[0].id == "fresh-1"
+        // After upgrading the bundled catalog past 2000, cached overlay is ignored.
+        assert load_remote_overlay_file("/agent", 3000).is_empty()
+    }
+}
+
+test "remote catalog HTTP retry stops at 3 attempts and skips non-retryable 404 (C-168)" {
+    assert is_retryable_status(408) && is_retryable_status(425) && is_retryable_status(429) && is_retryable_status(500) && is_retryable_status(502) && is_retryable_status(503) && is_retryable_status(504)
+    assert !is_retryable_status(400) && !is_retryable_status(401) && !is_retryable_status(403) && !is_retryable_status(404) && !is_retryable_status(501)
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Any, 503, "busy")
+        let r503 = http_execute_with_retry(http.ClientRequest.get("https://pi.dev/x"), 3)
+        assert r503 is .Ok(resp) && resp.status == 503 && http.ClientStubCtrl.request_count() == 3
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Any, 404, "missing")
+        let before = http.ClientStubCtrl.request_count()
+        let r404 = http_execute_with_retry(http.ClientRequest.get("https://pi.dev/y"), 3)
+        assert r404 is .Ok(resp2) && resp2.status == 404 && http.ClientStubCtrl.request_count() - before == 1
+    }
+}
+
+test "llama.cpp catalog cache persists models and retains unloaded thinking maps (C-199)" {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        std.sys.Fs.make_dir_all("/agent")?
+        let initial: Vec<bloodpie.ai.Model> = [
+            bloodpie.ai.Model { id: "qwen-local", name: "qwen-local", provider: "llama.cpp", api: .OpenaiCompletions, base_url: "http://127.0.0.1:9931/v1", context_window: 32768, max_tokens: 32768, reasoning: true, thinking_format: "chat-template", thinking_map_keys: ["low", "high"], thinking_map_vals: ["low", "high"], thinking_hidden: ["minimal", "medium", "xhigh", "max"] },
+        ]
+        assert save_llama_cache("/agent", initial)
+        // Offline or unreachable server falls back to the persisted cache.
+        let offline_models = llama_catalog_or_cache("/agent", "http://127.0.0.1:9931", "", false)
+        assert offline_models.len() == 1 && offline_models[0].id == "qwen-local" && offline_models[0].reasoning && offline_models[0].thinking_map_keys == ["low", "high"]
+        http.ClientStubCtrl.on_get("/models", 500, "down")
+        let down_models = llama_catalog_or_cache("/agent", "http://127.0.0.1:9931", "", true)
+        assert down_models.len() == 1 && down_models[0].id == "qwen-local"
+        // Unloaded live row without thinking metadata keeps cached thinking levels.
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/models", 200, "{\"data\":[{\"id\":\"qwen-local\",\"status\":{\"value\":\"unloaded\"}}]}")
+        http.ClientStubCtrl.on_get("/props", 200, "{\"models_autoload\":true}")
+        let refreshed = llama_catalog_or_cache("/agent", "http://127.0.0.1:9931", "", true)
+        assert refreshed.len() == 1 && refreshed[0].reasoning && refreshed[0].thinking_map_keys == ["low", "high"]
     }
 }

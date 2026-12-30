@@ -162,6 +162,13 @@ def build_openrouter():
         if tm:
             e["thinking_map_keys"], e["thinking_map_vals"], e["thinking_hidden"] = tm
         chat.append(e)
+    # Router aliases (catalog/providers/openrouter.ts ROUTER_MODELS)
+    if not any(e["id"] == "openrouter/fusion" for e in chat):
+        chat.append({"id": "openrouter/fusion", "name": "OpenRouter: Fusion", "provider": "openrouter",
+                     "api": "openai-completions", "base_url": "https://openrouter.ai/api/v1",
+                     "reasoning": True, "input_images": False, "context_window": 1000000, "max_tokens": 30000,
+                     "input_micro": 0, "output_micro": 0, "cache_read_micro": 0, "cache_write_micro": 0,
+                     "prompt_cache_short": 0, "prompt_cache_long": 0})
     seen = set()
     for m in image_listed:
         if m["id"] in seen: continue
@@ -346,12 +353,25 @@ for pid, (api, base, md_id) in sorted(providers.items()):
             _MD_EFFORT[(pid, mid)] = _effort
         _is_zai = pid in ("zai", "zai-coding-cn")
         _is_qwen_plan = pid.startswith("qwen-token-plan")
+        _is_xiaomi = pid == "xiaomi" or pid.startswith("xiaomi-token-plan")
+        _is_kimi_k3 = bool(re.match(r"^kimi-k3(\.\d+)?(-|$)", mid))
+        if pid in ("moonshotai", "moonshotai-cn") and _is_kimi_k3:
+            out[-1]["cache_write_micro"] = 0
+            out[-1]["thinking_format"] = "openai"
         if _is_zai:
             out[-1]["thinking_format"] = "zai"
             out[-1]["tool_stream"] = True
         if _is_qwen_plan:
             out[-1]["thinking_format"] = "qwen"
-        _want_map = pid in ("baseten", "fireworks", "minimax", "minimax-cn", "google", "google-vertex") or _is_zai or _is_qwen_plan or out[-1]["api"] == "google-generative-ai" or (pid == "opencode-go" and mid == "deepseek-v4.1-flash") or \
+        if _is_xiaomi:
+            out[-1]["thinking_format"] = "deepseek"
+            if out[-1]["reasoning"]:
+                out[-1]["thinking_map_keys"] = ["off", "high"]
+                out[-1]["thinking_map_vals"] = ["off", "high"]
+                out[-1]["thinking_hidden"] = ["minimal", "low", "medium", "xhigh", "max"]
+        if pid == "baseten" and mid == "zai-org/GLM-5.2":
+            out[-1]["input_images"] = False
+        _want_map = pid in ("baseten", "fireworks", "minimax", "minimax-cn", "google", "google-vertex", "mistral") or _is_zai or _is_qwen_plan or out[-1]["api"] == "google-generative-ai" or (pid == "opencode-go" and mid == "deepseek-v4.1-flash") or \
             (pid == "amazon-bedrock" and any(f in mid for f in ("moonshotai.kimi-k3", "zai.glm-5.3"))) or \
             (pid == "kimi-coding" and ("k3" in mid))
         if _want_map:
@@ -361,6 +381,13 @@ for pid, (api, base, md_id) in sorted(providers.items()):
                 # restores off even without a "none" effort value.
                 if _is_qwen_plan and "off" in _tm[2] and ((caps.get("reasoning") or {}).get("toggle")):
                     _tm[2].remove("off")
+                if pid == "kimi-coding":
+                    _keys, _vals, _hidden = list(_tm[0]), list(_tm[1]), list(_tm[2])
+                    if "off" in _keys:
+                        _oi = _keys.index("off"); _keys.pop(_oi); _vals.pop(_oi)
+                    if "off" not in _hidden:
+                        _hidden.append("off")
+                    _tm = (_keys, _vals, _hidden)
                 out[-1]["thinking_map_keys"], out[-1]["thinking_map_vals"], out[-1]["thinking_hidden"] = _tm
             elif pid in ("google", "google-vertex") and ("gemma-4" in mid or "gemma4" in mid):
                 out[-1]["thinking_map_keys"] = ["minimal", "high"]
@@ -444,6 +471,12 @@ _CLF_SOURCES = [
     ("opencode", "opencode", "systemone", "https://opencode.ai/zen/v1"),
     ("opencode-go", "opencode-go", "systemone", "https://opencode.ai/zen/go/v1"),
 ]
+_CLEF_MAX_IMAGES = {
+    "@cf/cloudflare/clef-2": 32,
+    "@cf/cloudflare/clef": 4,
+    "@cf/cloudflare/clef-flash": 4,
+    "@cf/cloudflare/clef-omni": 4,
+}
 for pid, src_id, proto, base in _CLF_SOURCES:
     for mid, m in _md_decisions(src_id, proto):
         if pid == "cloudflare-workers-ai" and not mid.startswith("@cf/cloudflare/clef"): continue
@@ -452,10 +485,15 @@ for pid, src_id, proto, base in _CLF_SOURCES:
         if mid == "@cf/cloudflare/clef-omni": ctx = 64000
         e = _clf(mid, m.get("name") or mid, pid, SYS1_CF if pid == "cloudflare-workers-ai" else SYS1, base, ctx, ci, co)
         e["input_images"] = any(str(x).startswith("image") for x in ((m.get("modalities") or {}).get("input") or []))
+        if pid == "cloudflare-workers-ai" and mid in _CLEF_MAX_IMAGES:
+            e["image_max_per_request"] = _CLEF_MAX_IMAGES[mid]
         classifiers.append(e)
-# cloudflare inline Jev models
+# cloudflare inline Jev models (catalog/providers/cloudflare-workers-ai.ts)
 for mid, name in [("typesafe/jev", "Jev"), ("typesafe/jev-1.14.0", "Jev 1.14")]:
-    _cj = _clf(mid, name, "cloudflare-workers-ai", SYS1_CF, "", 64000); _cj["input_images"] = True; classifiers.append(_cj)
+    _cj = _clf(mid, name, "cloudflare-workers-ai", SYS1_CF, "", 32000, 0.042)
+    _cj["input_images"] = True
+    _cj["compat_image_input"] = "assets"
+    classifiers.append(_cj)
 # openai + copilot Decisions models (Pi inline; costs from Pi OPENAI_DECISIONS_COST family table where known)
 # --- Image models: OpenRouter (Pi's built-in image source) from models.dev ---
 images = list(OR_IMAGES)
@@ -643,7 +681,9 @@ def _sends_native_effort(e):
         return False  # DeepSeek compat rules set the deepseek format first
     if fmt and fmt != "openai":
         return False
-    if e["provider"] in _NO_EFFORT_PROVIDERS or e["provider"].startswith("moonshotai"):
+    if e["provider"] in _NO_EFFORT_PROVIDERS:
+        return False
+    if e["provider"].startswith("moonshotai") and not re.match(r"^kimi-k3(\.\d+)?(-|$)", e["id"]):
         return False
     if e["provider"] in ("deepseek",):  # detected deepseek format
         return False
@@ -700,9 +740,11 @@ for e in out:
                 _merge_thinking(e, {"minimal": None, "low": "low", "medium": None, "high": "high", "max": "max"})
             else:
                 _merge_thinking(e, {"minimal": None, "low": None, "medium": None, "high": "high", "max": "max"})
-    # Kimi family (Moonshot hosts)
-    if pid in ("moonshotai", "moonshotai-cn", "kimi-coding") and api == "openai-completions":
+    # Kimi family (Moonshot hosts + kimi-coding)
+    if pid in ("moonshotai", "moonshotai-cn") and api == "openai-completions":
         e["thinking_format"] = "openai" if re.match(r"^kimi-k3(\.\d+)?(-|$)", mid) else "deepseek"
+    elif pid == "kimi-coding" and api == "openai-completions":
+        e["thinking_format"] = "openai" if re.match(r"^(kimi-)?k3(\.\d+)?(-|$)", mid) else "deepseek"
 # Input limits (provider finalize withInputLimits)
 _LIMITS = {"anthropic": (32 * 1024 * 1024, None, 0), "google": (20 * 1024 * 1024, 3600, 0),
            "google-ai-ultra": (100 * 1024 * 1024, 3600, 0), "openai": (512 * 1024 * 1024, 1500, 0),
