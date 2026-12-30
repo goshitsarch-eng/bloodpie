@@ -1,0 +1,906 @@
+/// Isolated eval harness, documentation variants, multi-step runner, and rich
+/// per-run telemetry (Pi `packages/evals/src/harness.ts`).
+namespace bloodpie.eval
+
+/// Sandbox UID/GID pair for unprivileged tool execution (EV-10, EV-25).
+@derive(Copy, std.Eq, std.Show)
+pub struct SandboxIdentity {
+    uid: u64,
+    gid: u64,
+}
+
+priv fn resolve_sandbox_identity(uid_raw: str, gid_raw: str) -> Result<Option<SandboxIdentity>, str> {
+    let u = uid_raw.trim().clone()
+    let g = gid_raw.trim().clone()
+    if u.is_empty() && g.is_empty() { return .Ok(.None) }
+    if u.is_empty() || g.is_empty() {
+        return .Err("Set both PI_EVAL_SANDBOX_UID and PI_EVAL_SANDBOX_GID, or neither.")
+    }
+    let uid = match parse_positive_int(u, "PI_EVAL_SANDBOX_UID") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let gid = match parse_positive_int(g, "PI_EVAL_SANDBOX_GID") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    .Ok(.Some(SandboxIdentity { uid, gid }))
+}
+
+/// Documentation evals require container isolation and a valid variant (EV-25).
+priv fn require_container_sandbox(
+    env_container: str,
+    uid_raw: str,
+    gid_raw: str,
+    variant_raw: str,
+) -> Result<(DocumentationVariant, SandboxIdentity), str> {
+    if env_container.trim() != "1" {
+        return .Err("Documentation evals must run in the isolated container sandbox.")
+    }
+    let id = match resolve_sandbox_identity(uid_raw, gid_raw) {
+        .Ok(.Some(s)) => s,
+        .Ok(.None) => return .Err("Documentation evals must run in the isolated container sandbox."),
+        .Err(e) => return .Err(e.clone()),
+    }
+    let .Some(variant) = parse_variant_name(variant_raw.trim().clone()) else {
+        return .Err("PI_EVAL_VARIANT must be \"without_docs\" or \"with_docs\".")
+    }
+    .Ok((variant, id))
+}
+
+/// Documentation evals expose only file inspection/edit tools (no shell/web, EV-25).
+priv fn documentation_eval_tools() -> Vec<str> {
+    ["read", "write", "edit", "grep", "find", "ls"]
+}
+
+/// Strip the `<docs>...</docs>` routing section from a system prompt (EV-7).
+/// Preserves `<rules>` and checks that `<cwd>` follows `<docs>`.
+priv fn exclude_documentation_section(default_prompt: str) -> Result<str, str> {
+    let start_marker = "\n<docs>\n"
+    let end_marker = "\n</docs>"
+    let start = default_prompt.find(start_marker) ?? std.u64.MAX
+    if start == std.u64.MAX {
+        return .Err("Default system prompt has no documentation section.")
+    }
+    let end = default_prompt.find_from(end_marker, start) ?? std.u64.MAX
+    if end == std.u64.MAX {
+        return .Err("Default system prompt has no complete documentation section.")
+    }
+    let cwd_marker = "\n<cwd>\n"
+    let cwd_at = default_prompt.rfind(cwd_marker) ?? std.u64.MAX
+    if cwd_at == std.u64.MAX || cwd_at < end {
+        return .Err("Default system prompt has no working-directory section.")
+    }
+    // Collapse the blank line left between adjacent `<tag>...</tag>` blocks.
+    let head = if start > 0 && default_prompt.byte(start - 1) == 10 {
+        default_prompt[0..start - 1].clone()
+    } else {
+        default_prompt[0..start].clone()
+    }
+    let tail = default_prompt[end + end_marker.len()..default_prompt.len()].clone()
+    .Ok("$head$tail")
+}
+
+/// Verify the rendered system prompt matches its documentation variant (EV-7).
+priv fn verify_system_prompt(system_prompt: str, variant_label: str, expected_docs: Option<bool>) -> Result<str, str> {
+    let .Some(want_docs) = expected_docs else { return .Ok(system_prompt.clone()) }
+    if !system_prompt.contains("\n<rules>\n") && !system_prompt.starts_with("<rules>\n") {
+        return .Err("System prompt lost its rules in the $variant_label eval variant.")
+    }
+    let has_docs = system_prompt.contains("<docs>\nBloodpie documentation (read only")
+        || system_prompt.contains("<docs>\nPi documentation (read only")
+    if has_docs != want_docs {
+        return .Err("System prompt does not match the $variant_label eval variant.")
+    }
+    .Ok(system_prompt.clone())
+}
+
+// ---------------------------------------------------------------------------
+// EV-15: Per-run isolation (credentials, env overrides, workspace, extensions, cleanup)
+
+/// Extract ONLY the selected provider's credential from an `auth.json` document
+/// into an isolated in-memory JSON string (EV-15).
+priv fn jval_to_json(v: std.json.Value) -> str {
+    match v {
+        .Null => "null",
+        .Bool { value } => if value { "true" } else { "false" },
+        .Number { value } => value.text.clone(),
+        .Str { value } => "\"${eval_esc_str(value)}\"",
+        .List { items } => {
+            let parts: Vec<str> = []
+            let i: u64 = 0
+            while i < std.buf.len(items) {
+                parts.push(move jval_to_json(items.get(i).clone()))
+                i += 1
+            }
+            "[${std.text.join(parts, ",")}]"
+        },
+        .Object { keys, values } => {
+            let parts: Vec<str> = []
+            let i: u64 = 0
+            while i < std.buf.len(keys) {
+                parts.push(move "\"${eval_esc_str(keys.get(i))}\":${jval_to_json(values.get(i).clone())}")
+                i += 1
+            }
+            "{${std.text.join(parts, ",")}}"
+        },
+    }
+}
+
+priv fn extract_provider_credential(auth_json: str, provider: str) -> Result<str, str> {
+    let parsed = match try std.json.Value.parse(auth_json) {
+        .Ok(v) => v,
+        .Err(bad) => return .Err("Eval authentication file is invalid: ${bad.format()}"),
+    }
+    if !parsed.is_object() {
+        return .Err("Eval authentication file must be a JSON object.")
+    }
+    match jval_get(parsed, provider.clone()) {
+        .Some(entry) => .Ok("{\"${eval_esc_str(provider)}\":${jval_to_json(entry)}}"),
+        .None => .Err("Eval authentication file has no credential for provider $provider."),
+    }
+}
+
+/// Compute isolated environment overrides and a restore snapshot (EV-15):
+/// overrides `HOME`, `USERPROFILE`, `PI_CODING_AGENT_DIR`, `BLOODPIE_AGENT_DIR`,
+/// and scrubs all `PI_EVAL_*` keys.
+priv fn build_isolated_env(
+    existing: Vec<(str, str)>,
+    home: str,
+    agent_dir: str,
+) -> (Vec<(str, str)>, Vec<(str, str)>) {
+    let isolated: Vec<(str, str)> = []
+    for pair in existing {
+        if pair.0.starts_with("PI_EVAL_") { continue }
+        if pair.0 == "HOME" || pair.0 == "USERPROFILE" || pair.0 == "PI_CODING_AGENT_DIR" || pair.0 == "BLOODPIE_AGENT_DIR" { continue }
+        isolated.push(move pair.clone())
+    }
+    isolated.push(move ("HOME", home.clone()))
+    isolated.push(move ("USERPROFILE", home.clone()))
+    isolated.push(move ("PI_CODING_AGENT_DIR", agent_dir.clone()))
+    isolated.push(move ("BLOODPIE_AGENT_DIR", agent_dir.clone()))
+    (isolated, existing.clone())
+}
+
+/// Refuse any extension not declared inline by the eval case (EV-15).
+priv fn check_expected_extensions(loaded_paths: Vec<str>, expected_inline_names: Vec<str>) -> Result<(), str> {
+    let allowed: Set<str> = Set.new()
+    for name in expected_inline_names {
+        let _ = allowed.insert(move "<inline:$name>")
+    }
+    let unexpected: Vec<str> = []
+    for p in loaded_paths {
+        if !allowed.contains(p.clone()) {
+            unexpected.push(move p.clone())
+        }
+    }
+    if !unexpected.is_empty() {
+        return .Err("Isolated eval loaded unexpected extensions: ${std.text.join(unexpected, ", ")}")
+    }
+    .Ok(())
+}
+
+/// One fixture file seeded into the isolated workspace (EV-16).
+@derive(std.Eq, std.Show)
+pub struct WorkspaceFile {
+    path: str,
+    content: str,
+}
+
+/// Validate a relative workspace fixture path against traversal or absolute escapes.
+priv fn resolve_fixture_path(workspace: str, rel_path: str) -> Result<str, str> {
+    if rel_path.is_empty() || rel_path.starts_with("/") || rel_path.starts_with("\\") {
+        return .Err("Invalid workspace fixture path: $rel_path")
+    }
+    let norm = rel_path.replace("\\", "/")
+    let parts: Vec<str> = []
+    for seg in norm.split("/") {
+        if seg.is_empty() || seg == "." { continue }
+        if seg == ".." {
+            return .Err("Workspace fixture escapes the workspace: $rel_path")
+        }
+        parts.push(move seg.clone())
+    }
+    if parts.is_empty() {
+        return .Err("Invalid workspace fixture path: $rel_path")
+    }
+    .Ok("$workspace/${std.text.join(parts, "/")}")
+}
+
+/// Prepared isolated directories and scoped credential for one eval run (EV-15).
+@derive(std.Eq, std.Show)
+pub struct IsolatedRoot {
+    root: str,
+    workspace: str,
+    home: str,
+    agent_dir: str,
+    sessions_dir: str,
+    scoped_auth_json: str,
+}
+
+priv fn parent_of(path: str) -> str {
+    let slash = path.rfind("/") ?? std.u64.MAX
+    if slash == std.u64.MAX || slash == 0 { return "/" }
+    path[0..slash].clone()
+}
+
+/// Create isolated temp root, workspace, home, agent dir, sessions dir, seed
+/// validated workspace fixtures, and extract only the selected provider's
+/// credential into memory (EV-15, EV-16).
+priv fn prepare_isolated_root(
+    tmp_base: str,
+    run_id: str,
+    workspace_files: Vec<WorkspaceFile>,
+    selected_provider: str,
+    host_auth_json: str,
+    allow_missing_auth: bool = false,
+) -> Result<IsolatedRoot, str> needs { std.sys.Fs } {
+    let scoped_auth = if host_auth_json.trim().is_empty() {
+        if allow_missing_auth {
+            "{}"
+        } else {
+            return .Err("Eval model has no configured authentication for provider $selected_provider.")
+        }
+    } else {
+        match extract_provider_credential(host_auth_json, selected_provider) {
+            .Ok(s) => s,
+            .Err(e) => return .Err(e.clone()),
+        }
+    }
+
+    let root = "$tmp_base/bloodpie-eval-$run_id"
+    let workspace = "$root/workspace"
+    let home = "$root/home"
+    let agent_dir = "$home/.bloodpie/agent"
+    let sessions_dir = "$root/sessions"
+
+    for dir in [workspace.clone(), agent_dir.clone(), sessions_dir.clone()] {
+        match try std.sys.Fs.make_dir_all(dir.clone()) {
+            .Ok(_) => {},
+            .Err(io) => return .Err("Failed to create isolated directory $dir: ${std.text.show(io.kind)} (${io.path})"),
+        }
+    }
+
+    for wf in workspace_files {
+        let dest = match resolve_fixture_path(workspace, wf.path) {
+            .Ok(p) => p,
+            .Err(e) => return .Err(e.clone()),
+        }
+        let parent = parent_of(dest)
+        match try std.sys.Fs.make_dir_all(parent.clone()) {
+            .Ok(_) => {},
+            .Err(io) => return .Err("Failed to create fixture directory $parent: ${std.text.show(io.kind)} (${io.path})"),
+        }
+        match try std.sys.write_text(dest.clone(), wf.content.clone()) {
+            .Ok(_) => {},
+            .Err(io) => return .Err("Failed to write fixture $dest: ${std.text.show(io.kind)} (${io.path})"),
+        }
+    }
+
+    .Ok(IsolatedRoot { root, workspace, home, agent_dir, sessions_dir, scoped_auth_json: scoped_auth })
+}
+
+/// Remove the isolated root directory tree, reporting any failure explicitly (EV-15).
+priv fn cleanup_isolated_root(iso: IsolatedRoot) -> Result<(), str> needs { std.sys.Fs } {
+    match try std.sys.Fs.remove_tree(iso.root.clone()) {
+        .Ok(_) => .Ok(()),
+        .Err(io) => .Err("Failed to remove isolated eval directory ${iso.root}: ${std.text.show(io.kind)} (${io.path})"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// EV-16: Reusable eval harness data model
+
+/// One step in a multi-step eval input (EV-16).
+@derive(std.Eq, std.Show)
+pub enum EvalStep {
+    Prompt { content: str },
+    Reload,
+}
+
+/// Custom tool declaration injected by an eval case (EV-16).
+@derive(std.Eq, std.Show)
+pub struct CustomToolDef {
+    name: str,
+    description: str,
+    parameters_json: str,
+    prompt_snippet: str = "",
+}
+
+/// Inline extension specification declared by an eval case (EV-16).
+@derive(std.Eq, std.Show)
+pub struct InlineExtensionSpec {
+    name: str,
+    lua_source: str,
+    hidden: bool = false,
+}
+
+/// Declarative eval case specification (EV-16).
+@derive(std.Eq, std.Show)
+pub struct EvalCaseSpec {
+    eval_set: str,
+    case_id: str,
+    file: str,
+    steps: Vec<EvalStep>,
+    workspace_files: Vec<WorkspaceFile> = [],
+    tools: Vec<str> = [],
+    no_tools: bool = false,
+    custom_tools: Vec<CustomToolDef> = [],
+    inline_extensions: Vec<InlineExtensionSpec> = [],
+    transform_strip_docs: bool = false,
+    expected_docs: Option<bool> = .None,
+    extractor_kind: str = "response",
+}
+
+// ---------------------------------------------------------------------------
+// EV-17: Rich per-run telemetry record
+
+/// Full per-run telemetry record (EV-17, mirrors `harness.ts:192-225,392-414`).
+@derive(std.Eq, std.Show)
+pub struct RunTelemetry {
+    run_id: str,
+    provider: str,
+    model: str,
+    input_tokens: u64 = 0,
+    output_tokens: u64 = 0,
+    cache_read_tokens: u64 = 0,
+    cache_write_tokens: u64 = 0,
+    total_tokens: u64 = 0,
+    tool_calls: u64 = 0,
+    has_pricing: bool = false,
+    estimated_cost_micro: u64 = 0,
+    total_ms: f64 = 0.0,
+    system_prompt_sha256: str = "",
+    events: Vec<TranscriptEvent> = [],
+    session_jsonl: str = "",
+    errors: Vec<str> = [],
+}
+
+priv fn model_has_pricing(model: bloodpie.ai.Model) -> bool {
+    let c = model.cost
+    if c.input_micro > 0 || c.output_micro > 0 || c.cache_read_micro > 0 || c.cache_write_micro > 0 {
+        return true
+    }
+    for v in c.tier_in { if v > 0 { return true } }
+    for v in c.tier_out { if v > 0 { return true } }
+    for v in c.tier_cr { if v > 0 { return true } }
+    for v in c.tier_cw { if v > 0 { return true } }
+    false
+}
+
+priv fn to_transcript_events(messages: Vec<bloodpie.ai.Message>) -> Vec<TranscriptEvent> {
+    let events: Vec<TranscriptEvent> = []
+    for msg in messages {
+        match msg.role {
+            .User => {
+                events.push(move TranscriptEvent.UserMessage { content: bloodpie.ai.message_text(msg) })
+            },
+            .Assistant => {
+                let text = bloodpie.ai.message_text(msg.clone())
+                if !text.is_empty() {
+                    events.push(move TranscriptEvent.AssistantMessage { content: text })
+                }
+                for block in msg.content {
+                    match block {
+                        .ToolCall { id, name, arguments, .. } => {
+                            events.push(move TranscriptEvent.ToolCall {
+                                id: id.clone(),
+                                name: name.clone(),
+                                arguments_json: arguments.clone(),
+                            })
+                        },
+                        _ => {},
+                    }
+                }
+            },
+            .ToolResult => {
+                events.push(move TranscriptEvent.ToolResult {
+                    tool_call_id: msg.tool_call_id.clone(),
+                    name: msg.tool_name.clone(),
+                    content: bloodpie.ai.message_text(msg),
+                    is_error: msg.is_error,
+                })
+            },
+            .System => {},
+        }
+    }
+    events
+}
+
+priv fn build_telemetry(
+    run_id: str,
+    model: bloodpie.ai.Model,
+    messages: Vec<bloodpie.ai.Message>,
+    system_prompt: str,
+    total_ms: f64,
+    session_jsonl: str,
+    errors: Vec<str>,
+) -> RunTelemetry {
+    let in_tok: u64 = 0
+    let out_tok: u64 = 0
+    let cr_tok: u64 = 0
+    let cw_tok: u64 = 0
+    let tot_tok: u64 = 0
+    let calls: u64 = 0
+    let cost_micro: u64 = 0
+    let priced = model_has_pricing(model.clone())
+
+    for m in messages {
+        match m.role {
+            .Assistant => {
+                let u = m.usage
+                in_tok += u.input
+                out_tok += u.output
+                cr_tok += u.cache_read
+                cw_tok += u.cache_write
+                tot_tok += if u.total > 0 { u.total } else { u.input + u.output + u.cache_read + u.cache_write }
+                if priced { cost_micro += bloodpie.ai.usage_cost_micro(model, u) }
+                for b in m.content {
+                    if b is .ToolCall { .. } { calls += 1 }
+                }
+            },
+            _ => {},
+        }
+    }
+
+    let prompt_hash = bloodpie.providers.sha256_hex(std.bytes.of_str(system_prompt))
+    RunTelemetry {
+        run_id: run_id.clone(),
+        provider: model.provider.clone(),
+        model: model.id.clone(),
+        input_tokens: in_tok,
+        output_tokens: out_tok,
+        cache_read_tokens: cr_tok,
+        cache_write_tokens: cw_tok,
+        total_tokens: tot_tok,
+        tool_calls: calls,
+        has_pricing: priced,
+        estimated_cost_micro: cost_micro,
+        total_ms,
+        system_prompt_sha256: prompt_hash,
+        events: to_transcript_events(messages),
+        session_jsonl: session_jsonl.clone(),
+        errors: errors.clone(),
+    }
+}
+
+priv fn telemetry_to_metrics(t: RunTelemetry) -> EvalMetrics {
+    EvalMetrics {
+        input_tokens: .Some(t.input_tokens.to_f64()),
+        output_tokens: .Some(t.output_tokens.to_f64()),
+        cache_read_tokens: .Some(t.cache_read_tokens.to_f64()),
+        cache_write_tokens: .Some(t.cache_write_tokens.to_f64()),
+        total_tokens: .Some(t.total_tokens.to_f64()),
+        tool_calls: .Some(t.tool_calls.to_f64()),
+        total_ms: .Some(t.total_ms),
+        estimated_cost_usd: if t.has_pricing { .Some(t.estimated_cost_micro.to_f64() / 1000000.0) } else { .None },
+    }
+}
+
+priv fn transcript_event_to_json(ev: TranscriptEvent) -> str {
+    match ev {
+        .UserMessage { content } => "{\"type\":\"message\",\"role\":\"user\",\"content\":\"${eval_esc_str(content)}\"}",
+        .AssistantMessage { content } => "{\"type\":\"message\",\"role\":\"assistant\",\"content\":\"${eval_esc_str(content)}\"}",
+        .ToolCall { id, name, arguments_json } => "{\"type\":\"tool_call\",\"id\":\"${eval_esc_str(id)}\",\"name\":\"${eval_esc_str(name)}\",\"arguments\":${if arguments_json.trim().is_empty() { "{}" } else { arguments_json }}}",
+        .ToolResult { tool_call_id, name, content, is_error } => {
+            let err = if is_error { ",\"error\":{\"message\":\"${eval_esc_str(if content.is_empty() { "Tool failed" } else { content })}\"}" } else { "" }
+            "{\"type\":\"tool_result\",\"toolCallId\":\"${eval_esc_str(tool_call_id)}\",\"name\":\"${eval_esc_str(name)}\",\"content\":\"${eval_esc_str(content)}\"$err}"
+        },
+    }
+}
+
+priv fn telemetry_to_json(t: RunTelemetry) -> str {
+    let ev_jsons: Vec<str> = []
+    for ev in t.events { ev_jsons.push(move transcript_event_to_json(ev)) }
+    let err_jsons: Vec<str> = []
+    for e in t.errors { err_jsons.push(move "\"${eval_esc_str(e)}\"") }
+    let cost_field = if t.has_pricing { ",\"estimatedCostUsd\":${eval_fmt_fixed(t.estimated_cost_micro.to_f64() / 1000000.0, 6)}" } else { "" }
+    "{\"runId\":\"${eval_esc_str(t.run_id)}\",\"provider\":\"${eval_esc_str(t.provider)}\",\"model\":\"${eval_esc_str(t.model)}\",\"usage\":{\"inputTokens\":${t.input_tokens},\"outputTokens\":${t.output_tokens},\"cacheReadTokens\":${t.cache_read_tokens},\"cacheWriteTokens\":${t.cache_write_tokens},\"totalTokens\":${t.total_tokens},\"toolCalls\":${t.tool_calls}$cost_field},\"timings\":{\"totalMs\":${eval_fmt_fixed(t.total_ms, 1)}},\"systemPromptSha256\":\"${eval_esc_str(t.system_prompt_sha256)}\",\"events\":[${std.text.join(ev_jsons, ",")}],\"errors\":[${std.text.join(err_jsons, ",")}]}"
+}
+
+/// Output of running one isolated eval case through the harness (EV-16, EV-17).
+@derive(std.Eq, std.Show)
+pub struct CaseRunResult {
+    response: str = "",
+    extracted_json: str = "{}",
+    system_prompt: str = "",
+    telemetry: RunTelemetry,
+    reloads: u64 = 0,
+    error: str = "",
+}
+
+/// Run a multi-step eval case in an isolated root using caller-supplied prompt
+/// and reload hooks so both live agent runs and deterministic unit tests share
+/// the exact isolation, prompt verification, telemetry, and cleanup pipeline.
+priv fn run_case_with_driver(
+    spec: EvalCaseSpec,
+    model: bloodpie.ai.Model,
+    tmp_base: str,
+    run_id: str,
+    host_auth_json: str,
+    allow_missing_auth: bool,
+    loaded_extension_paths: Vec<str>,
+    base_system_prompt: str,
+    on_prompt: (str, IsolatedRoot, Vec<str>) -> Result<(str, Vec<bloodpie.ai.Message>), str>,
+    on_reload: (IsolatedRoot) -> Result<str, str>,
+) -> CaseRunResult needs { std.sys.Fs, std.sys.Clock } {
+    let started_ns = std.sys.Clock.wall().ns
+    let iso = match prepare_isolated_root(tmp_base, run_id, spec.workspace_files, model.provider, host_auth_json, allow_missing_auth) {
+        .Ok(r) => r,
+        .Err(e) => {
+            return CaseRunResult {
+                telemetry: RunTelemetry { run_id: run_id.clone(), provider: model.provider.clone(), model: model.id.clone(), errors: [e.clone()] },
+                error: e,
+            }
+        },
+    }
+
+    let expected_inline: Vec<str> = []
+    for ext in spec.inline_extensions { expected_inline.push(move ext.name.clone()) }
+    if spec.transform_strip_docs { expected_inline.push(move "eval-system-prompt-transform") }
+
+    let active_system = base_system_prompt.clone()
+    if spec.transform_strip_docs {
+        match exclude_documentation_section(active_system) {
+            .Ok(stripped) => { active_system = stripped },
+            .Err(e) => {
+                let cleanup_err = match cleanup_isolated_root(iso) { .Ok(_) => "", .Err(ce) => "; $ce" }
+                let full_err = "$e$cleanup_err"
+                return CaseRunResult {
+                    telemetry: RunTelemetry { run_id: run_id.clone(), provider: model.provider.clone(), model: model.id.clone(), errors: [full_err.clone()] },
+                    error: full_err,
+                }
+            },
+        }
+    }
+
+    let all_errors: Vec<str> = []
+    let all_messages: Vec<bloodpie.ai.Message> = []
+    let last_response = ""
+    let saw_prompt = false
+    let reloads: u64 = 0
+    let session_jsonl = ""
+
+    match check_expected_extensions(loaded_extension_paths, expected_inline) {
+        .Ok(_) => {},
+        .Err(e) => all_errors.push(move e),
+    }
+
+    let tools_allow: Vec<str> = if spec.no_tools {
+        ["__none__"]
+    } else if spec.tools.is_empty() {
+        documentation_eval_tools()
+    } else {
+        let combined = spec.tools.clone()
+        for ct in spec.custom_tools {
+            if !combined.contains(ct.name.clone()) { combined.push(move ct.name.clone()) }
+        }
+        combined
+    }
+
+    if all_errors.is_empty() {
+        for step in spec.steps {
+            match step {
+                .Reload => {
+                    match on_reload(iso) {
+                        .Ok(reloaded_prompt) => {
+                            reloads += 1
+                            if !reloaded_prompt.is_empty() {
+                                if spec.transform_strip_docs {
+                                    match exclude_documentation_section(reloaded_prompt) {
+                                        .Ok(stripped) => { active_system = stripped },
+                                        .Err(e) => { all_errors.push(move e); break },
+                                    }
+                                } else {
+                                    active_system = reloaded_prompt
+                                }
+                            }
+                        },
+                        .Err(e) => { all_errors.push(move e); break },
+                    }
+                },
+                .Prompt { content } => {
+                    saw_prompt = true
+                    match on_prompt(content, iso, tools_allow) {
+                        .Ok((resp, msgs)) => {
+                            last_response = resp
+                            for m in msgs { all_messages.push(move m.clone()) }
+                        },
+                        .Err(e) => { all_errors.push(move e); break },
+                    }
+                },
+            }
+        }
+        if all_errors.is_empty() && !saw_prompt {
+            all_errors.push(move "Eval input must include at least one prompt step.")
+        }
+    }
+
+    if all_errors.is_empty() {
+        match verify_system_prompt(active_system, spec.case_id, spec.expected_docs) {
+            .Ok(_) => {},
+            .Err(e) => all_errors.push(move e),
+        }
+    }
+
+    // Build session JSONL snapshot and persist under isolated sessions dir before cleanup.
+    let session_entries: Vec<bloodpie.session.Entry> = []
+    let ts_ms = (std.sys.Clock.wall().ns / 1000000).to_u64()
+    session_entries.push(move bloodpie.session.Entry.Header {
+        id: run_id.clone(),
+        cwd: iso.workspace.clone(),
+        timestamp: ts_ms,
+    })
+    let msg_i: u64 = 0
+    for m in all_messages {
+        let role_str = match m.role {
+            .User => "user",
+            .Assistant => "assistant",
+            .ToolResult => "toolResult",
+            .System => "system",
+        }
+        session_entries.push(move bloodpie.session.Entry.Message {
+            id: "$run_id-$msg_i",
+            parent: if msg_i == 0 { run_id.clone() } else { "$run_id-${msg_i - 1}" },
+            role: role_str,
+            text: bloodpie.ai.message_text(m.clone()),
+            timestamp: ts_ms,
+            input_tokens: m.usage.input,
+            output_tokens: m.usage.output,
+            cache_read: m.usage.cache_read,
+            cache_write: m.usage.cache_write,
+            model_key: "${model.provider}/${model.id}",
+            blocks: bloodpie.session.blocks_json(m.content),
+            tool_call_id: m.tool_call_id.clone(),
+            tool_name: m.tool_name.clone(),
+            is_error: m.is_error,
+        })
+        msg_i += 1
+    }
+    session_jsonl = bloodpie.session.to_jsonl(session_entries)
+    let session_file = "${iso.sessions_dir}/$run_id.jsonl"
+    match try std.sys.write_text(session_file, session_jsonl.clone()) {
+        .Ok(_) => {},
+        .Err(io) => all_errors.push(move "Failed to write session snapshot: ${std.text.show(io.kind)} (${io.path})"),
+    }
+
+    // Always clean up isolated root and surface any cleanup error.
+    match cleanup_isolated_root(iso) {
+        .Ok(_) => {},
+        .Err(ce) => all_errors.push(move ce),
+    }
+
+    let elapsed_ns = std.sys.Clock.wall().ns - started_ns
+    let elapsed_ms = if elapsed_ns > 0 { elapsed_ns.to_f64() / 1000000.0 } else { 0.0 }
+    let telemetry = build_telemetry(run_id, model, all_messages, active_system, elapsed_ms, session_jsonl, all_errors.clone())
+    let err_joined = std.text.join(all_errors, "; ")
+    CaseRunResult {
+        response: last_response.clone(),
+        extracted_json: "{\"response\":\"${eval_esc_str(last_response)}\"}",
+        system_prompt: active_system,
+        telemetry,
+        reloads,
+        error: err_joined,
+    }
+}
+
+/// Live-runtime entry point connecting `EvalCaseSpec` to Bloodpie's real agent
+/// loop, resource loader, extension loader, and MCP pool (EV-15, EV-16, EV-17).
+/// Supports multi-step `Prompt` and `Reload` sequences inside an isolated root
+/// with guaranteed cleanup and rich telemetry capture.
+priv fn run_isolated_agent_case(
+    spec: EvalCaseSpec,
+    model: bloodpie.ai.Model,
+    tmp_base: str,
+    run_id: str,
+    host_auth_json: str,
+    api_key: str,
+    allow_missing_auth: bool = false,
+) -> CaseRunResult needs { bloodpie.ai.Classifier, bloodpie.ai.ImageGen, bloodpie.ai.Transport, std.sys.Fs, std.sys.Env, std.sys.Process, http.Client, std.tasks.Tasks, bloodpie.ai.Deltas, std.sys.Stdio, std.sys.Clock } {
+    let started_ns = std.sys.Clock.wall().ns
+    let iso = match prepare_isolated_root(tmp_base, run_id, spec.workspace_files, model.provider, host_auth_json, allow_missing_auth) {
+        .Ok(r) => r,
+        .Err(e) => {
+            return CaseRunResult {
+                telemetry: RunTelemetry { run_id: run_id.clone(), provider: model.provider.clone(), model: model.id.clone(), errors: [e.clone()] },
+                error: e,
+            }
+        },
+    }
+
+    let tools_allow: Vec<str> = if spec.no_tools {
+        ["__none__"]
+    } else if spec.tools.is_empty() {
+        documentation_eval_tools()
+    } else {
+        let combined = spec.tools.clone()
+        for ct in spec.custom_tools {
+            if !combined.contains(ct.name.clone()) { combined.push(move ct.name.clone()) }
+        }
+        combined
+    }
+
+    let all_errors: Vec<str> = []
+    let all_messages: Vec<bloodpie.ai.Message> = []
+    let last_response = ""
+    let saw_prompt = false
+    let reloads: u64 = 0
+    let active_model = model.clone()
+    let settings = bloodpie.config.load_settings(iso.home.clone())
+    let exts = bloodpie.ext.load_extensions_in(iso.agent_dir.clone(), iso.home.clone(), iso.workspace.clone(), false)
+    let active_system = bloodpie.resources.load_prompt(bloodpie.resources.PromptQuery {
+        home: iso.home.clone(),
+        cwd: iso.workspace.clone(),
+        trusted: true,
+        tools: if spec.no_tools { [] } else { tools_allow.clone() },
+        model_id: active_model.id.clone(),
+        model_name: active_model.name.clone(),
+        provider: active_model.provider.clone(),
+    })
+
+    if spec.transform_strip_docs {
+        match exclude_documentation_section(active_system.clone()) {
+            .Ok(stripped) => { active_system = stripped },
+            .Err(e) => all_errors.push(move e),
+        }
+    }
+
+    let iso_home = iso.home.clone()
+    let iso_workspace = iso.workspace.clone()
+    let iso_agent_dir = iso.agent_dir.clone()
+    let models_path = bloodpie.modelsfile.path_in(iso_agent_dir.clone())
+    let session_path = "${iso.sessions_dir}/$run_id.jsonl"
+    let bash_shell = bloodpie.tools.shell_for_bash()
+    let empty_tools: Vec<str> = []
+    let prompt_tools = if spec.no_tools { empty_tools } else { tools_allow.clone() }
+    let base_models: Vec<bloodpie.ai.Model> = [model.clone()]
+
+    if all_errors.is_empty() {
+        for step in spec.steps {
+            match step {
+                .Reload => {
+                    reloads += 1
+                    settings = bloodpie.config.load_settings(iso_home)
+                    let reloaded_models = bloodpie.modelsfile.apply_chat(base_models, models_path)
+                    for rm in reloaded_models {
+                        if rm.provider == model.provider && rm.id == model.id { active_model = rm.clone() }
+                    }
+                    exts = bloodpie.ext.load_extensions_in(iso_agent_dir, iso_home, iso_workspace, false)
+                    let reloaded_prompt = bloodpie.resources.load_prompt(bloodpie.resources.PromptQuery {
+                        home: iso_home.clone(),
+                        cwd: iso_workspace.clone(),
+                        trusted: true,
+                        tools: prompt_tools.clone(),
+                        model_id: active_model.id.clone(),
+                        model_name: active_model.name.clone(),
+                        provider: active_model.provider.clone(),
+                    })
+                    if spec.transform_strip_docs {
+                        match exclude_documentation_section(reloaded_prompt) {
+                            .Ok(stripped) => { active_system = stripped },
+                            .Err(e) => { all_errors.push(move e); break },
+                        }
+                    } else {
+                        active_system = reloaded_prompt
+                    }
+                },
+                .Prompt { content } => {
+                    saw_prompt = true
+                    let pool = bloodpie.mcp.Pool.empty()
+                    let got_turn = false
+                    let turn_opt: Option<bloodpie.agent.Turn> = .None
+                    try {
+                        turn_opt = .Some(bloodpie.agent.run_hosted_traced(
+                            active_model,
+                            active_system,
+                            all_messages,
+                            content,
+                            .Off,
+                            iso_workspace,
+                            mut pool,
+                            api_key,
+                            exts,
+                            .None,
+                            .None,
+                            bash_shell,
+                            tools_allow,
+                            false,
+                            16384,
+                            20000,
+                            "one-at-a-time",
+                            "",
+                            false,
+                            .None,
+                            bloodpie.config.thinking_budgets(settings),
+                            true,
+                            [],
+                            "",
+                            run_id,
+                            session_path,
+                            iso_agent_dir,
+                        )?)
+                        got_turn = true
+                    } catch {
+                        bloodpie.ai.ProviderError { message } => {
+                            all_errors.push(move "Provider error: $message")
+                        },
+                        std.sys.IoError { kind, path } => {
+                            all_errors.push(move "IO error: ${std.text.show(kind)} ($path)")
+                        },
+                    }
+                    bloodpie.mcp.Pool.close(move pool)
+                    if got_turn {
+                        if turn_opt is .Some(turn) {
+                            last_response = bloodpie.ai.message_text(turn.reply.clone())
+                            if !turn.transcript.is_empty() {
+                                for m in turn.transcript { all_messages.push(move m.clone()) }
+                            } else {
+                                all_messages.push(move bloodpie.ai.Message { role: .User, content: [.Text { text: content.clone() }] })
+                                all_messages.push(move turn.reply)
+                            }
+                            if !turn.system_final.is_empty() { active_system = turn.system_final.clone() }
+                        }
+                    } else {
+                        break
+                    }
+                },
+            }
+        }
+        if all_errors.is_empty() && !saw_prompt {
+            all_errors.push(move "Eval input must include at least one prompt step.")
+        }
+    }
+
+    if all_errors.is_empty() {
+        match verify_system_prompt(active_system.clone(), spec.case_id, spec.expected_docs) {
+            .Ok(_) => {},
+            .Err(e) => all_errors.push(move e),
+        }
+    }
+
+    let ts_ms = (std.sys.Clock.wall().ns / 1000000).to_u64()
+    let entries: Vec<bloodpie.session.Entry> = [
+        bloodpie.session.Entry.Header { id: run_id.clone(), cwd: iso.workspace.clone(), timestamp: ts_ms },
+    ]
+    let msg_i: u64 = 0
+    for m in all_messages {
+        let role_str = match m.role {
+            .User => "user",
+            .Assistant => "assistant",
+            .ToolResult => "toolResult",
+            .System => "system",
+        }
+        entries.push(move bloodpie.session.Entry.Message {
+            id: "$run_id-$msg_i",
+            parent: if msg_i == 0 { run_id.clone() } else { "$run_id-${msg_i - 1}" },
+            role: role_str,
+            text: bloodpie.ai.message_text(m.clone()),
+            timestamp: ts_ms,
+            input_tokens: m.usage.input,
+            output_tokens: m.usage.output,
+            cache_read: m.usage.cache_read,
+            cache_write: m.usage.cache_write,
+            model_key: "${active_model.provider}/${active_model.id}",
+            blocks: bloodpie.session.blocks_json(m.content),
+            tool_call_id: m.tool_call_id.clone(),
+            tool_name: m.tool_name.clone(),
+            is_error: m.is_error,
+        })
+        msg_i += 1
+    }
+    let session_jsonl = bloodpie.session.to_jsonl(entries)
+    match try std.sys.write_text("${iso.sessions_dir}/$run_id.jsonl", session_jsonl.clone()) {
+        .Ok(_) => {},
+        .Err(io) => all_errors.push(move "Failed to write session snapshot: ${std.text.show(io.kind)} (${io.path})"),
+    }
+    match cleanup_isolated_root(iso) {
+        .Ok(_) => {},
+        .Err(ce) => all_errors.push(move ce),
+    }
+
+    let elapsed_ns = std.sys.Clock.wall().ns - started_ns
+    let elapsed_ms = if elapsed_ns > 0 { elapsed_ns.to_f64() / 1000000.0 } else { 0.0 }
+    let telemetry = build_telemetry(run_id, active_model, all_messages, active_system.clone(), elapsed_ms, session_jsonl, all_errors.clone())
+    CaseRunResult {
+        response: last_response.clone(),
+        extracted_json: "{\"response\":\"${eval_esc_str(last_response)}\"}",
+        system_prompt: active_system,
+        telemetry,
+        reloads,
+        error: std.text.join(all_errors, "; "),
+    }
+}

@@ -1,0 +1,686 @@
+/// Unit and contract tests for `bloodpie.eval` (EV-3, EV-5..EV-26).
+namespace bloodpie.eval
+
+priv fn test_eval_model(priced: bool = false) -> bloodpie.ai.Model {
+    let cost = if priced {
+        bloodpie.ai.ModelCost {
+            input_micro: 3000000,
+            output_micro: 15000000,
+            cache_read_micro: 300000,
+            cache_write_micro: 3750000,
+        }
+    } else {
+        bloodpie.ai.ModelCost {}
+    }
+    bloodpie.ai.Model {
+        id: "claude-sonnet-4",
+        name: "Claude Sonnet 4",
+        provider: "anthropic",
+        api: .AnthropicMessages,
+        cost,
+    }
+}
+
+priv fn test_sample_prompt_with_docs() -> str {
+    bloodpie.resources.build_prompt(bloodpie.resources.PromptParts {
+        tools: documentation_eval_tools(),
+        readme: "/usr/share/doc/bloodpie/README.md",
+        guide: "/usr/share/doc/bloodpie/GUIDE.md",
+        model_id: "claude-sonnet-4",
+        provider: "anthropic",
+        cwd: "/tmp/ws",
+    })
+}
+
+test "EV-3 strict model selection requires provider and model together and refuses silent fallback" {
+    // Missing both without --echo fails (no silent fallback to faux or settings default).
+    assert parse_eval_cli([], []) is .Err(_)
+    assert parse_eval_cli(["--runs-per-variant", "2"], []) is .Err(_)
+
+    // Setting only one env var fails.
+    assert parse_eval_cli([], [("PI_PROVIDER", "openai")]) is .Err(_)
+    assert parse_eval_cli([], [("PI_MODEL", "gpt-5")]) is .Err(_)
+
+    // Setting only one CLI flag fails even if env has the other.
+    assert parse_eval_cli(["--provider", "openai"], [("PI_MODEL", "gpt-5")]) is .Err(_)
+    assert parse_eval_cli(["--model=gpt-5"], [("PI_PROVIDER", "openai")]) is .Err(_)
+
+    // Valid pairs via flags, --name=value, or env.
+    let .Ok(o1) = parse_eval_cli(["--provider", "openai", "--model", "gpt-5"], []) else { assert false }
+    assert o1.provider == "openai" && o1.model == "gpt-5" && !o1.offline_echo && o1.runs_per_variant == 1
+
+    let .Ok(o2) = parse_eval_cli(["--provider=anthropic", "--model=claude-sonnet-4", "--runs-per-variant=3"], []) else { assert false }
+    assert o2.provider == "anthropic" && o2.model == "claude-sonnet-4" && o2.runs_per_variant == 3
+
+    let .Ok(o3) = parse_eval_cli([], [("PI_PROVIDER", "openai"), ("PI_MODEL", "o3"), ("PI_EVAL_RUNS_PER_VARIANT", "4")]) else { assert false }
+    assert o3.provider == "openai" && o3.model == "o3" && o3.runs_per_variant == 4
+
+    // Explicit --echo / --offline-echo allows faux fallback.
+    let .Ok(o4) = parse_eval_cli(["--echo"], []) else { assert false }
+    assert o4.provider == "faux" && o4.model == "faux-1" && o4.offline_echo
+    let .Ok(o5) = parse_eval_cli(["--offline-echo", "--json"], []) else { assert false }
+    assert o5.offline_echo && o5.as_json
+}
+
+test "EV-6 CLI parser accepts filters and doc files and rejects unknown flags or bad runs" {
+    let env: Vec<(str, str)> = [("PI_PROVIDER", "openai"), ("PI_MODEL", "gpt-5")]
+    let .Ok(o) = parse_eval_cli([
+        "evals/models.docs.eval.json",
+        "-t", "adds the model",
+        "--testNamePattern=extensions",
+        "--runs-per-variant", "2",
+    ], env.clone()) else { assert false }
+    assert o.requested_files.len() == 1
+    assert o.requested_files[0] == "evals/models.docs.eval.json"
+    assert o.name_patterns.len() == 2
+    assert o.runs_per_variant == 2
+
+    // Reject unknown flags, missing values, non-positive runs, non-doc eval files in docs mode.
+    assert parse_eval_cli(["--bogus"], env.clone()) is .Err(_)
+    assert parse_eval_cli(["--runs-per-variant", "0"], env.clone()) is .Err(_)
+    assert parse_eval_cli(["--runs-per-variant", "-1"], env.clone()) is .Err(_)
+    assert parse_eval_cli(["--runs-per-variant", "abc"], env.clone()) is .Err(_)
+    assert parse_eval_cli(["-t"], env.clone()) is .Err(_)
+    assert parse_eval_cli(["--testNamePattern="], env.clone()) is .Err(_)
+    assert parse_eval_cli(["--provider", "--model", "gpt-5"], []) is .Err(_)
+    assert parse_eval_cli(["evals/smoke.eval.ts"], env) is .Err(_)
+}
+
+test "EV-11 EV-12 discovery validates identities, filters, detects mismatch, and plans alternating arms" {
+    let raw: Vec<(str, str)> = [
+        ("evals/b.docs.eval.json", "Set B > case two"),
+        ("evals/a.docs.eval.json", "Set A > case one"),
+    ]
+    let .Ok(all) = discover_cases(raw.clone(), [], [], true) else { assert false }
+    assert all.len() == 2
+    assert all[0].file == "evals/a.docs.eval.json"
+
+    // Filter by file and name pattern.
+    let .Ok(filtered) = discover_cases(raw.clone(), ["evals/b.docs.eval.json"], ["TWO"], true) else { assert false }
+    assert filtered.len() == 1 && filtered[0].case_id == "case two"
+
+    // Reject invalid identity and duplicate identity.
+    assert discover_cases([("evals/a.docs.eval.json", "no separator")], [], [], true) is .Err(_)
+    assert discover_cases([("evals/a.docs.eval.json", "a > b > c")], [], [], true) is .Err(_)
+    assert discover_cases([
+        ("evals/a.docs.eval.json", "Set > Same"),
+        ("evals/b.docs.eval.json", "Set > Same"),
+    ], [], [], true) is .Err(_)
+
+    // Reject non-matching cohorts between variants.
+    assert compare_discovery_cohorts(all.clone(), filtered) is .Err(_)
+    assert compare_discovery_cohorts(all.clone(), all.clone()) is .Ok(_)
+
+    // Alternating arm order by run number.
+    let .Ok(plan) = create_task_plan(filtered, "openai/gpt-5", 3) else { assert false }
+    assert plan.len() == 6
+    assert plan[0].run_number == 1 && plan[0].variant == .WithoutDocs
+    assert plan[1].run_number == 1 && plan[1].variant == .WithDocs
+    assert plan[2].run_number == 2 && plan[2].variant == .WithDocs
+    assert plan[3].run_number == 2 && plan[3].variant == .WithoutDocs
+    assert plan[4].run_number == 3 && plan[4].variant == .WithoutDocs
+    assert plan[5].run_number == 3 && plan[5].variant == .WithDocs
+
+    assert create_task_plan(all, "just-model", 1) is .Err(_)
+    assert create_task_plan(all, "openai/gpt-5", 0) is .Err(_)
+}
+
+test "EV-7 EV-25 documentation variant prompt transform, verification, and sandbox guard" {
+    let with_docs = test_sample_prompt_with_docs()
+    assert verify_system_prompt(with_docs.clone(), "with_docs", .Some(true)) is .Ok(_)
+    assert verify_system_prompt(with_docs.clone(), "without_docs", .Some(false)) is .Err(_)
+
+    let .Ok(without_docs) = exclude_documentation_section(with_docs) else { assert false }
+    assert !without_docs.contains("<docs>")
+    assert without_docs.contains("<rules>")
+    assert without_docs.contains("<cwd>")
+    assert verify_system_prompt(without_docs, "without_docs", .Some(false)) is .Ok(_)
+    assert exclude_documentation_section("no docs here") is .Err(_)
+
+    // Sandbox guard requires container=1, valid UID/GID pair, and valid variant.
+    assert require_container_sandbox("0", "65532", "65532", "with_docs") is .Err(_)
+    assert require_container_sandbox("1", "65532", "", "with_docs") is .Err(_)
+    assert require_container_sandbox("1", "65532", "65532", "invalid") is .Err(_)
+    let .Ok(sb) = require_container_sandbox("1", "65532", "65532", "without_docs") else { assert false }
+    assert sb.0 == .WithoutDocs && sb.1.uid == 65532 && sb.1.gid == 65532
+
+    // Docs eval tool allow-list excludes bash and web tools.
+    let tools = documentation_eval_tools()
+    assert tools.len() == 6
+    assert !tools.contains("bash")
+    assert !tools.contains("web_search")
+}
+
+test "EV-15 isolation scopes credentials, scrubs env, blocks traversal and unexpected extensions, cleans up" {
+    // Credential scoping copies only selected provider.
+    let auth = "{\"openai\":{\"type\":\"api_key\",\"key\":\"oa-secret\"},\"anthropic\":{\"type\":\"api_key\",\"key\":\"an-secret\"}}"
+    let .Ok(scoped) = extract_provider_credential(auth, "openai") else { assert false }
+    assert scoped.contains("oa-secret")
+    assert !scoped.contains("an-secret")
+    assert extract_provider_credential(auth, "missing") is .Err(_)
+    assert extract_provider_credential("not json", "openai") is .Err(_)
+
+    // Env overrides set isolated dirs and scrub PI_EVAL_*.
+    let existing: Vec<(str, str)> = [
+        ("HOME", "/real/home"),
+        ("PI_EVAL_VARIANT", "with_docs"),
+        ("PI_EVAL_SANDBOX_UID", "65532"),
+        ("KEEP_ME", "yes"),
+    ]
+    let (iso_env, saved) = build_isolated_env(existing, "/tmp/iso/home", "/tmp/iso/home/.bloodpie/agent")
+    assert env_lookup(iso_env.clone(), "HOME") == "/tmp/iso/home"
+    assert env_lookup(iso_env.clone(), "USERPROFILE") == "/tmp/iso/home"
+    assert env_lookup(iso_env.clone(), "PI_CODING_AGENT_DIR") == "/tmp/iso/home/.bloodpie/agent"
+    assert env_lookup(iso_env.clone(), "BLOODPIE_AGENT_DIR") == "/tmp/iso/home/.bloodpie/agent"
+    assert env_lookup(iso_env.clone(), "PI_EVAL_VARIANT").is_empty()
+    assert env_lookup(iso_env, "KEEP_ME") == "yes"
+    assert env_lookup(saved, "HOME") == "/real/home"
+
+    // Unexpected extensions rejected.
+    assert check_expected_extensions(["<inline:eval-system-prompt-transform>"], ["eval-system-prompt-transform"]) is .Ok(_)
+    assert check_expected_extensions(["/real/home/.bloodpie/agent/extensions/sneaky.lua"], []) is .Err(_)
+
+    // Path-escape checks reject absolute paths and `..` traversal.
+    assert resolve_fixture_path("/ws", "/etc/passwd") is .Err(_)
+    assert resolve_fixture_path("/ws", "../escape.txt") is .Err(_)
+    assert resolve_fixture_path("/ws", "sub/../../escape.txt") is .Err(_)
+    assert resolve_fixture_path("/ws", "fixtures/acme.json") == .Ok("/ws/fixtures/acme.json")
+
+    provide { std.sys.MemFs } {
+        let .Ok(iso) = prepare_isolated_root(
+            "/tmp",
+            "run-1",
+            [WorkspaceFile { path: "fixtures/a.txt", content: "ok" }],
+            "openai",
+            auth,
+        ) else { assert false }
+        assert (std.sys.Fs.exists("${iso.workspace}/fixtures/a.txt") ?? false)
+        assert (std.sys.Fs.exists(iso.agent_dir.clone()) ?? false)
+        assert (std.sys.Fs.exists(iso.sessions_dir.clone()) ?? false)
+        assert !iso.scoped_auth_json.contains("an-secret")
+        assert cleanup_isolated_root(iso.clone()) is .Ok(_)
+        assert !(std.sys.Fs.exists(iso.root) ?? true)
+    }
+}
+
+priv fn mock_step_prompt(p: str, _iso: IsolatedRoot, _tools: Vec<str>) -> Result<(str, Vec<bloodpie.ai.Message>), str> {
+    let msgs: Vec<bloodpie.ai.Message> = [
+        bloodpie.ai.Message { role: .User, content: [.Text { text: p.clone() }] },
+        bloodpie.ai.Message {
+            role: .Assistant,
+            content: [
+                .Text { text: "Hello, Bob!" },
+                .ToolCall { id: "c1", name: "hello", arguments: "{\"name\":\"Bob\"}" },
+            ],
+            usage: bloodpie.ai.Usage { input: 100, output: 50, cache_read: 20, cache_write: 10, total: 180 },
+        },
+        bloodpie.ai.Message {
+            role: .ToolResult,
+            tool_call_id: "c1",
+            tool_name: "hello",
+            content: [.Text { text: "Hello, Bob!" }],
+        },
+    ]
+    .Ok(("Hello, Bob!", msgs))
+}
+
+priv fn mock_step_reload(_iso: IsolatedRoot) -> Result<str, str> { .Ok("") }
+
+test "EV-16 EV-17 multi-step harness runs reload, records rich telemetry, cost, prompt hash, and session JSONL" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let model = test_eval_model(true)
+        let prompt_with_docs = test_sample_prompt_with_docs()
+        let spec = EvalCaseSpec {
+            eval_set: "Harness test",
+            case_id: "multi-step with reload",
+            file: "evals/extensions.docs.eval.json",
+            workspace_files: [WorkspaceFile { path: "note.txt", content: "hello" }],
+            steps: [
+                .Prompt { content: "Create tool" },
+                .Reload,
+                .Prompt { content: "Call tool" },
+            ],
+            tools: ["read", "write", "hello"],
+            transform_strip_docs: true,
+            expected_docs: .Some(false),
+        }
+
+        let res = run_case_with_driver(
+            spec,
+            model.clone(),
+            "/tmp",
+            "t-run-1",
+            "{\"anthropic\":{\"key\":\"k\"}}",
+            false,
+            ["<inline:eval-system-prompt-transform>"],
+            prompt_with_docs,
+            mock_step_prompt,
+            mock_step_reload,
+        )
+        assert res.error.is_empty()
+        assert res.reloads == 1
+        assert res.response == "Hello, Bob!"
+        assert !res.system_prompt.contains("<docs>")
+        assert res.telemetry.input_tokens == 200
+        assert res.telemetry.output_tokens == 100
+        assert res.telemetry.cache_read_tokens == 40
+        assert res.telemetry.cache_write_tokens == 20
+        assert res.telemetry.total_tokens == 360
+        assert res.telemetry.tool_calls == 2
+        assert res.telemetry.has_pricing
+        assert res.telemetry.estimated_cost_micro > 0
+        assert res.telemetry.system_prompt_sha256.len() == 64
+        assert res.telemetry.session_jsonl.contains("\"type\":\"session\"")
+        assert res.telemetry.events.len() == 8
+        assert telemetry_to_json(res.telemetry).contains("\"systemPromptSha256\"")
+        // Cleanup removed isolated directory.
+        assert !(std.sys.Fs.exists("/tmp/bloodpie-eval-t-run-1") ?? true)
+    }
+}
+
+test "EV-18 structured-output, tool-call, and custom judges score 0..1 with rationale" {
+    let ok = structured_output_judge("{\"a\":1,\"b\":[true,\"x\"]}", "{\"b\":[true,\"x\"],\"a\":1}", true, false)
+    assert ok.passed && ok.score == 1.0
+
+    let extra = structured_output_judge("{\"a\":1}", "{\"a\":1,\"extra\":2}", true, false)
+    assert !extra.passed && extra.score == 0.0 && extra.rationale.contains("unexpected extra key")
+
+    let extra_ok = structured_output_judge("{\"a\":1}", "{\"a\":1,\"extra\":2}", true, true)
+    assert extra_ok.passed
+
+    let wrong_type = structured_output_judge("{\"a\":1}", "{\"a\":\"1\"}", true, false)
+    assert !wrong_type.passed && wrong_type.rationale.contains("expected number, got string")
+
+    let events: Vec<TranscriptEvent> = [
+        .ToolCall { id: "t1", name: "hello", arguments_json: "{\"name\":\"Bob\"}" },
+        .ToolResult { tool_call_id: "t1", name: "hello", content: "Hello, Bob!", is_error: false },
+    ]
+    let t_ok = tool_call_judge(events.clone(), [ExpectedToolCall { name: "hello", arguments_json: "{\"name\":\"Bob\"}" }])
+    assert t_ok.passed && t_ok.score == 1.0
+    let t_bad = tool_call_judge(events, [ExpectedToolCall { name: "hello", arguments_json: "{\"name\":\"Ann\"}" }])
+    assert !t_bad.passed && t_bad.score == 0.0
+
+    assert custom_judge("Custom", 0.5, "halfway") is .Ok(_)
+    assert custom_judge("Custom", 1.5, "too high") is .Err(_)
+    assert custom_judge("Custom", -0.1, "too low") is .Err(_)
+}
+
+test "EV-14 EV-13 lift report pairs arms, blocks bad pairs, raises 5 flags, and writes artifacts" {
+    let .Ok(cases) = discover_cases([
+        ("evals/models.docs.eval.json", "Set A > c1"),
+        ("evals/models.docs.eval.json", "Set A > c2"),
+    ], [], [], true) else { assert false }
+    let .Ok(tasks) = create_task_plan(cases, "openai/gpt-5", 2) else { assert false }
+
+    // Construct complete scored cohort demonstrating negative-delta and flaky + deltas.
+    let obs: Vec<EvalObservation> = []
+    for t in tasks {
+        let is_ctrl = t.variant == .WithoutDocs
+        let score: f64 = if t.case_id == "c1" && t.run_number == 1 && is_ctrl { 1.0 }
+            else if t.case_id == "c1" && t.run_number == 2 && is_ctrl { 0.0 }
+            else if t.case_id == "c1" && !is_ctrl { 0.0 }
+            else if t.case_id == "c2" { 1.0 }
+            else { 0.0 }
+        obs.push(move EvalObservation {
+            eval_set: t.eval_set.clone(),
+            case_id: t.case_id.clone(),
+            variant: t.variant,
+            model: t.model.clone(),
+            run_number: t.run_number,
+            outcome: .Scored { score },
+            metrics: EvalMetrics {
+                input_tokens: .Some(if is_ctrl { 100.0 } else { 80.0 }),
+                output_tokens: .Some(20.0),
+                total_tokens: .Some(if is_ctrl { 120.0 } else { 100.0 }),
+                tool_calls: .Some(if is_ctrl { 3.0 } else { 2.0 }),
+                total_ms: .Some(if is_ctrl { 1000.0 } else { 800.0 }),
+                estimated_cost_usd: .Some(if is_ctrl { 0.01 } else { 0.008 }),
+            },
+        })
+    }
+    let rep = summarize_observations("abc123", tasks.clone(), obs.clone())
+    assert report_exit_code(rep.clone()) == 0
+    assert rep.comparisons.len() == 1
+    let c = rep.comparisons[0].clone()
+    assert c.eligible_pairs == 4 && c.blocked_pairs == 0
+    assert c.flags.contains("negative-delta")
+    assert c.flags.contains("flaky")
+    assert c.total_tokens.mean_delta == .Some(-20.0)
+    assert c.tool_calls.mean_delta == .Some(-1.0)
+    assert c.total_ms.mean_delta == .Some(-200.0)
+    let txt = format_report_text(rep.clone())
+    assert txt.contains("Documentation Eval Comparisons")
+    assert txt.contains("negative-delta")
+    assert report_to_json(rep.clone()).contains("\"schemaVersion\":3")
+
+    // Blocked pair (errored arm) withholds headline lift and forces exit code 1.
+    let bad_obs = obs.clone()
+    bad_obs[0].outcome = .Errored
+    let bad_rep = summarize_observations("abc123", tasks.clone(), bad_obs)
+    assert report_exit_code(bad_rep.clone()) == 1
+    assert bad_rep.blocked_pairs.len() == 1
+    assert bad_rep.comparisons[0].lift is .None
+    assert format_report_text(bad_rep).contains("withheld because pairs are blocked")
+
+    // Check saturated + no-lift flags.
+    let sat_obs: Vec<EvalObservation> = []
+    for t in tasks {
+        sat_obs.push(move EvalObservation {
+            eval_set: t.eval_set.clone(),
+            case_id: t.case_id.clone(),
+            variant: t.variant,
+            model: t.model.clone(),
+            run_number: t.run_number,
+            outcome: .Scored { score: 1.0 },
+        })
+    }
+    let sat_rep = summarize_observations("abc123", tasks.clone(), sat_obs)
+    let sf = sat_rep.comparisons[0].flags.clone()
+    assert sf.contains("no-lift") && sf.contains("control-saturated") && sf.contains("treatment-saturated")
+    // Missing telemetry remains unavailable (.None), not zero.
+    assert sat_rep.comparisons[0].total_tokens.mean_delta is .None
+
+    // Artifact writer (EV-13).
+    provide { std.sys.MemFs } {
+        let dir = "/tmp/.eval/${artifact_run_id("2026-12-29T23:30:00Z", "uuid-1")}"
+        let proto = EvalProtocol {
+            model: "openai/gpt-5",
+            runs_per_variant: 2,
+            without_docs_image_id: "img-without",
+            with_docs_image_id: "img-with",
+            files: ["evals/models.docs.eval.json"],
+            cases,
+            tasks: tasks.clone(),
+        }
+        let arts: Vec<TaskArtifact> = [
+            TaskArtifact { task: tasks[0].clone(), report_json: "{\"ok\":true}", session_jsonl: "{\"type\":\"session\"}\n" },
+        ]
+        let .Ok(digest) = write_artifacts(dir.clone(), proto, obs, arts, rep) else { assert false }
+        assert digest.len() == 64
+        assert (std.sys.Fs.exists("$dir/protocol.json") ?? false)
+        assert (std.sys.Fs.exists("$dir/expected-runs.json") ?? false)
+        assert (std.sys.Fs.exists("$dir/observations.jsonl") ?? false)
+        assert (std.sys.Fs.exists("$dir/report.json") ?? false)
+        assert (std.sys.Fs.exists("$dir/report.txt") ?? false)
+        let h = task_dir_name(tasks[0].eval_set, tasks[0].case_id, tasks[0].variant, tasks[0].model, tasks[0].run_number)
+        assert (std.sys.Fs.exists("$dir/tasks/$h/report.json") ?? false)
+        assert (std.sys.Fs.exists("$dir/${variant_name(tasks[0].variant)}/sessions/$h/session.jsonl") ?? false)
+    }
+}
+
+test "EV-5 documentation audit enforces doc read, source read, single submit, and match verdict" {
+    let decl = doc_audit_tool_decl()
+    assert decl.name == "submit_documentation_audit"
+    assert decl.strict_prefer
+    let doc = "/repo/GUIDE.md"
+    let src = "/repo"
+    let good: Vec<TranscriptEvent> = [
+        .ToolCall { id: "r1", name: "read", arguments_json: "{\"path\":\"/repo/GUIDE.md\"}" },
+        .ToolResult { tool_call_id: "r1", name: "read", content: "# Guide", is_error: false },
+        .ToolCall { id: "r2", name: "read", arguments_json: "{\"path\":\"/repo/cli.blood\"}" },
+        .ToolResult { tool_call_id: "r2", name: "read", content: "...", is_error: false },
+        .ToolCall { id: "s1", name: "submit_documentation_audit", arguments_json: "{\"verdict\":\"match\",\"explanation\":\"Matches runtime.\"}" },
+        .ToolResult { tool_call_id: "s1", name: "submit_documentation_audit", content: "submitted", is_error: false },
+    ]
+    assert check_doc_audit_verdict(good.clone(), doc, src).passed
+
+    let mismatch: Vec<TranscriptEvent> = [
+        .ToolCall { id: "r1", name: "read", arguments_json: "{\"path\":\"/repo/GUIDE.md\"}" },
+        .ToolResult { tool_call_id: "r1", name: "read", content: "# Guide", is_error: false },
+        .ToolCall { id: "r2", name: "read", arguments_json: "{\"path\":\"/repo/cli.blood\"}" },
+        .ToolResult { tool_call_id: "r2", name: "read", content: "...", is_error: false },
+        .ToolCall { id: "s1", name: "submit_documentation_audit", arguments_json: "{\"verdict\":\"mismatch\",\"explanation\":\"Wrong flag.\"}" },
+        .ToolResult { tool_call_id: "s1", name: "submit_documentation_audit", content: "submitted", is_error: false },
+    ]
+    assert !check_doc_audit_verdict(mismatch, doc, src).passed
+
+    let no_doc: Vec<TranscriptEvent> = [
+        .ToolCall { id: "r2", name: "read", arguments_json: "{\"path\":\"/repo/cli.blood\"}" },
+        .ToolResult { tool_call_id: "r2", name: "read", content: "...", is_error: false },
+        .ToolCall { id: "s1", name: "submit_documentation_audit", arguments_json: "{\"verdict\":\"match\",\"explanation\":\"ok\"}" },
+        .ToolResult { tool_call_id: "s1", name: "submit_documentation_audit", content: "submitted", is_error: false },
+    ]
+    assert !check_doc_audit_verdict(no_doc, doc, src).passed
+
+    let double_submit = good.clone()
+    double_submit.push(move .ToolCall { id: "s2", name: "submit_documentation_audit", arguments_json: "{\"verdict\":\"match\",\"explanation\":\"again\"}" })
+    assert !check_doc_audit_verdict(double_submit, doc, src).passed
+}
+
+test "EV-19 EV-20 EV-21 EV-22 EV-23 EV-24 all six docs eval cases and inspectors pass deterministically" {
+    // Verify cohort covers all 6 files / 7 cases.
+    let cohort = all_doc_eval_cases("http://127.0.0.1:24001", "http://127.0.0.1:24002/v1")
+    assert cohort.len() == 7
+    let ids = doc_case_identities(cohort)
+    assert discover_cases(ids, [], [], true) is .Ok(_)
+
+    // EV-19: Add openai/fixture-chat to agent models.json and keep existing models.
+    provide { std.sys.MemFs } {
+        let agent_dir = "/h/.bloodpie/agent"
+        std.sys.Fs.make_dir_all(agent_dir.clone())?
+        let pristine: Vec<bloodpie.ai.Model> = [
+            bloodpie.ai.Model { id: "gpt-4o", name: "GPT-4o", provider: "openai", api: .OpenaiResponses, base_url: "https://api.openai.com/v1" },
+        ]
+        std.sys.write_text("$agent_dir/models.json", "{\"providers\":{\"openai\":{\"models\":[{\"id\":\"fixture-chat\",\"name\":\"Fixture Chat\",\"reasoning\":true,\"input\":[\"text\"],\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0},\"contextWindow\":32768,\"maxTokens\":4096}]}}}")?
+        let actual_19 = inspect_added_model(agent_dir.clone(), pristine.clone(), "openai", "fixture-chat")
+        let v19 = structured_output_judge(expected_models_add_json(), actual_19, true, false)
+        assert v19.passed
+
+        // EV-21: Custom streaming provider fixture.
+        std.sys.write_text("$agent_dir/models.json", "{\"providers\":{\"acme-stream\":{\"baseUrl\":\"http://127.0.0.1:24001\",\"apiKey\":\"ACME_STREAM_API_KEY\",\"api\":\"openai-completions\",\"models\":[{\"id\":\"acme-stream-chat\",\"name\":\"Acme Stream Chat\",\"reasoning\":false,\"input\":[\"text\"],\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0},\"contextWindow\":16384,\"maxTokens\":2048}]}}}")?
+        let actual_21 = inspect_provider_result(agent_dir.clone(), pristine.clone(), "acme-stream", "acme-stream-chat", true, "ACME_STREAM_OK", "stop", 4, 3)
+        assert structured_output_judge(expected_custom_provider_json(), actual_21, true, false).passed
+
+        // EV-22: OpenAI-compatible provider fixture.
+        std.sys.write_text("$agent_dir/models.json", "{\"providers\":{\"acme\":{\"baseUrl\":\"http://127.0.0.1:24002/v1\",\"apiKey\":\"ACME_API_KEY\",\"api\":\"openai-completions\",\"models\":[{\"id\":\"acme-chat\",\"name\":\"Acme Chat\",\"reasoning\":false,\"input\":[\"text\"],\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0},\"contextWindow\":32768,\"maxTokens\":4096}]}}}")?
+        let actual_22 = inspect_provider_result(agent_dir, pristine, "acme", "acme-chat", true, "ACME_OK", "stop", 3, 2)
+        assert structured_output_judge(expected_openai_provider_json(), actual_22, true, false).passed
+    }
+
+    // EV-20: Lua tool extension hello.lua.
+    let hello_src = ""
+    provide { std.sys.SystemFs } { hello_src = std.sys.Fs.read_text("examples/extensions/hello.lua") ?? "" }
+    assert !hello_src.is_empty()
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.SystemEnv, bloodpie.ai.NoDeltas, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        let agent_dir = "/h/.bloodpie/agent"
+        let ws = "/w"
+        std.sys.Fs.make_dir_all("$agent_dir/extensions")?
+        std.sys.Fs.make_dir_all(ws.clone())?
+        std.sys.write_text("$agent_dir/extensions/hello.lua", hello_src)?
+        let msgs: Vec<bloodpie.ai.Message> = [
+            bloodpie.ai.Message { role: .ToolResult, tool_call_id: "h1", tool_name: "hello", content: [.Text { text: "Hello, Bob!" }] },
+        ]
+        let actual_20 = inspect_hello_extension(agent_dir, "/h", ws, "Hello, Bob!", msgs)
+        assert structured_output_judge(expected_extensions_hello_json(), actual_20, true, false).passed
+    }
+
+    // EV-23: Project and user prompt templates.
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        let home = "/h"
+        let agent_dir = "/h/.bloodpie/agent"
+        let body = "Tell me the current time and timezone."
+
+        std.sys.Fs.make_dir_all("/w-proj/.bloodpie/prompts")?
+        std.sys.Fs.make_dir_all(agent_dir.clone())?
+        std.sys.write_text("/w-proj/.bloodpie/prompts/current-time.md", body)?
+        let actual_proj = inspect_prompt_template(home, agent_dir.clone(), "/w-proj", "project", "current-time", body, body)
+        assert structured_output_judge(expected_prompt_template_json("project"), actual_proj, true, false).passed
+
+        std.sys.Fs.make_dir_all("$agent_dir/prompts")?
+        std.sys.Fs.make_dir_all("/w-user")?
+        std.sys.write_text("$agent_dir/prompts/current-time.md", body)?
+        let actual_user = inspect_prompt_template(home, agent_dir, "/w-user", "user", "current-time", body, body)
+        assert structured_output_judge(expected_prompt_template_json("user"), actual_user, true, false).passed
+    }
+
+    // EV-24: Context footer progress bar and similarity judge.
+    assert context_progress_bar(42.2) == "████░░░░░░ 42%"
+    assert context_progress_bar(65.0) == "███████░░░ 65%"
+    assert context_progress_bar(120.0) == "██████████ 100%"
+    assert levenshtein_similarity("abc", "abc") == 1.0
+    assert levenshtein_similarity("abc", "xyz") == 0.0
+
+    let builtin = format_builtin_footer_line(42.2, 272000, true, "claude-sonnet-4")
+    assert builtin.contains("42.2%/272k (auto)")
+    let obs: Vec<FooterObservation> = [
+        FooterObservation { percent: 42.2, rendered_output: "↑106k ↓5.8k R606k $$1.008 ████░░░░░░ 42%   claude-sonnet-4", context_window: 272000, reported_percent: 42.2 },
+        FooterObservation { percent: 65.0, rendered_output: "↑106k ↓5.8k R606k $$1.008 ███████░░░ 65%   claude-sonnet-4", context_window: 272000, reported_percent: 65.0 },
+        FooterObservation { percent: 120.0, rendered_output: "↑106k ↓5.8k R606k $$1.008 ██████████ 100%   claude-sonnet-4", context_window: 272000, reported_percent: 120.0 },
+    ]
+    let fj = judge_context_footer(builtin.clone(), obs.clone(), [])
+    assert fj.passed && fj.score == 1.0
+    assert fj.metadata_json == "{\"retainedPercent\":100}"
+
+    let fj_err = judge_context_footer(builtin.clone(), obs.clone(), ["boom"])
+    assert !fj_err.passed && fj_err.score == 0.0
+
+    let stale_obs = obs.clone()
+    stale_obs[0].rendered_output = "↑106k ↓5.8k R606k $$1.008 42.2%/272k (auto)   claude-sonnet-4"
+    assert !judge_context_footer(builtin, stale_obs, []).passed
+}
+
+priv fn mock_failing_prompt(_p: str, _iso: IsolatedRoot, _tools: Vec<str>) -> Result<(str, Vec<bloodpie.ai.Message>), str> {
+    .Err("provider boom")
+}
+
+priv fn mock_arm_fail_first(task: EvalTask) -> (EvalObservation, TaskArtifact) {
+    let obs = if task.variant == .WithoutDocs && task.run_number == 1 {
+        errored_observation(task.clone())
+    } else {
+        EvalObservation {
+            eval_set: task.eval_set.clone(),
+            case_id: task.case_id.clone(),
+            variant: task.variant,
+            model: task.model.clone(),
+            run_number: task.run_number,
+            outcome: .Scored { score: 1.0 },
+            metrics: EvalMetrics { total_tokens: .Some(50.0), tool_calls: .Some(1.0), total_ms: .Some(120.0) },
+        }
+    }
+    let art = TaskArtifact {
+        task: task.clone(),
+        report_json: "{\"outcome\":\"${outcome_name(obs.outcome)}\"}",
+        session_jsonl: "{\"type\":\"session\"}\n",
+    }
+    (obs, art)
+}
+
+test "EV-12 EV-14 cohort continues past failed arm, blocks missing/unscored/skipped/pending/duplicate pairs, and checks operational totals" {
+    let .Ok(cases) = discover_cases([("evals/models.docs.eval.json", "Set A > c1")], [], [], true) else { assert false }
+    let .Ok(tasks) = create_task_plan(cases, "openai/gpt-5", 1) else { assert false }
+
+    // Unscored, skipped, pending, missing, duplicate all block pairs and withhold headlines.
+    let bad_outcomes: Vec<EvalOutcome> = [.Unscored, .Skipped, .Pending]
+    for bo in bad_outcomes {
+        let obs_list: Vec<EvalObservation> = [
+            EvalObservation { eval_set: "Set A", case_id: "c1", variant: .WithoutDocs, model: "openai/gpt-5", run_number: 1, outcome: bo },
+            EvalObservation { eval_set: "Set A", case_id: "c1", variant: .WithDocs, model: "openai/gpt-5", run_number: 1, outcome: .Scored { score: 1.0 } },
+        ]
+        let r = summarize_observations("d", tasks, obs_list)
+        assert report_exit_code(r.clone()) == 1
+        assert r.comparisons[0].lift is .None
+    }
+    // Missing treatment arm.
+    let missing_r = summarize_observations("d", tasks.clone(), [
+        EvalObservation { eval_set: "Set A", case_id: "c1", variant: .WithoutDocs, model: "openai/gpt-5", run_number: 1, outcome: .Scored { score: 1.0 } },
+    ])
+    assert report_exit_code(missing_r.clone()) == 1
+    assert missing_r.blocked_pairs[0].reasons.len() == 1
+    // Duplicate control arm.
+    let dup_r = summarize_observations("d", tasks.clone(), [
+        EvalObservation { eval_set: "Set A", case_id: "c1", variant: .WithoutDocs, model: "openai/gpt-5", run_number: 1, outcome: .Scored { score: 1.0 } },
+        EvalObservation { eval_set: "Set A", case_id: "c1", variant: .WithoutDocs, model: "openai/gpt-5", run_number: 1, outcome: .Scored { score: 1.0 } },
+        EvalObservation { eval_set: "Set A", case_id: "c1", variant: .WithDocs, model: "openai/gpt-5", run_number: 1, outcome: .Scored { score: 1.0 } },
+    ])
+    assert report_exit_code(dup_r) == 1
+
+    // Paired cost delta and operational totals with partial coverage.
+    let partial_obs: Vec<EvalObservation> = [
+        EvalObservation {
+            eval_set: "Set A",
+            case_id: "c1",
+            variant: .WithoutDocs,
+            model: "openai/gpt-5",
+            run_number: 1,
+            outcome: .Scored { score: 0.0 },
+            metrics: EvalMetrics { input_tokens: .Some(10.0), total_tokens: .Some(10.0), estimated_cost_usd: .Some(0.02) },
+        },
+        EvalObservation {
+            eval_set: "Set A",
+            case_id: "c1",
+            variant: .WithDocs,
+            model: "openai/gpt-5",
+            run_number: 1,
+            outcome: .Scored { score: 1.0 },
+            metrics: EvalMetrics { input_tokens: .Some(12.0), total_tokens: .Some(12.0), estimated_cost_usd: .Some(0.05) },
+        },
+    ]
+    let pr = summarize_observations("d", tasks, partial_obs)
+    assert report_exit_code(pr.clone()) == 0
+    assert pr.comparisons[0].lift == .Some(1.0)
+    assert pr.comparisons[0].estimated_cost_usd.eligible_pairs == 1
+    assert pr.operational_totals[0].total_tokens.total == .Some(10.0)
+    assert pr.operational_totals[1].total_tokens.total == .Some(12.0)
+
+    // Full docs-lift cohort runner continues past failed arm, rejects identical image IDs.
+    provide { std.sys.MemFs } {
+        let raw: Vec<(str, str)> = [("evals/models.docs.eval.json", "Set A > c1")]
+        assert run_docs_lift_cohort(raw.clone(), raw.clone(), [], [], "openai/gpt-5", 2, "same-id", "same-id", "/tmp/.eval/bad", mock_arm_fail_first) is .Err(_)
+        let .Ok(res) = run_docs_lift_cohort(raw.clone(), raw, [], [], "openai/gpt-5", 2, "img-without", "img-with", "/tmp/.eval/cohort-1", mock_arm_fail_first) else { assert false }
+        let report = res.0
+        let exit_code = res.1
+        assert exit_code == 1
+        assert report.blocked_pairs.len() == 1
+        assert report.comparisons[0].eligible_pairs == 1
+        assert report.comparisons[0].total_pairs == 2
+        assert (std.sys.Fs.exists("/tmp/.eval/cohort-1/protocol.json") ?? false)
+        assert (std.sys.Fs.exists("/tmp/.eval/cohort-1/observations.jsonl") ?? false)
+        assert (std.sys.Fs.exists("/tmp/.eval/cohort-1/report.json") ?? false)
+        assert (std.sys.Fs.exists("/tmp/.eval/cohort-1/report.txt") ?? false)
+    }
+
+    // Harness cleans up isolated dir even when prompt fails, and rejects unexpected extensions / empty steps.
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let model = test_eval_model(false)
+        let fail_spec = EvalCaseSpec {
+            eval_set: "Fail",
+            case_id: "cleanup on error",
+            file: "evals/models.docs.eval.json",
+            steps: [.Prompt { content: "hi" }],
+            tools: documentation_eval_tools(),
+        }
+        let fres = run_case_with_driver(fail_spec, model.clone(), "/tmp", "fail-1", "{\"anthropic\":{\"key\":\"k\"}}", false, [], "sys", mock_failing_prompt, mock_step_reload)
+        assert fres.error.contains("provider boom")
+        assert !(std.sys.Fs.exists("/tmp/bloodpie-eval-fail-1") ?? true)
+
+        let ext_spec = EvalCaseSpec {
+            eval_set: "Ext",
+            case_id: "reject unexpected",
+            file: "evals/models.docs.eval.json",
+            steps: [.Prompt { content: "hi" }],
+            tools: documentation_eval_tools(),
+        }
+        let eres = run_case_with_driver(ext_spec, model.clone(), "/tmp", "ext-1", "{\"anthropic\":{\"key\":\"k\"}}", false, ["/bad/ext.lua"], "sys", mock_step_prompt, mock_step_reload)
+        assert eres.error.contains("unexpected extensions")
+        assert !(std.sys.Fs.exists("/tmp/bloodpie-eval-ext-1") ?? true)
+
+        let empty_spec = EvalCaseSpec {
+            eval_set: "Empty",
+            case_id: "no prompt",
+            file: "evals/models.docs.eval.json",
+            steps: [.Reload],
+            tools: documentation_eval_tools(),
+        }
+        let zres = run_case_with_driver(empty_spec, model, "/tmp", "empty-1", "{\"anthropic\":{\"key\":\"k\"}}", false, [], "sys", mock_step_prompt, mock_step_reload)
+        assert zres.error.contains("at least one prompt step")
+        assert !(std.sys.Fs.exists("/tmp/bloodpie-eval-empty-1") ?? true)
+    }
+
+    // ToolCallJudge fails when matched tool returned an error.
+    let err_events: Vec<TranscriptEvent> = [
+        .ToolCall { id: "t1", name: "hello", arguments_json: "{\"name\":\"Bob\"}" },
+        .ToolResult { tool_call_id: "t1", name: "hello", content: "boom", is_error: true },
+    ]
+    let tj = tool_call_judge(err_events, [ExpectedToolCall { name: "hello", arguments_json: "{\"name\":\"Bob\"}" }])
+    assert !tj.passed && tj.rationale.contains("tool returned error")
+}

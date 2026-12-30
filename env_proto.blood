@@ -1,0 +1,1122 @@
+/// Protocol v1 metadata, errors, sync/banner handling, custom transport,
+/// persistent session client, remote platform detection, folder layout, and
+/// remote path resolution for `bloodpie env` (Pi `packages/env`).
+namespace bloodpie.env
+
+/// Wire protocol version implemented by the daemon and client.
+pub const ENV_PROTOCOL_VERSION: u64 = 1
+
+/// Daemon version string reported by `hello` and `--version`.
+pub const ENV_DAEMON_VERSION: str = "0.1.0"
+
+/// Maximum open handles per daemon session before `EMFILE`.
+pub const MAX_HANDLES: u64 = 4096
+
+/// Maximum payload bytes in a single transfer/read/listFiles result (16 MiB).
+pub const MAX_FRAME_PAYLOAD: u64 = 16_777_216
+
+/// Default start-up timeout covering connection start, sync banner and `hello`.
+pub const START_TIMEOUT_MS: u64 = 60_000
+
+/// Limits for startup stderr tail diagnostics (Pi `connection.ts`).
+priv const STDERR_TAIL_CHARS: u64 = 2000
+priv const STDERR_TAIL_LINES: u64 = 20
+
+/// Features this daemon implements and advertises in `hello.features` (EN-32).
+/// Only operations implemented end-to-end are listed here.
+pub fn daemon_features() -> Vec<str> {
+    ["listFiles", "fsyncdir", "search", "stagedWrite"]
+}
+
+/// Whether `info.features` advertises `feature` (EN-32).
+priv fn has_feature(info: RemoteInfo, feature: str) -> bool {
+    info.features.contains(feature)
+}
+
+/// What `hello` reports about the remote machine (EN-21).
+@derive(std.Show, std.Eq)
+pub struct RemoteInfo {
+    protocol: u64 = 1,
+    version: str = "",
+    os: str = "",
+    arch: str = "",
+    home: str = "",
+    data_home: str = "",
+    separator: str = "/",
+    tmpdir: str = "/tmp",
+    cwd: str = "",
+    drive_cwds: Vec<(str, str)> = [],
+    pid: u64 = 0,
+    exe: str = "",
+    features: Vec<str> = [],
+}
+
+/// Node-compatible `(platform, arch)` names for a daemon's `hello` values (EN-21).
+priv fn node_platform(os_name: str, arch: str) -> (str, str) {
+    let p = match os_name {
+        "windows" => "win32",
+        "macos" => "darwin",
+        _ => os_name.clone(),
+    }
+    let a = match arch {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        "x86" => "ia32",
+        _ => arch.clone(),
+    }
+    (p, a)
+}
+
+/// Structured daemon failure (EN-33): Node-style error code or execution code.
+@derive(std.Show, std.Eq)
+pub struct DaemonError {
+    code: str,
+    message: str,
+    syscall: str = "",
+    path: str = "",
+    lost: bool = false,
+    extra_json: str = "",
+}
+
+/// An `ssh` invocation that failed with its exit code and raw stderr (EN-33).
+@derive(std.Show, std.Eq)
+pub struct SshError {
+    message: str,
+    exit_code: Option<i64> = .None,
+    stderr: str = "",
+}
+
+/// Detailed result of running a remote command over ssh (EN-2).
+@derive(std.Show, std.Eq)
+pub struct ExecOutcome {
+    exit_code: i64,
+    stdout: str,
+    stderr: str,
+    is_error: bool = false,
+    error_code: str = "",
+    error_message: str = "",
+    spill_path: str = "",
+}
+
+/// Whether `err` means the connection dropped rather than the daemon refusing (EN-29).
+priv fn is_connection_lost(err: DaemonError) -> bool {
+    err.lost
+}
+
+/// Maps a daemon error code to Durable's `FileError` code (EN-33, `src/errors.ts`).
+priv fn to_file_error_code(code: str) -> str {
+    match code {
+        "aborted" => "aborted",
+        "ENOENT" => "not_found",
+        "EACCES" => "permission_denied",
+        "EPERM" => "permission_denied",
+        "ENOTDIR" => "not_directory",
+        "EISDIR" => "is_directory",
+        "EINVAL" => "invalid",
+        "SYMLINK" => "invalid",
+        "NOT_REGULAR" => "invalid",
+        "not_supported" => "not_supported",
+        _ => "unknown",
+    }
+}
+
+/// Maps `std.sys.IoKind` to libuv/Node error name.
+pub fn io_error_code(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "ENOENT",
+        .Denied => "EACCES",
+        .Exists => "EEXIST",
+        .NotDir => "ENOTDIR",
+        .IsDir => "EISDIR",
+        .Invalid => "EINVAL",
+        .NotEmpty => "ENOTEMPTY",
+        .TimedOut => "ETIMEDOUT",
+        .BrokenPipe => "EPIPE",
+        .WouldBlock => "EAGAIN",
+        .NotPermitted => "EPERM",
+        .UnexpectedEof => "EIO",
+        .Other { .. } => "EIO",
+    }
+}
+
+/// libuv description text for a Node error code (EN-33).
+priv fn io_error_desc(code: str) -> str {
+    match code {
+        "EACCES" => "permission denied",
+        "EAGAIN" => "resource temporarily unavailable",
+        "EBADF" => "bad file descriptor",
+        "EBUSY" => "resource busy or locked",
+        "EEXIST" => "file already exists",
+        "EINVAL" => "invalid argument",
+        "EIO" => "i/o error",
+        "EISDIR" => "illegal operation on a directory",
+        "ELOOP" => "too many symbolic links encountered",
+        "EMFILE" => "too many open files",
+        "ENAMETOOLONG" => "name too long",
+        "ENOTDIR" => "not a directory",
+        "ENOTEMPTY" => "directory not empty",
+        "ENOTSUP" => "operation not supported on socket",
+        "EPERM" => "operation not permitted",
+        "ETIMEDOUT" => "connection timed out",
+        "EPIPE" => "broken pipe",
+        "ENOENT" => "no such file or directory",
+        "ENOMEM" => "not enough memory",
+        _ => "i/o error",
+    }
+}
+
+/// Builds a `DaemonError` from a `std.sys.IoKind` and syscall/path (EN-33).
+pub fn io_failure(kind: std.sys.IoKind, syscall: str, path: str, dest: str = "") -> DaemonError {
+    let code = io_error_code(kind)
+    let desc = io_error_desc(code.clone())
+    let target = if dest.is_empty() { "'$path'" } else { "'$path' -> '$dest'" }
+    let message = if path.is_empty() { "$code: $desc, $syscall" } else { "$code: $desc, $syscall $target" }
+    DaemonError { code, message, syscall: syscall.clone(), path: path.clone() }
+}
+
+/// JSON encoding of a `DaemonError` for wire replies (EN-33).
+pub fn daemon_error_json(e: DaemonError) -> str {
+    let out = "{\"code\":\"${bloodpie.rpc.esc(e.code)}\",\"message\":\"${bloodpie.rpc.esc(e.message)}\""
+    if !e.syscall.is_empty() {
+        out.push(",\"syscall\":\"${bloodpie.rpc.esc(e.syscall)}\"")
+    }
+    if !e.path.is_empty() {
+        out.push(",\"path\":\"${bloodpie.rpc.esc(e.path)}\"")
+    }
+    if e.lost {
+        out.push(",\"lost\":true")
+    }
+    if !e.extra_json.is_empty() {
+        out.push(",${e.extra_json}")
+    }
+    out.push("}")
+    out
+}
+
+priv fn parse_daemon_error_inner(reply: str) -> Option<DaemonError> fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(std.bytes.of_str(reply).view_of())
+    let .Some(ec) = cur.get_field("error")? else { return .None }
+    let code = ec.opt_str("code")? ?? "unknown"
+    let message = ec.opt_str("message")? ?? "Remote operation failed"
+    let syscall = ec.opt_str("syscall")? ?? ""
+    let path = ec.opt_str("path")? ?? ""
+    let lost = ec.opt_bool("lost")? ?? false
+    .Some(DaemonError { code, message, syscall, path, lost })
+}
+
+/// Parses `{error:{code,message,...}}` from a daemon response line.
+priv fn parse_daemon_error(reply: str) -> Option<DaemonError> {
+    parse_daemon_error_inner(reply) catch { std.json.Bad { .. } => .None }
+}
+
+/// Encodes a successful JSON response line with optional extra object fields.
+pub fn daemon_ok_line(id: u64, output: str, extra_json: str = "") -> str {
+    let out = "{\"id\":$id,\"ok\":true,\"output\":\"${bloodpie.rpc.esc(output)}\""
+    if !extra_json.is_empty() {
+        out.push(",$extra_json")
+    }
+    out.push("}")
+    out
+}
+
+/// Encodes an error JSON response line carrying both `output` (back-compat) and `error`.
+pub fn daemon_err_line(id: u64, e: DaemonError) -> str {
+    let msg = e.message.clone()
+    "{\"id\":$id,\"ok\":false,\"output\":\"${bloodpie.rpc.esc(msg)}\",\"error\":${daemon_error_json(e)}}"
+}
+
+/// The daemon sync line written before any protocol response (EN-28).
+pub fn sync_line(token: str) -> str {
+    "PI-ENV $token\n"
+}
+
+/// Whether `token` is a non-empty hexadecimal string accepted by `--token`.
+pub fn is_valid_hex_token(token: str) -> bool {
+    if token.is_empty() || token.len() > 256 { return false }
+    for b in std.bytes.of_str(token) {
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if !ok { return false }
+    }
+    true
+}
+
+/// Discards any login-shell banner lines printed before `PI-ENV <token>\n` (EN-28).
+/// Returns `(matched, banner_noise, remaining_after_line)`.
+priv fn strip_sync_banner(raw: str, token: str) -> (bool, str, str) {
+    let want = "PI-ENV $token"
+    let pos: u64 = 0
+    while pos <= raw.len() {
+        let nl = raw.find_from("\n", pos) ?? std.u64.MAX
+        let line_end = if nl == std.u64.MAX { raw.len() } else { nl }
+        let trimmed_end = if line_end > pos && raw.byte(line_end - 1) == 13 { line_end - 1 } else { line_end }
+        if raw[pos..trimmed_end] == want {
+            let after = if nl == std.u64.MAX { raw.len() } else { nl + 1 }
+            return (true, raw[0..pos].clone(), raw[after..raw.len()].clone())
+        }
+        if nl == std.u64.MAX { break }
+        pos = nl + 1
+    }
+    (false, raw.clone(), "")
+}
+
+/// Decodes one UTF-8 scalar at byte offset `i`, returning `(codepoint, byte_len)`.
+fn env_cp_at(s: str, i: u64) -> (u64, u64) {
+    let b = s.byte(i).to_u64()
+    let len: u64 = if b < 128 { 1 } else if b < 224 { 2 } else if b < 240 { 3 } else { 4 }
+    if len == 1 || i + len > s.len() { return (b, 1) }
+    let cp = b & (if len == 2 { 31 } else if len == 3 { 15 } else { 7 })
+    for k in 1..len { cp = (cp << 6) | (s.byte(i + k).to_u64() & 63) }
+    (cp, len)
+}
+
+/// Strips ANSI/VT escape sequences and control characters from remote stderr
+/// and keeps the last 20 non-empty lines capped to 2000 characters (EN-30).
+priv fn stderr_tail(stderr: str) -> str {
+    let normalized = stderr.replace("\r\n", "\n").replace("\r", "\n")
+    let clean = ""
+    let i: u64 = 0
+    let n = normalized.len()
+    while i < n {
+        let b = normalized.byte(i)
+        if b == 27 && i + 1 < n {
+            let next = normalized.byte(i + 1)
+            if next == '[' {
+                i += 2
+                while i < n {
+                    let cb = normalized.byte(i)
+                    i += 1
+                    if cb >= 64 && cb <= 126 { break }
+                }
+                continue
+            }
+            if next == ']' {
+                i += 2
+                while i < n {
+                    let cb = normalized.byte(i)
+                    i += 1
+                    if cb == 7 { break }
+                    if cb == 27 && i < n && normalized.byte(i) == '\\' {
+                        i += 1
+                        break
+                    }
+                }
+                continue
+            }
+            i += 2
+            continue
+        }
+        if b == 10 || b == 9 || (b >= 32 && b != 127) {
+            if b < 128 {
+                clean.push(normalized[i..i + 1].clone())
+                i += 1
+            } else {
+                let d = env_cp_at(normalized, i)
+                let end = i + d.1
+                if !(d.0 >= 128 && d.0 <= 159) && end <= n {
+                    clean.push(normalized[i..end].clone())
+                }
+                i = if end > i { end } else { i + 1 }
+            }
+        } else {
+            i += 1
+        }
+    }
+    let kept: Vec<str> = []
+    for raw_line in std.text.lines(clean) {
+        let t = trim_end_spaces(raw_line)
+        if !t.is_empty() { kept.push(move t) }
+    }
+    if kept.is_empty() { return "" }
+    let start = if kept.len() > STDERR_TAIL_LINES { kept.len() - STDERR_TAIL_LINES } else { 0 }
+    let tail_lines: Vec<str> = []
+    for idx in start..kept.len() {
+        tail_lines.push(kept[idx].clone())
+    }
+    let joined = std.text.join(tail_lines, "\n")
+    if joined.len() <= STDERR_TAIL_CHARS { return joined }
+    let cut = joined.len() - STDERR_TAIL_CHARS
+    while cut < joined.len() && !joined.is_char_boundary(cut) { cut += 1 }
+    joined[cut..joined.len()].clone()
+}
+
+priv fn trim_end_spaces(s: str) -> str {
+    let end = s.len()
+    while end > 0 {
+        let b = s.byte(end - 1)
+        if b == 32 || b == 9 { end -= 1 } else { break }
+    }
+    s[0..end].clone()
+}
+
+/// Appends remote stderr tail to a startup error message (EN-30).
+priv fn with_stderr_tail(message: str, stderr: str) -> str {
+    let tail = stderr_tail(stderr)
+    if tail.is_empty() { message.clone() } else { "$message\nremote stderr:\n$tail" }
+}
+
+/// Generates a 32-char random hex token for daemon sync (EN-28).
+pub fn new_sync_token() -> str needs { std.sys.Random } fails { DaemonError } {
+    let raw = std.sys.Random.bytes(16) catch {
+        std.os.Errno { .. } => fail DaemonError { code: "unknown", message: "Cannot generate daemon sync token" },
+    }
+    std.enc.hex_str(raw.view_of())
+}
+
+/// Parses a `hello` response JSON into `RemoteInfo` (EN-21).
+priv fn parse_remote_info(reply: str) -> RemoteInfo fails { DaemonError } {
+    let cur = std.json.Cursor.new(std.bytes.of_str(reply.clone()).view_of())
+    let protocol = (cur.opt_u64("protocol") catch { std.json.Bad { .. } => .None }) ?? 0
+    if protocol == 0 {
+        fail DaemonError { code: "unknown", message: "Invalid hello reply: missing protocol" }
+    }
+    let version = (cur.opt_str("version") catch { std.json.Bad { .. } => .None }) ?? ""
+    let os_name = (cur.opt_str("os") catch { std.json.Bad { .. } => .None }) ?? ""
+    let arch = (cur.opt_str("arch") catch { std.json.Bad { .. } => .None }) ?? ""
+    let home = (cur.opt_str("home") catch { std.json.Bad { .. } => .None }) ?? ""
+    let data_home = (cur.opt_str("dataHome") catch { std.json.Bad { .. } => .None }) ?? ""
+    let separator = (cur.opt_str("separator") catch { std.json.Bad { .. } => .None }) ?? "/"
+    let tmpdir = (cur.opt_str("tmpdir") catch { std.json.Bad { .. } => .None }) ?? "/tmp"
+    let cwd = (cur.opt_str("cwd") catch { std.json.Bad { .. } => .None }) ?? ""
+    let pid = (cur.opt_u64("pid") catch { std.json.Bad { .. } => .None }) ?? 0
+    let exe = (cur.opt_str("exe") catch { std.json.Bad { .. } => .None }) ?? ""
+    let features = parse_str_array(reply.clone(), "features")
+    let drive_cwds = parse_str_pairs(reply, "driveCwds")
+    RemoteInfo {
+        protocol, version, os: os_name, arch, home, data_home,
+        separator, tmpdir, cwd, drive_cwds, pid, exe, features,
+    }
+}
+
+priv fn parse_str_array_inner(json: str, key: str) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    let cur = std.json.Cursor.new(std.bytes.of_str(json).view_of())
+    let .Some(arr) = cur.get_field(key)? else { return out }
+    let walk = arr
+    loop {
+        let .Some(item) = walk.next_elem()? else { break }
+        out.push(move item.as_str()?)
+    }
+    out
+}
+
+priv fn parse_str_array(json: str, key: str) -> Vec<str> {
+    parse_str_array_inner(json, key) catch { std.json.Bad { .. } => [] }
+}
+
+priv fn parse_str_pairs_inner(json: str, key: str) -> Vec<(str, str)> fails { std.json.Bad } {
+    let out: Vec<(str, str)> = []
+    let cur = std.json.Cursor.new(std.bytes.of_str(json).view_of())
+    let .Some(obj) = cur.get_field(key)? else { return out }
+    let walk = obj
+    loop {
+        let .Some(member) = walk.next_field()? else { break }
+        let k = member.key_str()?
+        let v = member.value.as_str()?
+        out.push(move (k, v))
+    }
+    out
+}
+
+priv fn parse_str_pairs(json: str, key: str) -> Vec<(str, str)> {
+    parse_str_pairs_inner(json, key) catch { std.json.Bad { .. } => [] }
+}
+
+/// Custom line-stream transport for `DaemonClient` (EN-31).
+/// Allows driving the daemon protocol over SSH stdio, a relay channel, or an
+/// in-memory test double.
+pub shareable service LineTransport {
+    fn open(token: str, timeout_ms: u64) -> str fails { DaemonError }
+    fn exchange(line: str) -> str fails { DaemonError }
+    fn drain_stderr() -> str
+    fn close()
+}
+
+/// Persistent single-connection daemon client (EN-27, EN-28, EN-29, EN-30, EN-32).
+/// Lazily opens the transport, strips any banner before `PI-ENV <token>\n`,
+/// runs the `hello` handshake, tracks request ids monotonically, records logs,
+/// and reconnects cleanly on the next call after a lost connection.
+pub struct DaemonClient {
+    token: str = "",
+    next_id: u64 = 1,
+    session_id: u64 = 0,
+    connected: bool = false,
+    info: Option<RemoteInfo> = .None,
+    logs: Vec<str> = [],
+    start_timeout_ms: u64 = 60_000,
+}
+
+priv fn DaemonClient.new(start_timeout_ms: u64 = 60_000) -> DaemonClient {
+    DaemonClient { start_timeout_ms: if start_timeout_ms == 0 { START_TIMEOUT_MS } else { start_timeout_ms } }
+}
+
+/// Opens (if needed) the transport, validates the sync banner, and runs `hello`.
+priv fn DaemonClient.connect(mut c: DaemonClient, token: str) -> RemoteInfo needs { LineTransport } fails { DaemonError } {
+    if c.connected {
+        if c.info is .Some(existing) { return existing.clone() }
+    }
+    let tok = if token.is_empty() { "00000000000000000000000000000000" } else { token.clone() }
+    let banner = LineTransport.open(tok.clone(), c.start_timeout_ms) catch {
+        e => {
+            let err_tail = LineTransport.drain_stderr()
+            let msg = with_stderr_tail(e.message.clone(), err_tail)
+            c.logs.push("$msg\n")
+            fail DaemonError { code: e.code, message: msg, syscall: e.syscall, path: e.path, lost: e.lost }
+        },
+    }
+    let sync = strip_sync_banner(banner, tok.clone())
+    if !sync.0 {
+        let err_tail = LineTransport.drain_stderr()
+        LineTransport.close()
+        let msg = with_stderr_tail("Daemon did not send sync line PI-ENV <token>", err_tail)
+        c.logs.push("$msg\n")
+        fail DaemonError { code: "spawn_error", message: msg }
+    }
+    if !sync.1.is_empty() {
+        c.logs.push(sync.1)
+    }
+    c.token = tok
+    c.session_id += 1
+    c.connected = true
+    let id = c.next_id
+    c.next_id += 1
+    let reply = LineTransport.exchange("{\"id\":$id,\"method\":\"hello\",\"protocol\":$ENV_PROTOCOL_VERSION}") catch {
+        e => {
+            let err_tail = LineTransport.drain_stderr()
+            c.connected = false
+            c.info = .None
+            LineTransport.close()
+            let msg = with_stderr_tail(e.message.clone(), err_tail)
+            c.logs.push("$msg\n")
+            fail DaemonError { code: e.code, message: msg, syscall: e.syscall, path: e.path, lost: true }
+        },
+    }
+    if parse_daemon_error(reply.clone()) is .Some(de) {
+        c.connected = false
+        c.info = .None
+        LineTransport.close()
+        fail de
+    }
+    let info = parse_remote_info(reply) catch {
+        e => {
+            let err_tail = LineTransport.drain_stderr()
+            c.connected = false
+            c.info = .None
+            LineTransport.close()
+            fail DaemonError { code: e.code, message: with_stderr_tail(e.message, err_tail) }
+        },
+    }
+    c.info = .Some(info.clone())
+    info
+}
+
+/// Sends a request JSON body (without outer braces' `id`) over the persistent
+/// session. If `required_feature` is non-empty and the daemon lacks it, fails
+/// with `not_supported` before sending (EN-32). If the connection drops, marks
+/// the client disconnected and fails with `lost: true` so the next request
+/// starts a fresh session (EN-29).
+priv fn DaemonClient.request(
+    mut c: DaemonClient,
+    method: str,
+    fields_json: str,
+    required_feature: str = "",
+    token: str = "",
+    expected_session: u64 = 0,
+) -> str needs { LineTransport } fails { DaemonError } {
+    if expected_session > 0 && (!c.connected || c.session_id != expected_session) {
+        fail DaemonError { code: "unknown", message: "env daemon connection lost", lost: true }
+    }
+    let info = c.connect(token)?
+    if !required_feature.is_empty() && !has_feature(info, required_feature.clone()) {
+        fail DaemonError { code: "not_supported", message: "The env daemon does not support $required_feature; update it" }
+    }
+    let id = c.next_id
+    c.next_id += 1
+    let body = if fields_json.is_empty() {
+        "{\"id\":$id,\"method\":\"${bloodpie.rpc.esc(method)}\"}"
+    } else {
+        "{\"id\":$id,\"method\":\"${bloodpie.rpc.esc(method)}\",$fields_json}"
+    }
+    let reply = LineTransport.exchange(body) catch {
+        e => {
+            let err_tail = LineTransport.drain_stderr()
+            if e.lost {
+                c.connected = false
+                c.info = .None
+                LineTransport.close()
+            }
+            let msg = if err_tail.is_empty() { e.message.clone() } else { with_stderr_tail(e.message.clone(), err_tail) }
+            fail DaemonError { code: e.code, message: msg, syscall: e.syscall, path: e.path, lost: e.lost }
+        },
+    }
+    if parse_daemon_error(reply.clone()) is .Some(de) {
+        if de.lost {
+            c.connected = false
+            c.info = .None
+            LineTransport.close()
+        }
+        fail de
+    }
+    reply
+}
+
+priv fn DaemonClient.close(mut c: DaemonClient) needs { LineTransport } {
+    if c.connected {
+        LineTransport.close()
+    }
+    c.connected = false
+    c.info = .None
+}
+
+// ---- Platform detection (EN-40) ----
+
+/// Detected operating system and architecture of a remote host (EN-40).
+@derive(std.Show, std.Eq)
+pub struct RemotePlatform {
+    platform: str,
+    arch: str,
+    home: str,
+    data_home: str = "",
+    shell: str = "",
+    warnings: Vec<str> = [],
+}
+
+/// POSIX detection probe, run by the remote login shell (Pi `ssh.ts`).
+pub const POSIX_PROBE: str = r#"sh -c 'echo PI-ENV-PROBE; uname -s; uname -m; uname -o 2>/dev/null || echo -; printf "%s\n" "$HOME" "${TMPDIR:--}" "${LD_PRELOAD:--}"'"#
+
+/// PowerShell probe command for Windows remotes (Pi `ssh.ts`).
+pub fn windows_probe_command() -> str {
+    let script = r#"'PI-ENV-PROBE'; 'Windows'; [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString(); '-'; $HOME; '-'; '-'; if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { '-' }"#
+    let utf16 = std.bytes.Bytes.new()
+    for ch in std.text.chars(script) {
+        let cp = ch
+        if cp < 65536 {
+            utf16.push_u16_le(cp.to_u16())
+        } else {
+            let v = cp - 65536
+            let hi = (55296 + (v >> 10)).to_u16()
+            let lo = (56320 + (v & 1023)).to_u16()
+            utf16.push_u16_le(hi)
+            utf16.push_u16_le(lo)
+        }
+    }
+    let encoded = std.enc.base64_str(utf16.view_of(), .Standard)
+    "powershell -NoProfile -NonInteractive -EncodedCommand $encoded"
+}
+
+/// Normalizes `uname -m` / .NET architecture strings to `x64` or `arm64`.
+priv fn normalize_arch(machine: str) -> str fails { BadTarget } {
+    let lower = std.text.lower(machine.trim())
+    if lower == "x86_64" || lower == "amd64" || lower == "x64" { return "x64" }
+    if lower == "aarch64" || lower == "arm64" { return "arm64" }
+    fail BadTarget { message: "Unsupported remote architecture: $machine" }
+}
+
+priv fn has_control_char(s: str) -> bool {
+    for b in std.bytes.of_str(s) {
+        if b < 32 || b == 127 { return true }
+    }
+    false
+}
+
+priv fn has_cmd_special(s: str) -> bool {
+    for b in std.bytes.of_str(s) {
+        if b < 32 || b == 127 { return true }
+        if b == '&' || b == '<' || b == '>' || b == '(' || b == ')' || b == '@' || b == '^' || b == '|' || b == '%' || b == '!' || b == '"' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_win_abs(p: str) -> bool {
+    if p.len() >= 3 && std.text.is_ascii_alpha(p.byte(0)) && p.byte(1) == ':' && (p.byte(2) == '\\' || p.byte(2) == '/') {
+        return true
+    }
+    p.len() >= 2 && p.byte(0) == '\\' && p.byte(1) == '\\'
+}
+
+/// Parses output of `POSIX_PROBE` or `windows_probe_command()`, discarding any
+/// login-shell banner before the `PI-ENV-PROBE` marker line (EN-40).
+priv fn parse_probe(host: str, output: str) -> RemotePlatform fails { BadTarget } {
+    let normalized = output.replace("\r\n", "\n").replace("\r", "\n")
+    let lines = std.text.lines(normalized)
+    let start = std.u64.MAX
+    for i in 0..lines.len() {
+        if lines[i] == "PI-ENV-PROBE" {
+            start = i
+            break
+        }
+    }
+    if start == std.u64.MAX {
+        fail BadTarget { message: "Unexpected answer from $host: ${output.trim()}" }
+    }
+    let system = lines.get_cloned(start + 1) ?? ""
+    let machine = lines.get_cloned(start + 2) ?? ""
+    let os_name = lines.get_cloned(start + 3) ?? "-"
+    let home = lines.get_cloned(start + 4) ?? ""
+    let tmpdir = lines.get_cloned(start + 5) ?? "-"
+    let preload = lines.get_cloned(start + 6) ?? "-"
+    let data_home = lines.get_cloned(start + 7) ?? "-"
+    let arch = normalize_arch(machine)?
+    if system == "Windows" {
+        if !is_win_abs(home.clone()) || has_control_char(home.clone()) {
+            fail BadTarget { message: "$host reported no usable home directory: ${shown(home)}" }
+        }
+        let dh = if data_home != "-" && is_win_abs(data_home.clone()) && !has_cmd_special(data_home.clone()) { data_home } else { "" }
+        return RemotePlatform { platform: "windows", arch, home, data_home: dh }
+    }
+    if system == "Darwin" {
+        if !home.starts_with("/") || has_control_char(home.clone()) {
+            fail BadTarget { message: "$host reported no usable home directory: ${shown(home)}" }
+        }
+        return RemotePlatform { platform: "darwin", arch, home }
+    }
+    if system == "Linux" {
+        if !home.starts_with("/") || has_control_char(home.clone()) {
+            fail BadTarget { message: "$host reported no usable home directory: ${shown(home)}" }
+        }
+        let android = os_name == "Android"
+        let warnings: Vec<str> = []
+        if android {
+            if tmpdir == "-" {
+                warnings.push("TMPDIR is not set; Termux's sshd normally sets it to $$PREFIX/tmp.")
+            }
+            if !preload.contains("termux-exec") {
+                warnings.push("termux-exec is not loaded (LD_PRELOAD); scripts with #!/usr/bin/env shebangs will fail.")
+            }
+            warnings.push("Android may suspend Termux; run termux-wake-lock on the device to keep the connection alive.")
+        }
+        return RemotePlatform { platform: if android { "android" } else { "linux" }, arch, home, warnings }
+    }
+    if system.starts_with("MINGW") || system.starts_with("MSYS") || system.starts_with("CYGWIN") {
+        // Caller should re-probe with PowerShell.
+        return RemotePlatform { platform: "windows-posix-shell", arch, home, warnings: [] }
+    }
+    fail BadTarget { message: "Unsupported remote system: $system" }
+}
+
+/// Detects the platform of `r` over SSH (EN-40). Host-key refusals always propagate.
+pub fn detect_platform(r: Remote) -> RemotePlatform needs { std.sys.Process } fails { BadTarget } {
+    let first = exec_detailed(r.clone(), POSIX_PROBE)
+    if host_key_refusal(r.clone(), first.is_error, first.stderr.clone()) is .Some(msg) {
+        fail BadTarget { message: msg.trim() }
+    }
+    let parsed_opt: Option<RemotePlatform> = if !first.is_error {
+        try parse_probe(r.host.clone(), first.stdout.clone())
+    } else {
+        .None
+    }
+    let detected = match parsed_opt {
+        .Some(p) => p,
+        .None => {
+            let win = exec_detailed(r.clone(), windows_probe_command())
+            if host_key_refusal(r.clone(), win.is_error, win.stderr.clone()) is .Some(msg) {
+                fail BadTarget { message: msg.trim() }
+            }
+            if win.is_error {
+                fail BadTarget { message: "ssh ${r.host} failed with exit code ${win.exit_code}: ${win.stderr.trim()}" }
+            }
+            parse_probe(r.host.clone(), win.stdout.clone())?
+        },
+    }
+    if detected.platform == "windows-posix-shell" {
+        let win = exec_detailed(r.clone(), windows_probe_command())
+        if host_key_refusal(r.clone(), win.is_error, win.stderr.clone()) is .Some(msg) {
+            fail BadTarget { message: msg.trim() }
+        }
+        if win.is_error {
+            fail BadTarget { message: "ssh ${r.host} failed with exit code ${win.exit_code}: ${win.stderr.trim()}" }
+        }
+        let wp = parse_probe(r.host.clone(), win.stdout.clone())?
+        let sh = exec_detailed(r.clone(), "echo %OS%")
+        let shell = if !sh.is_error && sh.stdout.contains("Windows_NT") { "cmd" } else { "powershell" }
+        return RemotePlatform { platform: "windows", arch: wp.arch, home: wp.home, data_home: wp.data_home, shell, warnings: [] }
+    }
+    if detected.platform == "windows" {
+        let sh = exec_detailed(r.clone(), "echo %OS%")
+        let shell = if !sh.is_error && sh.stdout.contains("Windows_NT") { "cmd" } else { "powershell" }
+        return RemotePlatform { platform: "windows", arch: detected.arch, home: detected.home, data_home: detected.data_home, shell, warnings: [] }
+    }
+    detected
+}
+
+// ---- Platform folder layout (EN-22) ----
+
+/// Pi's family folders on a platform (docs/paths.md).
+@derive(std.Show, std.Eq)
+pub struct PiFolders {
+    config: str,
+    data: str,
+    state: str,
+    cache: str,
+}
+
+/// env's folders below `PiFolders` (docs/paths.md).
+@derive(std.Show, std.Eq)
+pub struct EnvPaths {
+    data: str,
+    state: str,
+    tools: str,
+    uploads: str,
+}
+
+priv fn join_sep(a: str, b: str, sep: str) -> str {
+    if a.is_empty() { return b.clone() }
+    if b.is_empty() { return a.clone() }
+    let trimmed = if a.ends_with(sep.clone()) && a.len() > 1 { a[0..a.len() - 1].clone() } else { a.clone() }
+    if trimmed == sep { "$trimmed$b" } else { "$trimmed$sep$b" }
+}
+
+priv fn env_lookup(env_vars: Vec<(str, str)>, key: str) -> str {
+    for pair in env_vars {
+        if pair.0 == key { return pair.1.clone() }
+    }
+    ""
+}
+
+priv fn abs_or(value: str, fallback: str, win: bool) -> str {
+    let ok = if win { is_win_abs(value.clone()) } else { value.starts_with("/") }
+    if ok { value.clone() } else { fallback.clone() }
+}
+
+/// Family folders on `platform` (`linux`, `android`, `darwin`, `macos`, `windows`, `win32`).
+priv fn pi_folders_on(platform: str, env_vars: Vec<(str, str)>, home: str) -> PiFolders {
+    if platform == "darwin" || platform == "macos" {
+        let library = join_sep(home.clone(), "Library", "/")
+        return PiFolders {
+            config: join_sep(join_sep(home, ".config", "/"), "pi", "/"),
+            data: join_sep(join_sep(library.clone(), "Application Support", "/"), "Pi", "/"),
+            state: join_sep(join_sep(library.clone(), "Logs", "/"), "Pi", "/"),
+            cache: join_sep(join_sep(library, "Caches", "/"), "Pi", "/"),
+        }
+    }
+    if platform == "win32" || platform == "windows" {
+        let fallback = join_sep(join_sep(home.clone(), "AppData", "\\"), "Local", "\\")
+        let local = join_sep(abs_or(env_lookup(env_vars, "LOCALAPPDATA"), fallback, true), "Pi", "\\")
+        return PiFolders {
+            config: join_sep(join_sep(home, ".config", "\\"), "pi", "\\"),
+            data: local.clone(),
+            state: join_sep(local.clone(), "logs", "\\"),
+            cache: join_sep(local, "cache", "\\"),
+        }
+    }
+    let cfg_base = abs_or(env_lookup(env_vars.clone(), "XDG_CONFIG_HOME"), join_sep(home.clone(), ".config", "/"), false)
+    let data_base = abs_or(env_lookup(env_vars.clone(), "XDG_DATA_HOME"), join_sep(home.clone(), ".local/share", "/"), false)
+    let state_base = abs_or(env_lookup(env_vars.clone(), "XDG_STATE_HOME"), join_sep(home.clone(), ".local/state", "/"), false)
+    let cache_base = abs_or(env_lookup(env_vars, "XDG_CACHE_HOME"), join_sep(home, ".cache", "/"), false)
+    PiFolders {
+        config: join_sep(cfg_base, "pi", "/"),
+        data: join_sep(data_base, "pi", "/"),
+        state: join_sep(state_base, "pi", "/"),
+        cache: join_sep(cache_base, "pi", "/"),
+    }
+}
+
+/// `pi-env` folders on `platform`: ignores `XDG_*` on Linux/Android (docs/paths.md).
+priv fn env_paths_on(platform: str, env_vars: Vec<(str, str)>, home: str) -> EnvPaths {
+    let win = platform == "win32" || platform == "windows"
+    let sep = if win { "\\" } else { "/" }
+    let empty: Vec<(str, str)> = []
+    let folders = pi_folders_on(platform, if win { env_vars } else { empty }, home)
+    EnvPaths {
+        data: join_sep(folders.data.clone(), "env", sep),
+        state: join_sep(folders.state, "env", sep),
+        tools: join_sep(folders.data.clone(), "tools", sep),
+        uploads: join_sep(folders.data, "uploads", sep),
+    }
+}
+
+/// The remote Tools folder for a detected platform (EN-22).
+priv fn remote_tools_dir(platform: RemotePlatform) -> str {
+    let env_vars: Vec<(str, str)> = if platform.data_home.is_empty() { [] } else { [("LOCALAPPDATA", platform.data_home.clone())] }
+    env_paths_on(platform.platform, env_vars, platform.home).tools
+}
+
+/// The remote uploads folder from a daemon's `hello` reply (EN-22).
+pub fn remote_uploads_dir(info: RemoteInfo) -> str {
+    let env_vars: Vec<(str, str)> = if info.data_home.is_empty() { [] } else { [("LOCALAPPDATA", info.data_home.clone())] }
+    env_paths_on(info.os, env_vars, info.home).uploads
+}
+
+// ---- Remote path resolution (EN-20) ----
+
+/// Converts a `file://` URL to a local/remote path, leaving malformed URLs unchanged.
+priv fn file_url_to_path(input: str, windows: bool) -> str {
+    if !input.starts_with("file://") { return input.clone() }
+    let rest = input[7..input.len()].clone()
+    let slash = rest.find("/") ?? std.u64.MAX
+    if slash == std.u64.MAX { return input.clone() }
+    let host = rest[0..slash].clone()
+    if !host.is_empty() && host != "localhost" { return input.clone() }
+    let raw = rest[slash..rest.len()].clone()
+    let decoded_bytes = std.enc.percent_decode_bytes(std.bytes.of_str(raw).view_of()) catch {
+        std.Malformed { .. } => return input.clone(),
+    }
+    let decoded = std.bytes.to_str(decoded_bytes.view_of()) catch {
+        std.Malformed { .. } => return input.clone(),
+    }
+    if windows {
+        if decoded.len() >= 3 && decoded.byte(0) == '/' && std.text.is_ascii_alpha(decoded.byte(1)) && decoded.byte(2) == ':' {
+            return decoded[1..decoded.len()].clone().replace("/", "\\")
+        }
+        return decoded.replace("/", "\\")
+    }
+    decoded
+}
+
+/// Joins two path segments using the remote system's separator.
+pub fn join_remote_path(base: str, child: str, windows: bool) -> str {
+    let sep = if windows { "\\" } else { "/" }
+    if child.is_empty() { return base.clone() }
+    if windows {
+        if is_win_abs(child.clone()) { return normalize_win_path(child) }
+        return normalize_win_path(join_sep(base, child, sep))
+    }
+    if child.starts_with("/") { return std.path.normalize(child) }
+    std.path.normalize(join_sep(base, child, sep))
+}
+
+priv fn normalize_win_path(raw: str) -> str {
+    let p = raw.replace("/", "\\")
+    let prefix = ""
+    let rest = p.clone()
+    if p.len() >= 2 && std.text.is_ascii_alpha(p.byte(0)) && p.byte(1) == ':' {
+        prefix = p[0..2].clone()
+        rest = p[2..p.len()].clone()
+    }
+    let rooted = rest.starts_with("\\")
+    let parts: Vec<str> = []
+    for seg in rest.split("\\") {
+        if seg.is_empty() || seg == "." { continue }
+        if seg == ".." {
+            if !parts.is_empty() && parts[parts.len() - 1] != ".." {
+                let _p: Option<str> = try parts.pop()
+            } else if !rooted {
+                parts.push("..")
+            }
+            continue
+        }
+        parts.push(seg.clone())
+    }
+    let body = std.text.join(parts, "\\")
+    if rooted { "$prefix\\$body" } else { "$prefix$body" }
+}
+
+priv fn win_drive_relative(p: str) -> str {
+    if p.len() >= 2 && std.text.is_ascii_alpha(p.byte(0)) && p.byte(1) == ':' {
+        if p.len() == 2 || (p.byte(2) != '\\' && p.byte(2) != '/') {
+            return std.text.upper(p[0..2].clone())
+        }
+    }
+    ""
+}
+
+/// Resolves `path` using the remote machine's rules (EN-20): `~`/`~/`, `file://`,
+/// relative against `env_cwd`, and Windows drive-relative paths against `info.drive_cwds`.
+priv fn resolve_remote_path(info: RemoteInfo, env_cwd: str, path: str) -> str {
+    let windows = node_platform(info.os.clone(), info.arch.clone()).0 == "win32"
+    let normalized = path.clone()
+    if normalized == "~" {
+        normalized = info.home.clone()
+    } else if normalized.starts_with("~/") || (windows && normalized.starts_with("~\\")) {
+        normalized = join_sep(info.home.clone(), normalized[2..normalized.len()].clone(), if windows { "\\" } else { "/" })
+    } else if normalized.starts_with("file://") {
+        normalized = file_url_to_path(normalized, windows)
+    }
+    if windows {
+        if is_win_abs(normalized.clone()) { return normalize_win_path(normalized) }
+        let drive = win_drive_relative(normalized.clone())
+        if !drive.is_empty() && (env_cwd.len() < 2 || std.text.upper(env_cwd[0..2].clone()) != drive) {
+            let base = env_lookup(info.drive_cwds.clone(), drive.clone())
+            if base.is_empty() { base = info.cwd.clone() }
+            if base.len() < 2 || std.text.upper(base[0..2].clone()) != drive {
+                base = "$drive\\"
+            }
+            let tail = normalized[2..normalized.len()].clone()
+            return normalize_win_path(join_sep(base, tail, "\\"))
+        }
+        return normalize_win_path(join_sep(env_cwd, normalized, "\\"))
+    }
+    if normalized.starts_with("/") { return std.path.normalize(normalized) }
+    std.path.normalize(join_sep(env_cwd, normalized, "/"))
+}
+
+// ---- Tests ----
+
+test "remote info, features, node platform, and error mapping" {
+    let info = parse_remote_info("{\"id\":1,\"ok\":true,\"protocol\":1,\"version\":\"0.1.0\",\"os\":\"macos\",\"arch\":\"aarch64\",\"home\":\"/Users/ada\",\"separator\":\"/\",\"tmpdir\":\"/tmp\",\"cwd\":\"/work\",\"driveCwds\":{\"C:\":\"C:\\\\src\"},\"pid\":42,\"exe\":\"/bin/bloodpie\",\"features\":[\"listFiles\",\"search\"]}")?
+    assert info.protocol == 1 && info.os == "macos" && info.arch == "aarch64" && info.pid == 42
+    assert has_feature(info, "listFiles") && has_feature(info, "search") && !has_feature(info, "pty")
+    let np = node_platform(info.os, info.arch)
+    assert np.0 == "darwin" && np.1 == "arm64"
+    let wp = node_platform("windows", "x86_64")
+    assert wp.0 == "win32" && wp.1 == "x64"
+    assert info.drive_cwds.len() == 1 && info.drive_cwds[0].0 == "C:" && info.drive_cwds[0].1 == "C:\\src"
+    assert to_file_error_code("ENOENT") == "not_found"
+    assert to_file_error_code("EACCES") == "permission_denied"
+    assert to_file_error_code("EPERM") == "permission_denied"
+    assert to_file_error_code("ENOTDIR") == "not_directory"
+    assert to_file_error_code("EISDIR") == "is_directory"
+    assert to_file_error_code("SYMLINK") == "invalid"
+    assert to_file_error_code("NOT_REGULAR") == "invalid"
+    assert to_file_error_code("not_supported") == "not_supported"
+    assert to_file_error_code("ERR_FS_EISDIR") == "unknown"
+    let err = io_failure(.NotFound, "lstat", "/missing")
+    assert err.code == "ENOENT" && err.message == "ENOENT: no such file or directory, lstat '/missing'"
+    let line = daemon_err_line(7, err)
+    let parsed = parse_daemon_error(line)
+    assert parsed is .Some(pe) && pe.code == "ENOENT" && pe.syscall == "lstat" && pe.path == "/missing"
+}
+
+test "sync banner stripping and token validation" {
+    assert is_valid_hex_token("0123456789abcdefABCDEF")
+    assert !is_valid_hex_token("") && !is_valid_hex_token("not-hex!")
+    let s = strip_sync_banner("MOTD line\nWelcome!\r\nPI-ENV deadbeef\n{\"id\":1}\n", "deadbeef")
+    assert s.0 && s.1 == "MOTD line\nWelcome!\r\n" && s.2 == "{\"id\":1}\n"
+    let miss = strip_sync_banner("MOTD only\nPI-ENV other\n", "deadbeef")
+    assert !miss.0 && miss.2.is_empty()
+}
+
+test "stderr tail strips ansi and control chars and bounds lines and length" {
+    let raw = "\u{1b}[31merr one\u{1b}[0m  \r\n\u{1b}]0;title\u{7}${std.text.from_scalar(1)}bad\n\nline two\n"
+    assert stderr_tail(raw) == "err one\nbad\nline two"
+    let many = ""
+    for i in 1..=30 { many.push("l$i\n") }
+    let tail = stderr_tail(many)
+    let lines = std.text.lines(tail)
+    assert lines.len() == 20 && lines[0] == "l11" && lines[19] == "l30"
+    let huge = std.text.repeat("a", 2500)
+    assert stderr_tail(huge).len() == 2000
+    assert with_stderr_tail("boom", "bad\n") == "boom\nremote stderr:\nbad"
+    assert with_stderr_tail("boom", "\n  \n") == "boom"
+}
+
+test "platform probe parsing and termux warnings" {
+    let linux = parse_probe("box", "banner\nPI-ENV-PROBE\nLinux\nx86_64\nGNU/Linux\n/home/ada\n/tmp\n-\n-\n")?
+    assert linux.platform == "linux" && linux.arch == "x64" && linux.home == "/home/ada" && linux.warnings.is_empty()
+    let mac = parse_probe("mac", "PI-ENV-PROBE\nDarwin\narm64\n-\n/Users/ada\n/tmp\n-\n-\n")?
+    assert mac.platform == "darwin" && mac.arch == "arm64" && mac.home == "/Users/ada"
+    let termux = parse_probe("phone", "PI-ENV-PROBE\nLinux\naarch64\nAndroid\n/data/data/com.termux/files/home\n-\n-\n-\n")?
+    assert termux.platform == "android" && termux.arch == "arm64" && termux.warnings.len() == 3
+    let win = parse_probe("pc", "PI-ENV-PROBE\nWindows\nArm64\n-\nC:\\Users\\ada\n-\n-\nD:\\Local\n")?
+    assert win.platform == "windows" && win.arch == "arm64" && win.data_home == "D:\\Local"
+    let bad_dh = parse_probe("pc", "PI-ENV-PROBE\nWindows\nX64\n-\nC:\\Users\\ada\n-\n-\nD:\\a&b\n")?
+    assert bad_dh.data_home.is_empty()
+    assert (try parse_probe("box", "garbage")) is .Err(_)
+    assert (try parse_probe("box", "PI-ENV-PROBE\nLinux\nppc64\n-\n/home/a\n")) is .Err(_)
+    assert (try parse_probe("box", "PI-ENV-PROBE\nLinux\nx86_64\n-\nrelative\n")) is .Err(_)
+}
+
+test "platform folder layout matches upstream platform-paths.json" {
+    let xdg: Vec<(str, str)> = [
+        ("XDG_CONFIG_HOME", "/srv/ada/config"),
+        ("XDG_DATA_HOME", "/srv/ada/share"),
+        ("XDG_STATE_HOME", "/srv/ada/state"),
+        ("XDG_CACHE_HOME", "/srv/ada/cache"),
+    ]
+    let mac_env = env_paths_on("darwin", xdg.clone(), "/Users/ada")
+    assert mac_env.data == "/Users/ada/Library/Application Support/Pi/env"
+    assert mac_env.state == "/Users/ada/Library/Logs/Pi/env"
+    assert mac_env.tools == "/Users/ada/Library/Application Support/Pi/tools"
+    assert mac_env.uploads == "/Users/ada/Library/Application Support/Pi/uploads"
+    let linux_env = env_paths_on("linux", xdg, "/home/ada")
+    assert linux_env.data == "/home/ada/.local/share/pi/env"
+    assert linux_env.state == "/home/ada/.local/state/pi/env"
+    assert linux_env.tools == "/home/ada/.local/share/pi/tools"
+    assert linux_env.uploads == "/home/ada/.local/share/pi/uploads"
+    let win_env = env_paths_on("win32", [("LOCALAPPDATA", "D:\\Profiles\\ada\\Local")], "C:\\Users\\ada")
+    assert win_env.data == "D:\\Profiles\\ada\\Local\\Pi\\env"
+    assert win_env.state == "D:\\Profiles\\ada\\Local\\Pi\\logs\\env"
+    assert win_env.tools == "D:\\Profiles\\ada\\Local\\Pi\\tools"
+    assert win_env.uploads == "D:\\Profiles\\ada\\Local\\Pi\\uploads"
+    let win_rel = env_paths_on("win32", [("LOCALAPPDATA", "Local")], "C:\\Users\\ada")
+    assert win_rel.tools == "C:\\Users\\ada\\AppData\\Local\\Pi\\tools"
+    let rp = RemotePlatform { platform: "linux", arch: "x64", home: "/home/ada" }
+    assert remote_tools_dir(rp) == "/home/ada/.local/share/pi/tools"
+}
+
+test "remote path resolution covers home, file urls, cwd, and windows drive paths" {
+    let linux = RemoteInfo { os: "linux", arch: "x64", home: "/home/ada", cwd: "/srv/app" }
+    assert resolve_remote_path(linux.clone(), "/work", "~") == "/home/ada"
+    assert resolve_remote_path(linux.clone(), "/work", "~/a/../b") == "/home/ada/b"
+    assert resolve_remote_path(linux.clone(), "/work", "sub/file.txt") == "/work/sub/file.txt"
+    assert resolve_remote_path(linux.clone(), "/work", "file:///etc/hosts%20file") == "/etc/hosts file"
+    assert resolve_remote_path(linux, "/work", "file://otherhost/etc/hosts") == "/work/file:/otherhost/etc/hosts"
+    let win = RemoteInfo { os: "windows", arch: "x64", home: "C:\\Users\\ada", cwd: "C:\\work", drive_cwds: [("D:", "D:\\proj")] }
+    assert resolve_remote_path(win.clone(), "C:\\work", "D:sub\\a.txt") == "D:\\proj\\sub\\a.txt"
+    assert resolve_remote_path(win.clone(), "C:\\work", "E:foo") == "E:\\foo"
+    assert resolve_remote_path(win.clone(), "C:\\work", "~/notes") == "C:\\Users\\ada\\notes"
+    assert resolve_remote_path(win, "C:\\work", "file:///C:/dir/a%20b") == "C:\\dir\\a b"
+}
+
+priv struct MockState {
+    opens: u64 = 0,
+    closes: u64 = 0,
+    seen: Vec<str> = [],
+    drop_next: bool = false,
+    stderr_msg: str = "",
+    features_json: str = "[\"listFiles\",\"search\"]",
+}
+
+priv layer MockNet(state: std.sync.Shared<std.sync.Mutex<MockState>>): LineTransport {
+    fn open(token: str, _timeout_ms: u64) -> str fails { DaemonError } {
+        std.sync.Shared.with_mutex<MockState, str>(state, { mut m =>
+            m.opens += 1
+            "MOTD banner\nPI-ENV $token\n"
+        })
+    }
+    fn exchange(line: str) -> str fails { DaemonError } {
+        let reply = std.sync.Shared.with_mutex<MockState, Option<str>>(state, { mut m =>
+            m.seen.push(line.clone())
+            if m.drop_next {
+                m.drop_next = false
+                .None
+            } else if line.contains("\"method\":\"hello\"") {
+                .Some("{\"id\":1,\"ok\":true,\"protocol\":1,\"version\":\"0.1.0\",\"os\":\"linux\",\"arch\":\"x86_64\",\"home\":\"/home/u\",\"tmpdir\":\"/tmp\",\"cwd\":\"/w\",\"pid\":10,\"features\":${m.features_json}}")
+            } else {
+                .Some("{\"id\":99,\"ok\":true,\"output\":\"pong\"}")
+            }
+        })
+        match reply {
+            .Some(r) => r,
+            .None => fail DaemonError { code: "unknown", message: "pipe closed", lost: true },
+        }
+    }
+    fn drain_stderr() -> str {
+        std.sync.Shared.with_mutex<MockState, str>(state, { m => m.stderr_msg.clone() })
+    }
+    fn close() {
+        std.sync.Shared.with_mutex<MockState, ()>(state, { mut m => m.closes += 1 })
+    }
+}
+
+test "persistent daemon client negotiates features, keeps session id, and reconnects after loss" {
+    let state = std.sync.Shared.new_mutex(MockState {})
+    defer std.sync.Shared.release_mutex<MockState>(move state)
+    let net_state = state.share()
+    defer std.sync.Shared.release_mutex<MockState>(move net_state)
+    provide { MockNet(net_state) } {
+        let client = DaemonClient.new()
+        let r1 = client.request("lstat", "\"path\":\"/a\"", "listFiles", "abcd1234")?
+        assert r1.contains("pong")
+        let sess1 = client.session_id
+        assert sess1 == 1
+        let r2 = client.request("lstat", "\"path\":\"/b\"", "", "abcd1234", sess1)?
+        assert r2.contains("pong")
+        // Missing feature fails not_supported without calling exchange.
+        let unsup = try client.request("pty", "", "pty", "abcd1234")
+        assert unsup is .Err(e) && e.code == "not_supported"
+        // Simulate lost connection: fails lost=true and reconnects on next call.
+        std.sync.Shared.with_mutex<MockState, ()>(state, { mut m => m.drop_next = true; m.stderr_msg = "ssh died\n" })
+        let lost = try client.request("lstat", "\"path\":\"/c\"", "", "abcd1234")
+        assert lost is .Err(e) && is_connection_lost(e) && e.message.contains("ssh died")
+        // Old handle session is rejected after loss.
+        let stale = try client.request("pread", "", "", "abcd1234", sess1)
+        assert stale is .Err(e) && is_connection_lost(e)
+        let _r3 = client.request("lstat", "\"path\":\"/d\"", "", "abcd1234")?
+        assert client.session_id == 2
+        client.close()
+        let st = std.sync.Shared.with_mutex<MockState, (u64, u64, u64)>(state, { m => (m.opens, m.closes, m.seen.len()) })
+        assert st.0 == 2 && st.1 == 2 && st.2 == 6
+    }
+}
