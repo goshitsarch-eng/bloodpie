@@ -1,0 +1,822 @@
+/// Extension custom UI for the terminal app (and shared helpers reused by the
+/// desktop app): drawn dialogs (`select`, `confirm`, `input`, `editor`) with
+/// timeout countdown and stacking, `ui_state` (`setWorkingMessage`,
+/// `setWorkingVisible`, `setWorkingIndicator`, `setHiddenThinkingLabel`,
+/// `setToolsExpanded`, `setTheme`), `ui_part` (header, footer, widgets above
+/// and below the editor, custom editor component, inline custom components and
+/// floating overlays), `ui_paste`, `ui_render`, renderers, completion menus
+/// (`command_rows`, `command_completions`, `addAutocompleteProvider` / `#`),
+/// `onTerminalInput`, extension MCP servers, and worker lifecycle events.
+namespace bloodpie.tuiapp
+
+/// One extension dialog (`select`, `confirm`, `input`, `editor`) on the stack.
+pub struct ExtDialog {
+    pub id: u64 = 0,
+    pub method: str = "",
+    pub title: str = "",
+    pub message: str = "",
+    pub options: Vec<str> = [],
+    pub timeout_ms: u64 = 0,
+    pub started_ms: u64 = 0,
+    pub selected: u64 = 0,
+    pub confirm_yes: bool = true,
+    pub draft: str = "",
+    pub cursor: u64 = 0,
+    pub scroll: u64 = 0,
+    pub input: tui.TextInputState,
+}
+
+/// One toast notification emitted by `ctx.ui.notify(message, type)`.
+pub struct ExtNotify {
+    pub message: str = "",
+    pub level: str = "info",
+    pub until_ms: u64 = 0,
+}
+
+/// Parsed overlay positioning options from `ctx.ui.custom(..., { overlayOptions })`.
+pub struct ExtOverlayOpts {
+    pub anchor: str = "center",
+    pub width: u64 = 0,
+    pub max_height: u64 = 0,
+}
+
+/// Maximum number of lines a single widget renders (Pi D138).
+pub const EXT_WIDGET_MAX_LINES: u64 = 10
+
+/// Remaining whole seconds for a dialog timeout (rounded up), 0 if none or expired.
+pub fn ext_dialog_remaining_s(d: ExtDialog, now_ms: u64) -> u64 {
+    if d.timeout_ms == 0 { return 0 }
+    if now_ms <= d.started_ms { return (d.timeout_ms + 999) / 1000 }
+    let elapsed = now_ms - d.started_ms
+    if elapsed >= d.timeout_ms { return 0 }
+    ((d.timeout_ms - elapsed) + 999) / 1000
+}
+
+/// Dialog title with live Pi countdown suffix (`Title (5s)`) when timed.
+pub fn ext_dialog_title(d: ExtDialog, now_ms: u64) -> str {
+    if d.timeout_ms == 0 { return d.title.clone() }
+    let left = ext_dialog_remaining_s(d, now_ms)
+    "${d.title} (${left}s)"
+}
+
+/// Parses a `ui_dialog` JSON event payload into an `ExtDialog`.
+pub fn parse_ext_dialog(json: str) -> Option<ExtDialog> {
+    let v = bloodpie.extrt.json_value(json)
+    let id = (bloodpie.extrt.field(v, "id").as_i64() ?? 0).to_u64()
+    if id == 0 { return .None }
+    let method = bloodpie.extrt.field_text(v, "method")
+    let title = bloodpie.extrt.field_text(v, "title")
+    let message = bloodpie.extrt.field_text(v, "message")
+    let options = bloodpie.extrt.texts_of(bloodpie.extrt.field(v, "options"))
+    let timeout_ms = (bloodpie.extrt.field(v, "timeoutMs").as_i64() ?? 0).to_u64()
+    let started_ms = (bloodpie.extrt.field(v, "startedMs").as_i64() ?? 0).to_u64()
+    let is_editor = method == "editor"
+    let input = if is_editor { tui.TextInputState.multiline() } else { tui.TextInputState.single_line() }
+    let draft = if is_editor { message.clone() } else { "" }
+    if !draft.is_empty() { input.set_text(move draft.clone()) }
+    .Some(ExtDialog {
+        id,
+        method,
+        title,
+        message,
+        options,
+        timeout_ms,
+        started_ms,
+        selected: 0,
+        confirm_yes: true,
+        draft: draft.clone(),
+        cursor: draft.len(),
+        scroll: 0,
+        input,
+    })
+}
+
+/// Parses `ui_notify` JSON into `(message, level)`.
+fn parse_ext_notify(json: str) -> (str, str) {
+    let v = bloodpie.extrt.json_value(json)
+    let msg = bloodpie.extrt.field_text(v, "message")
+    let lvl = bloodpie.extrt.field_text(v, "type")
+    (msg, if lvl == "warning" || lvl == "error" { lvl } else { "info" })
+}
+
+/// Parses `ui_part` JSON into `(slot_name, Option<Part>)`.
+pub fn parse_ext_part(json: str) -> (str, Option<bloodpie.ext.Part>) {
+    let v = bloodpie.extrt.json_value(json)
+    let name = bloodpie.extrt.field_text(v, "name")
+    if name.is_empty() { return ("", .None) }
+    let state = bloodpie.extrt.field(v, "state")
+    if state.is_nil() { return (name, .None) }
+    let options = bloodpie.extrt.field(state, "options")
+    let placement = bloodpie.extrt.field_text(state, "placement")
+    (
+        name.clone(),
+        .Some(bloodpie.ext.Part {
+            name,
+            owner: bloodpie.extrt.field_text(state, "owner"),
+            lines: bloodpie.extrt.texts_of(bloodpie.extrt.field(state, "lines")),
+            placement: if placement.is_empty() { "aboveEditor" } else { placement },
+            live: bloodpie.extrt.field_true(state, "live"),
+            overlay: bloodpie.extrt.field_true(state, "overlay"),
+            options: if options.is_nil() { "{}" } else { bloodpie.extrt.value_json(options) },
+        }),
+    )
+}
+
+/// Parses `overlayOptions` JSON for anchor, width, and maxHeight.
+pub fn parse_overlay_opts(options_json: str) -> ExtOverlayOpts {
+    let v = bloodpie.extrt.json_value(options_json)
+    let opts = bloodpie.extrt.field(v, "overlayOptions")
+    let src = if opts.is_nil() { v } else { opts }
+    let anchor = bloodpie.extrt.field_text(src, "anchor")
+    let width = (bloodpie.extrt.field(src, "width").as_i64() ?? 0).to_u64()
+    let max_h = (bloodpie.extrt.field(src, "maxHeight").as_i64() ?? 0).to_u64()
+    ExtOverlayOpts { anchor: if anchor.is_empty() { "center" } else { anchor }, width, max_height: max_h }
+}
+
+/// Caps widget lines to Pi's 10-line maximum.
+pub fn cap_widget_lines(lines: Vec<str>) -> Vec<str> {
+    if lines.len() <= EXT_WIDGET_MAX_LINES { return lines.clone() }
+    lines.slice(0, EXT_WIDGET_MAX_LINES)
+}
+
+/// Widgets placed at `placement` (`"aboveEditor"` or `"belowEditor"`),
+/// falling back to legacy `s.widgets` for entries not tracked in `s.ext_parts`.
+pub fn ext_widgets_at(s: State, placement: str) -> Vec<(str, Vec<str>)> {
+    let out: Vec<(str, Vec<str>)> = []
+    let seen_keys: Vec<str> = []
+    for p in s.ext_parts {
+        if !p.name.starts_with("widget:") { continue }
+        let key = p.name[7..p.name.len()].clone()
+        seen_keys.push(move key.clone())
+        let place = if p.placement == "belowEditor" { "belowEditor" } else { "aboveEditor" }
+        if place == placement && !p.lines.is_empty() {
+            out.push(move (key, cap_widget_lines(p.lines.clone())))
+        }
+    }
+    if placement == "aboveEditor" {
+        for kv in s.widgets {
+            if !seen_keys.contains(kv.0.clone()) && !kv.1.is_empty() {
+                out.push(move (kv.0.clone(), cap_widget_lines(kv.1.split("\n"))))
+            }
+        }
+    }
+    out
+}
+
+/// Active custom components: `(top_inline, top_overlay)`.
+pub fn ext_custom_parts(s: State) -> (Option<bloodpie.ext.Part>, Option<bloodpie.ext.Part>) {
+    let inline_p: Option<bloodpie.ext.Part> = .None
+    let overlay_p: Option<bloodpie.ext.Part> = .None
+    for p in s.ext_parts {
+        if !p.name.starts_with("custom:") { continue }
+        if p.overlay { overlay_p = .Some(p.clone()) } else { inline_p = .Some(p.clone()) }
+    }
+    (inline_p, overlay_p)
+}
+
+/// Active custom editor component, if an extension replaced the editor.
+pub fn ext_editor_part(s: State) -> Option<bloodpie.ext.Part> {
+    for p in s.ext_parts {
+        if p.name == "editor" { return .Some(p.clone()) }
+    }
+    .None
+}
+
+/// Applies one `ui_state` event (`workingMessage`, `workingVisible`,
+/// `workingIndicator`, `hiddenThinkingLabel`, `toolsExpanded`, `theme`).
+fn apply_ext_ui_state(mut s: State, name: str, value_json: str) needs { std.sys.Fs } {
+    let v = bloodpie.extrt.json_value(value_json)
+    if name == "workingMessage" {
+        s.ext_working_message = if v.is_nil() { "" } else { bloodpie.extrt.value_text(v) }
+    } else if name == "workingVisible" {
+        s.ext_working_visible = if v.is_nil() { true } else { v.as_bool() ?? true }
+    } else if name == "workingIndicator" {
+        if v.is_nil() {
+            s.ext_working_frames.clear()
+            s.ext_working_interval_ms = 100
+        } else {
+            let frames = bloodpie.extrt.texts_of(bloodpie.extrt.field(v, "frames"))
+            if !frames.is_empty() { s.ext_working_frames = frames }
+            let iv = bloodpie.extrt.field(v, "intervalMs").as_i64() ?? 0
+            if iv >= 20 { s.ext_working_interval_ms = iv.to_u64() }
+        }
+    } else if name == "hiddenThinkingLabel" {
+        s.ext_hidden_thinking_label = if v.is_nil() { "" } else { bloodpie.extrt.value_text(v) }
+    } else if name == "toolsExpanded" {
+        s.expand_tools = v.as_bool() ?? false
+        s.view = Transcript {}
+    } else if name == "theme" {
+        let want = bloodpie.extrt.value_text(v)
+        if !want.is_empty() {
+            let err = use_theme(mut s, want)
+            if !err.is_empty() { s.lines.push(move "(theme error: $err)") }
+        }
+    }
+}
+
+/// Updates `s.ext_parts` (and mirrors header/footer/widgets text fields) from a `ui_part` payload.
+fn apply_ext_ui_part(mut s: State, json: str) {
+    let (slot, maybe_part) = parse_ext_part(json)
+    if slot.is_empty() { return }
+    let kept: Vec<bloodpie.ext.Part> = []
+    for old in s.ext_parts { if old.name != slot { kept.push(move old.clone()) } }
+    if maybe_part is .Some(part) { kept.push(move part.clone()) }
+    s.ext_parts = kept
+    if slot == "header" {
+        s.header_text = match maybe_part { .Some(p) => std.text.join(p.lines, "\n"), .None => "" }
+    } else if slot == "footer" {
+        s.footer_text = match maybe_part { .Some(p) => std.text.join(p.lines, "\n"), .None => "" }
+    } else if slot.starts_with("widget:") {
+        let key = slot[7..slot.len()].clone()
+        let next_w: Vec<(str, str)> = []
+        for kv in s.widgets { if kv.0 != key { next_w.push(move kv.clone()) } }
+        if maybe_part is .Some(p) && !p.lines.is_empty() {
+            next_w.push(move (key, std.text.join(p.lines, "\n")))
+        }
+        s.widgets = next_w
+    }
+}
+
+/// Replaces cached lines for `slot` after a live component `render(width)` or `handleInput`.
+fn set_ext_part_lines(mut s: State, slot: str, lines: Vec<str>) {
+    for p in mut s.ext_parts {
+        if p.name == slot {
+            p.lines = lines.clone()
+            break
+        }
+    }
+    if slot == "header" { s.header_text = std.text.join(lines, "\n") }
+    else if slot == "footer" { s.footer_text = std.text.join(lines, "\n") }
+    else if slot.starts_with("widget:") {
+        let key = slot[7..slot.len()].clone()
+        let next_w: Vec<(str, str)> = []
+        for kv in s.widgets { if kv.0 != key { next_w.push(move kv.clone()) } }
+        if !lines.is_empty() { next_w.push(move (key, std.text.join(lines, "\n"))) }
+        s.widgets = next_w
+    }
+}
+
+/// Clears all extension UI state (on `/reload` and session switch, Pi D145).
+fn reset_ext_ui(mut s: State) {
+    s.statuses.clear()
+    s.widgets.clear()
+    s.header_text = ""
+    s.footer_text = ""
+    s.custom_title = ""
+    s.ext_parts.clear()
+    s.ext_dialogs.clear()
+    s.ext_notifications.clear()
+    s.ext_working_message = ""
+    s.ext_working_visible = true
+    s.ext_working_frames.clear()
+    s.ext_working_interval_ms = 100
+    s.ext_hidden_thinking_label = ""
+    s.ext_completions.clear()
+    s.ext_completions_for = ""
+    s.ext_ac_items.clear()
+    s.ext_ac_prefix = ""
+    s.ext_ac_for = ""
+    s.ext_rendered.clear()
+    s.ext_active_tools.clear()
+    s.ext_active_tools_set = false
+    s.pending_ext_events.clear()
+    s.pending_ext_renders.clear()
+}
+
+/// Caches display labels declared via `label` on extension tools (via `bloodpie.ext.tool_field`).
+fn refresh_ext_tool_labels(mut s: State) {
+    let out: Vec<(str, str)> = []
+    for ext in s.exts {
+        for decl in ext.decls {
+            let raw = bloodpie.ext.tool_field(s.exts, decl.name.clone(), "label")
+            if raw.is_empty() { continue }
+            let lbl = bloodpie.extrt.value_text(bloodpie.extrt.json_value(raw))
+            if !lbl.is_empty() { out.push(move (decl.name.clone(), lbl)) }
+        }
+    }
+    s.ext_tool_labels = out
+}
+
+/// Returns the extension-provided display label for `name`, or "" if unset.
+fn ext_tool_label(s: State, name: str) -> str {
+    for kv in s.ext_tool_labels {
+        if kv.0 == name { return kv.1.clone() }
+    }
+    ""
+}
+
+/// Parses extension-registered MCP servers (`pi.registerMcpServer`) into `ServerConfig`s.
+fn ext_mcp_configs(exts: Vec<bloodpie.ext.Extension>) -> (Vec<bloodpie.mcp.ServerConfig>, Vec<str>) {
+    let cfgs: Vec<bloodpie.mcp.ServerConfig> = []
+    let errs: Vec<str> = []
+    for pair in bloodpie.ext.mcp_servers(exts) {
+        let (parsed, err) = bloodpie.mcp.parse_server_config(pair.0.clone(), pair.1.clone())
+        if !err.is_empty() { errs.push(move err); continue }
+        if parsed is .Some(cfg) { cfgs.push(move cfg) }
+    }
+    (cfgs, errs)
+}
+
+/// Merges `mcp.json` servers with extension-registered MCP servers (extensions follow config).
+fn merged_mcp_configs(root: str, cwd: str, trusted: bool, exts: Vec<bloodpie.ext.Extension>) -> (Vec<bloodpie.mcp.ServerConfig>, Vec<str>) needs { std.sys.Fs } {
+    let loaded = bloodpie.mcp.load_config_in(root, cwd, trusted)
+    let out: Vec<bloodpie.mcp.ServerConfig> = []
+    let errs = loaded.errors.clone()
+    for c in loaded.servers {
+        if !c.disabled { out.push(move c.clone()) }
+    }
+    let ext_pair = ext_mcp_configs(exts)
+    for err in ext_pair.1 { errs.push(move err.clone()) }
+    for ec in ext_pair.0 {
+        let at = out.len()
+        for i in 0..out.len() { if out[i].name == ec.name { at = i } }
+        if at < out.len() { out[at] = ec.clone() } else { out.push(move ec.clone()) }
+    }
+    (out, errs)
+}
+
+/// JSON object published as `pi.getSettings()`.
+fn settings_fact_json(settings: bloodpie.config.Settings) -> str {
+    "{\"theme\":\"${bloodpie.rpc.esc(settings.theme)}\",\"defaultProvider\":\"${bloodpie.rpc.esc(settings.default_provider)}\",\"defaultModel\":\"${bloodpie.rpc.esc(settings.default_model)}\",\"defaultThinkingLevel\":\"${bloodpie.rpc.esc(settings.default_thinking)}\",\"steeringMode\":\"${bloodpie.rpc.esc(settings.steering_mode)}\",\"followUpMode\":\"${bloodpie.rpc.esc(settings.follow_up_mode)}\",\"hideThinkingBlock\":${settings.hide_thinking_block},\"quietStartup\":${settings.quiet_startup},\"autocompleteMaxVisible\":${settings.autocomplete_max_visible},\"compaction\":{\"enabled\":${settings.compaction_enabled}},\"terminal\":{\"showImages\":${settings.terminal_show_images},\"imageWidthCells\":${settings.terminal_image_width_cells}},\"markdown\":{\"showLinkUrls\":${settings.markdown_show_link_urls}}}"
+}
+
+/// JSON object published as `ctx.getSystemPromptOptions()`.
+fn prompt_options_fact_json(cwd: str, trusted: bool, tools: Vec<str>, has_skills: bool) -> str {
+    let quoted: Vec<str> = []
+    for t in tools { quoted.push(move "\"${bloodpie.rpc.esc(t)}\"") }
+    "{\"cwd\":\"${bloodpie.rpc.esc(cwd)}\",\"trusted\":$trusted,\"tools\":[${std.text.join(quoted, ",")}],\"hasSkills\":$has_skills}"
+}
+
+/// Queues an extension event to be emitted on the worker with the live `UiState`.
+pub fn queue_ext_event(mut s: State, event: str, payload_json: str) {
+    if s.exts.is_empty() { return }
+    s.pending_ext_events.push(move (event.clone(), payload_json.clone()))
+}
+
+/// Queues a renderer lookup (`message`, `entry`, `tool`) for the worker.
+fn queue_ext_render(mut s: State, kind: str, name: str, subject_json: str, key: str) {
+    if !bloodpie.ext.has_renderer(s.exts, kind.clone(), name.clone()) { return }
+    s.pending_ext_renders.push(move (kind.clone(), name.clone(), subject_json.clone(), key.clone()))
+}
+
+/// Looks up cached lines produced by an extension renderer.
+fn ext_rendered_lines(s: State, key: str) -> Vec<str> {
+    for pair in s.ext_rendered {
+        if pair.0 == key { return pair.1.clone() }
+    }
+    []
+}
+
+/// Keeps a rendered result cached under `key`.
+fn put_ext_rendered(mut s: State, key: str, lines: Vec<str>) {
+    for pair in mut s.ext_rendered {
+        if pair.0 == key { pair.1 = lines.clone(); return }
+    }
+    s.ext_rendered.push(move (key.clone(), lines.clone()))
+}
+
+/// Dispatches an extension worker job with full metadata.
+pub fn send_ext_job(s: State, sink: std.sync.Sink<Work>, cancel_box: std.sync.Shared<std.sync.Mutex<std.tasks.CancelSource>>, steer_box: std.sync.Shared<std.sync.Mutex<Vec<str>>>, ui_box: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>, kind: str, text: str, ext_event: str = "", ext_slot: str = "", ext_width: u64 = 0, ext_arg: str = "") -> bool needs { std.tasks.Tasks } {
+    let job = Work {
+        kind: kind.clone(), prompt: text.clone(), model: s.model.clone(), system: s.system.clone(), history: [],
+        thinking: s.thinking, cancel: reset_cancel(cancel_box), steer: steer_box.share(), ui: ui_box.share(),
+        home: s.home.clone(), agent_root: s.agent_root.clone(), trusted: s.trusted,
+        session_file: s.session_file.clone(), session_name: s.session_name.clone(),
+        route_catalog: s.models.clone(),
+        ext_event: ext_event.clone(), ext_slot: ext_slot.clone(), ext_width, ext_arg: ext_arg.clone(),
+        ext_active_tools: s.ext_active_tools.clone(),
+        ext_active_tools_set: s.ext_active_tools_set,
+    }
+    match sink.try_send(move job) {
+        .Ok(_) => true,
+        .Err(.Full { item }) => { let Work { cancel: c1, steer: st1, ui: u1, .. } = item; std.tasks.CancelSource.close(move c1); std.sync.Shared.release_mutex(move st1); std.sync.Shared.release_mutex(move u1); false },
+        .Err(.Closed { item }) => { let Work { cancel: c2, steer: st2, ui: u2, .. } = item; std.tasks.CancelSource.close(move c2); std.sync.Shared.release_mutex(move st2); std.sync.Shared.release_mutex(move u2); false },
+    }
+}
+
+/// Sends queued extension events & render jobs to the worker without blocking the UI thread.
+pub fn flush_pending_ext(mut s: State, sink: std.sync.Sink<Work>, cancel_box: std.sync.Shared<std.sync.Mutex<std.tasks.CancelSource>>, steer_box: std.sync.Shared<std.sync.Mutex<Vec<str>>>, ui_box: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) needs { std.tasks.Tasks } {
+    if s.exts.is_empty() {
+        s.pending_ext_events.clear()
+        s.pending_ext_renders.clear()
+        return
+    }
+    while !s.pending_ext_events.is_empty() {
+        let ev = s.pending_ext_events[0].clone()
+        let rest = s.pending_ext_events.slice(1, s.pending_ext_events.len())
+        if !send_ext_job(s, sink, cancel_box, steer_box, ui_box, "ext_emit", ev.1, ev.0) { break }
+        s.pending_ext_events = rest
+    }
+    while !s.pending_ext_renders.is_empty() {
+        let r = s.pending_ext_renders[0].clone()
+        let rest = s.pending_ext_renders.slice(1, s.pending_ext_renders.len())
+        if !send_ext_job(s, sink, cancel_box, steer_box, ui_box, "render_with", r.2, r.0, r.1, s.wrap_width, r.3) { break }
+        s.pending_ext_renders = rest
+    }
+}
+
+/// Applies `Typed` / `settle` results (refreshed extensions, active tools, shutdown).
+fn apply_ext_sync(mut s: State, ui_box: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>, tools: Vec<str>, tools_set: bool, shutdown: bool, exts_changed: bool) {
+    if tools_set {
+        s.ext_active_tools = tools.clone()
+        s.ext_active_tools_set = true
+    }
+    if exts_changed {
+        let updated = bloodpie.extrt.known(ui_box)
+        if !updated.is_empty() {
+            s.exts = updated
+            refresh_ext_tool_labels(mut s)
+        }
+    }
+    if shutdown { s.quit_wanted = true }
+}
+
+/// Answers or cancels an extension dialog and pops it from the local stack immediately.
+pub fn answer_ext_dialog(mut s: State, ui_box: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>, id: u64, value: str, cancelled: bool) {
+    bloodpie.codemode.ui_answer_id(ui_box, id, value, cancelled)
+    let kept: Vec<ExtDialog> = []
+    for d in s.ext_dialogs { if d.id != id { kept.push(move d.clone()) } }
+    s.ext_dialogs = kept
+}
+
+/// Re-reads persisted extension UI state values via `bloodpie.ext.ui_value`
+/// so the terminal/desktop apps stay synced after `start` / `typed` / `key`.
+fn sync_ext_ui_values(ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>, inbox: std.sync.Shared<std.sync.Mutex<std.sync.Sink<Msg>>>) {
+    for name in ["workingMessage", "workingVisible", "workingIndicator", "hiddenThinkingLabel", "toolsExpanded"] {
+        let val = bloodpie.ext.ui_value(ui, name)
+        if !val.is_empty() {
+            send_msg(inbox, move Msg.ExtUiState { name: name.clone(), value_json: val })
+        }
+    }
+}
+
+/// Drops expired toast notifications.
+pub fn prune_ext_notifications(mut s: State, now_ms: u64) {
+    if s.ext_notifications.is_empty() { return }
+    let kept: Vec<ExtNotify> = []
+    for n in s.ext_notifications {
+        if n.until_ms == 0 || now_ms < n.until_ms { kept.push(move n.clone()) }
+    }
+    s.ext_notifications = kept
+}
+
+/// Converts a `terminal.Event` into the raw VT/string bytes expected by `handleInput` / `onTerminalInput`.
+fn key_event_data(ev: terminal.Event) -> str {
+    if ev is .Key { code, mods, kind, .. } {
+        if kind == terminal.KEY_RELEASE { return "" }
+        if code == terminal.KEY_ENTER { return if (mods & terminal.MOD_ALT) != 0 { "\x1b\r" } else { "\r" } }
+        if code == terminal.KEY_ESCAPE { return "\x1b" }
+        if code == terminal.KEY_TAB { return if (mods & terminal.MOD_SHIFT) != 0 { "\x1b[Z" } else { "\t" } }
+        if code == terminal.KEY_BACKSPACE { return "\x7f" }
+        if code == terminal.KEY_UP { return "\x1b[A" }
+        if code == terminal.KEY_DOWN { return "\x1b[B" }
+        if code == terminal.KEY_RIGHT { return "\x1b[C" }
+        if code == terminal.KEY_LEFT { return "\x1b[D" }
+        if code == terminal.KEY_HOME { return "\x1b[H" }
+        if code == terminal.KEY_END { return "\x1b[F" }
+        if code == terminal.KEY_DELETE { return "\x1b[3~" }
+        if (mods & terminal.MOD_CTRL) != 0 && code >= 'a' && code <= 'z' {
+            let b = [(code - 'a' + 1).to_u8()]
+            return std.text.from_utf8_lossy(b[0..1])
+        }
+        if (mods & terminal.MOD_CTRL) != 0 && code >= 'A' && code <= 'Z' {
+            let b = [(code - 'A' + 1).to_u8()]
+            return std.text.from_utf8_lossy(b[0..1])
+        }
+        if code >= 32 && code < 127 {
+            let s = std.text.from_scalar(code)
+            return if (mods & terminal.MOD_ALT) != 0 { "\x1b$s" } else { s }
+        }
+        if code >= 127 && !(code >= 57344 && code <= 63743) {
+            return std.text.from_scalar(code)
+        }
+    }
+    ""
+}
+
+/// Extension slash command rows with source tags (`[u]`, `[p]`, `[ext]`), built
+/// from `bloodpie.ext.command_rows(s.exts)`.
+fn ext_slash_menu(s: State) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if s.exts.is_empty() { return out }
+    let cwd = if s.cwd.starts_with("~") { "${s.home}${s.cwd[1..s.cwd.len()]}" } else { s.cwd.clone() }
+    for row_json in bloodpie.ext.command_rows(s.exts) {
+        let v = bloodpie.extrt.json_value(row_json)
+        let name = bloodpie.extrt.field_text(v, "name")
+        if name.is_empty() { continue }
+        let desc = bloodpie.extrt.field_text(v, "description")
+        let path = bloodpie.extrt.field_text(bloodpie.extrt.field(v, "sourceInfo"), "path")
+        let tag = bloodpie.ext.source_tag(path, s.home, cwd)
+        let shown = if desc.is_empty() { "$tag" } else { "$desc $tag" }
+        out.push(move ("/$name", shown))
+    }
+    out
+}
+
+/// Completion candidates for the argument of an extension slash command or an
+/// active `#` / autocomplete-provider query.
+pub fn ext_ac_rows(s: State, text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if text.starts_with("/") && text.contains(" ") && !s.ext_completions.is_empty() && s.ext_completions_for == text {
+        let space = text.find(" ") ?? text.len()
+        let cmd = text[0..space].clone()
+        for item in s.ext_completions {
+            let desc = if item.description.is_empty() { item.label.clone() } else { "${item.label} — ${item.description}" }
+            out.push(move ("$cmd ${item.value}", desc))
+        }
+        return out
+    }
+    if !s.ext_ac_items.is_empty() && s.ext_ac_for == "${text}\x1f${s.input.caret()}" {
+        for item in s.ext_ac_items {
+            let desc = if item.description.is_empty() { item.label.clone() } else { "${item.label} — ${item.description}" }
+            out.push(move (item.value.clone(), desc))
+        }
+    }
+    out
+}
+
+/// True when the editor currently has an extension command with argument completion
+/// or a `#` / provider autocomplete query worth asking the worker for.
+pub fn maybe_request_ext_completions(mut s: State, sink: std.sync.Sink<Work>, cancel_box: std.sync.Shared<std.sync.Mutex<std.tasks.CancelSource>>, steer_box: std.sync.Shared<std.sync.Mutex<Vec<str>>>, ui_box: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) needs { std.tasks.Tasks } {
+    if s.exts.is_empty() || s.busy { return }
+    let text = s.input.text().clone()
+    let caret = s.input.caret()
+    if text.starts_with("/") && text.contains(" ") {
+        if s.ext_completions_for == text { return }
+        let space = text.find(" ") ?? text.len()
+        let invoke = text[1..space].clone()
+        let prefix = text[space + 1..text.len()].clone()
+        for c in bloodpie.ext.commands(s.exts) {
+            if c.invoke == invoke && c.completes {
+                s.ext_completions_for = text.clone()
+                let _sent = send_ext_job(s, sink, cancel_box, steer_box, ui_box, "completions", prefix, invoke, text)
+                return
+            }
+        }
+    } else {
+        s.ext_completions.clear()
+        s.ext_completions_for = ""
+    }
+    let key = "${text}\x1f$caret"
+    if s.ext_ac_for == key { return }
+    let before = if caret <= text.len() { text[0..caret].clone() } else { text.clone() }
+    let has_hash = bloodpie.tuimention.hash_query(before) is .Some(_)
+    if bloodpie.ext.has_autocomplete_provider(s.exts) && (has_hash || (!text.is_empty() && !text.starts_with("/"))) {
+        s.ext_ac_for = key.clone()
+        let _sent = send_ext_job(s, sink, cancel_box, steer_box, ui_box, "autocomplete", text, "", key, caret)
+    } else {
+        s.ext_ac_items.clear()
+        s.ext_ac_prefix = ""
+        s.ext_ac_for = ""
+    }
+}
+
+/// Applies an extension provider completion item (replacing `s.ext_ac_prefix`).
+pub fn apply_ext_ac_item(mut s: State, item_value: str) -> bool {
+    let text = s.input.text().clone()
+    let caret = s.input.caret()
+    if s.ext_ac_items.is_empty() || s.ext_ac_for != "${text}\x1f$caret" { return false }
+    let prefix = s.ext_ac_prefix.clone()
+    let start = if !prefix.is_empty() && caret >= prefix.len() && text[caret - prefix.len()..caret] == prefix { caret - prefix.len() } else { caret }
+    let next = "${text[0..start]}$item_value${text[caret..text.len()]}"
+    let next_caret = start + item_value.len()
+    ed_put(mut s, (next, next_caret))
+    s.ext_ac_items.clear()
+    s.ext_ac_prefix = ""
+    s.ext_ac_for = ""
+    true
+}
+
+/// Handles a key while the top extension dialog is open.
+fn ext_dialog_key(mut s: State, ev: terminal.Event, ui_box: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>) -> bool {
+    if s.ext_dialogs.is_empty() { return false }
+    let top_idx = s.ext_dialogs.len() - 1
+    let id = s.ext_dialogs[top_idx].id
+    let method = s.ext_dialogs[top_idx].method.clone()
+    if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) || tui.matches_chord(tui.chord('c', terminal.MOD_CTRL), ev) {
+        answer_ext_dialog(mut s, ui_box, id, "", true)
+        return true
+    }
+    if method == "select" {
+        let count = s.ext_dialogs[top_idx].options.len()
+        let down = s.keys.matches("tui.select.down", ev) || tui.matches_chord(tui.chord('j', 0), ev)
+        let up = s.keys.matches("tui.select.up", ev) || tui.matches_chord(tui.chord('k', 0), ev)
+        if count > 0 && (down || up) {
+            let cur = s.ext_dialogs[top_idx].selected
+            s.ext_dialogs[top_idx].selected = if down { (cur + 1) % count } else if cur == 0 { count - 1 } else { cur - 1 }
+            return true
+        }
+        if tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev) {
+            let chosen = if count > 0 { s.ext_dialogs[top_idx].options[s.ext_dialogs[top_idx].selected].clone() } else { "" }
+            answer_ext_dialog(mut s, ui_box, id, chosen, count == 0)
+            return true
+        }
+        return true
+    }
+    if method == "confirm" {
+        if tui.matches_chord(tui.chord('y', 0), ev) || tui.matches_chord(tui.chord('Y', 0), ev) {
+            answer_ext_dialog(mut s, ui_box, id, "true", false)
+            return true
+        }
+        if tui.matches_chord(tui.chord('n', 0), ev) || tui.matches_chord(tui.chord('N', 0), ev) {
+            answer_ext_dialog(mut s, ui_box, id, "false", false)
+            return true
+        }
+        if tui.matches_chord(tui.chord(terminal.KEY_LEFT, 0), ev) || tui.matches_chord(tui.chord(terminal.KEY_RIGHT, 0), ev) || tui.matches_chord(tui.chord(terminal.KEY_TAB, 0), ev) {
+            s.ext_dialogs[top_idx].confirm_yes = !s.ext_dialogs[top_idx].confirm_yes
+            return true
+        }
+        if tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev) {
+            let yes = s.ext_dialogs[top_idx].confirm_yes
+            answer_ext_dialog(mut s, ui_box, id, if yes { "true" } else { "false" }, false)
+            return true
+        }
+        return true
+    }
+    if method == "editor" {
+        let newline = tui.matches_chord(tui.chord(terminal.KEY_ENTER, terminal.MOD_SHIFT), ev) || tui.matches_chord(tui.chord('j', terminal.MOD_CTRL), ev)
+        if newline {
+            let _ = s.ext_dialogs[top_idx].input.insert("\n")
+            s.ext_dialogs[top_idx].draft = s.ext_dialogs[top_idx].input.text().clone()
+            return true
+        }
+        if tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev) || tui.matches_chord(tui.chord('s', terminal.MOD_CTRL), ev) {
+            let val = s.ext_dialogs[top_idx].input.text().clone()
+            answer_ext_dialog(mut s, ui_box, id, val, false)
+            return true
+        }
+    } else {
+        if tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev) {
+            let val = s.ext_dialogs[top_idx].input.text().clone()
+            answer_ext_dialog(mut s, ui_box, id, val, false)
+            return true
+        }
+    }
+    if ev is .Key { code, mods, kind, .. } {
+        let _ = s.ext_dialogs[top_idx].input.handle_key(tui.KeyEvent { code, mods, kind })
+        s.ext_dialogs[top_idx].draft = s.ext_dialogs[top_idx].input.text().clone()
+    }
+    true
+}
+
+/// How many rows the active extension dialog takes when drawn.
+fn ext_dialog_rows(s: State) -> u64 {
+    if s.ext_dialogs.is_empty() { return 0 }
+    let d = s.ext_dialogs[s.ext_dialogs.len() - 1].clone()
+    if d.method == "select" {
+        let vis = if d.options.len() > 10 { 10 } else if d.options.is_empty() { 1 } else { d.options.len() }
+        3 + vis + (if d.message.is_empty() { 0 } else { 1 })
+    } else if d.method == "confirm" {
+        4 + (if d.message.is_empty() { 0 } else { 1 })
+    } else if d.method == "editor" {
+        8
+    } else {
+        5
+    }
+}
+
+/// Draws the top extension dialog with Pi countdown suffix, options / buttons / editor.
+fn draw_ext_dialog(mut v: tui.View<Msg>, mut s: State, cols: u64, accent: tui.Color) {
+    if s.ext_dialogs.is_empty() { return }
+    let idx = s.ext_dialogs.len() - 1
+    let d = s.ext_dialogs[idx].clone()
+    let border = theme_fg(s, "borderAccent", "accent")
+    let title = ext_dialog_title(d, s.clock_ms)
+    let stack = if s.ext_dialogs.len() > 1 { "  [${s.ext_dialogs.len()} dialogs]" } else { "" }
+    v.text_untrusted(bloodpie.tui.fit("┌ $title$stack", cols), .{ bold: true, foreground: border })
+    if d.method == "select" {
+        if !d.message.is_empty() { v.text_untrusted(bloodpie.tui.fit("│ ${d.message}", cols), .{ dim: true }) }
+        let max_vis: u64 = 10
+        let total = d.options.len()
+        let start = if total <= max_vis || d.selected < max_vis / 2 { 0 }
+            else if d.selected + max_vis / 2 >= total { total - max_vis }
+            else { d.selected - max_vis / 2 }
+        let end = if start + max_vis < total { start + max_vis } else { total }
+        if total == 0 {
+            v.text("│   (no options)", .{ dim: true })
+        } else {
+            for i in start..end {
+                let mark = if i == d.selected { "→ " } else { "  " }
+                let row = bloodpie.tui.fit("│ $mark${d.options[i]}", cols)
+                if i == d.selected { v.text_untrusted(row, .{ bold: true, foreground: accent, width: .Fill, background: v.theme.sunken }) }
+                else { v.text_untrusted(row, .{}) }
+            }
+        }
+        v.text_untrusted(bloodpie.tui.fit("└ ↑↓/jk navigate · Enter select · Esc cancel", cols), .{ dim: true })
+    } else if d.method == "confirm" {
+        if !d.message.is_empty() { v.text_untrusted(bloodpie.tui.fit("│ ${d.message}", cols), .{}) }
+        let yes_btn = if d.confirm_yes { "[ Yes ]" } else { "  Yes  " }
+        let no_btn = if d.confirm_yes { "  No  " } else { "[ No ]" }
+        v.rich(.{ width: .Fill }) { mut v =>
+            v.span("│  ", .{ dim: true })
+            v.span(yes_btn, if d.confirm_yes { .{ bold: true, foreground: accent, reverse: true } } else { .{ dim: true } })
+            v.span("   ", .{})
+            v.span(no_btn, if !d.confirm_yes { .{ bold: true, foreground: accent, reverse: true } } else { .{ dim: true } })
+        }
+        v.text_untrusted(bloodpie.tui.fit("└ y/n or ←→ Enter · Esc cancel", cols), .{ dim: true })
+    } else if d.method == "editor" {
+        let w = if cols > 4 { (cols - 4).to_u16() } else { 1 }
+        s.ext_dialogs[idx].input.sync_scroll(w, 4)
+        tui.text_input_themed(mut v, "ext-dialog-editor", mut s.ext_dialogs[idx].input, "", height: .fixed(4), border: .Rounded, border_color: border)
+        v.text_untrusted(bloodpie.tui.fit("└ Enter submit · Shift+Enter newline · Esc cancel", cols), .{ dim: true })
+    } else {
+        let w = if cols > 4 { (cols - 4).to_u16() } else { 1 }
+        s.ext_dialogs[idx].input.sync_scroll(w, 1)
+        tui.text_input_themed(mut v, "ext-dialog-input", mut s.ext_dialogs[idx].input, d.message, height: .fixed(1), border: .Rounded, border_color: border)
+        v.text_untrusted(bloodpie.tui.fit("└ Enter submit · Esc cancel", cols), .{ dim: true })
+    }
+}
+
+/// Draws active widgets placed at `placement` (`"aboveEditor"` or `"belowEditor"`).
+fn draw_ext_widgets(mut v: tui.View<Msg>, s: State, cols: u64, placement: str) {
+    for kv in ext_widgets_at(s, placement) {
+        for line in kv.1 {
+            v.text_untrusted(bloodpie.tui.fit(terminal.sanitize(line), cols), .{ dim: true })
+        }
+    }
+}
+
+/// Draws active inline custom component lines (or custom editor lines).
+fn draw_ext_custom_inline(mut v: tui.View<Msg>, s: State, cols: u64, part: bloodpie.ext.Part) {
+    for line in part.lines {
+        v.text_untrusted(bloodpie.tui.fit(terminal.sanitize(line), cols), .{})
+    }
+}
+
+/// Paints floating `overlay: true` custom components onto `g` (called from `paint_extras`).
+fn paint_ext_overlays(mut g: terminal.Grid, s: State) {
+    let (_inline, maybe_ov) = ext_custom_parts(s)
+    let .Some(part) = maybe_ov else { return }
+    if part.lines.is_empty() || g.rows < 4 || g.cols < 12 { return }
+    let opts = parse_overlay_opts(part.options)
+    let most_w = if g.cols > 2 { g.cols - 2 } else { g.cols }
+    let inner_w = if opts.width > 0 && opts.width <= most_w { opts.width } else {
+        let w: u64 = 24
+        for l in part.lines {
+            let lw = bloodpie.tui.str_width(terminal.sanitize(l))
+            if lw > w { w = lw }
+        }
+        if w > most_w - 2 { most_w - 2 } else { w }
+    }
+    let wide = inner_w + 2
+    let max_h = if opts.max_height > 0 && opts.max_height + 2 < g.rows { opts.max_height } else if g.rows > 4 { g.rows - 4 } else { 1 }
+    let body_h = if part.lines.len() > max_h { max_h } else { part.lines.len() }
+    let tall = body_h + 2
+    let x: u64 = if opts.anchor.contains("left") { 1 }
+        else if opts.anchor.contains("right") && g.cols > wide + 1 { g.cols - wide - 1 }
+        else if g.cols > wide { (g.cols - wide) / 2 }
+        else { 0 }
+    let y: u64 = if opts.anchor.contains("top") { 1 }
+        else if opts.anchor.contains("bottom") && g.rows > tall + 1 { g.rows - tall - 1 }
+        else if g.rows > tall { (g.rows - tall) / 2 }
+        else { 0 }
+    let plain = terminal.default_style()
+    let border_style = terminal.style_full(packed_ink(bloodpie.tui.theme_lookup(s.theme_colors, "accent")), terminal.Color.Default, terminal.ATTR_BOLD)
+    let rule = ""
+    for _ in 0..inner_w { rule.push("─") }
+    terminal.fill_rect(mut g, terminal.rect(x, y, wide, tall), std.text.Char(32), plain)
+    let _t = terminal.put_str(mut g, x, y, "╭$rule╮", border_style)
+    for i in 0..body_h {
+        let _l = terminal.put_str(mut g, x, y + 1 + i, "│", border_style)
+        let _r = terminal.put_str(mut g, x + wide - 1, y + 1 + i, "│", border_style)
+        let clean = bloodpie.tui.fit(terminal.sanitize(part.lines[i]), inner_w)
+        let _b = terminal.put_str(mut g, x + 1, y + 1 + i, clean, plain)
+    }
+    let _bt = terminal.put_str(mut g, x, y + tall - 1, "╰$rule╯", border_style)
+}
+
+test "extension dialog parsing, countdown, stacking and widget cap" {
+    let raw = "{\"id\":7,\"method\":\"select\",\"title\":\"Choose\",\"message\":\"Pick one\",\"options\":[\"a\",\"b\",\"c\"],\"timeoutMs\":5000,\"startedMs\":1000}"
+    let .Some(d) = parse_ext_dialog(raw) else { assert false; return }
+    assert d.id == 7 && d.method == "select" && d.options == ["a", "b", "c"]
+    assert ext_dialog_title(d, 1000) == "Choose (5s)"
+    assert ext_dialog_title(d, 3200) == "Choose (3s)"
+    assert ext_dialog_title(d, 6500) == "Choose (0s)"
+    let many: Vec<str> = []
+    for i in 0..15u64 { many.push("l$i") }
+    assert cap_widget_lines(many).len() == 10
+    let ov = parse_overlay_opts("{\"overlayOptions\":{\"anchor\":\"top-right\",\"width\":40,\"maxHeight\":8}}")
+    assert ov.anchor == "top-right" && ov.width == 40 && ov.max_height == 8
+    let parsed_part = parse_ext_part("{\"name\":\"widget:w\",\"state\":{\"owner\":\"/x.lua\",\"lines\":[\"one\"],\"placement\":\"belowEditor\",\"live\":false,\"overlay\":false,\"options\":{}}}")
+    assert parsed_part.0 == "widget:w"
+    let .Some(part) = parsed_part.1 else { assert false; return }
+    assert part.placement == "belowEditor" && part.lines == ["one"]
+}
+
+test "extension ui state updates working line, hidden thinking label and tools expanded" {
+    provide { std.sys.MemFs } {
+        let s = State.new()
+        s.busy = true
+        apply_ext_ui_state(mut s, "workingMessage", "\"Compiling...\"")
+        apply_ext_ui_state(mut s, "hiddenThinkingLabel", "\"Pondering...\"")
+        apply_ext_ui_state(mut s, "toolsExpanded", "true")
+        assert s.ext_working_message == "Compiling..."
+        assert busy_text(s) == "Compiling..."
+        assert s.ext_hidden_thinking_label == "Pondering..."
+        assert s.expand_tools
+        apply_ext_ui_state(mut s, "workingVisible", "false")
+        assert !s.ext_working_visible
+        reset_ext_ui(mut s)
+        assert s.ext_working_message.is_empty() && s.ext_working_visible && s.ext_hidden_thinking_label.is_empty()
+    }
+}
