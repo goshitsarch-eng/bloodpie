@@ -308,17 +308,28 @@ priv fn now_ms() -> u64 needs { std.sys.Clock } {
 
 priv struct OAuthReply { status: u64 = 0, body: str = "" }
 
-/// One request of a sign-in, with 15 seconds to finish. Nothing follows a
-/// redirect: the answer comes back as it is, 3xx included, so a credential
-/// never travels on to an address the server chose afterwards.
-priv fn oauth_fetch(verb: str, url: str, content_type: str = "", body: str = "", authorization: str = "") -> OAuthReply needs { http.Client } fails { McpError } {
+/// Remaining milliseconds before `deadline_ms` (0 means no overall deadline),
+/// capped at the per-request 15 s OAuth limit. Fails when cancelled or expired.
+pub fn oauth_timeout_ms(deadline_ms: u64, now: u64) -> u64 fails { McpError } {
+    if std.tasks.scope_cancelled() { fail McpError { message: "Sign-in cancelled" } }
+    if deadline_ms == 0 { return OAUTH_TIMEOUT_MS }
+    if now >= deadline_ms { fail McpError { message: "OAuth sign-in timed out" } }
+    let left = deadline_ms - now
+    if left < OAUTH_TIMEOUT_MS { left } else { OAUTH_TIMEOUT_MS }
+}
+
+/// One request of a sign-in, with at most 15 seconds (or `timeout_ms` when shorter)
+/// to finish. Nothing follows a redirect: the answer comes back as it is, 3xx
+/// included, so a credential never travels on to an address the server chose afterwards.
+priv fn oauth_fetch(verb: str, url: str, content_type: str = "", body: str = "", authorization: str = "", timeout_ms: u64 = OAUTH_TIMEOUT_MS) -> OAuthReply needs { http.Client } fails { McpError } {
+    let limit = if timeout_ms > 0 && timeout_ms < OAUTH_TIMEOUT_MS { timeout_ms } else { OAUTH_TIMEOUT_MS }
     let req = try {
         let r = if verb == "GET" { http.ClientRequest.get(url.clone()) } else { http.ClientRequest.post(url.clone()).with_text_body(body.clone()) }
         r = r.with_header("Accept", "application/json")?
         if verb == "GET" { r = r.with_header("MCP-Protocol-Version", latest_protocol())? }
         if !content_type.is_empty() { r = r.with_header("Content-Type", content_type.clone())? }
         if !authorization.is_empty() { r = r.with_header("Authorization", authorization.clone())? }
-        r.with_timeout(http.ClientTimeout { headers_ms: OAUTH_TIMEOUT_MS, total_ms: OAUTH_TIMEOUT_MS, idle_ms: OAUTH_TIMEOUT_MS })
+        r.with_timeout(http.ClientTimeout { headers_ms: limit, total_ms: limit, idle_ms: limit })
     } catch {
         _ => fail McpError { message: "Invalid OAuth request to $url" },
     }
@@ -467,13 +478,13 @@ pub fn parse_server_meta(body: str) -> AuthServer fails { McpError } {
 /// The protected resource's own description (RFC 9728), or `.None` when the
 /// server has none that can be read. Only a request that got no answer at
 /// all fails. `named` is the address the 401 challenge gave.
-priv fn resource_metadata(trust: Trust, named: str) -> Option<ResourceMeta> needs { http.Client } fails { McpError } {
+priv fn resource_metadata(trust: Trust, named: str, timeout_ms: u64 = OAUTH_TIMEOUT_MS) -> Option<ResourceMeta> needs { http.Client } fails { McpError } {
     let origin = origin_of(trust.server.clone())
     let path = trim_slash(trust.server.path.clone())
     let first = if named.is_empty() { "$origin/.well-known/oauth-protected-resource$path" } else { named.clone() }
-    let reply = oauth_fetch("GET", first)?
+    let reply = oauth_fetch("GET", first, "", "", "", timeout_ms)?
     if named.is_empty() && !path.is_empty() && discovery_miss(reply.status) {
-        reply = oauth_fetch("GET", "$origin/.well-known/oauth-protected-resource")?
+        reply = oauth_fetch("GET", "$origin/.well-known/oauth-protected-resource", "", "", "", timeout_ms)?
     }
     if reply.status < 200 || reply.status >= 300 { return .None }
     match try parse_resource_meta(reply.body.clone()) {
@@ -514,18 +525,22 @@ priv fn select_resource(trust: Trust, resource: str) -> str fails { McpError } {
 ///    issuer it names must be the server that was asked;
 ///  - the token and registration endpoints must be on the issuer's origin.
 pub fn discover_auth_server(cfg: ServerConfig, challenge: Challenge) -> AuthServer needs { http.Client } fails { McpError } {
+    discover_auth_server_with_timeout(cfg, challenge, OAUTH_TIMEOUT_MS)?
+}
+
+priv fn discover_auth_server_with_timeout(cfg: ServerConfig, challenge: Challenge, timeout_ms: u64) -> AuthServer needs { http.Client } fails { McpError } {
     let trust = trust_for(cfg.clone())?
     let named = match split_url(challenge.resource_metadata.clone()) {
         .Some(u) => if origin_of(u) == origin_of(trust.server.clone()) { challenge.resource_metadata.clone() } else { "" },
         .None => "",
     }
-    let resource = resource_metadata(trust.clone(), named)?
+    let resource = resource_metadata(trust.clone(), named, timeout_ms)?
     let found = AuthServer {}
     if trust.pinned {
         // The user's own choice: asked as configured, and its issuer is taken as given.
         let url = cfg.oauth_metadata_url.clone()
         let _checked = check_endpoint("oauth.authServerMetadataUrl", url.clone(), trust.clone())?
-        let reply = oauth_fetch("GET", url.clone())?
+        let reply = oauth_fetch("GET", url.clone(), "", "", "", timeout_ms)?
         if reply.status < 200 || reply.status >= 300 { fail McpError { message: "HTTP ${reply.status} loading authorization server metadata from $url" } }
         found = parse_server_meta(reply.body.clone())?
     } else {
@@ -537,7 +552,7 @@ pub fn discover_auth_server(cfg: ServerConfig, challenge: Challenge) -> AuthServ
         let issuer = check_endpoint("authorization server URL", asked.clone(), trust.clone())?
         let described = false
         for url in metadata_urls(issuer.clone()) {
-            let reply = oauth_fetch("GET", url.clone())?
+            let reply = oauth_fetch("GET", url.clone(), "", "", "", timeout_ms)?
             if reply.status < 200 || reply.status >= 300 {
                 if discovery_miss(reply.status) { continue }
                 fail McpError { message: "HTTP ${reply.status} loading authorization server metadata from $url" }
@@ -613,7 +628,7 @@ pub fn parse_tokens(body: str) -> Tokens fails { McpError } {
 
 /// One request to the token endpoint (Pi tokenRequest). An OAuth error in
 /// the answer fails with its description and its code in `McpError.oauth`.
-priv fn token_request(server: AuthServer, client: OAuthClient, trust: Trust, grant: Vec<(str, str)>) -> Tokens needs { http.Client } fails { McpError } {
+priv fn token_request(server: AuthServer, client: OAuthClient, trust: Trust, grant: Vec<(str, str)>, timeout_ms: u64 = OAUTH_TIMEOUT_MS) -> Tokens needs { http.Client } fails { McpError } {
     let url = server.token_endpoint.clone()
     let _checked = check_endpoint("token endpoint", url.clone(), trust, server.issuer.clone())?
     let params = grant.clone()
@@ -627,7 +642,7 @@ priv fn token_request(server: AuthServer, client: OAuthClient, trust: Trust, gra
         params.push(move ("client_id", client.id.clone()))
         if method == "client_secret_post" && !client.secret.is_empty() { params.push(move ("client_secret", client.secret.clone())) }
     }
-    let reply = oauth_fetch("POST", url.clone(), "application/x-www-form-urlencoded", form_of(params), authorization)?
+    let reply = oauth_fetch("POST", url.clone(), "application/x-www-form-urlencoded", form_of(params), authorization, timeout_ms)?
     if is_redirect(reply.status) { fail redirected(url, reply.status) }
     let v = std.json.Cursor.new(std.bytes.of_str(reply.body.clone()).view_of())
     if is_object(v) {
@@ -781,13 +796,24 @@ pub fn sign_in_message(cfg: ServerConfig) -> str {
     "MCP server \"${cfg.name}\" requires sign-in. Run /mcp to sign in."
 }
 
+/// Resolves symlinks on `auth.json` (or `root` when `auth.json` does not exist yet)
+/// so processes reaching the same auth file through different symlinks share one lock.
+priv fn refresh_lock_path(root: str) -> str needs { std.sys.Fs } {
+    let auth_path = "$root/auth.json"
+    let real_auth: Option<str> = try std.sys.Fs.resolve(auth_path.clone())
+    if real_auth is .Some(resolved) { return "$resolved.renew.lock" }
+    let real_root: Option<str> = try std.sys.Fs.resolve(root.clone())
+    "${real_root ?? root}/auth.json.renew.lock"
+}
+
 /// Cross-process lock guarding token refresh so two processes do not spend
 /// the same rotating refresh token concurrently (shares `auth.json.renew.lock`
 /// with provider token renewal).
 priv fn refresh_lock(root: str) -> Option<std.os.Fd> needs { std.sys.Fs } {
     if root.is_empty() { return .None }
     let _made: Option<()> = try std.sys.Fs.make_dir_all(root.clone())
-    let opened: Option<std.os.Fd> = try std.sys.Fs.open("$root/auth.json.renew.lock", .ReadWriteCreateNoFollow)
+    let lock_path = refresh_lock_path(root)
+    let opened: Option<std.os.Fd> = try std.sys.Fs.open(lock_path, .ReadWriteCreateNoFollow)
     let .Some(guard) = opened else { return .None }
     let locked: Option<()> = try std.sys.Fs.lock(guard, .Exclusive)
     if locked is .None {
@@ -917,7 +943,7 @@ pub struct SignInStart {
 
 /// Registers Bloodpie as a client of the authorization server (Pi
 /// registerClient, RFC 7591).
-priv fn register_client(cfg: ServerConfig, server: AuthServer, trust: Trust, redirect: str, scope: str) -> OAuthClient needs { http.Client } fails { McpError } {
+priv fn register_client(cfg: ServerConfig, server: AuthServer, trust: Trust, redirect: str, scope: str, timeout_ms: u64 = OAUTH_TIMEOUT_MS) -> OAuthClient needs { http.Client } fails { McpError } {
     if cfg.oauth_registration == "cimd" { fail McpError { message: "oauth.clientRegistration \"cimd\" is not supported: there are no Client ID Metadata Documents" } }
     let url = server.registration_endpoint.clone()
     if url.is_empty() { fail McpError { message: "Authorization server does not support dynamic client registration" } }
@@ -929,7 +955,7 @@ priv fn register_client(cfg: ServerConfig, server: AuthServer, trust: Trust, red
     }
     let scope_part = if scope.is_empty() { "" } else { ",\"scope\":${quoted(scope.clone())}" }
     let body = "{\"client_name\":${quoted(name)},\"redirect_uris\":[${quoted(redirect.clone())}],\"grant_types\":[\"authorization_code\",\"refresh_token\"],\"response_types\":[\"code\"],\"token_endpoint_auth_method\":\"none\",\"application_type\":\"$kind\"$scope_part}"
-    let reply = oauth_fetch("POST", url.clone(), "application/json", body)?
+    let reply = oauth_fetch("POST", url.clone(), "application/json", body, "", timeout_ms)?
     if is_redirect(reply.status) { fail redirected(url, reply.status) }
     if reply.status < 200 || reply.status >= 300 { fail McpError { message: "OAuth dynamic client registration failed with status ${reply.status}: ${head_of(reply.body.clone(), 2000)}" } }
     let v = std.json.Cursor.new(std.bytes.of_str(reply.body.clone()).view_of())
@@ -966,6 +992,12 @@ priv fn random_text(bytes: u64, hex: bool) -> str needs { std.sys.Random } fails
 /// and builds the address the browser must open. `redirect` is where the
 /// browser is to come back to.
 pub fn start_sign_in(cfg: ServerConfig, root: str, challenge: Challenge, redirect: str) -> SignInStart needs { http.Client, std.sys.Fs, std.sys.Random } fails { McpError } {
+    start_sign_in_with_timeout(cfg, root, challenge, redirect, OAUTH_TIMEOUT_MS)?
+}
+
+/// First half of a sign-in bounded by `timeout_ms` per authorization-server request.
+pub fn start_sign_in_with_timeout(cfg: ServerConfig, root: str, challenge: Challenge, redirect: str, timeout_ms: u64) -> SignInStart needs { http.Client, std.sys.Fs, std.sys.Random } fails { McpError } {
+    if std.tasks.scope_cancelled() { fail McpError { message: "Sign-in cancelled" } }
     let trust = trust_for(cfg.clone())?
     let s = load_stored_auth(root.clone(), cfg.name.clone(), cfg.url.clone())
     let granted = s.scope.clone()
@@ -976,14 +1008,16 @@ pub fn start_sign_in(cfg: ServerConfig, root: str, challenge: Challenge, redirec
     }
     let step_up = challenge.error == "insufficient_scope"
     let wanted = merge_scopes(cfg.oauth_scope.clone(), if step_up && !challenge.scope.is_empty() { merge_scopes(granted, challenge.scope.clone()) } else { challenge.scope.clone() })
-    let server = discover_auth_server(cfg.clone(), challenge)?
+    let server = discover_auth_server_with_timeout(cfg.clone(), challenge, timeout_ms)?
+    if std.tasks.scope_cancelled() { fail McpError { message: "Sign-in cancelled" } }
     s.server = server.clone()
     let scope = if wanted.is_empty() { std.text.join(server.scopes.clone(), " ") } else { wanted.clone() }
     let client = client_of(cfg.clone(), s.clone())
     if client.id.is_empty() {
-        client = register_client(cfg.clone(), server.clone(), trust, redirect.clone(), scope.clone())?
+        client = register_client(cfg.clone(), server.clone(), trust, redirect.clone(), scope.clone(), timeout_ms)?
         s.client = client.clone()
     }
+    if std.tasks.scope_cancelled() { fail McpError { message: "Sign-in cancelled" } }
     keep(root, cfg.name.clone(), s.clone())?
     let verifier = random_text(32, false)?
     let state = random_text(32, true)?
@@ -995,6 +1029,12 @@ pub fn start_sign_in(cfg: ServerConfig, root: str, challenge: Challenge, redirec
 /// belongs to this sign-in and comes from the server that was asked, trades
 /// the code for tokens and stores them.
 pub fn finish_sign_in(cfg: ServerConfig, root: str, start: SignInStart, response: AuthResponse) needs { http.Client, std.sys.Fs, std.sys.Clock } fails { McpError } {
+    finish_sign_in_with_timeout(cfg, root, start, response, OAUTH_TIMEOUT_MS)?
+}
+
+/// Second half of a sign-in bounded by `timeout_ms` for the token exchange.
+pub fn finish_sign_in_with_timeout(cfg: ServerConfig, root: str, start: SignInStart, response: AuthResponse, timeout_ms: u64) needs { http.Client, std.sys.Fs, std.sys.Clock } fails { McpError } {
+    if std.tasks.scope_cancelled() { fail McpError { message: "Sign-in cancelled" } }
     if response.state != start.state { fail McpError { message: "The authorization response belongs to a different sign-in" } }
     if !response.iss.is_empty() || start.server.iss_promised {
         if response.iss != start.server.issuer {
@@ -1003,7 +1043,7 @@ pub fn finish_sign_in(cfg: ServerConfig, root: str, start: SignInStart, response
         }
     }
     let trust = trust_for(cfg.clone())?
-    let tokens = token_request(start.server.clone(), start.client.clone(), trust, [("grant_type", "authorization_code"), ("code", response.code.clone()), ("code_verifier", start.verifier.clone()), ("redirect_uri", start.redirect.clone())])?
+    let tokens = token_request(start.server.clone(), start.client.clone(), trust, [("grant_type", "authorization_code"), ("code", response.code.clone()), ("code_verifier", start.verifier.clone()), ("redirect_uri", start.redirect.clone())], timeout_ms)?
     let s = load_stored_auth(root.clone(), cfg.name.clone(), cfg.url.clone())
     s.server = start.server.clone()
     if cfg.oauth_client_id.is_empty() { s.client = start.client.clone() }
@@ -1107,12 +1147,13 @@ pub fn answer_callback(move fd: std.os.Fd, path: str, state: str) -> CallbackTur
 }
 
 /// Waits for the browser to come back to `path` with `state` (Pi
-/// OAuthCallbackServer.waitForCallback): at most `timeout_s` seconds.
-pub fn await_callback(listener: std.os.Fd, path: str, state: str, timeout_s: u64) -> AuthResponse needs { std.sys.Net, std.sys.Clock } fails { McpError } {
-    let ticks = (if timeout_s > 0 { timeout_s } else { CALLBACK_TIMEOUT_S }) * 10
-    loop (waited: u64 = 0) {
+/// OAuthCallbackServer.waitForCallback): at most `timeout_s` seconds, or until
+/// `deadline_ms` when non-zero.
+pub fn await_callback(listener: std.os.Fd, path: str, state: str, timeout_s: u64, deadline_ms: u64 = 0) -> AuthResponse needs { std.sys.Net, std.sys.Clock } fails { McpError } {
+    let limit_ms = if deadline_ms > 0 { deadline_ms } else { now_ms() + (if timeout_s > 0 { timeout_s } else { CALLBACK_TIMEOUT_S }) * 1000 }
+    loop {
         if std.tasks.scope_cancelled() { fail McpError { message: "Sign-in cancelled" } }
-        if waited >= ticks { fail McpError { message: "OAuth callback timed out" } }
+        if now_ms() >= limit_ms { fail McpError { message: "OAuth callback timed out" } }
         match try std.sys.Net.accept_nonblocking(listener) {
             .Ok(fd) => {
                 let turn = answer_callback(move fd, path, state)
@@ -1126,7 +1167,6 @@ pub fn await_callback(listener: std.os.Fd, path: str, state: str, timeout_s: u64
                 std.sys.Clock.sleep(std.time.millis(100))
             },
         }
-        continue(waited + 1)
     }
 }
 
@@ -1139,7 +1179,11 @@ priv fn announce_sign_in(server: str, auth_url: str) needs { std.sys.Stdio } {
 /// A whole sign-in from a terminal (Pi listenForLoopbackSignIn and
 /// waitForLoopbackSignIn): listens on this machine, prints the address to
 /// open on standard error, waits for the browser and stores the tokens.
+/// `login_timeout_s` bounds the entire sign-in flow; each HTTP request is
+/// further capped at 15 seconds, and cancellation stops at every step.
 pub fn sign_in(cfg: ServerConfig, root: str, challenge_header: str) needs { http.Client, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Fs } fails { McpError } {
+    let deadline_ms = now_ms() + (if cfg.login_timeout_s > 0 { cfg.login_timeout_s } else { CALLBACK_TIMEOUT_S }) * 1000
+    let _ = oauth_timeout_ms(deadline_ms, now_ms())?
     let back = loopback_settings(cfg.oauth_callback_url.clone(), cfg.oauth_callback_port)?
     // A configured port is required; the port of the kept client's redirect URI is only preferred.
     let kept = load_stored_auth(root.clone(), cfg.name.clone(), cfg.url.clone()).client.redirects.get_cloned(0) ?? ""
@@ -1158,10 +1202,13 @@ pub fn sign_in(cfg: ServerConfig, root: str, challenge_header: str) needs { http
     defer std.sys.Net.close_quiet(move listener)
     let port = std.sys.Net.local_port(listener) catch { std.sys.IoError { .. } => fail McpError { message: "OAuth callback server did not bind to TCP" } }
     let redirect = if !back.fixed.is_empty() { back.fixed.clone() } else { "http://${back.redirect_host}:$port${back.path}" }
-    let start = start_sign_in(cfg.clone(), root.clone(), parse_challenge(challenge_header), redirect)?
+    let start_timeout = oauth_timeout_ms(deadline_ms, now_ms())?
+    let start = start_sign_in_with_timeout(cfg.clone(), root.clone(), parse_challenge(challenge_header), redirect, start_timeout)?
+    let _ = oauth_timeout_ms(deadline_ms, now_ms())?
     announce_sign_in(cfg.name.clone(), start.url.clone())
-    let response = await_callback(listener, back.path.clone(), start.state.clone(), cfg.login_timeout_s)?
-    finish_sign_in(cfg, root, start, response)?
+    let response = await_callback(listener, back.path.clone(), start.state.clone(), 0, deadline_ms)?
+    let finish_timeout = oauth_timeout_ms(deadline_ms, now_ms())?
+    finish_sign_in_with_timeout(cfg, root, start, response, finish_timeout)?
 }
 
 // --- Tests -------------------------------------------------------------------
@@ -1588,5 +1635,47 @@ test "a server cannot send the token elsewhere: other origins, redirects and far
         assert !seen.contains("refresh_token=refresh-split")
         assert !seen.contains("\"host\": \"localhost:20824\"")
         assert seen.contains("\"path\": \"/.well-known/oauth-protected-resource/away/mcp\"")
+    }
+}
+
+test "OAuth sign-in deadline caps each request at 15 s and honours cancellation" {
+    assert oauth_timeout_ms(0, 1000)? == 15000
+    assert oauth_timeout_ms(30000, 1000)? == 15000
+    assert oauth_timeout_ms(4500, 1000)? == 3500
+    let expired: Result<u64, McpError> = try oauth_timeout_ms(1000, 1000)
+    assert expired is .Err(e) && e.message == "OAuth sign-in timed out"
+    let cancelled = false
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let token = std.tasks.scope_token()
+            token.cancel()
+            let res: Result<u64, McpError> = try oauth_timeout_ms(99999, 1000)
+            cancelled = res is .Err(e2) && e2.message == "Sign-in cancelled"
+        }
+    }
+    assert cancelled
+}
+
+test "refresh lock resolves symlinks on auth.json and its parent directory" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("bloodpie-mcp-lock")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let real_dir = "${dir.path()}/real"
+        let link_dir = "${dir.path()}/link"
+        std.sys.Fs.make_dir_all(real_dir.clone())?
+        std.sys.Fs.symlink(real_dir.clone(), link_dir.clone())?
+        let canon_dir = std.sys.Fs.resolve(real_dir.clone())?
+        // Before auth.json exists, resolving root shares one lock path across symlinked dirs.
+        assert refresh_lock_path(link_dir.clone()) == "$canon_dir/auth.json.renew.lock"
+        let real_auth = "$real_dir/auth.json"
+        let link_root = "${dir.path()}/other"
+        std.sys.Fs.make_dir_all(link_root.clone())?
+        std.sys.write_text(real_auth.clone(), "{}")?
+        std.sys.Fs.symlink(real_auth.clone(), "$link_root/auth.json")?
+        assert refresh_lock_path(link_root) == "$canon_dir/auth.json.renew.lock"
+        let lock = refresh_lock(link_dir)
+        assert lock is .Some(_)
+        refresh_unlock(move lock)
+        assert std.sys.Fs.exists("$canon_dir/auth.json.renew.lock")?
     }
 }

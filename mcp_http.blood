@@ -122,8 +122,16 @@ priv fn standard_headers(method: str, params_json: str) -> Vec<(str, str)> {
     out
 }
 
+/// Maximum bytes read from an HTTP error response body before closing it (Pi `MAX_ERROR_BODY_BYTES`).
+const MAX_ERROR_BODY_BYTES: u64 = 8192
+
+priv fn close_body_quiet(move handle: http.BodyHandle) needs { http.Client } {
+    http.Client.close_body(move handle) ?? ()
+}
+
 /// Sends one HTTP request of this connection: a POST carrying `body`, or a
-/// GET or DELETE without one.
+/// GET or DELETE without one. Error bodies (>= 400) stop reading at 8 KiB
+/// and close the response body handle immediately.
 priv fn http_send(mut c: HttpClient, verb: str, body: str, extra: Vec<(str, str)>, timeout_ms: u64) -> HttpReply needs { http.Client } fails { McpError } {
     let headers: Vec<(str, str)> = []
     headers.push(move ("Accept", if verb == "GET" { "text/event-stream" } else { "application/json, text/event-stream" }))
@@ -145,22 +153,56 @@ priv fn http_send(mut c: HttpClient, verb: str, body: str, extra: Vec<(str, str)
     } catch {
         _ => fail McpError { message: "mcp ${c.server}: bad request header" },
     }
-    let resp = http.Client.execute(req) catch {
+    let opened = http.Client.open(req) catch {
         e => {
             if std.tasks.scope_cancelled() { fail McpError { message: "mcp ${c.server}: MCP request aborted" } }
             let why = http.ClientError.describe(e)
             let low = why.lower()
             if low.contains("timed out") || low.contains("timeout") { fail McpError { message: "mcp ${c.server}: MCP request timed out after ${timeout_ms}ms" } }
-            // The HTTP client words a body over its limit as "body of N bytes over M".
-            if low.contains(" bytes over ") { fail McpError { message: "mcp ${c.server}: MCP JSON response exceeds $MAX_MESSAGE_BYTES bytes" } }
             fail McpError { message: "mcp ${c.server}: http: $why", transient: true }
         },
     }
-    // A body that is not text counts as none: the status or the missing
-    // reply is then what the caller reports.
-    let body: Option<str> = try resp.text()
-    let text = body ?? ""
-    HttpReply { status: resp.status.to_u64(), kind: (resp.header("content-type") ?? "").lower(), body: text, challenge: resp.header("www-authenticate") ?? "", session: resp.header("mcp-session-id") ?? "" }
+    let (status_u16, resp_headers, body_handle) = http.OpenedResponse.into_parts(move opened)
+    defer close_body_quiet(move body_handle)
+    let status = status_u16.to_u64()
+    let is_err = status >= 400
+    let limit = if is_err { MAX_ERROR_BODY_BYTES } else { MAX_MESSAGE_BYTES }
+    let buf: Vec<u8> = []
+    loop {
+        if std.tasks.scope_cancelled() { fail McpError { message: "mcp ${c.server}: MCP request aborted" } }
+        let have = buf.len()
+        let rem = limit - have
+        let probe = if rem == std.u64.MAX { std.u64.MAX } else { rem + 1 }
+        let ask = if probe < http.CLIENT_READ_CHUNK_BYTES { probe } else { http.CLIENT_READ_CHUNK_BYTES }
+        let chunk = http.Client.read_body(mut body_handle, ask) catch {
+            e => {
+                if std.tasks.scope_cancelled() { fail McpError { message: "mcp ${c.server}: MCP request aborted" } }
+                let why = http.ClientError.describe(e)
+                let low = why.lower()
+                if low.contains("timed out") || low.contains("timeout") { fail McpError { message: "mcp ${c.server}: MCP request timed out after ${timeout_ms}ms" } }
+                fail McpError { message: "mcp ${c.server}: http: $why", transient: true }
+            },
+        }
+        let http.ClientBodyChunk { data, done } = move chunk
+        let n = data.len()
+        if n > rem {
+            if is_err {
+                if rem > 0 { buf.push_bytes(data.view_of()[0..rem]) }
+                break
+            }
+            fail McpError { message: "mcp ${c.server}: MCP JSON response exceeds $MAX_MESSAGE_BYTES bytes" }
+        }
+        if n > 0 { buf.push_bytes(data.view_of()) }
+        if done { break }
+    }
+    // Non-text success bodies count as none; error bodies keep lossy UTF-8 up to 8 KiB.
+    let text = if is_err {
+        head_of(std.text.from_utf8_lossy(buf.view_of()), MAX_ERROR_BODY_BYTES)
+    } else {
+        let decoded: Option<str> = try std.bytes.to_str(buf.view_of())
+        decoded ?? ""
+    }
+    HttpReply { status, kind: (resp_headers.get("content-type") ?? "").lower(), body: text, challenge: resp_headers.get("www-authenticate") ?? "", session: resp_headers.get("mcp-session-id") ?? "" }
 }
 
 /// A refused request in words (Pi describeHttpFailure): the status, and the
@@ -494,4 +536,79 @@ test "an HTTP status says why a request failed" {
     assert never is .Some(n) && !n.transient
     let other = status_error("s", false, HttpReply { status: 400, body: "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32022,\"message\":\"unsupported protocol\"}}" })
     assert other is .Some(o) && o.answered && o.code == -32022 && o.message == "unsupported protocol"
+}
+
+priv struct FakeBodyState {
+    cap: http.BodyMintCap,
+    status: u16,
+    body_len: u64,
+    sent: u64 = 0,
+    closed: bool = false,
+}
+
+priv layer FakeMcpHttp(state: std.sync.Shared<std.sync.Mutex<FakeBodyState>>): http.Client {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let _ = req
+        let status: u16 = 500
+        let cap: http.BodyMintCap = http.next_client_issuer()
+        std.sync.Shared.with_mutex<FakeBodyState, ()>(state, { mut st =>
+            status = st.status
+            cap = st.cap
+            st.sent = 0
+            st.closed = false
+        })
+        let headers = http.ClientHeaders.new()
+        http.ClientHeaders.set(mut headers, "content-type", "text/plain") catch {
+            _ => fail http.invalid_body_handle_error(req.method, req.url.clone(), "bad fake header"),
+        }
+        http.OpenedResponse.new(status, move headers, http.BodyHandle.mint(cap, 0, 1))
+    }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        let _ = handle
+        let n: u64 = 0
+        let done = true
+        std.sync.Shared.with_mutex<FakeBodyState, ()>(state, { mut st =>
+            let left = if st.body_len > st.sent { st.body_len - st.sent } else { 0 }
+            n = if max_bytes < left { max_bytes } else { left }
+            st.sent += n
+            done = st.sent >= st.body_len
+        })
+        let data = std.Vec.filled<u8>(n, 'e')
+        http.ClientBodyChunk { data: move data, done }
+    }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        let cap: http.BodyMintCap = http.next_client_issuer()
+        std.sync.Shared.with_mutex<FakeBodyState, ()>(state, { mut st =>
+            cap = st.cap
+            st.closed = true
+        })
+        let _ = http.BodyHandle.unpack(cap, move handle)
+    }
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        let _ = (reqs, max_in_flight)
+        []
+    }
+}
+
+test "HTTP error bodies stop reading at 8 KiB and close the stream" {
+    let st = std.sync.Shared.new_mutex(FakeBodyState { cap: http.next_client_issuer(), status: 500, body_len: 65536 })
+    defer std.sync.Shared.release_mutex(move st)
+    let c = HttpClient { server: "s", url: "http://example.test/mcp", cfg: ServerConfig { name: "s", url: "http://example.test/mcp" } }
+    provide { FakeMcpHttp(st) } {
+        let reply = http_send(mut c, "POST", "{}", [], 5000)?
+        assert reply.status == 500 && reply.body.len() == MAX_ERROR_BODY_BYTES
+    }
+    let sent: u64 = 0
+    let closed = false
+    std.sync.Shared.with_mutex<FakeBodyState, ()>(st, { mut s => sent = s.sent; closed = s.closed })
+    // At most one byte past 8 KiB may be probed before stopping and closing.
+    assert closed && sent <= MAX_ERROR_BODY_BYTES + 1
+    // A 200 response exceeding MAX_MESSAGE_BYTES fails cleanly and closes the body handle.
+    std.sync.Shared.with_mutex<FakeBodyState, ()>(st, { mut s => s.status = 200; s.body_len = MAX_MESSAGE_BYTES + 4096 })
+    provide { FakeMcpHttp(st) } {
+        let res: Result<HttpReply, McpError> = try http_send(mut c, "POST", "{}", [], 5000)
+        assert res is .Err(e) && e.message == "mcp s: MCP JSON response exceeds $MAX_MESSAGE_BYTES bytes"
+    }
+    std.sync.Shared.with_mutex<FakeBodyState, ()>(st, { mut s => closed = s.closed })
+    assert closed
 }

@@ -320,6 +320,18 @@ pub fn bin_path_line(agent_root: str) -> str {
     "case \":$$PATH:\" in *':$bin:'*) ;; *) PATH='$bin'$${PATH:+:$$PATH}; export PATH ;; esac"
 }
 
+/// Finds an executable `bash` in a colon-separated `PATH` string.
+priv fn find_bash_on_path(path_env: str) -> Option<str> needs { std.sys.Fs } {
+    for raw in path_env.split(":") {
+        if raw.is_empty() { continue }
+        let dir = if raw.len() > 1 && raw.ends_with("/") { raw[0..raw.len() - 1].clone() } else { raw.clone() }
+        let candidate = if dir == "/" { "/bash" } else { "$dir/bash" }
+        let st: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(candidate.clone()))
+        if st is .Some(info) && info.kind is .File && (info.mode & 73) != 0 { return .Some(candidate) }
+    }
+    .None
+}
+
 pub fn shell_for_bash() -> str needs { std.sys.Env, std.sys.Fs } {
     match std.sys.Env.var("BLOODPIE_SHELL") {
         .Some(v) => v,
@@ -332,7 +344,7 @@ pub fn shell_for_bash() -> str needs { std.sys.Env, std.sys.Fs } {
             } else if (std.sys.Fs.exists("/bin/bash") catch { _ => false }) {
                 "/bin/bash"
             } else {
-                "sh"
+                find_bash_on_path(std.sys.Env.var("PATH") ?? "") ?? "sh"
             }
         },
     }
@@ -390,9 +402,14 @@ priv fn url_path(path: str) -> str {
     std.bytes.to_str(decoded.view_of()) catch { std.Malformed { .. } => path.clone() }
 }
 
-/// The path a tool was given as the file it names: `file://`, `~`, then the working folder.
+/// A leading `@` marks a file reference in prompts; strip it before resolving paths.
+priv fn strip_at(path: str) -> str {
+    if path.len() > 1 && path.starts_with("@") { path[1..path.len()].clone() } else { path.clone() }
+}
+
+/// The path a tool was given as the file it names: `@`, `file://`, `~`, then the working folder.
 priv fn absolute(ctx: Ctx, path: str) -> str {
-    let full = resolve_path(ctx.cwd.clone(), expand_home(url_path(path), ctx.home.clone()))
+    let full = resolve_path(ctx.cwd.clone(), expand_home(url_path(strip_at(path)), ctx.home.clone()))
     if full.starts_with("/") && (full.contains("/./") || full.contains("/../") || full.contains("//") || full.ends_with("/.") || full.ends_with("/..")) { std.path.normalize(full) } else { full }
 }
 
@@ -437,7 +454,7 @@ priv fn plain_spaces(p: str) -> str {
 priv fn spellings(path: str) -> Vec<str> {
     let out: Vec<str> = []
     let curly = std.text.from_scalar(8217)
-    let written = url_path(path)
+    let written = url_path(strip_at(path))
     for base in [written.clone(), plain_spaces(written)] {
         push_new(mut out, base.clone())
         push_new(mut out, am_pm_form(base.clone()))
@@ -601,8 +618,43 @@ test "file tools: folders, links, home, Windows lines, limits" {
         assert std.sys.Fs.read_link("/proj/link")? == "a/b/c.txt"
         let tilde = execute_with_shell("read", "{\"path\":\"~/a/b/c.txt\"}", "/", "sh", "", [], "/proj")?
         assert tilde.text == "yo"
+        let at_rel = execute("read", "{\"path\":\"@a/b/c.txt\"}", "/proj")?
+        assert !at_rel.is_error && at_rel.text == "yo"
+        let at_tilde = execute_with_shell("read", "{\"path\":\"@~/a/b/c.txt\"}", "/", "sh", "", [], "/proj")?
+        assert !at_tilde.is_error && at_tilde.text == "yo"
+        let at_url = execute("read", "{\"path\":\"@file:///proj/a/b/c.txt\"}", "/")?
+        assert !at_url.is_error && at_url.text == "yo"
+        assert strip_at("@") == "@"
         let gone = execute("read", "{\"path\":\"nope\"}", "/proj")?
         assert gone.is_error && gone.text.contains("no such file")
+    }
+}
+
+test "shell PATH fallback finds executable bash and skips non-executable entries" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let dir = std.test.TempDir.with_prefix("bloodpie-bash-path")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let d1 = "${dir.path()}/noexec"
+        let d2 = "${dir.path()}/bin"
+        let d3 = "${dir.path()}/later"
+        std.sys.Fs.make_dir_all(d1.clone())?
+        std.sys.Fs.make_dir_all(d2.clone())?
+        std.sys.Fs.make_dir_all(d3.clone())?
+        std.sys.write_text("$d1/bash", "#!/bin/sh\n")?
+        std.sys.write_text("$d2/bash", "#!/bin/sh\n")?
+        std.sys.write_text("$d3/bash", "#!/bin/sh\n")?
+        let c1 = std.sys.command("chmod")
+        c1.args = ["644", "$d1/bash"]
+        let _c1 = std.sys.Process.run(c1)?
+        let c2 = std.sys.command("chmod")
+        c2.args = ["755", "$d2/bash"]
+        let _c2 = std.sys.Process.run(c2)?
+        let c3 = std.sys.command("chmod")
+        c3.args = ["755", "$d3/bash"]
+        let _c3 = std.sys.Process.run(c3)?
+        assert find_bash_on_path(":$d1:$d2/:$d3") == .Some("$d2/bash")
+        assert find_bash_on_path("$d1:${dir.path()}/missing") is .None
+        assert find_bash_on_path("") is .None
     }
 }
 
@@ -650,10 +702,11 @@ priv fn pipe_to(argv: Vec<str>, text: str, cwd: str) -> bool needs { std.sys.Pro
 
 /// Copy text to the system clipboard, Pi `/copy`. `commands` are tried in turn, each a
 /// program and its arguments separated by spaces; `bloodpie.env.copy_text` picks them for the
-/// display at hand. No shell reads a command, and the text goes to the program's standard
-/// input and is never written to disk: what is copied can be a sign-in link, which must not
-/// stay behind in the project folder.
-pub fn copy_to_clipboard(text: str, cwd: str, commands: Vec<str> = ["wl-copy", "xclip -selection clipboard", "pbcopy"]) -> bool needs { std.sys.Fs, std.sys.Process } {
+/// display at hand and adds the OSC 52 terminal fallback when stdout is available (this module
+/// has no `Stdio`/`Env` access, so it only invokes native clipboard commands and never touches
+/// stdout or non-TTY pipes). The text goes to the program's standard input and is never written
+/// to disk: what is copied can be a sign-in link, which must not stay behind in the project folder.
+pub fn copy_to_clipboard(text: str, cwd: str, commands: Vec<str> = ["wl-copy -t text/plain", "xclip -selection clipboard", "xsel --clipboard --input", "pbcopy", "clip.exe"]) -> bool needs { std.sys.Fs, std.sys.Process } {
     for line in commands {
         let argv: Vec<str> = []
         for word in line.split(" ") { if !word.is_empty() { argv.push(word.clone()) } }
@@ -714,6 +767,14 @@ test "ls: sorted, folders marked, limits and errors as Pi words them" {
         let two = execute("ls", "{\"limit\":2}", "/p")?
         assert two.text == "_x\n.env\n\n[2 entries limit reached. Use limit=4 for more]"
         assert two.details == "{\"entryLimitReached\":2}"
+        // Pi: limit below 1 means 1; non-integers floor toward zero.
+        let zero = execute("ls", "{\"limit\":0}", "/p")?
+        assert zero.text == "_x\n\n[1 entries limit reached. Use limit=2 for more]"
+        assert zero.details == "{\"entryLimitReached\":1}"
+        let neg = execute("ls", "{\"limit\":-2}", "/p")?
+        assert neg.text == "_x\n\n[1 entries limit reached. Use limit=2 for more]"
+        let frac = execute("ls", "{\"limit\":1.9}", "/p")?
+        assert frac.text == "_x\n\n[1 entries limit reached. Use limit=2 for more]"
         assert execute("ls", "{\"path\":\"src\"}", "/p")?.text == "(empty directory)"
         let gone = execute("ls", "{\"path\":\"nope\"}", "/p")?
         assert gone.is_error && gone.text == "Path not found: /p/nope"
