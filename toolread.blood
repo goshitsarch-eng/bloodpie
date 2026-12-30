@@ -5,6 +5,10 @@ priv fn byte_at(b: [u8], i: u64) -> u64 {
     if i < b.len() { b[i].to_u64() } else { 0 }
 }
 
+priv fn be16(b: [u8], at: u64) -> u64 {
+    (byte_at(b, at) << 8) | byte_at(b, at + 1)
+}
+
 priv fn be32(b: [u8], at: u64) -> u64 {
     (byte_at(b, at) << 24) | (byte_at(b, at + 1) << 16) | (byte_at(b, at + 2) << 8) | byte_at(b, at + 3)
 }
@@ -150,6 +154,126 @@ priv fn LineReader.finish(mut r: LineReader) -> Truncation {
     cut
 }
 
+/// Whether `b[at..]` begins with the 6-byte EXIF header `Exif\0\0`.
+priv fn has_exif_header(b: [u8], at: u64) -> bool {
+    b.len() >= at + 6 && b[at] == 'E' && b[at + 1] == 'x' && b[at + 2] == 'i' && b[at + 3] == 'f' && b[at + 4] == 0 && b[at + 5] == 0
+}
+
+/// Reads TIFF IFD0 orientation tag `0x0112` (1..=8, defaulting to 1).
+priv fn read_tiff_orientation(b: [u8], tiff_start: u64) -> u32 {
+    if b.len() < tiff_start + 8 { return 1 }
+    let order = be16(b, tiff_start)
+    if order != 0x4949 && order != 0x4d4d { return 1 }
+    let le = order == 0x4949
+    let ifd_offset = if le { le32(b, tiff_start + 4) } else { be32(b, tiff_start + 4) }
+    if ifd_offset > b.len() - tiff_start { return 1 }
+    let ifd_start = tiff_start + ifd_offset
+    if b.len() - ifd_start < 2 { return 1 }
+    let count = if le { le16(b, ifd_start) } else { be16(b, ifd_start) }
+    let max_entries = (b.len() - ifd_start - 2) / 12
+    let limit = if count < max_entries { count } else { max_entries }
+    for i in 0..limit {
+        let entry = ifd_start + 2 + i * 12
+        let tag = if le { le16(b, entry) } else { be16(b, entry) }
+        if tag == 0x0112 {
+            let value = if le { le16(b, entry + 8) } else { be16(b, entry + 8) }
+            return if value >= 1 && value <= 8 { value.to_u32() } else { 1 }
+        }
+    }
+    1
+}
+
+/// Finds the TIFF header inside a JPEG `APP1` EXIF segment, skipping non-EXIF `APP1` segments.
+priv fn find_jpeg_tiff_offset(b: [u8]) -> Option<u64> {
+    let offset: u64 = 2
+    while offset + 1 < b.len() {
+        if b[offset] != 0xff { return .None }
+        let marker = b[offset + 1]
+        if marker == 0xff {
+            offset += 1
+            continue
+        }
+        if marker == 0xd9 || marker == 0xda { return .None }
+        if marker == 0x01 || (marker >= 0xd0 && marker <= 0xd8) {
+            offset += 2
+            continue
+        }
+        if b.len() - offset < 4 { return .None }
+        let length = be16(b, offset + 2)
+        if length < 2 { return .None }
+        if marker == 0xe1 && length >= 8 && b.len() - offset >= 10 && has_exif_header(b, offset + 4) {
+            return .Some(offset + 10)
+        }
+        if 2 + length > b.len() - offset { return .None }
+        offset += 2 + length
+    }
+    .None
+}
+
+/// Finds the TIFF header inside a WebP `EXIF` RIFF chunk (with or without `Exif\0\0`).
+priv fn find_webp_tiff_offset(b: [u8]) -> Option<u64> {
+    let offset: u64 = 12
+    while b.len() >= offset && b.len() - offset >= 8 {
+        let chunk_size = le32(b, offset + 4)
+        let data_start = offset + 8
+        if chunk_size > b.len() - data_start { return .None }
+        if ascii_at(b, offset, "EXIF") {
+            return .Some(if chunk_size >= 6 && has_exif_header(b, data_start) { data_start + 6 } else { data_start })
+        }
+        let padded = chunk_size + (chunk_size & 1)
+        if padded > b.len() - data_start { return .None }
+        offset = data_start + padded
+    }
+    .None
+}
+
+/// Reads EXIF orientation (1..=8) for JPEG or WebP images (Pi `getExifOrientation`).
+pub fn parse_exif_orientation(b: [u8]) -> u32 {
+    let tiff: Option<u64> = if b.len() >= 2 && b[0] == 0xff && b[1] == 0xd8 {
+        find_jpeg_tiff_offset(b)
+    } else if b.len() >= 12 && ascii_at(b, 0, "RIFF") && ascii_at(b, 8, "WEBP") {
+        find_webp_tiff_offset(b)
+    } else {
+        .None
+    }
+    match tiff {
+        .Some(start) => read_tiff_orientation(b, start),
+        .None => 1,
+    }
+}
+
+/// Applies EXIF orientations 2..=8 to decoded RGBA8 pixels (Pi `applyExifOrientation`).
+pub fn orient_image(src: image.Image, orientation: u32) -> image.Image {
+    if orientation < 2 || orientation > 8 { return src.clone() }
+    let w = src.w.to_u64()
+    let h = src.h.to_u64()
+    if w == 0 || h == 0 || src.pixels.len() < w * h * 4 { return src.clone() }
+    let swap = orientation >= 5
+    let out_w = if swap { h } else { w }
+    let out_h = if swap { w } else { h }
+    let dst = std.Vec.zeroed_u8(w * h * 4)
+    for y in 0..h {
+        for x in 0..w {
+            let (dx, dy) = match orientation {
+                2 => (w - 1 - x, y),
+                3 => (w - 1 - x, h - 1 - y),
+                4 => (x, h - 1 - y),
+                5 => (y, x),
+                6 => (h - 1 - y, x),
+                7 => (h - 1 - y, w - 1 - x),
+                _ => (y, w - 1 - x),
+            }
+            let si = (y * w + x) * 4
+            let di = (dy * out_w + dx) * 4
+            dst[di] = src.pixels[si]
+            dst[di + 1] = src.pixels[si + 1]
+            dst[di + 2] = src.pixels[si + 2]
+            dst[di + 3] = src.pixels[si + 3]
+        }
+    }
+    image.Image { w: out_w.to_u32(), h: out_h.to_u32(), pixels: dst }
+}
+
 /// An image as the model gets it: converted and shrunk like Pi's `processImage`, with the
 /// notes Pi adds so the model can map what it sees back to the file.
 priv fn image_result(move bytes: Vec<u8>, sniffed: str, shown: str, ctx: Ctx) -> Result {
@@ -165,6 +289,18 @@ priv fn image_result(move bytes: Vec<u8>, sniffed: str, shown: str, ctx: Ctx) ->
         data = converted
         mime = "image/png"
         hints.push("[Image converted from image/bmp to image/png.]")
+    }
+    // Apply EXIF orientation before auto-resizing so coordinates and aspect match what viewers show.
+    if mime == "image/jpeg" || mime == "image/webp" {
+        let orientation = parse_exif_orientation(data.view_of())
+        if orientation > 1 {
+            let rotated: Option<Vec<u8>> = try {
+                let decoded = image.decode(data.view_of(), image.Caps.default())?
+                let oriented = orient_image(decoded, orientation)
+                if mime == "image/jpeg" { image.jpeg_encode(oriented, 90)? } else { image.webp_encode(oriented)? }
+            }
+            if rotated is .Some(fixed) { data = fixed }
+        }
     }
     if ctx.auto_resize {
         let limits = image.Limits { max_width: (if ctx.img_max_w > 0 { ctx.img_max_w } else { 2000 }).to_u32(), max_height: (if ctx.img_max_h > 0 { ctx.img_max_h } else { 2000 }).to_u32(), max_base64_bytes: if ctx.img_max_bytes > 0 { ctx.img_max_bytes } else { 4718592 } }
@@ -399,5 +535,124 @@ test "read: no more of an image is held than the bound allows" {
         let whole = read_image(small, move std.bytes.Bytes.new(), 0, 5000, "image/png", "dot.png", ctx)
         assert whole.text == "Read image file dot.png [image/png]" && !whole.image_data.is_empty()
         assert format_size(IMAGE_MAX_BYTES) == "256.0MB"
+    }
+}
+
+priv fn push_be16(mut out: Vec<u8>, v: u64) {
+    out.push(((v >> 8) & 0xff).to_u8())
+    out.push((v & 0xff).to_u8())
+}
+
+priv fn push_le16(mut out: Vec<u8>, v: u64) {
+    out.push((v & 0xff).to_u8())
+    out.push(((v >> 8) & 0xff).to_u8())
+}
+
+priv fn push_u32_order(mut out: Vec<u8>, v: u64, le: bool) {
+    if le {
+        out.push((v & 0xff).to_u8())
+        out.push(((v >> 8) & 0xff).to_u8())
+        out.push(((v >> 16) & 0xff).to_u8())
+        out.push(((v >> 24) & 0xff).to_u8())
+    } else {
+        out.push(((v >> 24) & 0xff).to_u8())
+        out.push(((v >> 16) & 0xff).to_u8())
+        out.push(((v >> 8) & 0xff).to_u8())
+        out.push((v & 0xff).to_u8())
+    }
+}
+
+priv fn push_u16_order(mut out: Vec<u8>, v: u64, le: bool) {
+    if le { push_le16(mut out, v) } else { push_be16(mut out, v) }
+}
+
+priv fn exif_payload(orientation: u32, le: bool, with_header: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if with_header { out.push_bytes(b"Exif\x00\x00") }
+    if le { out.push_bytes(b"II") } else { out.push_bytes(b"MM") }
+    push_u16_order(mut out, 42, le)
+    push_u32_order(mut out, 8, le)
+    push_u16_order(mut out, 1, le)
+    push_u16_order(mut out, 0x0112, le)
+    push_u16_order(mut out, 3, le)
+    push_u32_order(mut out, 1, le)
+    push_u16_order(mut out, orientation.to_u64(), le)
+    push_u16_order(mut out, 0, le)
+    out
+}
+
+priv fn inject_jpeg_exif(jpeg: [u8], orientation: u32, le: bool, with_xmp_before: bool) -> Vec<u8> {
+    let out: Vec<u8> = [0xff, 0xd8]
+    if with_xmp_before {
+        let xmp = b"http://ns.adobe.com/xap/1.0/\x00<xmp/>"
+        out.push(0xff)
+        out.push(0xe1)
+        push_be16(mut out, 2 + xmp.len())
+        out.push_bytes(xmp)
+    }
+    let exif = exif_payload(orientation, le, true)
+    out.push(0xff)
+    out.push(0xe1)
+    push_be16(mut out, 2 + exif.len())
+    out.push_bytes(exif.view_of())
+    out.push_bytes(jpeg[2..jpeg.len()])
+    out
+}
+
+test "read: EXIF orientation is parsed across non-EXIF APP1 and WebP chunks and rotates pixels" {
+    let base_img = image.Image { w: 2, h: 3, pixels: [
+        10, 0, 0, 255,  20, 0, 0, 255,
+        30, 0, 0, 255,  40, 0, 0, 255,
+        50, 0, 0, 255,  60, 0, 0, 255,
+    ] }
+    let jpeg = image.jpeg_encode(base_img.clone(), 90)?
+    let with_le = inject_jpeg_exif(jpeg.view_of(), 6, true, true)
+    let with_be = inject_jpeg_exif(jpeg.view_of(), 8, false, true)
+    assert parse_exif_orientation(jpeg.view_of()) == 1
+    assert parse_exif_orientation(with_le.view_of()) == 6
+    assert parse_exif_orientation(with_be.view_of()) == 8
+    // WebP EXIF chunk both with and without the Exif\0\0 prefix.
+    let exif_raw = exif_payload(3, true, false)
+    let exif_prefixed = exif_payload(6, false, true)
+    let webp_raw: Vec<u8> = []
+    webp_raw.push_bytes(b"RIFF")
+    push_u32_order(mut webp_raw, 4 + 8 + exif_raw.len(), true)
+    webp_raw.push_bytes(b"WEBPEXIF")
+    push_u32_order(mut webp_raw, exif_raw.len(), true)
+    webp_raw.push_bytes(exif_raw.view_of())
+    assert parse_exif_orientation(webp_raw.view_of()) == 3
+    let webp_pre: Vec<u8> = []
+    webp_pre.push_bytes(b"RIFF")
+    push_u32_order(mut webp_pre, 4 + 8 + exif_prefixed.len(), true)
+    webp_pre.push_bytes(b"WEBPEXIF")
+    push_u32_order(mut webp_pre, exif_prefixed.len(), true)
+    webp_pre.push_bytes(exif_prefixed.view_of())
+    assert parse_exif_orientation(webp_pre.view_of()) == 6
+    // Orientations 1..8 on a 2x3 image.
+    let o1 = orient_image(base_img.clone(), 1)
+    assert o1.w == 2 && o1.h == 3 && o1.pixels[0] == 10
+    let o2 = orient_image(base_img.clone(), 2)
+    assert o2.w == 2 && o2.h == 3 && o2.pixels[0] == 20 && o2.pixels[4] == 10
+    let o3 = orient_image(base_img.clone(), 3)
+    assert o3.w == 2 && o3.h == 3 && o3.pixels[0] == 60 && o3.pixels[20] == 10
+    let o4 = orient_image(base_img.clone(), 4)
+    assert o4.w == 2 && o4.h == 3 && o4.pixels[0] == 50 && o4.pixels[16] == 10
+    let o5 = orient_image(base_img.clone(), 5)
+    assert o5.w == 3 && o5.h == 2 && o5.pixels[0] == 10 && o5.pixels[4] == 30 && o5.pixels[8] == 50 && o5.pixels[12] == 20
+    let o6 = orient_image(base_img.clone(), 6)
+    assert o6.w == 3 && o6.h == 2 && o6.pixels[0] == 50 && o6.pixels[4] == 30 && o6.pixels[8] == 10 && o6.pixels[12] == 60
+    let o7 = orient_image(base_img.clone(), 7)
+    assert o7.w == 3 && o7.h == 2 && o7.pixels[0] == 60 && o7.pixels[4] == 40 && o7.pixels[8] == 20 && o7.pixels[12] == 50
+    let o8 = orient_image(base_img, 8)
+    assert o8.w == 3 && o8.h == 2 && o8.pixels[0] == 20 && o8.pixels[4] == 40 && o8.pixels[8] == 60 && o8.pixels[12] == 10
+    // End-to-end read of an orientation-6 JPEG swaps dimensions and strips EXIF so viewers do not double-rotate.
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.Fs.write("/rot.jpg", with_le)?
+        let r = execute("read", "{\"path\":\"/rot.jpg\"}", "/")?
+        assert !r.is_error && r.image_mime == "image/jpeg" && !r.image_data.is_empty()
+        let out_bytes = std.enc.base64_decode_vec(std.bytes.of_str(r.image_data).view_of(), .Standard)?
+        assert parse_exif_orientation(out_bytes.view_of()) == 1
+        let decoded = image.decode(out_bytes.view_of(), image.Caps.default())?
+        assert decoded.w == 3 && decoded.h == 2
     }
 }
