@@ -10,6 +10,7 @@ Parity and hardening work since preview `fd2041b` (not yet tagged or released):
 
 - Tree-structured session files (`sessiontree.blood`, `session_host.blood`): branch summaries, entry labels, fork and clone on the current branch, incremental turn journal, and Pi v1/v2 session migration.
 - Fullscreen and regular terminal modes (`tuiscreen.blood`): fullscreen is the default with mouse tracking on (`BLOODPIE_MOUSE=0` opts out), Kitty/iTerm2 terminal image protocol support (`termimage.blood`, `tuipics.blood`), live `!` shell streaming, `@` mentions with global Git excludes, keybinding action IDs (`tuikeys.blood`), and interactive `/settings`, `/model`, `/scoped-models`, `/thinking`, `/tree`, `/resume`, `/login`, `/logout`, `/trust`, `/mcp`, `/reload`, and `/changelog` pickers.
+- Native desktop Carbon layout (`gui/goshui_tokens.blood`, `gui/theme.blood`, `gui/chatview.blood`, `gui/*`): six desktop themes (`white`, `g10`, `g50`, `g75`, `g90`, `g100`) plus `Follow shared`, three densities (`compact`, `standard`, `comfortable`), high contrast, and reduce motion saved in `desktop.json`; sharp surfaces, 1 px hairlines, semantic 3 px left bars, and Carbon attribution in `NOTICE.md`.
 - Native desktop panels (`gui/*`): 82-entry settings screen, model and scoped-model pickers, visual `/tree` navigator, `/resume` manager, shared sign-in flow, MCP panel, resources panel, 5-choice project trust prompt, and extension UI dialogs/overlays/banners.
 - Lua extension API (`ext.blood`, `extrt.blood`, `extlua.blood`, `frontmatter.blood`): `pi.*`/`ctx.*`/`ctx.ui.*` surface, `schema` builders, 23 example extensions, custom dialogs with timeout countdowns, overlays, widgets, renderers, `#` and autocomplete providers, extension MCP servers, and CLI flag registration.
 - `bloodpie config` interactive resource selector (plain listing when non-interactive) for toggling package and top-level extensions, skills, prompt templates, and themes.
@@ -35,7 +36,8 @@ Parity and hardening work since preview `fd2041b` (not yet tagged or released):
 
 ### Fixed
 
-- HTML export XSS (E-91): `session_export.blood` strictly escapes output, rejects SVG data URIs, escapes embedded script JSON, avoids `innerHTML`, and adds the themed Pi-style viewer with tree sidebar and `H`/`T`/`O` toggles.
+- Fixed desktop MCP OAuth sign-in (`gui/panels.blood`, `gui/mcp_panel.blood`): added a real loopback callback listener (`desktop.await_mcp_callback`), cancel support, listening status notes, and redirect URL paste fallback.
+- Fixed HTML export XSS (E-91): `session_export.blood` strictly escapes output, rejects SVG data URIs, escapes embedded script JSON, avoids `innerHTML`, and adds the themed Pi-style viewer with tree sidebar and `H`/`T`/`O` toggles.
 - Eliminated Lua source string splicing in extension hooks and Chord `/call`; extension load failures fail closed (blocking tool calls and `!` commands, exiting 1 in CLI modes, and showing an error banner in the desktop app).
 - Gated project `.bloodpie/keybindings.json` on project trust.
 - Fixed `integer_overflow` in `env.invoked_name` when `argv[0]` has no slash.

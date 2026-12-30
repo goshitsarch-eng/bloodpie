@@ -1,6 +1,6 @@
 # Bloodpie engineering progress
 
-Integration branch `claude/mission` is merged into `main` after suite verification. Last updated 2026-12-29 at `9347391`.
+Integration branch `claude/mission` is merged into `main` after suite verification. Last updated 2026-12-30 after `e35e320` (MCP OAuth loopback fix) and the GoshUI Carbon desktop refresh.
 
 ## Build and test workflow
 
@@ -23,20 +23,44 @@ All three planned waves plus final wiring sweeps are merged on `claude/mission` 
 
 See [PARITY.md](PARITY.md) for the row-by-row parity status and remaining gaps, and [CHANGELOG.md](CHANGELOG.md) for user-visible changes since preview `fd2041b`.
 
+## Desktop MCP OAuth and GoshUI Carbon refresh
+
+- **MCP OAuth loopback fix (`e35e320`):** added `desktop.await_mcp_callback` in `gui/panels.blood` and listening/cancel/paste-fallback state in `gui/mcp_panel.blood` so MCP OAuth sign-in binds the loopback redirect listener cleanly instead of failing with connection refused.
+- **GoshUI Carbon desktop refresh (`97edd1b`, `20d692c`, and final contrast tweak):** kept Bloodpie Desktop 100% pure Blood using Blood's native `ui` library (no Rust, GPUI, Electron, Tauri, or Godot). Added `gui/goshui_tokens.blood` adapting language-independent color, spacing, and density values from IBM Carbon Design System v11.122.1 (`a2cee90e7ac2c531ba390be017ba1dcbb110ae21`, Apache-2.0) and GoshUI-GPUI token JSON (`2ac8166a5576f0e91640a713ec66849f0dc3b946`), with attribution in `NOTICE.md`. Added six desktop themes (`white`, `g10`, `g50`, `g75`, `g90`, `g100`) plus `Follow shared`, three densities (`compact`, `standard`, `comfortable`), high contrast, and reduce motion in `desktop.json`. Restyled header, sidebar, transcript, composer, dialogs, settings, models, MCP, resources, tree, resume, sign-in, and extension UI with sharp corners, 1 px hairlines, and 3 px semantic left bars.
+- **Documentation source record:** Context7 MCP lookups for `/goshitsarch-eng/goshui-gpui`, `/goshitsarch-eng/goshengineering`, `/goshitsarch-eng/goshdocs`, `/goshitsarch-eng/goshsecurity`, and `goshitsarch-eng/GoshSkills-Library` failed to resolve on the available connector (`not found` / access unclear). Authorized GitHub fallback succeeded for all five repositories (`GoshUI-GPUI` `2ac8166a`, `GoshEngineering` `ce891659`, `GoshDocs` `958ee0cb`, `GoshSecurity` `16197eef`, `GoshSkills-Library` `648fa7f4`).
+
 ## Latest recorded test counts
 
 | Check | Result | Source / note |
 |---|---|---|
-| Unit tests (`blood test`) | 1,147/1,147 | `hostwire` (`507977c`, same code as `9347391`) |
-| Desktop tests (`build-gui.py --test`) | 85/85 | `hostwire` (`507977c`) |
+| Unit tests (`blood test`) | 1,147/1,147 | `20d692c` |
+| Desktop tests (`build-gui.py --test`) | 89/89 | `20d692c` |
 | Session contracts (`scripts/test-session-contracts.py`) | 53/53 | `hostwire` (`507977c`) |
-| End-to-end suite (`e2e.sh`, incl. `scripts/eval.sh`) | 8/8 (`eval`: 25/25) | `claude/mission` (`9347391`); `eval` 25/25 also in `hostwire` |
-| Provider scenarios (`scripts/test-providers.py`) | 40/40 | `hostwire` (`507977c`) |
-| Model and login checks | `test-models.py` and `test-login.py` pass | `hostwire` (`507977c`) |
+| End-to-end suite (`e2e.sh`, incl. `scripts/eval.sh`) | 8/8 (`eval`: 25/25) | `20d692c` |
+| Provider scenarios (`scripts/test-providers.py`) | 40/40 | `20d692c` |
+| Model and login checks | `test-models.py` and `test-login.py` pass | `20d692c` |
 | Extra PTY scripts | 5/5 (`test-screen.py`, `test-tuiview.py`, `test-tui-input.py`, `test-tui-pickers.py`, `test-extui.py`) plus `test-tui.py` | `hostwire` (`507977c`) |
-| Desktop interaction script (`interact.sh`) | All checks pass | `claude/mission` (`9347391`) |
-| Lint and persistence ratchet | `new findings: 0`; `No new swallowed errors or discarded persistence results` | `hostwire` (`507977c`), `tuiwire` (`b5be78e`) |
-| Linux CLI packaging (`scripts/test-packages.sh`) | 7/7 pass (x86-64 `deb`/`rpm`/`tar.gz` + checksums) | `distribution` (`50f829e`); desktop/ARM64 package re-run pending |
+| Desktop interaction script (`interact.sh`) | 17/17 pass; idle 0 CPU ticks in 10 s | `20d692c` |
+| Terminal CPU and cursor (`cpu-tui.py`, `cursor-check.py`) | idle 0 ticks, busy 1 tick, idle after 0 ticks; cursor PASS | `20d692c` |
+| Lint and persistence ratchet | `new findings: 0`; `No new swallowed errors or discarded persistence results` | `20d692c` |
+| Linux packaging (`scripts/test-packages.sh`) | 10/10 pass on x86-64 (`4c04c7b`); ARM64 rebuilt separately after `4c04c7b` | rebuild pending after GoshUI merge |
+
+## Desktop before and after measurements (`e35e320` vs `20d692c`)
+
+Measured on the AWS Linux build box (`i-0e6b0a1c4232681ac`, Ubuntu 26.04, `Xvfb` + `LIBGL_ALWAYS_SOFTWARE=1`, `BLOODPIE_HTTP=0`, same seeded session and 300-turn session):
+
+| Metric | Baseline (`e35e320`) | After (`20d692c`) | Delta |
+|---|---|---|---|
+| Empty warm startup (median of 3) | 519.6 ms | 521.0 ms | +1.4 ms |
+| Seeded session 1180x760 | 537.0 ms | 535.7 ms | -1.3 ms |
+| Seeded session 620x640 | 495.8 ms | 497.3 ms | +1.5 ms |
+| Long 300-turn session | 736.6 ms | 735.6 ms | -1.0 ms |
+| Live idle CPU (10 s) | 0 ticks | 0 ticks | 0 |
+| Live RSS | 180,632 kB | 180,504 kB | -128 kB |
+| Live PSS | 149,507 kB | 149,251 kB | -256 kB |
+| Live anonymous / `Pss_Anon` | 53,388 kB | 53,156 kB | -232 kB |
+| Live `Private_Dirty` | 75,116 kB | 74,884 kB | -232 kB |
+| Live `Pss_Shmem` (shared/driver) | 21,728 kB | 21,728 kB | 0 kB |
 
 ## Key security fixes landed
 

@@ -40,7 +40,7 @@ On Linux with systemd, preview a Markdown checklist with `./bloodpie goal start 
 - [PARITY.md](PARITY.md): feature-by-feature parity status against Pi, remaining gaps, and unverified areas.
 - [PROGRESS.md](PROGRESS.md): engineering progress, wave history, recorded test counts, and platform status.
 - [RELEASE-AUDIT.md](RELEASE-AUDIT.md): experimental preview security and verification notes.
-- [NOTICE.md](NOTICE.md): upstream Pi MIT attribution.
+- [NOTICE.md](NOTICE.md): upstream Pi (MIT), IBM Carbon tokens (Apache-2.0), and IBM Plex font (SIL OFL) attribution.
 
 ## Licence
 

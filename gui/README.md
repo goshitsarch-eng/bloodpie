@@ -4,9 +4,9 @@ A native window over the same agent core as the terminal UI. Sessions, settings,
 credentials, extensions and slash commands are shared with `bloodpie`: the window
 reads and writes `~/.bloodpie/agent`.
 
-![A reply with headings, lists, code and a table](screenshots/reply.jpg)
+![A reply with headings, lists, code, a table, and tool diffs in dark mode](screenshots/reply.jpg)
 
-![Tool calls, with an edit's diff and the output of a test run](screenshots/tools.jpg)
+![The same conversation in light mode](screenshots/tools.jpg)
 
 ![Slash commands](screenshots/commands.jpg)
 
@@ -16,7 +16,7 @@ reads and writes `~/.bloodpie/agent`.
 
 ![Opening a project](screenshots/projects.jpg)
 
-The screenshots were taken against a local stand-in for a model provider.
+The screenshots were taken against a local stand-in for a model provider. `reply.jpg`, `tools.jpg`, `settings.jpg`, `models.jpg`, `projects.jpg`, and `empty.jpg` show the current GoshUI Carbon layout (`chat-dark`, `chat-light`, `settings-dark`, `models-dark`, `projects-dark`, and `empty-dark`); `commands.jpg` is from the previous layout.
 
 ## Run
 
@@ -138,17 +138,27 @@ saved; Esc goes back to the conversation.
 
 | Tab | What it holds |
 |---|---|
-| General | Theme, text size, the session list, thinking and tool output, summarising long sessions, retries, steering and queued messages, cache warming, and whether new folders are trusted |
+| General | Appearance (desktop theme, density, high contrast, reduce motion, text size, session list, tool output), shared quick settings, and the full searchable 82-entry settings catalog |
 | Models | The model and thinking level, with a searchable list of the models of connected providers |
 | Accounts | Every provider: add, replace or remove an API key, or sign in with ChatGPT. Keys from environment variables are shown as connected |
+| MCP | Configured MCP servers, status checks, enable and exposure toggles, and OAuth sign-in with loopback callback and paste fallback |
+| Resources | Package and top-level extensions, skills, prompt templates, and themes with global and project overrides |
 | Project | The folder, its trust, and the instruction files, MCP servers and prompt commands it brings |
 | Shortcuts | The keys |
-| About | The version and where Bloodpie keeps its files |
+| About | The version, changelog viewer, crash log, and where Bloodpie keeps its files |
+
+The desktop interface uses sharp Carbon surfaces, 1 px hairlines, and 3 px semantic left bars adapted from IBM Carbon Design System v11.122.1 tokens (`gui/goshui_tokens.blood`). Under **General, Appearance**, you can choose:
+
+- **Desktop theme**: `Follow shared` (tracks `settings.json`), or one of six themes (`White`, `Gray 10`, `Gray 50`, `Gray 75`, `Gray 90`, `Gray 100`). Changing the shared `settings.json` theme clears the desktop override.
+- **Density**: `Compact`, `Standard`, or `Comfortable` heights for the header, rows, tabs, and status bar.
+- **High contrast**: promotes secondary text and borders to primary and inverse roles.
+- **Reduce motion**: snaps interactive transitions immediately.
 
 Theme, model, thinking level and the agent's options are written to the
 `settings.json` the terminal app uses, and keys to `auth.json` (mode 600), so
-both programs agree. What only the window has (text size, the session list,
-tool output and recent folders) is kept in `desktop.json` beside them.
+both programs agree. Window-only options (desktop theme override, density, high
+contrast, reduce motion, text size, the session list, tool output and recent
+folders) are kept in `desktop.json` beside them.
 
 ## Project trust
 
