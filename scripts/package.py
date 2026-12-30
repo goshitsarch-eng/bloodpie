@@ -250,7 +250,8 @@ def main():
                           (ROOT / "bloodpie_memory.py", "bloodpie_memory.py", 0o644), (icon, "bloodpie.svg", 0o644),
                           (entry, "bloodpie.desktop", 0o644), (ROOT / "gui/README.md", "README.md", 0o644),
                           (ROOT / "LICENSE", "LICENSE", 0o644),
-                          (ROOT / "NOTICE.md", "NOTICE.md", 0o644)]
+                          (ROOT / "NOTICE.md", "NOTICE.md", 0o644),
+                          (ROOT / "CHANGELOG.md", "CHANGELOG.md", 0o644)]
         licences = sorted((ROOT / "gui/assets/licenses").glob("*"))
         portable += [(f, f"licenses/{f.name}", 0o644) for f in licences]
         files = [(s, f"{system}/{r}", m) for s, r, m in own]
@@ -260,7 +261,8 @@ def main():
         files += [(icon, "usr/share/icons/hicolor/scalable/apps/bloodpie.svg", 0o644),
                   (entry, "usr/share/applications/bloodpie.desktop", 0o644),
                   (ROOT / "gui/README.md", "usr/share/doc/bloodpie-desktop/README.md", 0o644),
-                  (ROOT / "NOTICE.md", "usr/share/doc/bloodpie-desktop/NOTICE.md", 0o644)]
+                  (ROOT / "NOTICE.md", "usr/share/doc/bloodpie-desktop/NOTICE.md", 0o644),
+                  (ROOT / "CHANGELOG.md", "usr/share/doc/bloodpie-desktop/CHANGELOG.md", 0o644)]
         files += [(f, f"usr/share/doc/bloodpie-desktop/licenses/{f.name}", 0o644) for f in licences]
         links = [("usr/bin/bloodpie-desktop", "../lib/bloodpie/bloodpie-desktop")]
         summary = "Desktop window for the Bloodpie coding agent"
