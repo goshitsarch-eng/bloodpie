@@ -9,7 +9,7 @@ namespace desktop
 pub enum PanelJob {
     SigninWait { flow: bloodpie.signin.Flow, root: str, seq: u64, cancel: std.tasks.CancelSource },
     McpCheck { root: str, cwd: str, trusted: bool, only: str, seq: u64 },
-    McpOAuthStart { cfg: bloodpie.mcp.ServerConfig, root: str, redirect: str, seq: u64 },
+    McpOAuthStart { cfg: bloodpie.mcp.ServerConfig, root: str, seq: u64, cancel: std.tasks.CancelSource },
     McpOAuthFinish { cfg: bloodpie.mcp.ServerConfig, root: str, start: bloodpie.mcp.SignInStart, input: str, seq: u64 },
     BranchSummary {
         model: bloodpie.ai.Model,
@@ -39,7 +39,7 @@ pub enum PanelBg {
     SigninDone { seq: u64, provider: str, credential: bloodpie.signin.Credential, warning: str },
     SigninFailed { seq: u64, message: str },
     McpChecked { seq: u64, statuses: Vec<(str, bool, str)>, changed: Vec<str> },
-    McpOAuthReady { seq: u64, server: str, start: bloodpie.mcp.SignInStart },
+    McpOAuthReady { seq: u64, server: str, start: bloodpie.mcp.SignInStart, listening: bool, listen_note: str },
     McpOAuthDone { seq: u64, server: str },
     McpOAuthFailed { seq: u64, server: str, message: str },
     BranchDone { seq: u64, entries: Vec<bloodpie.session.Entry>, revision: str, leaf: str, editor_text: str, summary: str },
@@ -203,6 +203,8 @@ pub struct McpState {
     pub oauth_start: bloodpie.mcp.SignInStart = bloodpie.mcp.SignInStart {},
     pub oauth_paste: str = "",
     pub oauth_busy: bool = false,
+    pub oauth_listening: bool = false,
+    pub oauth_listen_note: str = "",
     pub oauth_error: str = "",
     pub seq: u64 = 0,
 }
@@ -326,8 +328,9 @@ pub fn post_panel_job(sink: std.sync.Sink<desktop.PanelJob>, move job: desktop.P
 pub fn close_panel_job(move job: desktop.PanelJob) {
     match move job {
         .SigninWait { cancel, .. } => std.tasks.CancelSource.close(move cancel),
+        .McpOAuthStart { cancel, .. } => std.tasks.CancelSource.close(move cancel),
         .BranchSummary { cancel, .. } => std.tasks.CancelSource.close(move cancel),
-        .McpCheck { .. } | .McpOAuthStart { .. } | .McpOAuthFinish { .. } | .ExternalEditor { .. } => {},
+        .McpCheck { .. } | .McpOAuthFinish { .. } | .ExternalEditor { .. } => {},
     }
 }
 
@@ -448,12 +451,156 @@ pub fn panel_worker(
                 bloodpie.mcp.Pool.close(move pool)
                 send_bg(inbox, wake, move .McpChecked { seq, statuses, changed })
             },
-            .McpOAuthStart { cfg, root, redirect, seq } => {
-                let started: Result<bloodpie.mcp.SignInStart, bloodpie.mcp.McpError> = try bloodpie.mcp.start_sign_in(cfg.clone(), root, bloodpie.mcp.Challenge {}, redirect)
-                match move started {
-                    .Ok(start) => send_bg(inbox, wake, move .McpOAuthReady { seq, server: cfg.name.clone(), start }),
-                    .Err(e) => send_bg(inbox, wake, move .McpOAuthFailed { seq, server: cfg.name.clone(), message: e.message.clone() }),
+priv fn run_mcp_oauth_paste_only(
+    cfg: bloodpie.mcp.ServerConfig,
+    root: str,
+    redirect: str,
+    deadline_ms: u64,
+    listen_note: str,
+    seq: u64,
+    cancel: std.tasks.CancelToken,
+    inbox: std.sync.Shared<std.sync.Mutex<std.sync.Sink<desktop.PanelBg>>>,
+    wake: i32,
+) needs { http.Client, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let now = (std.sys.Clock.wall().ns / 1000000).to_u64()
+    let start_timeout: Result<u64, bloodpie.mcp.McpError> = try bloodpie.mcp.oauth_timeout_ms(deadline_ms, now)
+    let .Ok(timeout_ms) = start_timeout else {
+        if !cancel.is_cancelled() { send_bg(inbox, wake, move .McpOAuthFailed { seq, server: cfg.name.clone(), message: "OAuth sign-in timed out" }) }
+        return
+    }
+    let started: Result<bloodpie.mcp.SignInStart, bloodpie.mcp.McpError> = try bloodpie.mcp.start_sign_in_with_timeout(cfg.clone(), root, bloodpie.mcp.Challenge {}, redirect, timeout_ms)
+    match move started {
+        .Ok(start) => {
+            if !cancel.is_cancelled() {
+                send_bg(inbox, wake, move .McpOAuthReady { seq, server: cfg.name.clone(), start, listening: false, listen_note })
+            }
+        },
+        .Err(e) => {
+            if !cancel.is_cancelled() {
+                send_bg(inbox, wake, move .McpOAuthFailed { seq, server: cfg.name.clone(), message: e.message.clone() })
+            }
+        },
+    }
+}
+
+priv fn run_mcp_oauth_listening(
+    listener: std.os.Fd,
+    back: bloodpie.mcp.Loopback,
+    cfg: bloodpie.mcp.ServerConfig,
+    root: str,
+    deadline_ms: u64,
+    seq: u64,
+    cancel: std.tasks.CancelToken,
+    inbox: std.sync.Shared<std.sync.Mutex<std.sync.Sink<desktop.PanelBg>>>,
+    wake: i32,
+) needs { http.Client, std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } {
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener) catch {
+        std.sys.IoError { .. } => {
+            if !cancel.is_cancelled() { send_bg(inbox, wake, move .McpOAuthFailed { seq, server: cfg.name.clone(), message: "OAuth callback server did not bind to TCP" }) }
+            return
+        },
+    }
+    let redirect = if !back.fixed.is_empty() { back.fixed.clone() } else { "http://${back.redirect_host}:$port${back.path}" }
+    let now = (std.sys.Clock.wall().ns / 1000000).to_u64()
+    let start_timeout: Result<u64, bloodpie.mcp.McpError> = try bloodpie.mcp.oauth_timeout_ms(deadline_ms, now)
+    let .Ok(timeout_ms) = start_timeout else {
+        if !cancel.is_cancelled() { send_bg(inbox, wake, move .McpOAuthFailed { seq, server: cfg.name.clone(), message: "OAuth sign-in timed out" }) }
+        return
+    }
+    let started: Result<bloodpie.mcp.SignInStart, bloodpie.mcp.McpError> = try bloodpie.mcp.start_sign_in_with_timeout(cfg.clone(), root.clone(), bloodpie.mcp.Challenge {}, redirect.clone(), timeout_ms)
+    let start = match move started {
+        .Ok(s) => s,
+        .Err(e) => {
+            if !cancel.is_cancelled() { send_bg(inbox, wake, move .McpOAuthFailed { seq, server: cfg.name.clone(), message: e.message.clone() }) }
+            return
+        },
+    }
+    if cancel.is_cancelled() { return }
+    let ready_copy = start.clone()
+    send_bg(inbox, wake, move .McpOAuthReady {
+        seq,
+        server: cfg.name.clone(),
+        start: ready_copy,
+        listening: true,
+        listen_note: "Listening on $redirect — finish signing in with your browser.",
+    })
+    let waited: Result<bloodpie.mcp.AuthResponse, bloodpie.mcp.McpError> = try bloodpie.mcp.await_callback(listener, back.path.clone(), start.state.clone(), 0, deadline_ms, .Some(cancel.clone()))
+    let response = match move waited {
+        .Ok(r) => r,
+        .Err(e) => {
+            if !cancel.is_cancelled() { send_bg(inbox, wake, move .McpOAuthFailed { seq, server: cfg.name.clone(), message: e.message.clone() }) }
+            return
+        },
+    }
+    if cancel.is_cancelled() { return }
+    let now_fin = (std.sys.Clock.wall().ns / 1000000).to_u64()
+    let finish_timeout: Result<u64, bloodpie.mcp.McpError> = try bloodpie.mcp.oauth_timeout_ms(deadline_ms, now_fin)
+    let .Ok(fin_ms) = finish_timeout else {
+        if !cancel.is_cancelled() { send_bg(inbox, wake, move .McpOAuthFailed { seq, server: cfg.name.clone(), message: "OAuth sign-in timed out" }) }
+        return
+    }
+    let done: Result<(), bloodpie.mcp.McpError> = try bloodpie.mcp.finish_sign_in_with_timeout(cfg.clone(), root, start, response, fin_ms)
+    match move done {
+        .Ok(_) => {
+            if !cancel.is_cancelled() { send_bg(inbox, wake, move .McpOAuthDone { seq, server: cfg.name.clone() }) }
+        },
+        .Err(e) => {
+            if !cancel.is_cancelled() { send_bg(inbox, wake, move .McpOAuthFailed { seq, server: cfg.name.clone(), message: e.message.clone() }) }
+        },
+    }
+}
+
+priv fn run_mcp_oauth_start(
+    cfg: bloodpie.mcp.ServerConfig,
+    root: str,
+    seq: u64,
+    cancel: std.tasks.CancelSource,
+    inbox: std.sync.Shared<std.sync.Mutex<std.sync.Sink<desktop.PanelBg>>>,
+    wake: i32,
+) needs { http.Client, std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let tok = cancel.token()
+    let back_res: Result<bloodpie.mcp.Loopback, bloodpie.mcp.McpError> = try bloodpie.mcp.loopback_settings(cfg.oauth_callback_url.clone(), cfg.oauth_callback_port)
+    let back = match move back_res {
+        .Ok(b) => b,
+        .Err(e) => {
+            if !tok.is_cancelled() { send_bg(inbox, wake, move .McpOAuthFailed { seq, server: cfg.name.clone(), message: e.message.clone() }) }
+            std.tasks.CancelSource.close(move cancel)
+            return
+        },
+    }
+    let timeout_s: u64 = if cfg.login_timeout_s > 0 { cfg.login_timeout_s } else { 300 }
+    let deadline_ms = (std.sys.Clock.wall().ns / 1000000).to_u64() + timeout_s * 1000
+    let kept = bloodpie.mcp.load_stored_auth(root.clone(), cfg.name.clone(), cfg.url.clone()).client.redirects.get_cloned(0) ?? ""
+    let preferred: u64 = match bloodpie.mcp.split_url(kept) {
+        .Some(k) => k.port,
+        .None => 0,
+    }
+    let first_port: u64 = if back.port > 0 { back.port } else { preferred }
+    let first: Result<std.os.Fd, bloodpie.mcp.McpError> = try bloodpie.mcp.open_callback_listener(back.host.clone(), first_port)
+    match move first {
+        .Ok(listener) => run_mcp_oauth_listening(move listener, back, cfg, root, deadline_ms, seq, tok, inbox, wake),
+        .Err(e) => {
+            if back.port == 0 && preferred > 0 {
+                let retry: Result<std.os.Fd, bloodpie.mcp.McpError> = try bloodpie.mcp.open_callback_listener(back.host.clone(), 0)
+                match move retry {
+                    .Ok(listener) => run_mcp_oauth_listening(move listener, back, cfg, root, deadline_ms, seq, tok, inbox, wake),
+                    .Err(e2) => {
+                        let fallback = if !back.fixed.is_empty() { back.fixed.clone() } else { "http://127.0.0.1:4111/callback" }
+                        run_mcp_oauth_paste_only(cfg, root, fallback, deadline_ms, "${e2.message}. Paste the redirect URL below.", seq, tok, inbox, wake)
+                    },
                 }
+            } else {
+                let fallback = if !back.fixed.is_empty() { back.fixed.clone() } else { "http://127.0.0.1:4111/callback" }
+                run_mcp_oauth_paste_only(cfg, root, fallback, deadline_ms, "${e.message}. Paste the redirect URL below.", seq, tok, inbox, wake)
+            }
+        },
+    }
+    std.tasks.CancelSource.close(move cancel)
+}
+
+            .McpOAuthStart { cfg, root, seq, cancel } => {
+                run_mcp_oauth_start(cfg, root, seq, move cancel, inbox, wake)
             },
             .McpOAuthFinish { cfg, root, start, input, seq } => {
                 let parsed: Result<bloodpie.mcp.AuthResponse, bloodpie.mcp.McpError> = try bloodpie.mcp.response_from_redirect_url(input, start.state.clone(), start.redirect.clone())
@@ -665,10 +812,10 @@ pub fn panel_act(
         .McpPing { name } => desktop.mcp_start_check(mut app, name, panel_sink),
         .McpToggleEnabled { name } => desktop.mcp_toggle_enabled(mut app, name),
         .McpCycleExposure { name } => desktop.mcp_cycle_exposure(mut app, name),
-        .McpSignIn { name } => desktop.mcp_start_oauth(mut app, name, panel_sink),
+        .McpSignIn { name } => desktop.mcp_start_oauth(mut app, name, panel_sink, panel_cancel),
         .McpSignInPaste { text } => app.panels.mcp.oauth_paste = text,
-        .McpSignInFinish => desktop.mcp_finish_oauth(mut app, panel_sink),
-        .McpSignInCancel => desktop.mcp_cancel_oauth(mut app),
+        .McpSignInFinish => desktop.mcp_finish_oauth(mut app, panel_sink, panel_cancel),
+        .McpSignInCancel => desktop.mcp_cancel_oauth(mut app, panel_cancel),
         .McpLogout { name } => desktop.mcp_logout(mut app, name),
         // Resources (`bloodpie.configcli`).
         .ResSearch { text } => app.panels.resources_query = text,
@@ -724,7 +871,7 @@ pub fn drain_panel_bg(
             .SigninDone { seq, provider, credential, warning } => desktop.on_signin_done(mut app, seq, provider, credential, warning),
             .SigninFailed { seq, message } => desktop.on_signin_failed(mut app, seq, message),
             .McpChecked { seq, statuses, changed: tools_changed } => desktop.on_mcp_checked(mut app, seq, statuses, tools_changed),
-            .McpOAuthReady { seq, server, start } => desktop.on_mcp_oauth_ready(mut app, seq, server, start),
+            .McpOAuthReady { seq, server, start, listening, listen_note } => desktop.on_mcp_oauth_ready(mut app, seq, server, start, listening, listen_note),
             .McpOAuthDone { seq, server } => desktop.on_mcp_oauth_done(mut app, seq, server),
             .McpOAuthFailed { seq, server, message } => desktop.on_mcp_oauth_failed(mut app, seq, server, message),
             .BranchDone { seq, entries, revision, leaf, editor_text, summary } => desktop.on_branch_done(mut app, seq, entries, revision, leaf, editor_text, summary, mut cmds),
