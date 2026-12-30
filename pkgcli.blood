@@ -580,17 +580,26 @@ priv fn refresh_models(home: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys
     let url = std.sys.Env.var("BLOODPIE_CATALOG_URL") ?? ""
     if !url.is_empty() {
         let limit = http.ClientTimeout { connect_ms: 15000, headers_ms: 15000, total_ms: 15000, idle_ms: 15000 }
-        match try http.Client.execute(http.ClientRequest.get(url).with_timeout(limit)) {
+        match bloodpie.catalog.http_execute_with_retry(http.ClientRequest.get(url).with_timeout(limit), 3) {
             .Err(e) => failures.push(move "catalog: ${http.ClientError.describe(e)}"),
             .Ok(resp) => {
                 let text: str = resp.text() ?? ""
                 if resp.status >= 400 || text.trim().is_empty() {
                     failures.push(move "catalog: HTTP ${resp.status}")
                 } else {
-                    let cache = "${bloodpie.config.agent_root(home)}/catalog-remote.json"
-                    match try save(cache.clone(), text) {
-                        .Ok(_) => {},
-                        .Err(_) => failures.push(move "catalog: could not write $cache"),
+                    let root = bloodpie.config.agent_root(home)
+                    let local_ms = bloodpie.catalog.bundled_generated_ms(root.clone())
+                    let lm_ms: u64 = match resp.headers.get("last-modified") {
+                        .Some(lm) => match http.parse_date(lm) { .Some(ts) => (ts.ns / 1000000).to_u64(), .None => 0 },
+                        .None => bloodpie.catalog.bundled_generated_ms_in(text.clone()),
+                    }
+                    let etag = resp.headers.get("etag") ?? ""
+                    if !bloodpie.catalog.save_remote_overlay_if_newer(root.clone(), text, lm_ms, etag, local_ms) {
+                        if bloodpie.catalog.remote_overlay_is_newer(lm_ms, local_ms) {
+                            failures.push(move "catalog: could not write $root/catalog-remote.json")
+                        } else {
+                            failures.push(move "catalog: remote catalog is older than the bundled catalog")
+                        }
                     }
                 }
             },
@@ -862,5 +871,38 @@ test "project packages use project-local dirs and canonical symlink identity" {
         assert !(std.sys.Fs.exists("/r/git/github.com/u/repo") ?? false)
         assert !(std.sys.Fs.exists("/r/git/github.com/u/.repo.pi-update-incomplete") ?? false)
         assert !(std.sys.Fs.exists("/r/git/github.com") ?? false)
+    }
+}
+
+test "update --extensions skips up-to-date npm packages and warns on stale metadata (E-161, B-35)" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            let tmp = std.test.TempDir.with_prefix("bloodpie-pkg-upd")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let dir = tmp.path()
+            let agent = "$dir/agent"
+            let pkg_dir = "$agent/npm/node_modules/demo-pkg"
+            let marker = "$dir/install-called"
+            let fake_npm = "$dir/bin/npm"
+            std.sys.Fs.make_dir_all(pkg_dir.clone())?
+            std.sys.Fs.make_dir_all("$dir/bin")?
+            std.sys.write_text("$pkg_dir/package.json", "{\"name\":\"demo-pkg\",\"version\":\"1.0.0\"}")?
+            std.sys.write_text(fake_npm.clone(), "#!/bin/sh\nif [ \"$$1\" = \"view\" ]; then\n  cat \"$dir/latest-version\"\n  exit 0\nfi\necho called >> \"$marker\"\nexit 0\n")?
+            let _ = std.sys.Process.run(std.sys.argv_command(["chmod", "0755", fake_npm.clone()]))?
+            std.sys.Env.Test.set("BLOODPIE_CODING_AGENT_DIR", agent.clone())
+            std.sys.write_text("$agent/settings.json", "{\"packages\":[\"npm:demo-pkg\"],\"npmCommand\":[\"$fake_npm\"]}")?
+            // Same version as registry: skips npm install entirely (E-161).
+            std.sys.write_text("$dir/latest-version", "\"1.0.0\"\n")?
+            let same = update_packages("", dir.clone(), agent.clone(), dir.clone(), false) catch { Failed { message } => { assert false; [message] }, std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path } }
+            assert same.is_empty()
+            assert !(std.sys.Fs.exists(marker.clone()) ?? false)
+            // Registry reports 1.2.0, fake npm leaves 1.0.0 installed: warns about stale metadata (B-35).
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.write_text("$dir/latest-version", "\"1.2.0\"\n")?
+            let stale = update_packages("", dir.clone(), agent.clone(), dir, false) catch { Failed { message } => { assert false; [message] }, std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path } }
+            assert stale.is_empty()
+            assert std.sys.Fs.exists(marker) ?? false
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("npm:demo-pkg is still 1.0.0 (registry reports 1.2.0); npm registry metadata may be stale, try again in a few minutes")
+        }
     }
 }
