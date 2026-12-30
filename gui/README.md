@@ -16,7 +16,7 @@ reads and writes `~/.bloodpie/agent`.
 
 ![Opening a project](screenshots/projects.jpg)
 
-The screenshots were taken against a local stand-in for a model provider. `reply.jpg`, `tools.jpg`, `settings.jpg`, `models.jpg`, `projects.jpg`, and `empty.jpg` show the current GoshUI Carbon layout (`chat-dark`, `chat-light`, `settings-dark`, `models-dark`, `projects-dark`, and `empty-dark`); `commands.jpg` is from the previous layout.
+The screenshots were taken against a local stand-in for a model provider and reflect the current GoshUI Carbon layout (`chat-dark`, `chat-light`, `commands`, `models-dark`, `settings-dark`, `projects-dark`, and `empty-dark`).
 
 ## Run
 

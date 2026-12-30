@@ -20,13 +20,27 @@ Use `/login` to connect a provider and `/model` to choose a model. Try asking *W
 
 Use `/new` to start fresh, `/resume` to reopen a saved chat, `/tree` to navigate branches, `/settings` to change settings, and `/help` to list commands.
 
+## Terminal and CLI
+
+`bloodpie-tui` renders Markdown, tables, links, syntax-highlighted code blocks, and live tool status in the terminal, sharing sessions and settings with `bloodpie` and `bloodpie-desktop`.
+
+![Bloodpie terminal UI showing rendered Markdown, a table, Python code, the composer, and the status bar](docs/screenshots/tui.jpg)
+
+`bloodpie -p` runs one-shot prompts and `--echo --no-session` works without an account.
+
+![Bloodpie CLI running one-shot prompts](docs/screenshots/cli.jpg)
+
 ## Desktop app
 
 The same agent runs in a native Linux window sharing sessions, settings, and sign-ins with the terminal program.
 
-![Bloodpie Desktop showing a formatted reply](gui/screenshots/reply.jpg)
+![Bloodpie Desktop in dark mode showing a reply, code block, table, and edit diff](gui/screenshots/reply.jpg)
 
-Install the `bloodpie-desktop` package alongside `bloodpie`, or build it using the [desktop guide](gui/README.md).
+![Bloodpie Desktop in light mode](gui/screenshots/tools.jpg)
+
+![Bloodpie Desktop appearance and settings screen](gui/screenshots/settings.jpg)
+
+Screenshots were captured against a local mock provider. Install the `bloodpie-desktop` package alongside `bloodpie`, or build it using the [desktop guide](gui/README.md).
 
 ## Background goals
 
