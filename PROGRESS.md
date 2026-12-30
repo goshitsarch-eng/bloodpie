@@ -1,6 +1,6 @@
 # Bloodpie engineering progress
 
-Integration branch `claude/mission` is merged into `main` after suite verification. Last updated 2026-12-29 at `50ab7b6`.
+Integration branch `claude/mission` is merged into `main` after suite verification. Last updated 2026-12-29 at `9347391`.
 
 ## Build and test workflow
 
@@ -8,34 +8,34 @@ Integration branch `claude/mission` is merged into `main` after suite verificati
 - Release packaging uses `scripts/release-linux.sh` (Ubuntu 22.04 container, glibc 2.34) and `scripts/test-packages.sh`.
 - AWS only (no GitHub Actions runners). Ask before adding billable machines.
 
-## Pi parity programme (through `50ab7b6`)
+## Pi parity programme (through `9347391`)
 
 Goal: coding-agent feature parity with Pi v1.12.0 across CLI, terminal app, and desktop app.
 
 **Out of scope:** Chord as a product, Pi Roam, and hosted Durable sessions.
 
-All three planned waves are merged on `claude/mission` at `50ab7b6`:
+All three planned waves plus final wiring sweeps are merged on `claude/mission` and `main` at `9347391`:
 
 - **Wave 1 (20/20 merged):** `hardening` (`3d73308`), `modelsjson` (`3d73308`), `skills` (`3d73308`, follow-up `1ca5a11`), `cliflags` (`d0fa781`), `settings` (`ee0e802`), `agentloop` (`5ec0f6f`/`c6b3577`), `schema` (`6264047`), `compaction` (`f411843`), `tuiterm` (`d99a526`), `tools` (`69f8c36`, plus memory fix `021e2ef`), `mcpclient` (`8bd69aa`), `providers` (`08dfe7b`), `guichat` (`658a189`), `sessiontree` (`e2ace8e`), `extapi` (`693489c`), `tuiview` (`1dcb752`), `codemode` (`e6d0fd5`), `clicmds` (`aba9cd9`), `events` (`3056d95`), `tuiinput` (`b0b2ff7`).
 - **Wave 2 (11/11 merged):** `distribution` (`0f28265`), `packages` (`fecac11`), `telemetry` (`d1e7e32`), `corewire` (`072366c`), `guipanels` (`d3e5d77`), `runtime` (`263be32`), `tuipickers` (`0290c54`), `envremote` (`dd0ccb8`), `evals` (`9cbeea4`), `aiwire` (`b8b2a0f`), `extui` (`f4e7bfc`).
 - **Wave 3 (4/4 merged):** `exporthtml` (`437e74b`), `catalogfix` (`e487919`), `toolsfix` (`c7985e5`), `providersfix` (`50ab7b6`).
+- **Final sweep (3/3 merged):** `docs` (`c44eb92`), `tuiwire` (`06a0b21`), `hostwire` (`9347391`).
 
 See [PARITY.md](PARITY.md) for the row-by-row parity status and remaining gaps, and [CHANGELOG.md](CHANGELOG.md) for user-visible changes since preview `fd2041b`.
 
 ## Latest recorded test counts
 
-Counts reflect the latest merged slice reports (exact suite run at `50ab7b6` is separate):
-
 | Check | Result | Source / note |
 |---|---|---|
-| Unit tests (`blood test`) | 1,137+ test definitions (1,141 `test "..."` in root `*.blood`) | `toolsfix` (`4bd2a69`): 1,134/1,134; `providersfix` (`a5e64de`): 1,129/1,129 |
-| Desktop tests (`build-gui.py --test`) | 81/81 | `extui` (`fe87b9e`); 81 `test "..."` in `gui/*.blood` |
-| Session contracts (`scripts/test-session-contracts.py`) | 53/53 | `extui`, `toolsfix`, `providersfix` |
-| Offline evals (`scripts/eval.sh`) | 25/25 | `extui`, `toolsfix`, `providersfix` |
-| Provider scenarios (`scripts/test-providers.py`) | 40/40 | `extui`, `catalogfix`, `providersfix` |
-| PTY scripts | 6/6 (`test-tui.py`, `test-screen.py`, `test-tuiview.py`, `test-tui-input.py`, `test-tui-pickers.py`, `test-extui.py`) | `extui` (`f3a745c`); plus `test-login.py` and `test-models.py` passing |
-| Desktop interaction script (`interact.sh`) | Passed on earlier baseline (`fd2041b`/`68fa889`) | Re-run pending post-Wave-3 |
-| Lint and persistence ratchet | `new findings: 0`; `No new swallowed errors or discarded persistence results` | `toolsfix`, `providersfix`, `extui` |
+| Unit tests (`blood test`) | 1,147/1,147 | `hostwire` (`507977c`, same code as `9347391`) |
+| Desktop tests (`build-gui.py --test`) | 85/85 | `hostwire` (`507977c`) |
+| Session contracts (`scripts/test-session-contracts.py`) | 53/53 | `hostwire` (`507977c`) |
+| End-to-end suite (`e2e.sh`, incl. `scripts/eval.sh`) | 8/8 (`eval`: 25/25) | `claude/mission` (`9347391`); `eval` 25/25 also in `hostwire` |
+| Provider scenarios (`scripts/test-providers.py`) | 40/40 | `hostwire` (`507977c`) |
+| Model and login checks | `test-models.py` and `test-login.py` pass | `hostwire` (`507977c`) |
+| Extra PTY scripts | 5/5 (`test-screen.py`, `test-tuiview.py`, `test-tui-input.py`, `test-tui-pickers.py`, `test-extui.py`) plus `test-tui.py` | `hostwire` (`507977c`) |
+| Desktop interaction script (`interact.sh`) | All checks pass | `claude/mission` (`9347391`) |
+| Lint and persistence ratchet | `new findings: 0`; `No new swallowed errors or discarded persistence results` | `hostwire` (`507977c`), `tuiwire` (`b5be78e`) |
 | Linux CLI packaging (`scripts/test-packages.sh`) | 7/7 pass (x86-64 `deb`/`rpm`/`tar.gz` + checksums) | `distribution` (`50f829e`); desktop/ARM64 package re-run pending |
 
 ## Key security fixes landed
@@ -70,8 +70,8 @@ Runtime (offline provider, `68fa889`): `--version` 0.5 ms; one print-mode turn 1
 - Live SSH remotes (`bloodpie env`) and real clipboard utilities (`wl-copy`, `xsel`, `clip.exe`).
 - Real Kitty/iTerm2/terminal emulators and physical desktop display/GPU sessions (GNOME, KDE, macOS, Windows).
 - `scripts/test-roam.py` with Playwright after Chord hardening changes.
-- Fresh `scripts/test-packages.sh` run on Wave 3 desktop and ARM64 packages.
-- Fresh `interact.sh` run and release screenshots on Wave 3 (`50ab7b6`).
+- Fresh `scripts/test-packages.sh` run on desktop and ARM64 packages at `9347391`.
+- Podman `eval --suite docs` run (`docker.io/library/fedora:45` image is absent on the build host).
 - Native macOS and Windows builds, runtime, packaging, signing, and notarization.
 - Blood crypto/TLS remains pre-alpha and unaudited upstream.
 
@@ -80,7 +80,7 @@ Runtime (offline provider, `68fa889`): `--version` 0.5 ms; one print-mode turn 1
 | Platform | Compiles | Tests | Runs | Packaged | Signed |
 |---|---|---|---|---|---|
 | Linux x86-64, CLI/TUI | yes | yes (Ubuntu 22.04 and 26.04) | containers: Ubuntu 22.04/24.04, Debian 12, Fedora, Rocky 9 | tar.gz, deb, rpm | no |
-| Linux x86-64, desktop | yes | yes (81 tests) | X11 (Xvfb) and Wayland (Weston, Mutter) software rendering; physical GPU unverified | tar.gz, deb, rpm (last built at `fd2041b`) | no |
+| Linux x86-64, desktop | yes | yes (85 tests) | X11 (Xvfb) and Wayland (Weston, Mutter) software rendering; physical GPU unverified | tar.gz, deb, rpm (last built at `fd2041b`) | no |
 | Linux ARM64, CLI/TUI | yes (cross) | session/provider/terminal tests on ARM hardware at `fd2041b` | ARM hardware; containers under QEMU | tar.gz, deb, rpm (last built at `fd2041b`) | no |
 | Linux ARM64, desktop | yes (cross) | no | Apple M5 under Fedora, headless Mutter (software rendering by default) | tar.gz, deb, rpm (last built at `fd2041b`) | no |
 | macOS arm64 / Intel, CLI/TUI | LLVM IR codegen only (needs a Mac) | no | no | no | no |
@@ -88,13 +88,15 @@ Runtime (offline provider, `68fa889`): `--version` 0.5 ms; one print-mode turn 1
 | Windows x64 / ARM64, CLI | no (`std.os.Libc.poll` in `rpc_dispatch.blood`) | no | no | no | no |
 | macOS and Windows desktop | not tried | no | no | no | no |
 
-## Open wiring follow-ups
+## Open follow-ups
 
-- `cli.blood`: wire `bloodpie.env.daemon_serve_args` (`serve --token`/`--version`/exit 2) and extra `bloodpie.env.Remote` SSH flags onto `env_plan`.
-- `tuiapp.blood` / `gui/main.blood`: switch `HttpWithLimits` to `HttpWithCodexWs` for live Codex WebSocket; add `telemetry` run/model/tool spans beyond print-mode `export_span`.
-- `rpc_dispatch.blood`: replace Unix-only `std.os.Libc.poll` in `watch_controls`/`rpc_await` with a portable stdin reader + signal task for Windows CLI builds.
-- `session.blood` / `agent.blood`: persist `Usage.cost_total_micro`/`cost_from_provider`, `Message.configured_model`, D-74 custom header fields, and `tool_search` loaded tools; preserve `service_tier` pricing inside `agent.blood`.
-- `tuiapp.blood` / `rpc_dispatch.blood`: `/export foo.jsonl` and `/share gist|hf` in TUI; pass full `rpc_entries` to RPC `export_html`; `/mcp` diagnostics for A-62 demoted tools.
+- `cli.blood`: wire extra `bloodpie.env.Remote` SSH flags (`port`, `identity_file`, `config_file`, `control_path`, `disable_control_master`, `login_shell`) onto `env_plan`.
+- `tuiapp.blood`: currently wires `HttpWithLimits` (`tuiapp.blood:5218`); switch to `HttpWithCodexWs` if live Codex WebSocket is wanted in the terminal app.
+- `telemetry`: wire TUI, RPC, and desktop spans beyond print-mode structured telemetry.
+- `rpc_dispatch.blood`: replace Unix-only `std.os.Libc.poll` in `watch_controls`/`rpc_await` (deferred because blocked `Stdio.read_in` is not interruptible by `CancelToken` under Blood 0.0.25 structured concurrency).
+- `session.blood` / `agent.blood`: persist `Usage.cost_total_micro`/`cost_from_provider`, `Message.configured_model`, D-74 custom header fields, and `tool_search` loaded tools (B-181); re-apply `service_tier` pricing inside `agent.blood` `usage_with_cost`.
+- `pkg/tui`: wrap `rt.flush` so `PI_TUI_WRITE_LOG` captures fullscreen diff bytes too.
+- `compaction`: populate `firstKeptEntryId` in automatic `compaction_end` during a still-running turn.
 
 ## Needs the owner
 

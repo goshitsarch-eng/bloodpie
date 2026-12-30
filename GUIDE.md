@@ -41,7 +41,7 @@ Run `bloodpie` in your project directory. Enter one of these commands in chat.
 
 For an API key, paste it into the key editor and press **Enter** to save. **Ctrl+R** toggles visibility, **Ctrl+U** clears the field and **Esc** cancels. Keep keys out of chat messages.
 
-For a remote terminal, run `bloodpie auth login openai-codex --no-browser` in the shell. Open the printed link and paste the full redirect URL back into the same terminal.
+For a remote terminal, run `bloodpie auth login openai-codex --no-browser` in the shell. Open the printed link and paste the full redirect URL back into the same terminal. For device-code logins in the terminal app, Bloodpie waits for **Enter** before opening the browser and copying the code.
 
 Bloodpie stores credentials in plaintext in `~/.bloodpie/agent/auth.json` (new files are created with mode `0600`; rewrites resolve symlinks before locking and preserve existing mode bits at least `0600`). Use `/logout` to remove a saved credential. Keys set in the environment may still be active. OAuth logins work directly in `/login` in the terminal and desktop apps as well as `bloodpie auth login`.
 
@@ -129,10 +129,11 @@ bloodpie config [-l] [--approve|--no-approve]
 
 ```sh
 bloodpie env <exec|read|write|ls|grep|find|complete> [--daemon] [user@]host [--] [args...]
+bloodpie env <hello|stat|mkdir|rm|mv|realpath|search|files> [user@]host [args...]
 bloodpie env write [user@]host <path> [content...]
 bloodpie env <scan|forget> [user@]host
 bloodpie env accept [user@]host <fingerprint>...
-bloodpie env serve
+bloodpie env serve [--token <hex>] | --version
 ```
 
 Host keys are stored separately from `~/.ssh/known_hosts`, in `~/.bloodpie/known_hosts` (mode `0600`), with `StrictHostKeyChecking=yes` and `ClearAllForwardings=yes`:
@@ -142,15 +143,22 @@ bloodpie env scan user@host
 bloodpie env accept user@host SHA256:...
 bloodpie env exec user@host -- ls -la
 printf 'hello\n' | bloodpie env write user@host /tmp/hello.txt
+bloodpie env rm user@host -rf /tmp/scratch
 bloodpie env forget user@host
 ```
 
 - `scan` prints the host's current keys without trusting them; compare the fingerprint out of band before running `accept`.
 - `write` reads from standard input (up to 64 MiB) when no `[content...]` arguments are given, so content stays out of process lists.
-- `--daemon` runs over `bloodpie env serve` (JSON-lines over SSH stdio).
+- `--daemon` runs `exec`, `read`, `write`, or `ls` over `bloodpie env serve` (JSON-lines over SSH stdio). `hello`, `stat`, `mkdir`, `rm` (`-r`/`-f`/`-rf`), `mv`, `realpath`, `search` (alias of `grep`), `files`, `grep`, `find`, and `complete` always talk to the daemon.
+- `bloodpie env serve --token <hex>` validates the hex token (exit code `2` on invalid usage or bad token); `bloodpie env --version` prints the daemon version.
 - Everything after `--` (and after the host once `--daemon` is consumed) goes to the remote host unchanged, so remote commands keep their own `--help` or `--daemon` flags.
 
-Current limitations: `bloodpie env` uses the default SSH connection settings (extra SSH options such as port, identity file, config file, `ControlPath`, `disable_control_master`, and login-shell launch exist on `bloodpie.env.Remote` in library code, and `serve --token`/`--version` exist on `daemon_serve_args`, but neither is wired onto the CLI yet). Interactive PTYs, filesystem watching, concurrent mid-exec cancel, streaming event frames, binary framing, keepalive timers, Windows remote execution, and the Radius/Durable relay agent are not implemented.
+Current limitations: extra SSH options (port, identity file, config file, `ControlPath`, `disable_control_master`, login-shell launch) exist on `bloodpie.env.Remote` in library code but are not yet wired as CLI flags. Interactive PTYs, filesystem watching, concurrent mid-exec cancel, streaming event frames, binary framing, keepalive timers, Windows remote execution, and the Radius/Durable relay agent are not implemented.
+
+## Diagnostics and telemetry env vars
+
+- **Terminal write log:** `BLOODPIE_TUI_WRITE_LOG` (or `PI_TUI_WRITE_LOG`) points to a file or directory and appends raw output bytes from `tuiscreen.blood` (`STATUS_ASK`, regular frames, outbox, and farewell writes). Fullscreen diff flushes inside `pkg/tui` are not wrapped.
+- **Print-mode telemetry:** set `BLOODPIE_TRACE_FILE=/path/to/trace.jsonl` and/or `OTEL_EXPORTER_OTLP_ENDPOINT` to emit structured `agent.turn`, `pi.ai.request`, and `pi.tool.execute` spans (metadata only, no prompt/argument/output bodies). Incoming W3C `TRACEPARENT` and `TRACESTATE` headers are honored. Add `BLOODPIE_TRACE_METRICS=1` to write metrics to `$BLOODPIE_TRACE_FILE.metrics.jsonl` (or `/v1/metrics`), and `BLOODPIE_TRACE_FORMAT=text` for text output.
 
 ## Drive bloodpie from another program
 
