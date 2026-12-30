@@ -1,0 +1,470 @@
+/// Codex WebSocket transport (Pi `openai-codex-responses.ts` WebSocket path),
+/// built on Blood `pkg/http`'s pure-Blood RFC 6455 `WsClient` and live `WsConn`.
+///
+/// Standalone module so callers that provide `std.sys.Net`, `std.sys.Poll`,
+/// `std.sys.Random`, `std.sys.TlsRoots`, and `http.HostLookup` can opt into live
+/// WebSocket streaming without widening the existing `Http` layer's effect row.
+namespace bloodpie.codexws
+
+pub const BETA_RESPONSES_WEBSOCKETS: str = "responses_websockets=2026-02-06"
+pub const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 10000
+pub const CONNECTION_LIMIT_REACHED: str = "websocket_connection_limit_reached"
+pub const PREVIOUS_RESPONSE_NOT_FOUND: str = "previous_response_not_found"
+
+/// Resolve a Codex HTTP base URL to its WebSocket responses endpoint (`wss://` / `ws://`).
+pub fn resolve_ws_url(base_url: str) -> str {
+    let raw = if base_url.trim().is_empty() { "https://chatgpt.com/backend-api" } else { base_url.trim().clone() }
+    let norm = if raw.ends_with("/") { raw[0..raw.len() - 1].clone() } else { raw }
+    let http_url = if norm.ends_with("/codex/responses") {
+        norm
+    } else if norm.ends_with("/codex") {
+        "$norm/responses".clone()
+    } else {
+        "$norm/codex/responses".clone()
+    }
+    if http_url.starts_with("https://") {
+        "wss://${http_url[8..http_url.len()]}"
+    } else if http_url.starts_with("http://") {
+        "ws://${http_url[7..http_url.len()]}"
+    } else {
+        http_url
+    }
+}
+
+/// Effective Codex transport mode (`"sse"`, `"websocket"`, `"websocket-cached"`, or `"auto"`).
+pub fn resolve_transport(requested: str, setting: str = "") -> str {
+    let pick = if !requested.trim().is_empty() { requested.trim().lower() } else { setting.trim().lower() }
+    match pick {
+        "sse" => "sse",
+        "websocket" => "websocket",
+        "websocket-cached" => "websocket-cached",
+        _ => "auto",
+    }
+}
+
+/// Handshake headers for Codex WebSocket upgrade (Pi `buildWebSocketHeaders`).
+pub fn ws_headers(account_id: str, token: str, request_id: str, user_agent: str = "") -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [
+        ("Authorization", "Bearer $token"),
+        ("chatgpt-account-id", account_id.clone()),
+        ("originator", "bloodpie"),
+        ("OpenAI-Beta", BETA_RESPONSES_WEBSOCKETS.clone()),
+    ]
+    if !request_id.is_empty() {
+        out.push(move ("x-client-request-id", request_id.clone()))
+        out.push(move ("session-id", request_id.clone()))
+    }
+    if !user_agent.is_empty() {
+        out.push(move ("User-Agent", user_agent.clone()))
+    }
+    out
+}
+
+/// Wrap a serialized Responses JSON request body into a Codex WebSocket `response.create` event.
+pub fn response_create_frame(body_json: str) -> str {
+    let trimmed = body_json.trim().clone()
+    if !trimmed.starts_with("{") { return "{\"type\":\"response.create\"}" }
+    let rest = trimmed[1..trimmed.len()].clone()
+    if rest.trim() == "}" { "{\"type\":\"response.create\"}" } else { "{\"type\":\"response.create\",$rest" }
+}
+
+/// Whether a Codex error code or message signals the server's WebSocket connection limit before stream start.
+pub fn is_connection_limit_error(code: str) -> bool {
+    code == CONNECTION_LIMIT_REACHED || code.contains(CONNECTION_LIMIT_REACHED)
+}
+
+/// Whether a Codex error code signals that the server lost `previous_response_id`.
+priv fn is_missing_continuation_error(code: str) -> bool {
+    code == PREVIOUS_RESPONSE_NOT_FOUND
+}
+
+priv fn body_without_volatile(body_json: str) -> Option<str> {
+    let val = bloodpie.modelsfile.jparse(body_json)
+    if !val.is_object() { return .None }
+    let kept: Vec<(str, std.json.Value)> = []
+    for p in bloodpie.modelsfile.jpairs(val) {
+        if p.0 == "input" || p.0 == "previous_response_id" || p.0 == "max_output_tokens" { continue }
+        kept.push(move (p.0.clone(), p.1.clone()))
+    }
+    .Some(bloodpie.modelsfile.jobj(kept).encode())
+}
+
+priv fn body_input_items(body_json: str) -> Option<Vec<std.json.Value>> {
+    let val = bloodpie.modelsfile.jparse(body_json)
+    if !val.is_object() { return .None }
+    match bloodpie.modelsfile.jget(val, "input") {
+        .Some(inp) => if inp.is_array() { .Some(bloodpie.modelsfile.jitems(inp)) } else { .None },
+        .None => .None,
+    }
+}
+
+/// Build an incremental `previous_response_id` request body when everything except `input`,
+/// `previous_response_id`, and `max_output_tokens` matches the previous request and the new
+/// `input` extends `[...prev_input, ...prev_response_items]` (Pi `buildCachedWebSocketRequestBody`).
+priv fn continuation_delta(prev_body: str, prev_response_id: str, prev_response_items_json: Vec<str>, cur_body: str) -> Option<str> {
+    if prev_response_id.is_empty() { return .None }
+    let .Some(prev_key) = body_without_volatile(prev_body.clone()) else { return .None }
+    let .Some(cur_key) = body_without_volatile(cur_body.clone()) else { return .None }
+    if prev_key != cur_key { return .None }
+    let .Some(prev_in) = body_input_items(prev_body) else { return .None }
+    let .Some(cur_in) = body_input_items(cur_body.clone()) else { return .None }
+    let baseline: Vec<str> = []
+    for it in prev_in { baseline.push(move it.encode()) }
+    for raw in prev_response_items_json {
+        let .Ok(parsed) = try std.json.decode<std.json.Value>(raw) else { return .None }
+        baseline.push(move parsed.encode())
+    }
+    if cur_in.len() < baseline.len() { return .None }
+    let i: u64 = 0
+    while i < baseline.len() {
+        if cur_in[i].encode() != baseline[i] { return .None }
+        i += 1
+    }
+    let delta: Vec<std.json.Value> = []
+    let j: u64 = baseline.len()
+    while j < cur_in.len() {
+        delta.push(move cur_in[j].clone())
+        j += 1
+    }
+    let cur_val = bloodpie.modelsfile.jparse(cur_body)
+    if !cur_val.is_object() { return .None }
+    let next_fields: Vec<(str, std.json.Value)> = []
+    for p in bloodpie.modelsfile.jpairs(cur_val) {
+        if p.0 == "input" || p.0 == "previous_response_id" { continue }
+        next_fields.push(move (p.0.clone(), p.1.clone()))
+    }
+    next_fields.push(move ("previous_response_id", bloodpie.modelsfile.jtext(prev_response_id)))
+    next_fields.push(move ("input", bloodpie.modelsfile.jlist(delta)))
+    .Some(bloodpie.modelsfile.jobj(next_fields).encode())
+}
+
+/// Per-session SSE fallback tracker after a WebSocket transport failure
+/// (Pi `websocketSseFallbackSessions` + `OpenAICodexWebSocketDebugStats`).
+priv struct FallbackState {
+    fallback_sessions: Vec<str> = [],
+    requests: u64 = 0,
+    failures: u64 = 0,
+    sse_fallbacks: u64 = 0,
+    last_error: str = "",
+}
+
+priv fn should_try_ws(state: FallbackState, session_id: str, transport: str) -> bool {
+    let mode = resolve_transport(transport)
+    if mode == "sse" { return false }
+    if !session_id.is_empty() && state.fallback_sessions.contains(session_id.clone()) { return false }
+    true
+}
+
+priv fn record_failure(mut state: FallbackState, session_id: str, err: str) {
+    state.failures += 1
+    state.last_error = err.clone()
+    if !session_id.is_empty() && !state.fallback_sessions.contains(session_id.clone()) {
+        state.fallback_sessions.push(move session_id.clone())
+    }
+}
+
+priv fn record_fallback(mut state: FallbackState) {
+    state.sse_fallbacks += 1
+}
+
+/// Normalize Codex `response.done` to `response.completed` so `sse_responses_event` finishes.
+priv fn normalize_codex_ws_event(text: str) -> str {
+    if text.contains("\"response.done\"") {
+        text.replace("\"type\":\"response.done\"", "\"type\":\"response.completed\"").replace("\"type\": \"response.done\"", "\"type\":\"response.completed\"")
+    } else {
+        text.clone()
+    }
+}
+
+/// Stream one Codex Responses request over a live RFC 6455 WebSocket connection (`http.WsConn`).
+pub fn stream_ws(
+    url: str,
+    headers: Vec<(str, str)>,
+    body_json: str,
+    model: bloodpie.ai.Model,
+    connect_timeout_ms: u64 = DEFAULT_CONNECT_TIMEOUT_MS,
+    idle_timeout_ms: u64 = 300000,
+    allow_insecure: bool = false,
+    allow_private_ips: bool = false,
+    abort: Option<std.tasks.CancelToken> = .None,
+) -> bloodpie.ai.Message
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, bloodpie.ai.Deltas, std.tasks.Tasks }
+    fails { bloodpie.ai.ProviderError } {
+    let timeout_ms = if connect_timeout_ms > 0 { connect_timeout_ms } else { DEFAULT_CONNECT_TIMEOUT_MS }
+    let cfg = http.WsDialConfig { allow_insecure, allow_private_ips, connect_timeout_ms: timeout_ms }
+    let conn = http.WsConn.connect(url.clone(), headers.view_of(), .None, cfg) catch {
+        e => {
+            let msg = ""
+            e.show(mut msg)
+            fail bloodpie.ai.ProviderError { message: "Codex WebSocket connect failed: $msg" }
+        },
+    }
+    let dl = http.read_deadline(std.sys.Clock.now(), idle_timeout_ms)
+    let frame = response_create_frame(body_json)
+    let sent = try conn.send_text(frame, dl)
+    if sent is .Err(e) {
+        let msg = ""
+        e.show(mut msg)
+        conn.abort()
+        fail bloodpie.ai.ProviderError { message: "Codex WebSocket send failed: $msg" }
+    }
+    let acc = bloodpie.providers.SseAcc {}
+    let track = bloodpie.stream.Track {}
+    let aborted = false
+    let err_msg = ""
+    loop (guard: u64 = 0) {
+        if guard > 100000 { break }
+        if abort is .Some(tok) && tok.is_cancelled() { aborted = true; break }
+        let read_dl = http.read_deadline(std.sys.Clock.now(), idle_timeout_ms)
+        let ev_res = try conn.next_event(read_dl)
+        match ev_res {
+            .Err(e) => {
+                let msg = ""
+                e.show(mut msg)
+                err_msg = "Codex WebSocket read failed: $msg"
+                break
+            },
+            .Ok(.None) => break,
+            .Ok(.Some(.Message(.Text(text)))) => {
+                let norm = normalize_codex_ws_event(text)
+                let _d = bloodpie.providers.sse_responses_event(mut acc, norm)
+                let usage = bloodpie.ai.usage_with_cost(model, bloodpie.ai.Usage { input: acc.in_tokens, output: acc.out_tokens, cache_read: acc.cache_read, cache_write: acc.cache_write, cache_write_1h: acc.cache_write_1h, reasoning: acc.reasoning })
+                bloodpie.stream.publish(mut track, acc.thinking_text, acc.text, acc.tool_id, acc.tool_name, acc.tool_args, acc.calls, usage)
+                if !acc.problem.is_empty() || acc.done { break }
+            },
+            .Ok(.Some(.Closed(_))) => break,
+            .Ok(.Some(_)) => {},
+        }
+        continue(guard + 1)
+    }
+    if aborted {
+        conn.abort()
+    } else {
+        conn.close(http.WsClose.normal(), 5000)
+    }
+    if !err_msg.is_empty() && !aborted {
+        fail bloodpie.ai.ProviderError { message: err_msg }
+    }
+    if !aborted && !acc.problem.is_empty() {
+        fail bloodpie.ai.ProviderError { message: acc.problem }
+    }
+    if !aborted && !acc.done {
+        fail bloodpie.ai.ProviderError { message: "WebSocket stream closed before response.completed" }
+    }
+    let fin = bloodpie.ai.stamp_provenance(bloodpie.providers.sse_finish(acc), model.clone())
+    if aborted { fin.stop = .Aborted } else { bloodpie.stream.publish_end(mut track, acc.thinking_text, acc.text, fin.clone()) }
+    fin
+}
+
+priv fn codex_send(
+    keys: Vec<(str, str)>,
+    retry_max: u64,
+    retry_delay_ms: u64,
+    timeout_ms: u64,
+    idle_ms: u64,
+    retention: str,
+    root: str,
+    offline: bool,
+    headers_ms: u64,
+    max_retry_delay_ms: u64,
+    model: bloodpie.ai.Model,
+    system: str,
+    messages: Vec<bloodpie.ai.Message>,
+    tools: Vec<bloodpie.ai.ToolDecl>,
+    opts: bloodpie.ai.Options,
+    streaming: bool,
+) -> bloodpie.ai.Message
+    needs { std.sys.Fs, http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, bloodpie.ai.Deltas, std.tasks.Tasks, std.sys.Process }
+    fails { bloodpie.ai.ProviderError } {
+    if offline || model.provider == "faux" {
+        return provide { bloodpie.ai.Faux } {
+            if streaming {
+                bloodpie.ai.Transport.stream(model, system, messages, tools, opts)?
+            } else {
+                bloodpie.ai.Transport.complete(model, system, messages, tools, opts)?
+            }
+        }
+    }
+    let (keys, model) = bloodpie.modelsfile.for_request(keys, root, model, opts.api_key)?
+    let keys = bloodpie.providers.request_keys(bloodpie.providers.session_upkeep(keys, root, model, opts)?, root, model, opts)?
+    let mode = resolve_transport(opts.transport)
+    if model.api == .OpenaiCodexResponses && mode != "sse" {
+        let tok = bloodpie.providers.resolve_key(keys, model, opts)
+        let acct = bloodpie.oauth.codex_account(tok)
+        if !acct.is_empty() {
+            let req = bloodpie.providers.build_request(keys, model, system, messages, tools, opts, true, "", "", timeout_ms, idle_ms, retention, headers_ms)?
+            if req.body is .Json { data: body } {
+                let ws_url = resolve_ws_url(model.base_url)
+                let local = ws_url.starts_with("ws://") && (model.base_url.contains("://127.0.0.1") || model.base_url.contains("://localhost") || model.base_url.contains("://[::1]"))
+                let hdrs = ws_headers(acct, tok, opts.session_id, opts.user_agent)
+                let ws_idle = if idle_ms > 0 { idle_ms } else { 300000 }
+                match try stream_ws(ws_url, hdrs, body, model, opts.websocket_connect_timeout_ms, ws_idle, local, local, opts.abort) {
+                    .Ok(msg) => return msg,
+                    .Err(e) => {
+                        if opts.abort is .Some(t) && t.is_cancelled() { fail e }
+                        if mode != "auto" && !is_connection_limit_error(e.message) { fail e }
+                    },
+                }
+            }
+        }
+    }
+    if streaming || model.api == .GoogleInteractions || model.api == .OpenaiCodexResponses || model.api == .PiMessages {
+        bloodpie.providers.stoppable_stream(keys, model, system, messages, tools, opts, retry_max, retry_delay_ms, timeout_ms, idle_ms, retention, root, headers_ms, max_retry_delay_ms)?
+    } else {
+        bloodpie.providers.http_complete(keys, model, system, messages, tools, opts, retry_max, retry_delay_ms, timeout_ms, idle_ms, retention, root, headers_ms, max_retry_delay_ms)?
+    }
+}
+
+/// Real HTTP transport with `OpenaiCodexResponses` RFC 6455 WebSocket support
+/// (`stream_ws`) and SSE fallback (`stoppable_stream`) on `"auto"` failures or
+/// connection-limit errors. Keeps the same 2-layer depth with `streamproxy.Routed`.
+pub layer HttpWithCodexWs(move keys: Vec<(str, str)>, retry_max: u64, retry_delay_ms: u64, timeout_ms: u64, idle_ms: u64, retention: str, root: str, offline: bool, headers_ms: u64, max_retry_delay_ms: u64): bloodpie.ai.Transport
+    needs { std.sys.Fs, http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, bloodpie.ai.Deltas, std.tasks.Tasks, std.sys.Process } {
+    fn complete(model: bloodpie.ai.Model, system: str, messages: Vec<bloodpie.ai.Message>, tools: Vec<bloodpie.ai.ToolDecl>, opts: bloodpie.ai.Options) -> bloodpie.ai.Message fails { bloodpie.ai.ProviderError } {
+        codex_send(keys, retry_max, retry_delay_ms, timeout_ms, idle_ms, retention, root, offline, headers_ms, max_retry_delay_ms, model, system, messages, tools, opts, false)?
+    }
+    fn stream(model: bloodpie.ai.Model, system: str, messages: Vec<bloodpie.ai.Message>, tools: Vec<bloodpie.ai.ToolDecl>, opts: bloodpie.ai.Options) -> bloodpie.ai.Message fails { bloodpie.ai.ProviderError } {
+        codex_send(keys, retry_max, retry_delay_ms, timeout_ms, idle_ms, retention, root, offline, headers_ms, max_retry_delay_ms, model, system, messages, tools, opts, true)?
+    }
+}
+
+test "Codex WebSocket URL, headers, framing, continuation delta and SSE fallback" {
+    assert resolve_ws_url("https://chatgpt.com/backend-api") == "wss://chatgpt.com/backend-api/codex/responses"
+    assert resolve_ws_url("https://chatgpt.com/backend-api/codex/") == "wss://chatgpt.com/backend-api/codex/responses"
+    assert resolve_ws_url("http://127.0.0.1:9000/codex/responses") == "ws://127.0.0.1:9000/codex/responses"
+    assert resolve_transport("", "") == "auto"
+    assert resolve_transport("SSE") == "sse"
+    assert resolve_transport("", "websocket-cached") == "websocket-cached"
+    let hdrs = ws_headers("acct-1", "tok-1", "req-1", "bloodpie/test")
+    assert hdrs.len() == 7
+    assert hdrs[3] == ("OpenAI-Beta", BETA_RESPONSES_WEBSOCKETS)
+    assert hdrs[4] == ("x-client-request-id", "req-1")
+    assert response_create_frame("{\"model\":\"gpt-5\",\"input\":[]}") == "{\"type\":\"response.create\",\"model\":\"gpt-5\",\"input\":[]}"
+    assert is_connection_limit_error("websocket_connection_limit_reached")
+    assert is_missing_continuation_error("previous_response_not_found")
+    // Continuation delta succeeds even when max_output_tokens changes, and fails when instructions change.
+    let prev = "{\"model\":\"gpt-5\",\"instructions\":\"sys\",\"max_output_tokens\":100,\"input\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
+    let cur_ok = "{\"model\":\"gpt-5\",\"instructions\":\"sys\",\"max_output_tokens\":200,\"input\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"assistant\",\"content\":\"yo\"},{\"role\":\"user\",\"content\":\"next\"}]}"
+    let delta = continuation_delta(prev.clone(), "resp_1", ["{\"role\":\"assistant\",\"content\":\"yo\"}"], cur_ok)
+    assert delta is .Some(_)
+    let dj = delta ?? ""
+    assert dj.contains("\"previous_response_id\":\"resp_1\"") && !dj.contains("\"content\":\"yo\"") && dj.contains("\"content\":\"next\"")
+    let cur_diff = "{\"model\":\"gpt-5\",\"instructions\":\"other\",\"input\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"assistant\",\"content\":\"yo\"}]}"
+    assert continuation_delta(prev, "resp_1", ["{\"role\":\"assistant\",\"content\":\"yo\"}"], cur_diff) is .None
+    // Session SSE fallback.
+    let st = FallbackState {}
+    assert should_try_ws(st.clone(), "s1", "auto")
+    assert !should_try_ws(st.clone(), "s1", "sse")
+    record_failure(mut st, "s1", "connect failed")
+    record_fallback(mut st)
+    assert !should_try_ws(st.clone(), "s1", "auto")
+    assert should_try_ws(st.clone(), "s2", "auto")
+    assert st.failures == 1 && st.sse_fallbacks == 1
+}
+
+priv fn test_accept_one(listener: std.os.Fd, dl: u64) -> std.os.Fd
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(listener, true)?
+    loop {
+        if std.sys.Clock.now() >= dl {
+            fail std.sys.io(std.sys.IoKind.TimedOut, "accept timed out")
+        }
+        let acc: Option<std.os.Fd> = try { Option.Some(std.sys.Net.accept_nonblocking(listener)?) } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => Option.None,
+            e => fail e,
+        }
+        if move acc is .Some(fd) { break fd }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+priv fn mock_codex_ws_server(listener: std.os.Fd, dl: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    try {
+        let fd = test_accept_one(listener, dl)?
+        let sock = http.Socket.from_fd(move fd)?
+        defer sock.close_before(dl)
+        let key = ""
+        let saw_beta = false
+        let saw_acct = false
+        loop {
+            let .Some(line) = sock.read_line_str(4096, dl)? else { return "eof before upgrade" }
+            if line.is_empty() { break }
+            if line.starts_with("Sec-WebSocket-Key: ") { key = line[19..line.len()].clone() }
+            if line == "OpenAI-Beta: $BETA_RESPONSES_WEBSOCKETS" { saw_beta = true }
+            if line == "chatgpt-account-id: acct-loop" { saw_acct = true }
+        }
+        if key.is_empty() || !saw_beta || !saw_acct { return "missing headers" }
+        let accept = http.websocket_accept_key(key)
+        let resp = std.bytes.Bytes.new()
+        resp.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")
+        resp.push_str(accept)
+        resp.push_str("\r\n\r\n")
+        sock.write_all(resp.view_of(), dl)?
+        let rx = std.bytes.Bytes.new()
+        let got_create = false
+        loop {
+            let chunk = std.bytes.Bytes.new()
+            let n = sock.read(mut chunk, 4096, dl)?
+            if n == 0 { break }
+            rx.push_bytes(chunk.view_of())
+            match http.ws_decode_frame(rx.view_of(), 65536) {
+                http.WsDecoded.Frame { frame, consumed } => {
+                    rx.consume(consumed)
+                    if frame.opcode == http.WS_OPCODE_TEXT {
+                        let txt = std.text.from_utf8_slice(frame.payload.view_of())?
+                        if txt.contains("\"type\":\"response.create\"") { got_create = true }
+                        let out = std.bytes.Bytes.new()
+                        http.ws_encode_frame_into(mut out, true, http.WS_OPCODE_TEXT, b"{\"type\":\"response.output_text.delta\",\"delta\":\"hi ws\"}", .None)
+                        http.ws_encode_frame_into(mut out, true, http.WS_OPCODE_TEXT, b"{\"type\":\"response.done\",\"response\":{\"usage\":{\"input_tokens\":3,\"output_tokens\":2}}}", .None)
+                        sock.write_all(out.view_of(), dl)?
+                        break
+                    }
+                },
+                _ => {},
+            }
+        }
+        if !got_create { return "missing response.create" }
+        ""
+    } catch {
+        std.sys.IoError { kind, .. } => std.sys.IoKind.message(kind),
+        std.io.TooLong { .. } => "line too long",
+        tls.Error.Cert { .. } => "tls cert error",
+        tls.Error.Alert { code, .. } => "tls alert $code",
+        tls.Error.Protocol { .. } => "tls protocol error",
+        tls.Error.Truncated { .. } => "tls truncated",
+        tls.Error.Io { fault } => std.sys.IoKind.message(fault.kind),
+        std.Malformed { .. } => "malformed UTF-8",
+    }
+}
+
+test "stream_ws round-trips response.create and response.done over loopback WsConn" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        http.LiteralLookup,
+        bloodpie.ai.NoDeltas,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4i32 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let dl = http.read_deadline(std.sys.Clock.now(), 5000)
+        let url = "ws://127.0.0.1:$port/codex/responses"
+        let model = bloodpie.ai.Model { id: "gpt-5.4", name: "Codex", provider: "openai-codex", api: .OpenaiCodexResponses, base_url: "http://127.0.0.1:$port" }
+        let (cli_res, srv_err): (Result<bloodpie.ai.Message, bloodpie.ai.ProviderError>, str) = scope {
+            let srv = fork { mock_codex_ws_server(listener, dl) }
+            let cr = try stream_ws(url, ws_headers("acct-loop", "tok", "req-loop"), "{\"model\":\"gpt-5.4\",\"store\":false,\"input\":[]}", model, 5000, 5000, true, true)
+            let se = match std.tasks.Task.join<str, std.tasks.NoError>(move srv) { .Ok(s) => s, .Err { .. } => "join failed" }
+            (cr, se)
+        }
+        assert srv_err == ""
+        let msg = cli_res?
+        assert bloodpie.ai.message_text(msg.clone()) == "hi ws"
+        assert msg.provider == "openai-codex" && msg.api == "openai-codex-responses"
+        assert msg.usage.input == 3 && msg.usage.output == 2
+    }
+}
