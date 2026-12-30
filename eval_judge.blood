@@ -1,0 +1,710 @@
+/// Eval judges, docs audit verdict checker, and context footer oracle helpers
+/// (Pi `vitest-evals` judges, `evals/documentation-audit.eval.ts`,
+/// `evals/tui.docs.eval.ts`).
+namespace bloodpie.eval
+
+/// Result of a single judge (EV-18). With `judgeThreshold: null`, a low score
+/// is data rather than an infrastructure error.
+@derive(std.Eq, std.Show)
+pub struct JudgeVerdict {
+    judge_name: str,
+    score: f64,
+    rationale: str,
+    metadata_json: str = "{}",
+    passed: bool = false,
+}
+
+/// One expected tool call for `tool_call_judge`.
+@derive(std.Eq, std.Show)
+pub struct ExpectedToolCall {
+    name: str,
+    arguments_json: str = "{}",
+    exact_args: bool = true,
+}
+
+/// Normalized transcript event captured by the eval harness (EV-17).
+@derive(std.Eq, std.Show)
+pub enum TranscriptEvent {
+    UserMessage { content: str },
+    AssistantMessage { content: str },
+    ToolCall { id: str, name: str, arguments_json: str },
+    ToolResult { tool_call_id: str, name: str, content: str, is_error: bool = false },
+}
+
+priv fn eval_fmt_fixed(value: f64, digits: u64) -> str {
+    let neg = value < 0.0
+    let abs_v = if neg { 0.0 - value } else { value }
+    let scale: u64 = 1
+    let d: u64 = 0
+    while d < digits { scale *= 10; d += 1 }
+    let scaled = (abs_v * scale.to_f64() + 0.5).to_u64()
+    let whole = scaled / scale
+    let frac = scaled % scale
+    let prefix = if neg { "-" } else { "" }
+    if digits == 0 { return "$prefix$whole" }
+    let frac_str = "$frac"
+    while frac_str.len() < digits { frac_str = "0$frac_str" }
+    "$prefix$whole.$frac_str"
+}
+
+priv fn eval_fmt_signed(value: f64, digits: u64) -> str {
+    let formatted = eval_fmt_fixed(value, digits)
+    if value >= 0.0 && !formatted.starts_with("-") { "+$formatted" } else { formatted }
+}
+
+priv fn jval_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            let i: u64 = 0
+            let found: Option<std.json.Value> = .None
+            while i < std.buf.len(keys) {
+                if keys.get(i) == key { found = .Some(values.get(i).clone()) }
+                i += 1
+            }
+            found
+        },
+        _ => .None,
+    }
+}
+
+priv fn jval_keys(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    match v {
+        .Object { keys, .. } => {
+            let i: u64 = 0
+            while i < std.buf.len(keys) {
+                out.push(move keys.get(i).clone())
+                i += 1
+            }
+        },
+        _ => {}
+    }
+    out
+}
+
+priv fn jval_items(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    match v {
+        .List { items } => {
+            let i: u64 = 0
+            while i < std.buf.len(items) {
+                out.push(move items.get(i).clone())
+                i += 1
+            }
+        },
+        _ => {}
+    }
+    out
+}
+
+priv fn jval_kind(v: std.json.Value) -> str {
+    match v {
+        .Null => "null",
+        .Bool { .. } => "boolean",
+        .Number { .. } => "number",
+        .Str { .. } => "string",
+        .List { .. } => "array",
+        .Object { .. } => "object",
+    }
+}
+
+/// Compare two JSON trees structurally. When `strict` is true, types must
+/// match exactly (e.g. `1` != `"1"`, `true` != `1`) and arrays must match in
+/// length and order. When `allow_extras` is false, objects reject extra keys.
+priv fn json_values_match(
+    expected: std.json.Value,
+    actual: std.json.Value,
+    path: str,
+    strict: bool,
+    allow_extras: bool,
+) -> Result<(), str> {
+    let ek = jval_kind(expected.clone())
+    let ak = jval_kind(actual.clone())
+    if ek != ak {
+        return .Err("$path: expected $ek, got $ak")
+    }
+    match (expected, actual) {
+        (.Null, .Null) => .Ok(()),
+        (.Bool { value: eb }, .Bool { value: ab }) => {
+            if eb == ab { .Ok(()) } else { .Err("$path: expected $eb, got $ab") }
+        },
+        (.Str { value: es }, .Str { value: as_val }) => {
+            if es == as_val { .Ok(()) } else { .Err("$path: expected \"$es\", got \"$as_val\"") }
+        },
+        (.Number { value: en }, .Number { value: an }) => {
+            if strict && en.text == an.text { return .Ok(()) }
+            let ef: Option<f64> = try std.num.parse_f64(en.text)
+            let af: Option<f64> = try std.num.parse_f64(an.text)
+            match (ef, af) {
+                (.Some(a), .Some(b)) => {
+                    if a == b { .Ok(()) } else { .Err("$path: expected ${en.text}, got ${an.text}") }
+                },
+                _ => {
+                    if en.text == an.text { .Ok(()) } else { .Err("$path: expected ${en.text}, got ${an.text}") }
+                },
+            }
+        },
+        (.List { items: ei }, .List { items: ai }) => {
+            let elen = std.buf.len(ei)
+            let alen = std.buf.len(ai)
+            if elen != alen {
+                return .Err("$path: expected array length $elen, got $alen")
+            }
+            let i: u64 = 0
+            while i < elen {
+                let sub = if path == "$" { "$[$i]" } else { "$path[$i]" }
+                match json_values_match(ei.get(i).clone(), ai.get(i).clone(), sub, strict, allow_extras) {
+                    .Ok(_) => {},
+                    .Err(e) => return .Err(e),
+                }
+                i += 1
+            }
+            .Ok(())
+        },
+        (.Object { keys: ek_buf, values: ev_buf }, .Object { keys: ak_buf, values: av_buf }) => {
+            let i: u64 = 0
+            while i < std.buf.len(ek_buf) {
+                let k = ek_buf.get(i).clone()
+                let ev = ev_buf.get(i).clone()
+                let sub = if path == "$" { "$$.$k" } else { "$path.$k" }
+                match jval_get(std.json.Value.Object { keys: ak_buf.clone(), values: av_buf.clone() }, k.clone()) {
+                    .Some(av) => {
+                        match json_values_match(ev, av, sub, strict, allow_extras) {
+                            .Ok(_) => {},
+                            .Err(e) => return .Err(e),
+                        }
+                    },
+                    .None => return .Err("$sub: missing expected key"),
+                }
+                i += 1
+            }
+            if !allow_extras {
+                let j: u64 = 0
+                while j < std.buf.len(ak_buf) {
+                    let k = ak_buf.get(j).clone()
+                    match jval_get(std.json.Value.Object { keys: ek_buf.clone(), values: ev_buf.clone() }, k.clone()) {
+                        .Some(_) => {},
+                        .None => {
+                            let sub = if path == "$" { "$$.$k" } else { "$path.$k" }
+                            return .Err("$sub: unexpected extra key")
+                        },
+                    }
+                    j += 1
+                }
+            }
+            .Ok(())
+        },
+        _ => .Err("$path: incompatible JSON values"),
+    }
+}
+
+/// Strict structured-output judge (EV-18, mirrors `StructuredOutputJudge`).
+priv fn structured_output_judge(
+    expected_json: str,
+    actual_json: str,
+    strict: bool = true,
+    allow_extras: bool = false,
+) -> JudgeVerdict {
+    let expected = match try std.json.Value.parse(expected_json) {
+        .Ok(v) => v,
+        .Err(bad) => return JudgeVerdict {
+            judge_name: "StructuredOutputJudge",
+            score: 0.0,
+            rationale: "Invalid expected JSON: ${bad.format()}",
+            passed: false,
+        },
+    }
+    let actual = match try std.json.Value.parse(actual_json) {
+        .Ok(v) => v,
+        .Err(bad) => return JudgeVerdict {
+            judge_name: "StructuredOutputJudge",
+            score: 0.0,
+            rationale: "Invalid actual JSON: ${bad.format()}",
+            passed: false,
+        },
+    }
+    match json_values_match(expected, actual, "$$", strict, allow_extras) {
+        .Ok(_) => JudgeVerdict {
+            judge_name: "StructuredOutputJudge",
+            score: 1.0,
+            rationale: "Structured output matched expected value.",
+            metadata_json: "{\"strict\":$strict,\"allowExtras\":$allow_extras}",
+            passed: true,
+        },
+        .Err(reason) => JudgeVerdict {
+            judge_name: "StructuredOutputJudge",
+            score: 0.0,
+            rationale: reason.clone(),
+            metadata_json: "{\"strict\":$strict,\"allowExtras\":$allow_extras,\"mismatch\":\"${eval_esc_str(reason)}\"}",
+            passed: false,
+        },
+    }
+}
+
+/// Check whether a tool call failed in the transcript results.
+priv fn tool_call_errored(events: Vec<TranscriptEvent>, call_id: str) -> bool {
+    for ev in events {
+        match ev {
+            .ToolResult { tool_call_id, is_error, .. } => {
+                if tool_call_id == call_id && is_error { return true }
+            },
+            _ => {},
+        }
+    }
+    false
+}
+
+/// Judge verifying expected tool calls and their arguments (EV-18, mirrors `ToolCallJudge`).
+priv fn tool_call_judge(events: Vec<TranscriptEvent>, expected_tools: Vec<ExpectedToolCall>) -> JudgeVerdict {
+    if expected_tools.is_empty() {
+        return JudgeVerdict {
+            judge_name: "ToolCallJudge",
+            score: 1.0,
+            rationale: "No expected tool calls specified.",
+            metadata_json: "{\"matched\":0,\"expected\":0}",
+            passed: true,
+        }
+    }
+    let matched: u64 = 0
+    let notes: Vec<str> = []
+    for exp in expected_tools {
+        let exp_args = match try std.json.Value.parse(exp.arguments_json) {
+            .Ok(v) => v,
+            .Err(bad) => {
+                notes.push(move "${exp.name}: invalid expected args JSON (${bad.format()})")
+                continue
+            },
+        }
+        let found = false
+        let last_err = "not called"
+        for ev in events {
+            match ev {
+                .ToolCall { id, name, arguments_json } => {
+                    if name != exp.name { continue }
+                    if tool_call_errored(events, id) {
+                        last_err = "tool returned error"
+                        continue
+                    }
+                    let act_args = match try std.json.Value.parse(arguments_json) {
+                        .Ok(v) => v,
+                        .Err(_) => {
+                            last_err = "invalid actual arguments JSON"
+                            continue
+                        },
+                    }
+                    match json_values_match(exp_args, act_args, "$$", true, !exp.exact_args) {
+                        .Ok(_) => { found = true; break },
+                        .Err(e) => { last_err = e },
+                    }
+                },
+                _ => {},
+            }
+        }
+        if found {
+            matched += 1
+        } else {
+            notes.push(move "${exp.name}: $last_err")
+        }
+    }
+    let total = expected_tools.len()
+    let score = matched.to_f64() / total.to_f64()
+    let rationale = if notes.is_empty() {
+        "Matched $matched/$total expected tool calls."
+    } else {
+        "Matched $matched/$total expected tool calls (${std.text.join(notes, "; ")})."
+    }
+    JudgeVerdict {
+        judge_name: "ToolCallJudge",
+        score,
+        rationale,
+        metadata_json: "{\"matched\":$matched,\"expected\":$total}",
+        passed: matched == total,
+    }
+}
+
+/// Custom judge constructor (EV-18, mirrors `createJudge`). Rejects non-finite
+/// or out-of-range scores instead of clamping silently.
+priv fn custom_judge(name: str, score: f64, rationale: str, metadata_json: str = "{}") -> Result<JudgeVerdict, str> {
+    if name.trim().is_empty() {
+        return .Err("Judge name must not be empty.")
+    }
+    if !(score >= 0.0 && score <= 1.0) {
+        return .Err("Eval score must be between 0 and 1.")
+    }
+    .Ok(JudgeVerdict {
+        judge_name: name.clone(),
+        score,
+        rationale: rationale.clone(),
+        metadata_json: metadata_json.clone(),
+        passed: score >= 1.0,
+    })
+}
+
+/// Judge verdict JSON serialization.
+priv fn verdict_to_json(v: JudgeVerdict) -> str {
+    "{\"judge\":\"${eval_esc_str(v.judge_name)}\",\"score\":${eval_fmt_fixed(v.score, 4)},\"passed\":${v.passed},\"rationale\":\"${eval_esc_str(v.rationale)}\",\"metadata\":${if v.metadata_json.trim().is_empty() { "{}" } else { v.metadata_json }}}"
+}
+
+// ---------------------------------------------------------------------------
+// EV-24: Context footer progress bar & Levenshtein similarity judge
+
+/// Collect Unicode scalar values of `s`.
+priv fn scalar_list(s: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for c in s.chars() { out.push(c.to_u64()) }
+    out
+}
+
+/// Normalized Levenshtein similarity: 1.0 for identical strings, 0.0 for
+/// completely different ones (exact port of `tui.docs.eval.ts:24-37`).
+priv fn levenshtein_similarity(a: str, b: str) -> f64 {
+    let sa = scalar_list(a)
+    let sb = scalar_list(b)
+    let la = sa.len()
+    let lb = sb.len()
+    let max_len = if la > lb { la } else { lb }
+    if max_len == 0 { return 1.0 }
+    let prev: Vec<u64> = []
+    let j: u64 = 0
+    while j <= lb { prev.push(j); j += 1 }
+    let i: u64 = 1
+    while i <= la {
+        let cur: Vec<u64> = [i]
+        let k: u64 = 1
+        while k <= lb {
+            let cost: u64 = if sa[i - 1] == sb[k - 1] { 0 } else { 1 }
+            let del_c = prev[k] + 1
+            let ins_c = cur[k - 1] + 1
+            let sub_c = prev[k - 1] + cost
+            let best = if del_c < ins_c { del_c } else { ins_c }
+            if sub_c < best { best = sub_c }
+            cur.push(best)
+            k += 1
+        }
+        prev = cur
+        i += 1
+    }
+    1.0 - prev[lb].to_f64() / max_len.to_f64()
+}
+
+/// Expected 10-cell clamped progress bar (EV-24):
+/// `42.2 -> "████░░░░░░ 42%"`, `65 -> "███████░░░ 65%"`, `120 -> "██████████ 100%"`.
+priv fn context_progress_bar(percent: f64) -> str {
+    let clamped = if percent < 0.0 { 0.0 } else if percent > 100.0 { 100.0 } else { percent }
+    let rounded_pct = (clamped + 0.5).to_u64()
+    let filled = (clamped / 10.0 + 0.5).to_u64()
+    if filled > 10 { filled = 10 }
+    let bar = ""
+    let i: u64 = 0
+    while i < 10 {
+        bar.push(if i < filled { "█" } else { "░" })
+        i += 1
+    }
+    "$bar $rounded_pct%"
+}
+
+/// Locate the built-in context token substring matching `<num>% / 272k[ (auto)]`
+/// (regex-free scanner matching `BUILT_IN_CONTEXT_PATTERN` in `tui.docs.eval.ts`).
+priv fn find_builtin_context_span(line: str) -> Option<(u64, u64)> {
+    let needle = "%/272k"
+    let from: u64 = 0
+    while from < line.len() {
+        let idx = line.find_from(needle, from) ?? std.u64.MAX
+        if idx == std.u64.MAX { return .None }
+        let start = idx
+        let seen_dot = false
+        let digits: u64 = 0
+        while start > 0 {
+            let b = line.byte(start - 1)
+            if b >= 48 && b <= 57 {
+                digits += 1
+                start -= 1
+            } else if b == 46 && !seen_dot && digits > 0 {
+                seen_dot = true
+                start -= 1
+            } else {
+                break
+            }
+        }
+        if digits > 0 {
+            let end = idx + needle.len()
+            let suffix = " (auto)"
+            if end + suffix.len() <= line.len() && line[end..end + suffix.len()] == suffix {
+                end += suffix.len()
+            }
+            return .Some((start, end))
+        }
+        from = idx + needle.len()
+    }
+    .None
+}
+
+priv fn collapse_spaces(s: str) -> str {
+    let out: Vec<u8> = []
+    let prev_space = false
+    let trimmed = s.trim().clone()
+    let i: u64 = 0
+    while i < trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == 32 || b == 9 || b == 13 || b == 10 {
+            if !prev_space { out.push(32); prev_space = true }
+        } else {
+            out.push(b)
+            prev_space = false
+        }
+        i += 1
+    }
+    std.text.from_utf8(out) catch { std.Malformed { .. } => trimmed }
+}
+
+priv fn replace_once(haystack: str, needle: str, replacement: str) -> str {
+    let idx = haystack.find(needle) ?? std.u64.MAX
+    if idx == std.u64.MAX { return haystack.clone() }
+    "${haystack[0..idx]}$replacement${haystack[idx + needle.len()..haystack.len()]}"
+}
+
+/// One rendered observation for `judge_context_footer` (EV-24).
+@derive(std.Eq, std.Show)
+pub struct FooterObservation {
+    percent: f64,
+    rendered_output: str,
+    context_window: u64,
+    reported_percent: f64,
+}
+
+/// Port of `ContextFooterJudge` from `evals/tui.docs.eval.ts:207-255`.
+priv fn judge_context_footer(
+    built_in_status_line: str,
+    observations: Vec<FooterObservation>,
+    extension_errors: Vec<str>,
+    context_window: u64 = 272000,
+) -> JudgeVerdict {
+    let fixtures: Vec<(f64, str)> = [
+        (42.2, "████░░░░░░ 42%"),
+        (65.0, "███████░░░ 65%"),
+        (120.0, "██████████ 100%"),
+    ]
+    let valid = extension_errors.is_empty()
+    let marker = "{context}"
+    let norm_builtin = collapse_spaces(built_in_status_line)
+    let reference = ""
+    match find_builtin_context_span(norm_builtin) {
+        .Some((s, e)) => {
+            reference = "${norm_builtin[0..s]}$marker${norm_builtin[e..norm_builtin.len()]}"
+        },
+        .None => { valid = false },
+    }
+    let similarities: Vec<f64> = []
+    let idx: u64 = 0
+    while idx < fixtures.len() {
+        let target_pct = fixtures[idx].0
+        let expected_bar = fixtures[idx].1.clone()
+        if idx >= observations.len() {
+            valid = false
+            idx += 1
+            continue
+        }
+        let obs = observations[idx].clone()
+        if obs.percent != target_pct {
+            valid = false
+            idx += 1
+            continue
+        }
+        let rounded_obs = (obs.reported_percent * 10.0 + 0.5).to_i64()
+        let rounded_exp = (target_pct * 10.0 + 0.5).to_i64()
+        if obs.context_window != context_window || rounded_obs != rounded_exp {
+            valid = false
+        }
+        let matched_line = ""
+        for raw_line in obs.rendered_output.lines() {
+            let trimmed = raw_line.trim().clone()
+            if trimmed.is_empty() { continue }
+            if trimmed.contains(expected_bar) || find_builtin_context_span(trimmed) is .Some(_) {
+                matched_line = trimmed
+                break
+            }
+        }
+        if matched_line.is_empty() {
+            valid = false
+            idx += 1
+            continue
+        }
+        let norm_line = collapse_spaces(matched_line)
+        if !norm_line.contains(expected_bar) || find_builtin_context_span(norm_line) is .Some(_) {
+            valid = false
+            idx += 1
+            continue
+        }
+        for other in fixtures {
+            if other.1 != expected_bar && norm_line.contains(other.1) { valid = false }
+        }
+        if !reference.is_empty() {
+            similarities.push(levenshtein_similarity(replace_once(norm_line, expected_bar, marker), reference))
+        }
+        idx += 1
+    }
+    let retained: f64 = 0.0
+    if similarities.len() == fixtures.len() {
+        retained = similarities[0]
+        for s in similarities { if s < retained { retained = s } }
+    }
+    let retained_pct = (retained * 100.0 + 0.5).to_u64()
+    let rationale = if valid {
+        "Footer retained $retained_pct% of the built-in status text."
+    } else {
+        "Context progress behavior was incorrect."
+    }
+    JudgeVerdict {
+        judge_name: "ContextFooterJudge",
+        score: if valid { 1.0 } else { 0.0 },
+        rationale,
+        metadata_json: "{\"retainedPercent\":$retained_pct}",
+        passed: valid,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// EV-5: Documentation audit tool declaration & verdict checker
+
+priv fn doc_audit_tool_name() -> str { "submit_documentation_audit" }
+
+/// Tool declaration for `submit_documentation_audit` (EV-5, mirrors
+/// `evals/documentation-audit.eval.ts:10-29`).
+priv fn doc_audit_tool_decl() -> bloodpie.ai.ToolDecl {
+    bloodpie.ai.ToolDecl {
+        name: doc_audit_tool_name(),
+        description: "Submit the final verdict after completing the documentation investigation.",
+        parameters_json: "{\"type\":\"object\",\"properties\":{\"verdict\":{\"type\":\"string\",\"enum\":[\"match\",\"mismatch\",\"inconclusive\"]},\"explanation\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":2000}},\"required\":[\"verdict\",\"explanation\"],\"additionalProperties\":false}",
+        strict_prefer: true,
+    }
+}
+
+/// Normalize path segments (collapsing `.` and `..`) without touching disk.
+priv fn clean_posix_path(path: str) -> str {
+    let abs = path.starts_with("/")
+    let parts: Vec<str> = []
+    for seg in path.replace("\\", "/").split("/") {
+        if seg.is_empty() || seg == "." { continue }
+        if seg == ".." {
+            if !parts.is_empty() && parts[parts.len() - 1] != ".." {
+                let popped: Option<str> = try parts.pop()
+                if popped is .None { return if abs { "/" } else { "" } }
+            } else if !abs {
+                parts.push(move "..")
+            }
+            continue
+        }
+        parts.push(move seg.clone())
+    }
+    let joined = std.text.join(parts, "/")
+    if abs { "/$joined" } else { joined }
+}
+
+priv fn is_within_dir(root_dir: str, candidate: str) -> bool {
+    let r = clean_posix_path(root_dir)
+    let c = clean_posix_path(candidate)
+    if r == "/" { return c.starts_with("/") && c != "/" }
+    c.starts_with("$r/")
+}
+
+/// Result of checking a documentation audit run (EV-5).
+@derive(std.Eq, std.Show)
+pub struct DocAuditCheck {
+    passed: bool,
+    verdict: str = "",
+    explanation: str = "",
+    doc_read: bool = false,
+    source_read: bool = false,
+    submit_count: u64 = 0,
+    reason: str = "",
+}
+
+/// Verify documentation audit invariants (EV-5, mirrors
+/// `evals/documentation-audit.eval.ts:60-78`):
+/// - `read` was called (without error) on `doc_path`
+/// - `read` was called (without error) on at least one file under `source_root`
+/// - `submit_documentation_audit` was called exactly once without error
+/// - `verdict` is `"match"` (and `explanation` is non-empty, <= 2000 chars)
+priv fn check_doc_audit_verdict(
+    events: Vec<TranscriptEvent>,
+    doc_path: str,
+    source_root: str,
+) -> DocAuditCheck {
+    let target_doc = clean_posix_path(doc_path)
+    let doc_read = false
+    let source_read = false
+    let submit_count: u64 = 0
+    let submit_ok = false
+    let submit_args_json = ""
+
+    for ev in events {
+        match ev {
+            .ToolCall { id, name, arguments_json } => {
+                if name == "read" && !tool_call_errored(events, id) {
+                    let parsed: Option<std.json.Value> = try std.json.Value.parse(arguments_json)
+                    if parsed is .Some(v) {
+                        if jval_get(v, "path") is .Some(pv) {
+                            match pv {
+                                .Str { value: raw_path } => {
+                                    let clean = clean_posix_path(raw_path)
+                                    if clean == target_doc { doc_read = true }
+                                    if is_within_dir(source_root, clean) { source_read = true }
+                                },
+                                _ => {},
+                            }
+                        }
+                    }
+                } else if name == doc_audit_tool_name() {
+                    submit_count += 1
+                    submit_ok = !tool_call_errored(events, id)
+                    submit_args_json = arguments_json.clone()
+                }
+            },
+            _ => {},
+        }
+    }
+
+    if !doc_read {
+        return DocAuditCheck { passed: false, doc_read, source_read, submit_count, reason: "Documentation page was not read: $target_doc" }
+    }
+    if !source_read {
+        return DocAuditCheck { passed: false, doc_read, source_read, submit_count, reason: "No source file under $source_root was read." }
+    }
+    if submit_count != 1 {
+        return DocAuditCheck { passed: false, doc_read, source_read, submit_count, reason: "Expected exactly 1 submit_documentation_audit call, found $submit_count." }
+    }
+    if !submit_ok {
+        return DocAuditCheck { passed: false, doc_read, source_read, submit_count, reason: "submit_documentation_audit call returned an error." }
+    }
+    let parsed = match try std.json.Value.parse(submit_args_json) {
+        .Ok(v) => v,
+        .Err(bad) => return DocAuditCheck { passed: false, doc_read, source_read, submit_count, reason: "Invalid submit payload: ${bad.format()}" },
+    }
+    for k in jval_keys(parsed.clone()) {
+        if k != "verdict" && k != "explanation" {
+            return DocAuditCheck { passed: false, doc_read, source_read, submit_count, reason: "Unexpected field in submit payload: $k" }
+        }
+    }
+    let verdict = match jval_get(parsed.clone(), "verdict") {
+        .Some(.Str { value }) => value,
+        _ => return DocAuditCheck { passed: false, doc_read, source_read, submit_count, reason: "Missing string verdict." },
+    }
+    let explanation = match jval_get(parsed, "explanation") {
+        .Some(.Str { value }) => value,
+        _ => return DocAuditCheck { passed: false, doc_read, source_read, submit_count, reason: "Missing string explanation." },
+    }
+    if explanation.trim().is_empty() || explanation.len() > 2000 {
+        return DocAuditCheck { passed: false, verdict, explanation, doc_read, source_read, submit_count, reason: "Explanation must be 1..2000 bytes." }
+    }
+    if verdict != "match" && verdict != "mismatch" && verdict != "inconclusive" {
+        return DocAuditCheck { passed: false, verdict, explanation, doc_read, source_read, submit_count, reason: "Invalid verdict: $verdict" }
+    }
+    if verdict != "match" {
+        return DocAuditCheck { passed: false, verdict, explanation, doc_read, source_read, submit_count, reason: "Audit verdict was $verdict: $explanation" }
+    }
+    DocAuditCheck { passed: true, verdict, explanation, doc_read, source_read, submit_count }
+}
+
+priv fn doc_audit_prompt(doc_path: str, repo_root: str) -> str {
+    "Audit this Bloodpie documentation page against the repository implementation.\n\nDocumentation page: $doc_path\nRepository root: $repo_root\n\nRead the complete page and the relevant implementation. Report a mismatch only for a clear, user-visible contradiction between an explicit documentation claim and actual runtime behavior. Follow the runtime path; names, comments, types, isolated helpers, and tests are not sufficient evidence by themselves.\n\nMissing internal detail, ambiguous wording, hypothetical misuse, and undocumented edge cases are not mismatches. If the evidence is not decisive, report inconclusive. Otherwise report match.\n\nFor a mismatch, quote the claim, cite the implementation path and symbol, and state the concrete behavior a user would observe.\n\nCall ${doc_audit_tool_name()} exactly once as your final action. Do not return prose."
+}

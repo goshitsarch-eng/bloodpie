@@ -1,0 +1,711 @@
+/// Paired documentation-lift comparison report and artifacts directory writer
+/// (Pi `packages/evals/src/report.ts` and `src/cli.ts` artifact persistence).
+namespace bloodpie.eval
+
+/// Outcome of one eval arm (EV-14).
+@derive(std.Eq, std.Show)
+pub enum EvalOutcome {
+    Scored { score: f64 },
+    Unscored,
+    Skipped,
+    Pending,
+    Errored,
+}
+
+/// Optional numeric metrics per arm (EV-14, EV-17). Missing telemetry stays
+/// `.None` instead of collapsing to zero.
+@derive(std.Eq, std.Show)
+pub struct EvalMetrics {
+    input_tokens: Option<f64> = .None,
+    output_tokens: Option<f64> = .None,
+    cache_read_tokens: Option<f64> = .None,
+    cache_write_tokens: Option<f64> = .None,
+    total_tokens: Option<f64> = .None,
+    tool_calls: Option<f64> = .None,
+    total_ms: Option<f64> = .None,
+    estimated_cost_usd: Option<f64> = .None,
+}
+
+/// Normalized observation for one executed arm (EV-13, EV-14).
+@derive(std.Eq, std.Show)
+pub struct EvalObservation {
+    eval_set: str,
+    case_id: str,
+    variant: DocumentationVariant,
+    model: str,
+    run_number: u64,
+    outcome: EvalOutcome,
+    metrics: EvalMetrics = EvalMetrics {},
+}
+
+/// Paired control/treatment summary for one numeric metric.
+@derive(std.Eq, std.Show)
+pub struct PairedMetricSummary {
+    eligible_pairs: u64 = 0,
+    control_mean: Option<f64> = .None,
+    treatment_mean: Option<f64> = .None,
+    mean_delta: Option<f64> = .None,
+}
+
+/// Per-eval-set lift comparison (EV-14).
+@derive(std.Eq, std.Show)
+pub struct EvalSetComparison {
+    eval_set: str,
+    total_pairs: u64,
+    eligible_pairs: u64,
+    blocked_pairs: u64,
+    control_pass_rate: Option<f64> = .None,
+    treatment_pass_rate: Option<f64> = .None,
+    lift: Option<f64> = .None,
+    flags: Vec<str> = [],
+    total_tokens: PairedMetricSummary = PairedMetricSummary {},
+    tool_calls: PairedMetricSummary = PairedMetricSummary {},
+    total_ms: PairedMetricSummary = PairedMetricSummary {},
+    estimated_cost_usd: PairedMetricSummary = PairedMetricSummary {},
+}
+
+/// Blocked pair reason record (EV-14).
+@derive(std.Eq, std.Show)
+pub struct BlockedPair {
+    eval_set: str,
+    case_id: str,
+    model: str,
+    run_number: u64,
+    reasons: Vec<str>,
+}
+
+/// Total across runs where a metric was reported.
+@derive(std.Eq, std.Show)
+pub struct OperationalMetricTotal {
+    available_runs: u64 = 0,
+    total: Option<f64> = .None,
+}
+
+/// Operational totals per variant (EV-14).
+@derive(std.Eq, std.Show)
+pub struct VariantTotals {
+    variant: DocumentationVariant,
+    runs: u64,
+    input_tokens: OperationalMetricTotal,
+    output_tokens: OperationalMetricTotal,
+    cache_read_tokens: OperationalMetricTotal,
+    cache_write_tokens: OperationalMetricTotal,
+    total_tokens: OperationalMetricTotal,
+    tool_calls: OperationalMetricTotal,
+    total_ms: OperationalMetricTotal,
+    estimated_cost_usd: OperationalMetricTotal,
+}
+
+/// Final comparison report (schemaVersion 3, matching Pi `src/report.ts`).
+@derive(std.Eq, std.Show)
+pub struct ComparisonReport {
+    schema_version: u64 = 3,
+    protocol_digest: str,
+    control: str = "without_docs",
+    treatment: str = "with_docs",
+    comparisons: Vec<EvalSetComparison> = [],
+    blocked_pairs: Vec<BlockedPair> = [],
+    operational_totals: Vec<VariantTotals> = [],
+}
+
+priv fn errored_observation(task: EvalTask) -> EvalObservation {
+    EvalObservation {
+        eval_set: task.eval_set.clone(),
+        case_id: task.case_id.clone(),
+        variant: task.variant,
+        model: task.model.clone(),
+        run_number: task.run_number,
+        outcome: .Errored,
+    }
+}
+
+priv fn outcome_name(o: EvalOutcome) -> str {
+    match o {
+        .Scored { .. } => "scored",
+        .Unscored => "unscored",
+        .Skipped => "skipped",
+        .Pending => "pending",
+        .Errored => "errored",
+    }
+}
+
+priv fn validate_optional_metric(v: Option<f64>, name: str) -> Result<Option<f64>, str> {
+    match v {
+        .None => .Ok(.None),
+        .Some(x) => {
+            if x >= 0.0 && x < std.f64.INFINITY {
+                .Ok(.Some(x))
+            } else {
+                .Err("$name must be a finite non-negative number.")
+            }
+        },
+    }
+}
+
+priv fn mean_of(vals: Vec<f64>) -> Option<f64> {
+    if vals.is_empty() { return .None }
+    let sum: f64 = 0.0
+    for v in vals { sum += v }
+    .Some(sum / vals.len().to_f64())
+}
+
+priv fn pair_key_str(eval_set: str, case_id: str, model: str, run_number: u64) -> str {
+    "[\"${eval_esc_str(eval_set)}\",\"${eval_esc_str(case_id)}\",\"${eval_esc_str(model)}\",$run_number]"
+}
+
+priv struct PairGroup {
+    eval_set: str,
+    case_id: str,
+    model: str,
+    run_number: u64,
+    exp_without: u64 = 0,
+    exp_with: u64 = 0,
+    obs_without: Vec<EvalObservation> = [],
+    obs_with: Vec<EvalObservation> = [],
+}
+
+priv struct ScoredPair {
+    control: EvalObservation,
+    control_score: f64,
+    treatment: EvalObservation,
+    treatment_score: f64,
+}
+
+priv fn find_group_idx(groups: Vec<PairGroup>, key: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < groups.len() {
+        let g = groups[i].clone()
+        if pair_key_str(g.eval_set, g.case_id, g.model, g.run_number) == key {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn select_metric(m: EvalMetrics, kind: u8) -> Option<f64> {
+    if kind == 0 { return m.input_tokens }
+    if kind == 1 { return m.output_tokens }
+    if kind == 2 { return m.cache_read_tokens }
+    if kind == 3 { return m.cache_write_tokens }
+    if kind == 4 { return m.total_tokens }
+    if kind == 5 { return m.tool_calls }
+    if kind == 6 { return m.total_ms }
+    m.estimated_cost_usd
+}
+
+priv fn summarize_paired_metric(pairs: Vec<ScoredPair>, kind: u8) -> PairedMetricSummary {
+    let ctrl: Vec<f64> = []
+    let treat: Vec<f64> = []
+    for p in pairs {
+        let cv = select_metric(p.control.metrics, kind)
+        let tv = select_metric(p.treatment.metrics, kind)
+        match (cv, tv) {
+            (.Some(a), .Some(b)) => { ctrl.push(a); treat.push(b) },
+            _ => {},
+        }
+    }
+    let cm = mean_of(ctrl.clone())
+    let tm = mean_of(treat)
+    let delta: Option<f64> = match (cm, tm) {
+        (.Some(c), .Some(t)) => .Some(t - c),
+        _ => .None,
+    }
+    PairedMetricSummary {
+        eligible_pairs: ctrl.len(),
+        control_mean: cm,
+        treatment_mean: tm,
+        mean_delta: delta,
+    }
+}
+
+priv fn op_total_for(obs: Vec<EvalObservation>, variant: DocumentationVariant, kind: u8) -> OperationalMetricTotal {
+    let count: u64 = 0
+    let sum: f64 = 0.0
+    for o in obs {
+        if o.variant != variant { continue }
+        if select_metric(o.metrics, kind) is .Some(v) {
+            count += 1
+            sum += v
+        }
+    }
+    OperationalMetricTotal {
+        available_runs: count,
+        total: if count == 0 { .None } else { .Some(sum) },
+    }
+}
+
+priv fn variant_totals_for(obs: Vec<EvalObservation>, variant: DocumentationVariant) -> VariantTotals {
+    let runs: u64 = 0
+    for o in obs { if o.variant == variant { runs += 1 } }
+    VariantTotals {
+        variant,
+        runs,
+        input_tokens: op_total_for(obs, variant, 0),
+        output_tokens: op_total_for(obs, variant, 1),
+        cache_read_tokens: op_total_for(obs, variant, 2),
+        cache_write_tokens: op_total_for(obs, variant, 3),
+        total_tokens: op_total_for(obs, variant, 4),
+        tool_calls: op_total_for(obs, variant, 5),
+        total_ms: op_total_for(obs, variant, 6),
+        estimated_cost_usd: op_total_for(obs, variant, 7),
+    }
+}
+
+priv fn compute_flags(pairs: Vec<ScoredPair>, ctrl_rate: Option<f64>, treat_rate: Option<f64>) -> Vec<str> {
+    let flags: Vec<str> = []
+    match (ctrl_rate, treat_rate) {
+        (.Some(c), .Some(t)) => {
+            if c == t { flags.push(move "no-lift") }
+            if t < c { flags.push(move "negative-delta") }
+            if c == 1.0 { flags.push(move "control-saturated") }
+            if t == 1.0 { flags.push(move "treatment-saturated") }
+        },
+        _ => {},
+    }
+    // Flaky check: for any (case_id, variant), both pass (>= 1.0) and fail (< 1.0) observed.
+    let seen_pass: Set<str> = Set.new()
+    let seen_fail: Set<str> = Set.new()
+    for p in pairs {
+        let ck = "[\"${eval_esc_str(p.control.case_id)}\",\"without_docs\"]"
+        if p.control_score >= 1.0 { let _ = seen_pass.insert(move ck) } else { let _ = seen_fail.insert(move ck) }
+        let tk = "[\"${eval_esc_str(p.treatment.case_id)}\",\"with_docs\"]"
+        if p.treatment_score >= 1.0 { let _ = seen_pass.insert(move tk) } else { let _ = seen_fail.insert(move tk) }
+    }
+    let flaky = false
+    for k in seen_pass.items_view() {
+        if seen_fail.contains(k.clone()) { flaky = true }
+    }
+    if flaky { flags.push(move "flaky") }
+    flags
+}
+
+/// Pair expected runs with observations and build the comparison report (EV-14).
+priv fn summarize_observations(
+    protocol_digest: str,
+    expected_runs: Vec<EvalTask>,
+    observations: Vec<EvalObservation>,
+) -> ComparisonReport {
+    let groups: Vec<PairGroup> = []
+    for exp in expected_runs {
+        let key = pair_key_str(exp.eval_set, exp.case_id, exp.model, exp.run_number)
+        let idx = find_group_idx(groups, key)
+        let g_idx: u64 = match idx {
+            .Some(i) => i,
+            .None => {
+                groups.push(move PairGroup {
+                    eval_set: exp.eval_set.clone(),
+                    case_id: exp.case_id.clone(),
+                    model: exp.model.clone(),
+                    run_number: exp.run_number,
+                })
+                groups.len() - 1
+            },
+        }
+        if exp.variant == .WithoutDocs { groups[g_idx].exp_without += 1 } else { groups[g_idx].exp_with += 1 }
+    }
+    for obs in observations {
+        let key = pair_key_str(obs.eval_set, obs.case_id, obs.model, obs.run_number)
+        let idx = find_group_idx(groups, key)
+        let g_idx: u64 = match idx {
+            .Some(i) => i,
+            .None => {
+                groups.push(move PairGroup {
+                    eval_set: obs.eval_set.clone(),
+                    case_id: obs.case_id.clone(),
+                    model: obs.model.clone(),
+                    run_number: obs.run_number,
+                })
+                groups.len() - 1
+            },
+        }
+        if obs.variant == .WithoutDocs { groups[g_idx].obs_without.push(move obs.clone()) } else { groups[g_idx].obs_with.push(move obs.clone()) }
+    }
+    groups.sort_by({ a, b =>
+        if a.eval_set < b.eval_set { .Less }
+        else if a.eval_set > b.eval_set { .Greater }
+        else if a.case_id < b.case_id { .Less }
+        else if a.case_id > b.case_id { .Greater }
+        else if a.model < b.model { .Less }
+        else if a.model > b.model { .Greater }
+        else if a.run_number < b.run_number { .Less }
+        else if a.run_number > b.run_number { .Greater }
+        else { .Equal }
+    })
+
+    let blocked_pairs: Vec<BlockedPair> = []
+    let eval_sets: Vec<str> = []
+    let set_totals: Vec<u64> = []
+    let set_pairs: Vec<Vec<ScoredPair>> = []
+
+    for g in groups {
+        let s_idx: u64 = eval_sets.len()
+        let fi: u64 = 0
+        let found_set = false
+        while fi < eval_sets.len() {
+            if eval_sets[fi] == g.eval_set { s_idx = fi; found_set = true; break }
+            fi += 1
+        }
+        if !found_set {
+            eval_sets.push(move g.eval_set.clone())
+            set_totals.push(0)
+            set_pairs.push(move [])
+        }
+        set_totals[s_idx] += 1
+
+        let reasons: Vec<str> = []
+        let ctrl_score: Option<f64> = .None
+        let treat_score: Option<f64> = .None
+
+        if g.exp_without != 1 { reasons.push(move "without_docs: design expected 1 run, found ${g.exp_without}") }
+        if g.obs_without.len() != g.exp_without {
+            let suffix = if g.exp_without == 1 { "" } else { "s" }
+            reasons.push(move "without_docs: expected ${g.exp_without} observation$suffix, found ${g.obs_without.len()}")
+        }
+        if g.exp_without == 1 && g.obs_without.len() == 1 {
+            match g.obs_without[0].outcome {
+                .Scored { score } => {
+                    if score >= 0.0 && score <= 1.0 { ctrl_score = .Some(score) }
+                    else { reasons.push(move "without_docs: errored") }
+                },
+                other => reasons.push(move "without_docs: ${outcome_name(other)}"),
+            }
+        }
+
+        if g.exp_with != 1 { reasons.push(move "with_docs: design expected 1 run, found ${g.exp_with}") }
+        if g.obs_with.len() != g.exp_with {
+            let suffix = if g.exp_with == 1 { "" } else { "s" }
+            reasons.push(move "with_docs: expected ${g.exp_with} observation$suffix, found ${g.obs_with.len()}")
+        }
+        if g.exp_with == 1 && g.obs_with.len() == 1 {
+            match g.obs_with[0].outcome {
+                .Scored { score } => {
+                    if score >= 0.0 && score <= 1.0 { treat_score = .Some(score) }
+                    else { reasons.push(move "with_docs: errored") }
+                },
+                other => reasons.push(move "with_docs: ${outcome_name(other)}"),
+            }
+        }
+
+        if !reasons.is_empty() {
+            blocked_pairs.push(move BlockedPair {
+                eval_set: g.eval_set.clone(),
+                case_id: g.case_id.clone(),
+                model: g.model.clone(),
+                run_number: g.run_number,
+                reasons,
+            })
+        } else {
+            let cs = ctrl_score ?? 0.0
+            let ts = treat_score ?? 0.0
+            set_pairs[s_idx].push(move ScoredPair {
+                control: g.obs_without[0].clone(),
+                control_score: cs,
+                treatment: g.obs_with[0].clone(),
+                treatment_score: ts,
+            })
+        }
+    }
+
+    let comparisons: Vec<EvalSetComparison> = []
+    let i: u64 = 0
+    while i < eval_sets.len() {
+        let pairs = set_pairs[i].clone()
+        let total = set_totals[i]
+        let eligible = pairs.len()
+        let blocked = total - eligible
+        let publish = blocked == 0 && eligible > 0
+        let ctrl_rate: Option<f64> = .None
+        let treat_rate: Option<f64> = .None
+        let lift: Option<f64> = .None
+        if publish {
+            let cp: u64 = 0
+            let tp: u64 = 0
+            for p in pairs {
+                if p.control_score >= 1.0 { cp += 1 }
+                if p.treatment_score >= 1.0 { tp += 1 }
+            }
+            let cr = cp.to_f64() / eligible.to_f64()
+            let tr = tp.to_f64() / eligible.to_f64()
+            ctrl_rate = .Some(cr)
+            treat_rate = .Some(tr)
+            lift = .Some(tr - cr)
+        }
+        comparisons.push(move EvalSetComparison {
+            eval_set: eval_sets[i].clone(),
+            total_pairs: total,
+            eligible_pairs: eligible,
+            blocked_pairs: blocked,
+            control_pass_rate: ctrl_rate,
+            treatment_pass_rate: treat_rate,
+            lift,
+            flags: compute_flags(pairs.clone(), ctrl_rate, treat_rate),
+            total_tokens: summarize_paired_metric(pairs.clone(), 4),
+            tool_calls: summarize_paired_metric(pairs.clone(), 5),
+            total_ms: summarize_paired_metric(pairs.clone(), 6),
+            estimated_cost_usd: summarize_paired_metric(pairs, 7),
+        })
+        i += 1
+    }
+
+    ComparisonReport {
+        schema_version: 3,
+        protocol_digest: protocol_digest.clone(),
+        control: "without_docs",
+        treatment: "with_docs",
+        comparisons,
+        blocked_pairs,
+        operational_totals: [
+            variant_totals_for(observations.clone(), .WithoutDocs),
+            variant_totals_for(observations, .WithDocs),
+        ],
+    }
+}
+
+/// Non-zero exit code when any pair is blocked (EV-14, EV-36).
+priv fn report_exit_code(report: ComparisonReport) -> u8 {
+    if report.blocked_pairs.is_empty() { 0 } else { 1 }
+}
+
+priv fn opt_f64_json(v: Option<f64>, digits: u64) -> str {
+    match v {
+        .Some(x) => eval_fmt_fixed(x, digits),
+        .None => "null",
+    }
+}
+
+priv fn paired_metric_json(m: PairedMetricSummary, digits: u64) -> str {
+    "{\"eligiblePairs\":${m.eligible_pairs},\"controlMean\":${opt_f64_json(m.control_mean, digits)},\"treatmentMean\":${opt_f64_json(m.treatment_mean, digits)},\"meanDelta\":${opt_f64_json(m.mean_delta, digits)}}"
+}
+
+priv fn op_metric_json(m: OperationalMetricTotal, digits: u64) -> str {
+    "{\"availableRuns\":${m.available_runs},\"total\":${opt_f64_json(m.total, digits)}}"
+}
+
+priv fn observation_to_json(o: EvalObservation) -> str {
+    let score_part = match o.outcome {
+        .Scored { score } => ",\"score\":${eval_fmt_fixed(score, 4)}",
+        _ => "",
+    }
+    let parts: Vec<str> = [
+        "\"evalSet\":\"${eval_esc_str(o.eval_set)}\"",
+        "\"caseId\":\"${eval_esc_str(o.case_id)}\"",
+        "\"variant\":\"${variant_name(o.variant)}\"",
+        "\"model\":\"${eval_esc_str(o.model)}\"",
+        "\"runNumber\":${o.run_number}",
+        "\"outcome\":\"${outcome_name(o.outcome)}\"$score_part",
+    ]
+    if o.metrics.input_tokens is .Some(v) { parts.push(move "\"inputTokens\":${eval_fmt_fixed(v, 0)}") }
+    if o.metrics.output_tokens is .Some(v) { parts.push(move "\"outputTokens\":${eval_fmt_fixed(v, 0)}") }
+    if o.metrics.cache_read_tokens is .Some(v) { parts.push(move "\"cacheReadTokens\":${eval_fmt_fixed(v, 0)}") }
+    if o.metrics.cache_write_tokens is .Some(v) { parts.push(move "\"cacheWriteTokens\":${eval_fmt_fixed(v, 0)}") }
+    if o.metrics.total_tokens is .Some(v) { parts.push(move "\"totalTokens\":${eval_fmt_fixed(v, 0)}") }
+    if o.metrics.tool_calls is .Some(v) { parts.push(move "\"toolCalls\":${eval_fmt_fixed(v, 0)}") }
+    if o.metrics.total_ms is .Some(v) { parts.push(move "\"totalMs\":${eval_fmt_fixed(v, 1)}") }
+    if o.metrics.estimated_cost_usd is .Some(v) { parts.push(move "\"estimatedCostUsd\":${eval_fmt_fixed(v, 6)}") }
+    "{${std.text.join(parts, ",")}}"
+}
+
+priv fn report_to_json(r: ComparisonReport) -> str {
+    let comp_jsons: Vec<str> = []
+    for c in r.comparisons {
+        let f_jsons: Vec<str> = []
+        for f in c.flags { f_jsons.push(move "\"${eval_esc_str(f)}\"") }
+        comp_jsons.push(move "{\"evalSet\":\"${eval_esc_str(c.eval_set)}\",\"totalPairs\":${c.total_pairs},\"eligiblePairs\":${c.eligible_pairs},\"blockedPairs\":${c.blocked_pairs},\"controlPassRate\":${opt_f64_json(c.control_pass_rate, 4)},\"treatmentPassRate\":${opt_f64_json(c.treatment_pass_rate, 4)},\"lift\":${opt_f64_json(c.lift, 4)},\"flags\":[${std.text.join(f_jsons, ",")}],\"totalTokens\":${paired_metric_json(c.total_tokens, 2)},\"toolCalls\":${paired_metric_json(c.tool_calls, 2)},\"totalMs\":${paired_metric_json(c.total_ms, 1)},\"estimatedCostUsd\":${paired_metric_json(c.estimated_cost_usd, 6)}}")
+    }
+    let blocked_jsons: Vec<str> = []
+    for b in r.blocked_pairs {
+        let r_jsons: Vec<str> = []
+        for reason in b.reasons { r_jsons.push(move "\"${eval_esc_str(reason)}\"") }
+        blocked_jsons.push(move "{\"evalSet\":\"${eval_esc_str(b.eval_set)}\",\"caseId\":\"${eval_esc_str(b.case_id)}\",\"model\":\"${eval_esc_str(b.model)}\",\"runNumber\":${b.run_number},\"reasons\":[${std.text.join(r_jsons, ",")}]}")
+    }
+    let op_jsons: Vec<str> = []
+    for t in r.operational_totals {
+        op_jsons.push(move "{\"variant\":\"${variant_name(t.variant)}\",\"runs\":${t.runs},\"inputTokens\":${op_metric_json(t.input_tokens, 0)},\"outputTokens\":${op_metric_json(t.output_tokens, 0)},\"cacheReadTokens\":${op_metric_json(t.cache_read_tokens, 0)},\"cacheWriteTokens\":${op_metric_json(t.cache_write_tokens, 0)},\"totalTokens\":${op_metric_json(t.total_tokens, 0)},\"toolCalls\":${op_metric_json(t.tool_calls, 0)},\"totalMs\":${op_metric_json(t.total_ms, 1)},\"estimatedCostUsd\":${op_metric_json(t.estimated_cost_usd, 6)}}")
+    }
+    "{\"schemaVersion\":${r.schema_version},\"protocolDigest\":\"${eval_esc_str(r.protocol_digest)}\",\"control\":\"${eval_esc_str(r.control)}\",\"treatment\":\"${eval_esc_str(r.treatment)}\",\"comparisons\":[${std.text.join(comp_jsons, ",")}],\"blockedPairs\":[${std.text.join(blocked_jsons, ",")}],\"operationalTotals\":[${std.text.join(op_jsons, ",")}]}"
+}
+
+priv fn fmt_pct(v: Option<f64>) -> str {
+    match v {
+        .Some(x) => "${eval_fmt_fixed(x * 100.0, 1)}%",
+        .None => "unavailable",
+    }
+}
+
+priv fn fmt_paired_line(label: str, m: PairedMetricSummary, unit: str = "") -> str {
+    match (m.control_mean, m.treatment_mean, m.mean_delta) {
+        (.Some(c), .Some(t), .Some(d)) => {
+            "    $label  ${eval_fmt_signed(d, 1)}$unit (with ${eval_fmt_fixed(t, 1)}$unit, without ${eval_fmt_fixed(c, 1)}$unit, ${m.eligible_pairs} pairs)"
+        },
+        _ => "    $label  unavailable",
+    }
+}
+
+priv fn fmt_op_metric(m: OperationalMetricTotal, runs: u64, unit: str, digits: u64) -> str {
+    match m.total {
+        .None => "unavailable (0/$runs measured)",
+        .Some(tot) => {
+            let cov = if m.available_runs == runs { "" } else { " (${m.available_runs}/$runs measured)" }
+            "${eval_fmt_fixed(tot, digits)}$unit$cov"
+        },
+    }
+}
+
+priv fn format_report_text(report: ComparisonReport) -> str {
+    if report.comparisons.is_empty() { return "" }
+    let lines: Vec<str> = ["Documentation Eval Comparisons"]
+    for c in report.comparisons {
+        lines.push(move "  ${c.eval_set}")
+        lines.push(move "         Pairs  ${c.eligible_pairs}/${c.total_pairs} eligible")
+        match c.lift {
+            .None => {
+                if c.blocked_pairs > 0 {
+                    lines.push(move "     Pass rate  withheld because pairs are blocked")
+                } else {
+                    lines.push(move "     Pass rate  unavailable")
+                }
+            },
+            .Some(l) => {
+                lines.push(move "     Pass rate  ${eval_fmt_signed(l * 100.0, 1)} pp (with ${fmt_pct(c.treatment_pass_rate)}, without ${fmt_pct(c.control_pass_rate)})")
+            },
+        }
+        if !c.flags.is_empty() {
+            lines.push(move "         Flags  ${std.text.join(c.flags, ", ")}")
+        }
+        lines.push(move fmt_paired_line("    Tokens", c.total_tokens))
+        lines.push(move fmt_paired_line("     Tools", c.tool_calls))
+        lines.push(move fmt_paired_line("   Latency", c.total_ms, "ms"))
+        match (c.estimated_cost_usd.control_mean, c.estimated_cost_usd.treatment_mean, c.estimated_cost_usd.mean_delta) {
+            (.Some(cm), .Some(tm), .Some(dm)) => {
+                let sign = if dm >= 0.0 { "+" } else { "-" }
+                let abs_d = if dm >= 0.0 { dm } else { 0.0 - dm }
+                lines.push(move "     Est. cost  ${sign}$$${eval_fmt_fixed(abs_d, 4)} (with $$${eval_fmt_fixed(tm, 4)}, without $$${eval_fmt_fixed(cm, 4)}, ${c.estimated_cost_usd.eligible_pairs} pairs)")
+            },
+            _ => lines.push(move "     Est. cost  unavailable"),
+        }
+    }
+    lines.push(move "  Operational totals")
+    for t in report.operational_totals {
+        let tok = fmt_op_metric(t.total_tokens, t.runs, " tokens", 0)
+        let tools = fmt_op_metric(t.tool_calls, t.runs, " tools", 0)
+        let lat = match t.total_ms.total {
+            .None => "unavailable (0/${t.runs} measured)",
+            .Some(ms) => {
+                let cov = if t.total_ms.available_runs == t.runs { "" } else { " (${t.total_ms.available_runs}/${t.runs} measured)" }
+                "${eval_fmt_fixed(ms / 1000.0, 2)}s$cov"
+            },
+        }
+        let cost = match t.estimated_cost_usd.total {
+            .None => "unavailable (0/${t.runs} measured)",
+            .Some(usd) => {
+                let cov = if t.estimated_cost_usd.available_runs == t.runs { "" } else { " (${t.estimated_cost_usd.available_runs}/${t.runs} measured)" }
+                "$$${eval_fmt_fixed(usd, 4)} cost$cov"
+            },
+        }
+        lines.push(move "    ${variant_name(t.variant)}: ${t.runs} runs, $tok, $tools, $lat, $cost")
+    }
+    if !report.blocked_pairs.is_empty() {
+        lines.push(move "  Blocked pairs")
+        for b in report.blocked_pairs {
+            lines.push(move "    ${b.eval_set}/${b.case_id}/${b.model}/run-${b.run_number}: ${std.text.join(b.reasons, "; ")}")
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+// ---------------------------------------------------------------------------
+// EV-13: Artifacts directory writer
+
+/// Protocol header persisted in `protocol.json` (EV-13).
+@derive(std.Eq, std.Show)
+pub struct EvalProtocol {
+    schema_version: u64 = 1,
+    model: str,
+    runs_per_variant: u64,
+    without_docs_image_id: str,
+    with_docs_image_id: str,
+    files: Vec<str>,
+    cases: Vec<DiscoveredCase>,
+    tasks: Vec<EvalTask>,
+}
+
+priv fn protocol_canonical_json(p: EvalProtocol) -> str {
+    let f_json: Vec<str> = []
+    for f in p.files { f_json.push(move "\"${eval_esc_str(f)}\"") }
+    let c_json: Vec<str> = []
+    for c in p.cases {
+        c_json.push(move "{\"evalSet\":\"${eval_esc_str(c.eval_set)}\",\"caseId\":\"${eval_esc_str(c.case_id)}\",\"file\":\"${eval_esc_str(c.file)}\"}")
+    }
+    let t_json: Vec<str> = []
+    for t in p.tasks { t_json.push(move task_to_json(t)) }
+    "{\"schemaVersion\":${p.schema_version},\"model\":\"${eval_esc_str(p.model)}\",\"runsPerVariant\":${p.runs_per_variant},\"images\":{\"without_docs\":{\"id\":\"${eval_esc_str(p.without_docs_image_id)}\"},\"with_docs\":{\"id\":\"${eval_esc_str(p.with_docs_image_id)}\"}},\"files\":[${std.text.join(f_json, ",")}],\"cases\":[${std.text.join(c_json, ",")}],\"tasks\":[${std.text.join(t_json, ",")}]}"
+}
+
+priv fn protocol_digest_hex(p: EvalProtocol) -> str {
+    bloodpie.providers.sha256_hex(std.bytes.of_str(protocol_canonical_json(p)))
+}
+
+priv fn protocol_with_digest_json(p: EvalProtocol, digest: str) -> str {
+    let body = protocol_canonical_json(p)
+    "${body[0..body.len() - 1]},\"protocolDigest\":\"${eval_esc_str(digest)}\"}"
+}
+
+/// Per-task persisted artifact bundle (EV-13).
+@derive(std.Eq, std.Show)
+pub struct TaskArtifact {
+    task: EvalTask,
+    report_json: str,
+    session_jsonl: str = "",
+}
+
+priv fn artifact_run_id(iso_timestamp: str, uuid: str) -> str {
+    "${iso_timestamp.replace(":", "-")}_$uuid"
+}
+
+/// Write the complete `.eval/<timestamp>_<uuid>/` artifact directory (EV-13):
+/// - `protocol.json` (with SHA-256 `protocolDigest`)
+/// - `expected-runs.json`
+/// - `observations.jsonl`
+/// - `tasks/<sha256>/report.json`
+/// - `<variant>/sessions/<sha256>/session.jsonl` (when present)
+/// - `report.json`
+/// - `report.txt`
+priv fn write_artifacts(
+    artifact_dir: str,
+    protocol: EvalProtocol,
+    observations: Vec<EvalObservation>,
+    task_artifacts: Vec<TaskArtifact>,
+    report: ComparisonReport,
+) -> Result<str, std.sys.IoError> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(artifact_dir.clone())?
+        let digest = protocol_digest_hex(protocol.clone())
+        std.sys.write_text("$artifact_dir/protocol.json", "${protocol_with_digest_json(protocol.clone(), digest)}\n")?
+
+        let exp_jsons: Vec<str> = []
+        for t in protocol.tasks { exp_jsons.push(move task_to_json(t)) }
+        std.sys.write_text("$artifact_dir/expected-runs.json", "[${std.text.join(exp_jsons, ",")}]\n")?
+
+        let obs_lines: Vec<str> = []
+        for o in observations { obs_lines.push(move observation_to_json(o)) }
+        let obs_text = if obs_lines.is_empty() { "" } else { "${std.text.join(obs_lines, "\n")}\n" }
+        std.sys.write_text("$artifact_dir/observations.jsonl", obs_text)?
+
+        for ta in task_artifacts {
+            let dir_hash = task_dir_name(ta.task.eval_set, ta.task.case_id, ta.task.variant, ta.task.model, ta.task.run_number)
+            let tdir = "$artifact_dir/tasks/$dir_hash"
+            std.sys.Fs.make_dir_all(tdir.clone())?
+            std.sys.write_text("$tdir/report.json", "${ta.report_json}\n")?
+            if !ta.session_jsonl.is_empty() {
+                let sdir = "$artifact_dir/${variant_name(ta.task.variant)}/sessions/$dir_hash"
+                std.sys.Fs.make_dir_all(sdir.clone())?
+                std.sys.write_text("$sdir/session.jsonl", ta.session_jsonl.clone())?
+            }
+        }
+
+        std.sys.write_text("$artifact_dir/report.json", "${report_to_json(report.clone())}\n")?
+        std.sys.write_text("$artifact_dir/report.txt", "${format_report_text(report)}\n")?
+        digest
+    }
+}
