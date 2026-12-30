@@ -24,11 +24,12 @@ To use Bloodpie from any project, run these commands from the extracted folder. 
 ```sh
 mkdir -p "$HOME/.local/bin" "$HOME/.bloodpie/agent"
 cp bloodpie bloodpie-tui bloodpie-chord bloodpie-goal.py bloodpie_memory.py "$HOME/.local/bin/"
+ln -sf bloodpie "$HOME/.local/bin/bloodpie-rpc"
 test -e "$HOME/.bloodpie/agent/catalog.json" || cp catalog.json "$HOME/.bloodpie/agent/"
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-For a source build, install [Blood](https://github.com/anomalyco/blood) and Clang 16 or newer, then run `./scripts/install.sh` from the repository. The preview was tested with Blood 0.0.25. Keep `~/.local/bin` on your shell’s `PATH`.
+Keep docs (`GUIDE.md`, `LICENSE`) out of `~/.local/bin/` so `bloodpie update` recognizes the install type correctly. For a source build, install [Blood](https://github.com/anomalyco/blood) and Clang 16 or newer, then run `./scripts/install.sh` from the repository. The preview was tested with Blood 0.0.25. Keep `~/.local/bin` on your shell's `PATH`.
 
 ## Connect a provider
 
@@ -42,7 +43,7 @@ For an API key, paste it into the key editor and press **Enter** to save. **Ctrl
 
 For a remote terminal, run `bloodpie auth login openai-codex --no-browser` in the shell. Open the printed link and paste the full redirect URL back into the same terminal.
 
-Bloodpie stores credentials in plaintext in `~/.bloodpie/agent/auth.json` by default. Use `/logout` to remove a saved credential. Keys set in the environment may still be active.
+Bloodpie stores credentials in plaintext in `~/.bloodpie/agent/auth.json` (new files are created with mode `0600`; rewrites resolve symlinks before locking and preserve existing mode bits at least `0600`). Use `/logout` to remove a saved credential. Keys set in the environment may still be active. OAuth logins work directly in `/login` in the terminal and desktop apps as well as `bloodpie auth login`.
 
 ## Choose a model
 
@@ -62,7 +63,7 @@ If the footer shows `faux/faux-1`, the offline test provider is active. Check th
 
 **Copy part of a reply:** drag across visible text, then use your terminal's Copy shortcut (**Ctrl+Shift+C** on most Linux terminals, **Cmd+C** on macOS) or its right-click menu. Use `/copy` to copy the entire last reply when a clipboard tool is available. Plain **Ctrl+C** is a Bloodpie shortcut, not Copy.
 
-Mouse tracking is off by default so the terminal can highlight text; scroll with **PgUp**/**PgDn**. For mouse-wheel scrolling within Bloodpie, launch `BLOODPIE_MOUSE=1 bloodpie` or `BLOODPIE_MOUSE=1 bloodpie-tui`. With tracking on, many terminals let you select by holding **Shift** while dragging.
+Fullscreen mode is the default, with mouse tracking on so the wheel scrolls the transcript. Hold **Shift** while dragging to select text in most terminals, or launch with `BLOODPIE_MOUSE=0` to leave the mouse to the terminal and scroll with **PgUp**/**PgDn**. Set `"tuiMode": "regular"` in `settings.json` (or pass `--tui-mode regular`) to keep the conversation in your terminal's normal scrollback buffer.
 
 **Pick up where you left off:** `bloodpie -c` continues the last session in this folder and `bloodpie -r` lets you choose one. `--session FILE`, `--session-id`, `--fork`, `--name`, `--model`, `--provider` and `--thinking` also open the terminal app. Any other flag, such as `--no-tools` or `--repl`, opens the plain line mode, which honours all of them.
 
@@ -86,7 +87,70 @@ bloodpie -p "Explain how this project starts"
 bloodpie --mode json -p "List the test suites"
 ```
 
-To drive bloodpie from another program, `--mode rpc` reads JSON commands on standard input. The conversation is saved after each one; `--continue`, `--session <file>`, `--fork <file>` and `--name` work as in print mode, and `--no-session` keeps nothing.
+To drive bloodpie from another program, `--mode rpc` (or the `bloodpie-rpc` symlink) reads JSON commands on standard input. The conversation is saved after each one; `--continue`, `--session <file>`, `--fork <file>` and `--name` work as in print mode, and `--no-session` keeps nothing.
+
+## Settings
+
+Global settings live in `~/.bloodpie/agent/settings.json`. Use `/settings` in the terminal or desktop app to browse and edit all 82 entries (the first 38 match Pi's `/settings` screen, followed by Warnings, Notices, and Advanced).
+
+In a trusted project, `.pi/settings.json` and then `.bloodpie/settings.json` are merged over the global file group by group. Untrusted projects contribute no settings, including `sessionDir` (stricter than Pi, which reads `sessionDir` before resolving trust). These keys are always global-only: `defaultProjectTrust`, `deviceId`, `httpProxy`, `cacheWarming`, `selfUpdateCommand`, `extensions`, `skills`, `prompts`, `themes`, and `packages`.
+
+Saves patch only the key you changed, keeping unknown keys, key order, formatting, and any byte-order mark. Malformed JSON files are never overwritten; a value of the wrong type keeps its default and is reported with the file and key name. Earlier Bloodpie snake_case keys still load.
+
+Key defaults (matching Pi):
+
+| Setting | Default | Notes |
+|---|---|---|
+| `httpIdleTimeoutMs` | `300000` | 5-minute idle stream timeout |
+| `retry.provider.maxRetries` | `0` | No automatic silent provider retries (`retry.maxRetries` controls agent-level turn retries, default `3`) |
+| `codemode.mode` | `"on"` | `"on"` or `"only"` (offer only `codemode` to the model) |
+| `tuiMode` | `"fullscreen"` | `"fullscreen"` or `"regular"` |
+| `theme` | `"system"` | Follows `COLORFGBG`/appearance unless set to a theme name |
+| `cacheWarming` | `"idle"` | `"off"`, `"streaming"`, or `"idle"` (global-only) |
+
+Limitation: `httpProxy` is parsed and stored in `settings.json`, but Blood's `pkg/http` has no proxy transport yet, so `httpProxy` and `HTTP_PROXY`/`HTTPS_PROXY` are not applied to outbound requests.
+
+## Manage resources with bloodpie config
+
+Run `bloodpie config` to toggle extensions, skills, prompt templates, and themes from installed packages and user/project folders:
+
+```sh
+bloodpie config [-l] [--approve|--no-approve]
+```
+
+- On a terminal, opens an interactive selector.
+- When stdin or stdout is not a terminal, prints the current resource list instead.
+- `-l` / `--local` edits project `.bloodpie/settings.json` (requires trust or `--approve`).
+- `--approve` (`-a`) and `--no-approve` (`-na`) override project trust for this command only.
+
+## Remote execution with bloodpie env
+
+`bloodpie env` runs commands and file operations over SSH without passing arguments through a local shell:
+
+```sh
+bloodpie env <exec|read|write|ls|grep|find|complete> [--daemon] [user@]host [--] [args...]
+bloodpie env write [user@]host <path> [content...]
+bloodpie env <scan|forget> [user@]host
+bloodpie env accept [user@]host <fingerprint>...
+bloodpie env serve
+```
+
+Host keys are stored separately from `~/.ssh/known_hosts`, in `~/.bloodpie/known_hosts` (mode `0600`), with `StrictHostKeyChecking=yes` and `ClearAllForwardings=yes`:
+
+```sh
+bloodpie env scan user@host
+bloodpie env accept user@host SHA256:...
+bloodpie env exec user@host -- ls -la
+printf 'hello\n' | bloodpie env write user@host /tmp/hello.txt
+bloodpie env forget user@host
+```
+
+- `scan` prints the host's current keys without trusting them; compare the fingerprint out of band before running `accept`.
+- `write` reads from standard input (up to 64 MiB) when no `[content...]` arguments are given, so content stays out of process lists.
+- `--daemon` runs over `bloodpie env serve` (JSON-lines over SSH stdio).
+- Everything after `--` (and after the host once `--daemon` is consumed) goes to the remote host unchanged, so remote commands keep their own `--help` or `--daemon` flags.
+
+Current limitations: `bloodpie env` uses the default SSH connection settings (extra SSH options such as port, identity file, config file, `ControlPath`, `disable_control_master`, and login-shell launch exist on `bloodpie.env.Remote` in library code, and `serve --token`/`--version` exist on `daemon_serve_args`, but neither is wired onto the CLI yet). Interactive PTYs, filesystem watching, concurrent mid-exec cancel, streaming event frames, binary framing, keepalive timers, Windows remote execution, and the Radius/Durable relay agent are not implemented.
 
 ## Drive bloodpie from another program
 
@@ -235,6 +299,25 @@ The read tool accepts regular text files up to 4 MiB and images up to 8 MiB. Gre
 An extension is a Lua file that adds tools, slash commands, command-line flags and shortcuts, and that can watch or change what the agent does (ask before a dangerous command, rewrite what you type, add to the system prompt). Bloodpie loads the `.lua` files in the `extensions` folder of your settings folder, those of a trusted project (`.bloodpie/extensions`), and any file named with `-e path/to/file.lua`; `--no-extensions` loads only the files named with `-e`. Extensions run with your rights: load only files you trust.
 
 Twenty-three examples are in [examples/extensions](examples/extensions). Try one with `bloodpie -e examples/extensions/permission-gate.lua`. The [extension reference](EXTENSIONS.md) lists every function, event and hook.
+
+### Schema builders
+
+Lua extensions can declare tool `parameters` and `outputSchema` with the built-in `schema` table (from `schema_builders.blood`):
+
+```lua
+parameters = schema.obj({
+  text = schema.str({ description = "Note text" }),
+  pin = schema.opt(schema.bool()),
+}, { open = true })
+```
+
+Available builders and helpers:
+
+- Scalars and literals: `schema.str(options)`, `schema.num(options)`, `schema.int(options)`, `schema.bool(options)`, `schema.nul(options)`, `schema.unknown(options)`, `schema.lit(value, options)`, `schema.oneOf(values, options)`
+- Composites: `schema.obj(properties, options)`, `schema.opt(inner)` (marks an optional property of `schema.obj`), `schema.arr(items, options)`, `schema.tuple(items, options)`, `schema.map(value, options)`, `schema.union(schemas, options)`, `schema.nullable(inner, options)`, `schema.recursive(id, build)`
+- JSON helpers: `schema.list(table)` (encodes `{}` as `[]`), `schema.null` (encodes JSON `null`), `schema.json(value)` (serializes to JSON text)
+
+`schema.obj` requires every property not wrapped in `schema.opt` and sets `additionalProperties: false` unless `{ open = true }` is passed. Keys and `required` lists are sorted alphabetically. Pi's `bigint`, `bytes`, and `unsafe` have no counterpart in JSON/Lua.
 
 ## Background goals (experimental, Linux)
 
