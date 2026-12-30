@@ -257,14 +257,42 @@ pub fn default_session_path(home: str, cwd: str, override_dir: str = "") -> str 
     "$root/${bloodpie.session.session_dir_name(cwd_abs)}/session.jsonl"
 }
 
-/// Fresh session id (Pi uses UUIDs; random verifier chars are id-safe).
-pub fn fresh_session_id() -> str needs { std.sys.Random } fails { std.os.Errno } {
-    let v = bloodpie.oauth.new_verifier()?
-    "s-${v[0..16]}"
+priv fn push_hex_byte(mut out: str, b: u8) {
+    let digits = "0123456789abcdef"
+    let hi = (b / 16).to_u64()
+    let lo = (b % 16).to_u64()
+    out.push(digits[hi..hi + 1])
+    out.push(digits[lo..lo + 1])
+}
+
+/// Formats an RFC 9562 UUIDv7 from Unix epoch milliseconds and 16 random bytes (E-37).
+pub fn format_uuid_v7(ms: u64, rand: [u8]) -> str {
+    let out = ""
+    let b: [u8; 16] = [0u8; 16]
+    b[0] = ((ms >> 40) & 255).to_u8()
+    b[1] = ((ms >> 32) & 255).to_u8()
+    b[2] = ((ms >> 24) & 255).to_u8()
+    b[3] = ((ms >> 16) & 255).to_u8()
+    b[4] = ((ms >> 8) & 255).to_u8()
+    b[5] = (ms & 255).to_u8()
+    for i in 6..16u64 { b[i] = if i < rand.len() { rand[i] } else { 0u8 } }
+    b[6] = (b[6] & 15u8) | 0x70u8
+    b[8] = (b[8] & 0x3fu8) | 0x80u8
+    for i in 0..16u64 {
+        if i == 4 || i == 6 || i == 8 || i == 10 { out.push("-") }
+        push_hex_byte(mut out, b[i])
+    }
+    out
+}
+
+/// Fresh UUIDv7 session id matching Pi (E-37).
+pub fn fresh_session_id() -> str needs { std.sys.Random, std.sys.Clock } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(16)?
+    format_uuid_v7(now_ms(), raw.view_of())
 }
 
 fn session_ref_path(root: str, cwd_abs: str, refv: str) -> str needs { std.sys.Fs } {
-    if refv.contains("/") || refv.ends_with(".jsonl") { refv.clone() } else { bloodpie.session.find_by_id(root, cwd_abs, refv) }
+    find_session(root, cwd_abs, refv).0
 }
 
 pub fn now_ms() -> u64 needs { std.sys.Clock } {
@@ -344,6 +372,40 @@ fn export_session(a: Args, home: str) -> u8 needs { std.sys.Fs, std.sys.Env, std
     if written is .None { std.sys.Stdio.eprintln("Error: Failed to export session"); return 1 }
     std.sys.Stdio.write_out("Exported to: $shown\n")?
     0
+}
+
+/// Emits structured turn telemetry (`agent.turn`, `pi.ai.request`, and
+/// `pi.tool.execute` spans + metrics, honoring W3C `TRACEPARENT`/`TRACESTATE`)
+/// when `BLOODPIE_TRACE_FILE` or `OTEL_EXPORTER_OTLP_ENDPOINT` is set.
+priv fn record_turn_telemetry(model: bloodpie.ai.Model, thinking: bloodpie.ai.ThinkingLevel, turn: bloodpie.agent.Turn) needs { std.sys.Env, std.sys.Fs, http.Client, std.sys.Clock, std.sys.Stdio } {
+    let trace_file = std.sys.Env.var("BLOODPIE_TRACE_FILE") ?? ""
+    let endpoint = std.sys.Env.var("OTEL_EXPORTER_OTLP_ENDPOINT") ?? ""
+    if trace_file.is_empty() && endpoint.is_empty() { return }
+    let parent = bloodpie.telemetry.extract_env()
+    let rec = bloodpie.telemetry.recorder_new("bloodpie", "bloodpie", parent)
+    let root = bloodpie.telemetry.begin_span(mut rec, .None, bloodpie.telemetry.SpanOptions { name: "agent.turn", kind: .Internal })
+    let req = bloodpie.telemetry.begin_model_request(mut rec, .Some(root.clone()), model.clone(), bloodpie.rpc.thinking_name(thinking), false)
+    bloodpie.telemetry.end_model_request_stop(mut rec, req, turn.reply.stop, turn.reply.usage, "", turn.reply.error_message.clone())
+    let call_sizes = Map.new<str, (str, u64)>()
+    for msg in turn.transcript {
+        for part in msg.content {
+            if part is .ToolCall { id, name, arguments, .. } {
+                call_sizes.insert(move id.clone(), (name.clone(), arguments.len()))
+            }
+        }
+        if msg.role is .ToolResult {
+            let meta = call_sizes.get(msg.tool_call_id.clone()) ?? (msg.tool_name.clone(), 0u64)
+            let tname = if meta.0.is_empty() { msg.tool_name.clone() } else { meta.0.clone() }
+            let tc = bloodpie.telemetry.begin_tool_call(mut rec, .Some(root.clone()), tname, meta.1, msg.tool_call_id.clone())
+            let body = bloodpie.ai.message_text(msg.clone())
+            bloodpie.telemetry.end_tool_call(mut rec, tc, msg.is_error, body.len(), if msg.is_error { body } else { "" })
+        }
+    }
+    bloodpie.telemetry.end_span(mut rec, root)
+    let text_format = (std.sys.Env.var("BLOODPIE_TRACE_FORMAT") ?? "") == "text"
+    let metrics_file = if (std.sys.Env.var("BLOODPIE_TRACE_METRICS") ?? "") == "1" && !trace_file.is_empty() { "$trace_file.metrics.jsonl" } else { "" }
+    let report = bloodpie.telemetry.export_run(rec, trace_file, metrics_file, endpoint, text_format)
+    for err in report.errors { std.sys.Stdio.eprintln("bloodpie telemetry: $err") }
 }
 
 /// What a print run says and returns once its last reply is in (Pi
@@ -628,8 +690,9 @@ pub fn run(options: Args, stop: Option<std.tasks.CancelToken> = .None) -> u8 nee
         }
         let vstate = latest_virtual_state(prior.clone())
         // JSON mode starts with the session's header as it is stored (Pi print mode).
-        let unsaved_id = if a.no_session { fresh_session_id() catch { std.os.Errno { .. } => "s-new" } } else { "" }
-        let head = run_header(prior.clone(), if a.no_session { unsaved_id } else { chosen.id.clone() }, chosen.fork_of.clone(), std.sys.Env.var("PWD") ?? cwd.clone(), now_ms())
+        // `--no-session --session-id <id>` keeps the requested id as ephemeral id (D-117).
+        let unsaved_id = if a.no_session { if !a.session_id.is_empty() { a.session_id.clone() } else { fresh_session_id() catch { std.os.Errno { .. } => "s-new" } } } else { "" }
+        let head = run_header(prior.clone(), if a.no_session { unsaved_id.clone() } else { chosen.id.clone() }, chosen.fork_of.clone(), std.sys.Env.var("PWD") ?? cwd.clone(), now_ms())
         if json { std.sys.Stdio.write_out("${bloodpie.session.entry_to_pi_json(head.clone())}\n")? }
         // The first message carries stdin and the files; the others follow one
         // by one, each a turn of its own (Pi `runPrintMode`).
@@ -670,7 +733,7 @@ pub fn run(options: Args, stop: Option<std.tasks.CancelToken> = .None) -> u8 nee
             prompt: "", thinking: run_thinking, cwd: cwd.clone(),
             agent_root: bloodpie.config.agent_root(home), shell: bloodpie.tools.shell_for_bash(), prefix: bloodpie.tools.shell_prefix(),
             api_key: a.api_key.clone(), virtual_state: vstate,
-            session_id: bloodpie.session.session_id_of_file(path), session_file: if a.no_session { "" } else { path.clone() },
+            session_id: if a.no_session { unsaved_id.clone() } else { bloodpie.session.session_id_of_file(path) }, session_file: if a.no_session { "" } else { path.clone() },
             compact: settings.compaction_enabled, steering: settings.steering_mode.clone(),
             tmp_dir: std.sys.temp_dir(),
         }
@@ -711,7 +774,8 @@ pub fn run(options: Args, stop: Option<std.tasks.CancelToken> = .None) -> u8 nee
             if after.tools_set { eff_tools = after.tools.clone() }
             for more in after.prompts { if said.len() < 64 { said.push(move more.clone()) } }
             last = turn.reply.clone()
-            bloodpie.telemetry.export_span(bloodpie.telemetry.Span { name: "agent.turn", start_ns: t0.to_u64(), end_ns: std.sys.Clock.wall().ns.to_u64() }, model.id.clone(), last.usage.total)
+            let _ = t0
+            record_turn_telemetry(model, request.thinking, turn)
             if a.no_session {
                 // Ephemeral session: entries still exist in memory; surface
                 // entry_appended events for extension appends (Pi parity).
@@ -1222,7 +1286,7 @@ pub fn repl(models: Vec<bloodpie.ai.Model>, model: bloodpie.ai.Model, thinking: 
         history = resume_context(prior.clone()).0
         for e in prior { entries.push(move e.clone()) }
         if history.len() > 0 { std.sys.Stdio.write_out("(resumed ${history.len()} messages)\n")? }
-        if entries.is_empty() { repl_session_id = fresh_session_id() catch { std.os.Errno { .. } => "s-repl" }; if !no_session { repl_session_file = bloodpie.session.new_session_file(repl_root, workspace, repl_session_id, now_ms()) }; entries.push(move bloodpie.session.Entry.Header { id: repl_session_id.clone(), cwd: bloodpie.config.work_dir(), timestamp: 0 }) }
+        if entries.is_empty() { repl_session_id = if !options.session_id.is_empty() { options.session_id.clone() } else { fresh_session_id() catch { std.os.Errno { .. } => "s-repl" } }; if !no_session { repl_session_file = bloodpie.session.new_session_file(repl_root, workspace, repl_session_id, now_ms()) }; entries.push(move bloodpie.session.Entry.Header { id: repl_session_id.clone(), cwd: bloodpie.config.work_dir(), timestamp: 0 }) }
     }
     // The entry the user moved to with /tree, until the next entry hangs off it; "" is the last entry.
     let repl_leaf = ""
@@ -1913,90 +1977,174 @@ fn rpc_state_fields(current: bloodpie.ai.Model, think_live: bloodpie.ai.Thinking
 /// answer and non-zero usage; tool cases use the faux tool: protocol when
 /// offline and natural prompts against live models.
 pub fn eval_cmd(argv: Vec<str>, home: str) -> u8 needs { bloodpie.ai.Classifier, bloodpie.ai.ImageGen, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, bloodpie.ai.Transport, http.Client, std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Random, bloodpie.ai.Deltas } fails { std.sys.IoError, std.Malformed } {
-    let want_provider = std.sys.Env.var("PI_PROVIDER") ?? ""
-    let want_model = std.sys.Env.var("PI_MODEL") ?? ""
-    let as_json = false
-    let i: u64 = 1
-    while i < argv.len() {
-        let a2 = argv[i].clone()
-        let val = if i + 1 < argv.len() { argv[i + 1].clone() } else { "" }
-        if a2 == "--provider" { want_provider = val.clone(); i += 2; continue }
-        if a2 == "--model" { want_model = val.clone(); i += 2; continue }
-        if a2 == "--json" { as_json = true; i += 1; continue }
-        if a2 == "--suite" { i += 2; continue }
-        i += 1
+    let raw_args: Vec<str> = []
+    let saw_flag_model = false
+    let saw_echo = false
+    let docs_mode = false
+    for idx in 1..argv.len() {
+        let tok = argv[idx].clone()
+        if tok == "--provider" || tok.starts_with("--provider=") || tok == "--model" || tok.starts_with("--model=") { saw_flag_model = true }
+        if tok == "--echo" || tok == "--offline-echo" { saw_echo = true }
+        if tok.ends_with(".docs.eval.ts") || tok.ends_with(".docs.eval.json") { docs_mode = true }
+        if tok == "--suite=docs" { docs_mode = true }
+        if idx > 1 && argv[idx - 1] == "--suite" && tok == "docs" { docs_mode = true }
+        raw_args.push(move tok)
     }
-    let settings = bloodpie.config.load_settings(home.clone())
-    let models = bloodpie.catalog.resolve_model_headers(bloodpie.catalog.load_models_json(bloodpie.catalog.remote_overlay(move bloodpie.catalog.merge(bloodpie.ai.builtin_models(), bloodpie.catalog.load_catalog(home.clone())), home.clone()), "${bloodpie.config.agent_dir("", home.clone())}/models.json"))
+    let env_p = std.sys.Env.var("PI_PROVIDER") ?? ""
+    let env_m = std.sys.Env.var("PI_MODEL") ?? ""
+    let env_runs = std.sys.Env.var("PI_EVAL_RUNS_PER_VARIANT") ?? ""
+    let env_pairs: Vec<(str, str)> = [
+        ("PI_PROVIDER", env_p.clone()),
+        ("PI_MODEL", env_m.clone()),
+        ("PI_EVAL_RUNS_PER_VARIANT", env_runs),
+    ]
+    // Preserve offline `BLOODPIE_HTTP=0 bloodpie eval` convenience when neither
+    // flags nor PI_PROVIDER/PI_MODEL were supplied; partial pairs still fail (EV-3).
+    if !saw_flag_model && !saw_echo && env_p.trim().is_empty() && env_m.trim().is_empty() && (std.sys.Env.var("BLOODPIE_HTTP") ?? "") == "0" {
+        raw_args.push("--echo")
+    }
+    let opts = match bloodpie.eval.parse_eval_cli(raw_args, env_pairs, docs_mode) {
+        .Ok(o) => o,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("bloodpie eval: $msg")
+            return 2
+        },
+    }
+    let run_suite = if opts.suite.is_empty() { opts.mode.clone() } else { opts.suite.clone() }
+    if run_suite != "smoke" && run_suite != "docs" && run_suite != "audit" && run_suite != "all" {
+        std.sys.Stdio.eprintln("bloodpie eval: unknown suite \"$run_suite\" (expected smoke, docs, audit, or all)")
+        return 2
+    }
+    let agent_dir = bloodpie.config.agent_dir("", home.clone())
+    let models = bloodpie.catalog.resolve_model_headers(bloodpie.catalog.load_models_json(bloodpie.catalog.remote_overlay(move bloodpie.catalog.merge(bloodpie.ai.builtin_models(), bloodpie.catalog.load_catalog(home.clone())), home.clone()), "${agent_dir}/models.json"))
     let pool: Vec<bloodpie.ai.Model> = []
     for m in models {
-        if want_provider.is_empty() || m.provider == want_provider { pool.push(move m.clone()) }
+        if opts.provider.is_empty() || m.provider == opts.provider { pool.push(move m.clone()) }
     }
-    let pat = if !want_model.is_empty() { want_model.clone() } else if !settings.default_model.is_empty() { settings.default_model.clone() } else { "faux-1".clone() }
-    let model = match bloodpie.ai.resolve_model(pool.clone(), pat.clone()) {
+    let model = match bloodpie.ai.resolve_model(pool, opts.model.clone()) {
         .Some(m) => m,
-        .None => { std.sys.Stdio.eprintln("bloodpie eval: no model matches $pat (provider ${if want_provider.is_empty() { "any" } else { want_provider }})"); return 2 },
+        .None => {
+            std.sys.Stdio.eprintln("bloodpie eval: no model matches ${opts.model} (provider ${opts.provider})")
+            return 2
+        },
     }
     let faux = model.provider == "faux"
+    let allow_missing = faux || opts.offline_echo || (std.sys.Env.var("BLOODPIE_HTTP") ?? "") == "0"
+    let host_auth = if allow_missing {
+        "{}"
+    } else {
+        std.sys.Fs.read_text("$agent_dir/auth.json") catch {
+            std.sys.IoError { kind, path } => {
+                if !(kind is .NotFound) { std.sys.Stdio.eprintln("bloodpie eval: could not read $path") }
+                "{}"
+            },
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("bloodpie eval: malformed utf-8 in $agent_dir/auth.json")
+                "{}"
+            },
+        }
+    }
+    let api_key = if allow_missing { "" } else { bloodpie.config.auth_key(home.clone(), model.provider.clone()) }
     let tmp_base = std.sys.Env.var("TMPDIR") ?? "/tmp"
     let stamp = (std.sys.Clock.wall().ns / 1000000).to_u64()
-    let ws = "$tmp_base/bloodpie-eval-$stamp"
-    std.sys.Fs.make_dir_all(ws.clone())?
-    std.sys.write_text("$ws/data.txt", "alpha\nbeta\n")?
-    let system = bloodpie.coding.load_system_prompt(home.clone(), ws.clone(), false)
-    let names: Vec<str> = ["basic-prompt", "tool-bash", "tool-read"]
-    let lines: Vec<str> = []
-    let passed: u64 = 0
-    let failed: u64 = 0
-    for name in names {
-        let no_tools = name == "basic-prompt"
-        let prompt = if name == "basic-prompt" {
-            "What's the capital of France? Respond with only the city name."
-        } else if name == "tool-bash" {
-            if faux { "tool:bash echo 42" } else { "Use the bash tool to run: echo 42. Then reply with only its output." }
+    let exit_code: u8 = 0
+
+    if run_suite == "smoke" || run_suite == "all" {
+        let settings = bloodpie.config.load_settings(home.clone())
+        let ws = "$tmp_base/bloodpie-eval-$stamp"
+        std.sys.Fs.make_dir_all(ws.clone())?
+        std.sys.write_text("$ws/data.txt", "alpha\nbeta\n")?
+        let system = bloodpie.coding.load_system_prompt(home.clone(), ws.clone(), false)
+        let names: Vec<str> = ["basic-prompt", "tool-bash", "tool-read"]
+        let lines: Vec<str> = []
+        let passed: u64 = 0
+        let failed: u64 = 0
+        for name in names {
+            let no_tools = name == "basic-prompt"
+            let prompt = if name == "basic-prompt" {
+                "What's the capital of France? Respond with only the city name."
+            } else if name == "tool-bash" {
+                if faux { "tool:bash echo 42" } else { "Use the bash tool to run: echo 42. Then reply with only its output." }
+            } else {
+                if faux { "tool:read data.txt" } else { "Read the file data.txt and reply with only its first line." }
+            }
+            let clients = bloodpie.mcp.Pool.empty()
+            let turn = try {
+                bloodpie.agent.Turn { reply: bloodpie.agent.run_buffered(model, system, [], prompt, .Off, ws, mut clients, "", [], .None, bloodpie.tools.shell_for_bash(), if no_tools { ["__none__"] } else { [] }, false, 16384, 20000, "", false, .None, bloodpie.config.thinking_budgets(settings))? }
+            } catch {
+                bloodpie.ai.ProviderError { message } => {
+                    bloodpie.mcp.Pool.close(move clients)
+                    failed += 1
+                    lines.push(move "{\"name\":\"$name\",\"pass\":false,\"output\":\"error: ${bloodpie.rpc.esc(message)}\",\"totalTokens\":0}".clone())
+                    if !opts.as_json { std.sys.Stdio.write_out("case $name: FAIL (provider error: $message)\n")? }
+                    continue
+                },
+                std.sys.IoError { .. } => {
+                    bloodpie.mcp.Pool.close(move clients)
+                    failed += 1
+                    lines.push(move "{\"name\":\"$name\",\"pass\":false,\"output\":\"io error\",\"totalTokens\":0}".clone())
+                    if !opts.as_json { std.sys.Stdio.write_out("case $name: FAIL (io error)\n")? }
+                    continue
+                },
+            }
+            bloodpie.mcp.Pool.close(move clients)
+            let trimmed = bloodpie.ai.message_text(turn.reply.clone()).trim().clone()
+            let ok = if name == "basic-prompt" {
+                trimmed == "Paris" && turn.reply.usage.total > 0
+            } else if name == "tool-bash" {
+                trimmed.contains("42")
+            } else {
+                trimmed.contains("alpha")
+            }
+            if ok { passed += 1 } else { failed += 1 }
+            lines.push(move "{\"name\":\"$name\",\"pass\":$ok,\"output\":\"${bloodpie.rpc.esc(trimmed)}\",\"totalTokens\":${turn.reply.usage.total}}".clone())
+            if !opts.as_json { std.sys.Stdio.write_out("case $name: ${if ok { "PASS" } else { "FAIL" }} (tokens=${turn.reply.usage.total})\n")? }
+        }
+        if (try std.sys.Fs.remove_tree(ws)) is .Err(e) {
+            std.sys.Stdio.eprintln("bloodpie eval: failed to remove ${e.path}")
+        }
+        if opts.as_json {
+            std.sys.Stdio.write_out("{\"suite\":\"smoke\",\"provider\":\"${bloodpie.rpc.esc(model.provider.clone())}\",\"model\":\"${bloodpie.rpc.esc(model.id.clone())}\",\"passed\":$passed,\"failed\":$failed,\"cases\":[${std.text.join(lines, ",")}]}\n")?
         } else {
-            if faux { "tool:read data.txt" } else { "Read the file data.txt and reply with only its first line." }
+            std.sys.Stdio.write_out("evals: $passed passed, $failed failed (suite smoke, ${model.provider}/${model.id})\n")?
+            if faux { std.sys.Stdio.write_out("note: offline faux provider; set PI_PROVIDER/PI_MODEL (and BLOODPIE_HTTP=1 + key) for live evals\n")? }
         }
-        let clients = bloodpie.mcp.Pool.empty()
-        let turn = try {
-            bloodpie.agent.Turn { reply: bloodpie.agent.run_buffered(model.clone(), system.clone(), [], prompt.clone(), .Off, ws.clone(), mut clients, "", [], .None, bloodpie.tools.shell_for_bash(), if no_tools { ["__none__"] } else { [] }, false, 16384, 20000, "", false, .None, bloodpie.config.thinking_budgets(settings.clone()))? }
-        } catch {
-            bloodpie.ai.ProviderError { message } => {
-                bloodpie.mcp.Pool.close(move clients)
-                failed += 1
-                lines.push(move "{\"name\":\"$name\",\"pass\":false,\"output\":\"error: ${bloodpie.rpc.esc(message)}\",\"totalTokens\":0}".clone())
-                if !as_json { std.sys.Stdio.write_out("case $name: FAIL (provider error: $message)\n")? }
-                continue
-            },
-            std.sys.IoError { .. } => {
-                bloodpie.mcp.Pool.close(move clients)
-                failed += 1
-                lines.push(move "{\"name\":\"$name\",\"pass\":false,\"output\":\"io error\",\"totalTokens\":0}".clone())
-                if !as_json { std.sys.Stdio.write_out("case $name: FAIL (io error)\n")? }
-                continue
-            },
+        if failed > 0 { exit_code = 1 }
+    }
+
+    if run_suite == "docs" || run_suite == "all" {
+        let specs = bloodpie.eval.all_doc_eval_cases("http://127.0.0.1:0", "http://127.0.0.1:0")
+        let ids = bloodpie.eval.doc_case_identities(specs)
+        let cmd = std.sys.command("sh")
+        cmd.args = ["scripts/eval-podman.sh", "--skip-if-unavailable"]
+        let ran = std.sys.Process.run(cmd) catch {
+            std.sys.IoError { kind, path } => std.sys.Output { status: .Code(1), stdout: "", stderr: "scripts/eval-podman.sh failed: ${std.text.show(kind)} ($path)" },
+            std.sys.Nonzero { output } => output,
         }
-        bloodpie.mcp.Pool.close(move clients)
-        let out = bloodpie.ai.message_text(turn.reply.clone())
-        let trimmed = out.trim().clone()
-        let ok = if name == "basic-prompt" {
-            trimmed == "Paris" && turn.reply.usage.total > 0
-        } else if name == "tool-bash" {
-            trimmed.contains("42")
+        let status_code: u8 = match ran.status { .Code(c) => if c == 0 { 0u8 } else { 1u8 }, _ => 1u8 }
+        if opts.as_json {
+            std.sys.Stdio.write_out("{\"suite\":\"docs\",\"cases\":${ids.len()},\"runsPerVariant\":${opts.runs_per_variant},\"exit\":$status_code,\"output\":\"${bloodpie.rpc.esc(ran.stdout.trim().clone())}\"}\n")?
         } else {
-            trimmed.contains("alpha")
+            std.sys.Stdio.write_out("docs evals: ${ids.len()} discovered case(s), runs-per-variant=${opts.runs_per_variant}\n")?
+            if !ran.stdout.trim().is_empty() { std.sys.Stdio.write_out("${ran.stdout.trim()}\n")? }
+            if !ran.stderr.trim().is_empty() { std.sys.Stdio.eprintln(ran.stderr.trim()) }
         }
-        if ok { passed += 1 } else { failed += 1 }
-        lines.push(move "{\"name\":\"$name\",\"pass\":$ok,\"output\":\"${bloodpie.rpc.esc(trimmed.clone())}\",\"totalTokens\":${turn.reply.usage.total}}".clone())
-        if !as_json { std.sys.Stdio.write_out("case $name: ${if ok { "PASS" } else { "FAIL" }} (tokens=${turn.reply.usage.total})\n")? }
+        if status_code != 0 { exit_code = status_code }
     }
-    if as_json {
-        std.sys.Stdio.write_out("{\"suite\":\"smoke\",\"provider\":\"${bloodpie.rpc.esc(model.provider.clone())}\",\"model\":\"${bloodpie.rpc.esc(model.id.clone())}\",\"passed\":$passed,\"failed\":$failed,\"cases\":[${std.text.join(lines, ",")}]}\n")?
-    } else {
-        std.sys.Stdio.write_out("evals: $passed passed, $failed failed (suite smoke, ${model.provider}/${model.id})\n")?
-        if faux { std.sys.Stdio.write_out("note: offline faux provider; set PI_PROVIDER/PI_MODEL (and BLOODPIE_HTTP=1 + key) for live evals\n")? }
+
+    if run_suite == "audit" {
+        let doc = if opts.requested_files.is_empty() { "README.md" } else { opts.requested_files[0].clone() }
+        let spec = bloodpie.eval.case_documentation_audit(doc.clone(), bloodpie.config.work_dir())
+        let res = bloodpie.eval.run_isolated_agent_case(spec, model.clone(), tmp_base, "audit-$stamp", host_auth, api_key, allow_missing)
+        if opts.as_json {
+            std.sys.Stdio.write_out("{\"suite\":\"audit\",\"doc\":\"${bloodpie.rpc.esc(doc)}\",\"error\":\"${bloodpie.rpc.esc(res.error.clone())}\",\"telemetry\":${bloodpie.eval.telemetry_to_json(res.telemetry)}}\n")?
+        } else {
+            std.sys.Stdio.write_out("audit $doc: ${if res.error.is_empty() { "DONE" } else { "FAIL (${res.error})" }}\n")?
+        }
+        if !res.error.is_empty() { exit_code = 1 }
     }
-    if failed > 0 { 1 } else { 0 }
+
+    exit_code
 }
 
 /// `bloodpie classify` (Pi classifier/Decisions models, e.g. gpt-6-luna):
@@ -2166,7 +2314,7 @@ pub fn mcp_cmd(argv: Vec<str>, home: str) -> u8 needs { std.tasks.Tasks, std.sys
     if r.is_error { 1 } else { 0 }
 }
 
-priv const ENV_USAGE: str = "usage: bloodpie env <exec|read|write|ls|grep|find|complete> [--daemon] [user@]host [--] [args...]\n       bloodpie env write [user@]host <path> [content...]   (content from standard input when none is given)\n       bloodpie env <scan|forget> [user@]host\n       bloodpie env accept [user@]host <fingerprint>...\n       bloodpie env serve"
+priv const ENV_USAGE: str = "usage: bloodpie env <exec|read|write|ls|grep|find|complete> [--daemon] [user@]host [--] [args...]\n       bloodpie env <hello|stat|mkdir|rm|mv|realpath|search|files> [user@]host [args...]\n       bloodpie env write [user@]host <path> [content...]   (content from standard input when none is given)\n       bloodpie env <scan|forget> [user@]host\n       bloodpie env accept [user@]host <fingerprint>...\n       bloodpie env serve [--token <hex>] | --version"
 
 /// What one `bloodpie env` command line asks for.
 struct EnvPlan { action: str, host: str, daemon: bool, rest: Vec<str> }
@@ -2179,7 +2327,7 @@ struct EnvPlan { action: str, host: str, daemon: bool, rest: Vec<str> }
 fn env_plan(argv: Vec<str>) -> Option<EnvPlan> {
     if argv.len() < 3 { return .None }
     let action = argv[1].clone()
-    let known: Vec<str> = ["exec", "read", "write", "ls", "grep", "find", "complete", "scan", "accept", "forget"]
+    let known: Vec<str> = ["exec", "read", "write", "ls", "grep", "find", "complete", "scan", "accept", "forget", "hello", "stat", "mkdir", "rm", "mv", "realpath", "search", "files"]
     if !known.contains(action) { return .None }
     let i: u64 = 2
     let daemon = false
@@ -2241,7 +2389,11 @@ priv const ENV_WRITE_MAX: u64 = 67_108_864
 
 pub fn env_cmd(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random } fails { std.sys.IoError } {
     let action = if argv.len() > 1 { argv[1].clone() } else { "" }
-    if action == "serve" { return bloodpie.env.daemon_serve()? }
+    if action == "serve" || action == "--version" || action == "-v" || action == "--help" || action == "-h" {
+        let sub: Vec<str> = []
+        for i in 1..argv.len() { sub.push(move argv[i].clone()) }
+        return bloodpie.env.daemon_serve_args(sub)?
+    }
     let .Some(plan) = env_plan(argv) else {
         std.sys.Stdio.eprintln(ENV_USAGE)
         return 1
@@ -2263,27 +2415,49 @@ pub fn env_cmd(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Process, std
     }
     let rest = plan.rest.clone()
     let first = rest.get_cloned(0) ?? ""
-    let needs_arg = plan.action == "exec" || plan.action == "read" || plan.action == "write" || plan.action == "grep" || plan.action == "find"
+    let needs_arg = plan.action == "exec" || plan.action == "read" || plan.action == "write" || plan.action == "grep" || plan.action == "find" || plan.action == "stat" || plan.action == "mkdir" || plan.action == "rm" || plan.action == "mv" || plan.action == "realpath" || plan.action == "search"
     if needs_arg && first.is_empty() {
         std.sys.Stdio.eprintln(ENV_USAGE)
         return 1
     }
     let r = match plan.action {
         "exec" => if plan.daemon { bloodpie.env.daemon_exec(remote, std.text.join(rest, " ")) } else { bloodpie.env.exec(remote, std.text.join(rest, " ")) },
-        "read" => bloodpie.env.read_file(remote, first),
+        "hello" => bloodpie.env.daemon_hello(remote),
+        "read" => if plan.daemon { bloodpie.env.daemon_read(remote, first) } else { bloodpie.env.read_file(remote, first) },
         "write" => {
             if rest.len() > 1 {
                 let words: Vec<str> = []
                 for i in 1..rest.len() { words.push(move rest[i].clone()) }
                 let content = std.bytes.of_str(std.text.join(words, " "))
-                bloodpie.env.write_file(remote, first, content.view_of())
+                if plan.daemon { bloodpie.env.daemon_write_bytes(remote, first, content.view_of()) } else { bloodpie.env.write_file(remote, first, content.view_of()) }
             } else {
                 let content = std.sys.Stdio.read_all_bytes(ENV_WRITE_MAX)?
-                bloodpie.env.write_file(remote, first, content.view_range(0, content.len()))
+                if plan.daemon { bloodpie.env.daemon_write_bytes(remote, first, content.view_range(0, content.len())) } else { bloodpie.env.write_file(remote, first, content.view_range(0, content.len())) }
             }
         },
-        "ls" => bloodpie.env.list_files(remote, if first.is_empty() { "." } else { first }),
+        "ls" => if plan.daemon { bloodpie.env.daemon_ls(remote, if first.is_empty() { "." } else { first }) } else { bloodpie.env.list_files(remote, if first.is_empty() { "." } else { first }) },
+        "files" => bloodpie.env.daemon_list_files(remote, if first.is_empty() { "." } else { first }),
+        "stat" => bloodpie.env.daemon_lstat(remote, first),
+        "realpath" => bloodpie.env.daemon_realpath(remote, first),
+        "mkdir" => bloodpie.env.daemon_mkdir(remote, first, true),
+        "rm" => {
+            let rec = false
+            let force = false
+            let target = ""
+            for w in rest {
+                if w == "-r" || w == "--recursive" { rec = true }
+                else if w == "-f" || w == "--force" { force = true }
+                else if w == "-rf" || w == "-fr" { rec = true; force = true }
+                else if target.is_empty() { target = w.clone() }
+            }
+            if target.is_empty() { env_failed(ENV_USAGE) } else { bloodpie.env.daemon_rm(remote, target, rec, force) }
+        },
+        "mv" => {
+            let dest = rest.get_cloned(1) ?? ""
+            if dest.is_empty() { env_failed(ENV_USAGE) } else { bloodpie.env.daemon_rename(remote, first, dest) }
+        },
         "grep" => bloodpie.env.daemon_search(remote, "grep", first, rest.get_cloned(1) ?? "."),
+        "search" => bloodpie.env.daemon_search(remote, "grep", first, rest.get_cloned(1) ?? "."),
         "find" => bloodpie.env.daemon_search(remote, "find", first, rest.get_cloned(1) ?? "."),
         "complete" => bloodpie.env.daemon_complete(remote, first, rest.get_cloned(1) ?? "."),
         "scan" => env_scan(remote),
@@ -2360,7 +2534,29 @@ test "env: only known actions reach a remote host, and a host that looks like an
         assert !std.sys.Fs.exists("/home/u/.bloodpie/known_hosts")?
         assert env_cmd(["env", "forget", "box"])? == 0
         assert std.sys.Fs.read_text("/home/u/.bloodpie/known_hosts")? == ""
+        // New daemon flags and subcommands route through daemon_serve_args / daemon_*.
+        assert env_cmd(["env", "--version"])? == 0
+        assert env_cmd(["env", "serve", "--token", "nothex!"])? == 2
+        assert env_plan(["env", "stat", "box", "/etc/hosts"]) is .Some(_)
+        assert env_plan(["env", "mkdir", "box", "/tmp/d"]) is .Some(_)
+        assert env_plan(["env", "rm", "box", "-rf", "/tmp/d"]) is .Some(_)
+        assert env_plan(["env", "mv", "box", "/tmp/a", "/tmp/b"]) is .Some(_)
+        assert env_plan(["env", "realpath", "box", "."]) is .Some(_)
+        assert env_plan(["env", "search", "box", "needle", "."]) is .Some(_)
+        assert env_plan(["env", "files", "box", "."]) is .Some(_)
+        assert env_plan(["env", "hello", "box"]) is .Some(_)
+        assert env_cmd(["env", "stat", "box"])? == 1
+        assert env_cmd(["env", "mv", "box", "/tmp/a"])? == 1
     }
+}
+
+test "format_uuid_v7 produces valid RFC 9562 UUIDv7 ids (E-37)" {
+    let raw: [u8; 16] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x0au8, 0xbcu8, 0x00u8, 0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8]
+    let id = format_uuid_v7(0x018f02030405u64, raw[0..16])
+    assert id.len() == 36
+    assert id.starts_with("018f0203-0405-7a")
+    assert id[19..20] == "8"
+    assert valid_session_id(id)
 }
 
 test "clone storage keeps existing snapshot and rejects invalid destinations" {
