@@ -122,6 +122,17 @@ pub fn save_store(cwd: str, entries: Vec<(str, str)>) needs { std.sys.Fs, std.sy
     let _w = std.sys.write_text("$cwd/.bloodpie/codemode-store.json", out) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("could not save codemode store") }
 }
 
+/// One extension dialog waiting on the terminal or desktop interface.
+pub struct DialogReq {
+    id: u64 = 0,
+    method: str = "",
+    title: str = "",
+    message: str = "",
+    options: Vec<str> = [],
+    timeout_ms: u64 = 0,
+    started_ms: u64 = 0,
+}
+
 /// Shared stdin line source for extension UI dialogs (Pi extension UI over
 /// RPC `extension_ui_request`/`extension_ui_response`, terminal prompts in
 /// the REPL). One instance per interactive loop; non-response lines read
@@ -148,6 +159,8 @@ pub struct UiState {
     seq: u64 = 0,
     question: str = "",
     answer: Option<str> = .None,
+    dialog_stack: Vec<DialogReq> = [],
+    dialog_answers: Vec<(u64, str, bool)> = [],
     /// What was sent on the shared event bus and is not delivered yet: channel
     /// and data.
     bus: Vec<(str, str)> = [],
@@ -316,6 +329,51 @@ pub fn ui_pending(ui: std.sync.Shared<std.sync.Mutex<UiState>>) -> str {
     let got: Vec<str> = []
     std.sync.Shared.with_mutex<UiState, ()>(ui, { st => got.push(move st.question.clone()) })
     got.get_cloned(0) ?? ""
+}
+
+/// Top pending structured dialog, if any.
+pub fn ui_pending_dialog(ui: std.sync.Shared<std.sync.Mutex<UiState>>) -> Option<DialogReq> {
+    std.sync.Shared.with_mutex<UiState, Option<DialogReq>>(ui, { st =>
+        if st.dialog_stack.is_empty() { .None } else { .Some(st.dialog_stack[st.dialog_stack.len() - 1].clone()) }
+    })
+}
+
+/// Deliver the user's answer (or cancellation) to a specific dialog id.
+pub fn ui_answer_id(ui: std.sync.Shared<std.sync.Mutex<UiState>>, id: u64, text: str, cancelled: bool) {
+    std.sync.Shared.with_mutex<UiState, ()>(ui, { mut st =>
+        st.dialog_answers.push(move (id, text.clone(), cancelled))
+        let kept: Vec<DialogReq> = []
+        for req in st.dialog_stack { if req.id != id { kept.push(move req.clone()) } }
+        st.dialog_stack = kept
+        st.question = if st.dialog_stack.is_empty() { "" } else {
+            let top = st.dialog_stack[st.dialog_stack.len() - 1].clone()
+            ui_prompt_text(top.method, top.title, top.message, top.options)
+        }
+    })
+}
+
+/// Cancel the top pending dialog.
+pub fn ui_cancel_dialog(ui: std.sync.Shared<std.sync.Mutex<UiState>>, id: u64) {
+    ui_answer_id(ui, id, "", true)
+}
+
+/// Cancels every waiting extension dialog (called on window/TUI shutdown so
+/// worker tasks never block in `ui_ask` waiting for a closed interface).
+pub fn ui_cancel_all(ui: std.sync.Shared<std.sync.Mutex<UiState>>) {
+    std.sync.Shared.with_mutex<UiState, ()>(ui, { mut st =>
+        for req in st.dialog_stack {
+            st.dialog_answers.push(move (req.id, "", true))
+        }
+        st.dialog_stack.clear()
+        st.question = ""
+    })
+}
+
+/// Serialize a structured dialog request for `Deltas.event("ui_dialog", ...)`.
+pub fn ui_dialog_json(req: DialogReq) -> str {
+    let opts: Vec<str> = []
+    for o in req.options { opts.push(move "\"${bloodpie.rpc.esc(o)}\"") }
+    "{\"id\":${req.id},\"method\":\"${bloodpie.rpc.esc(req.method)}\",\"title\":\"${bloodpie.rpc.esc(req.title)}\",\"message\":\"${bloodpie.rpc.esc(req.message)}\",\"options\":[${std.text.join(opts, ",")}],\"timeoutMs\":${req.timeout_ms},\"startedMs\":${req.started_ms}}"
 }
 
 /// Deliver the user's answer to a waiting TUI dialog.
@@ -528,28 +586,60 @@ pub fn ui_ask(ui: std.sync.Shared<std.sync.Mutex<UiState>>, method: str, title: 
         ("", false)
     } else if mode == "tui" {
         let prompt = ui_prompt_text(method.clone(), title.clone(), message.clone(), options.clone())
-        std.sync.Shared.with_mutex<UiState, ()>(ui, { mut st => st.question = prompt.clone(); st.answer = .None })
-        bloodpie.ai.Deltas.event("extension_ui", prompt.clone())
-        if method == "editor" && !message.is_empty() { bloodpie.ai.Deltas.event("ui_editor_text", message.clone()) }
-        let found: Vec<str> = []
-        let rounds: u64 = if timeout_ms > 0 { timeout_ms / 50 + 1 } else { 6000 }
+        let asked_ns = std.sys.Clock.now()
+        let started_ms = (std.sys.Clock.wall().ns / 1_000_000).to_u64()
+        let req = DialogReq { id, method: method.clone(), title: title.clone(), message: message.clone(), options: options.clone(), timeout_ms, started_ms }
+        std.sync.Shared.with_mutex<UiState, ()>(ui, { mut st =>
+            st.dialog_stack.push(move req.clone())
+            st.question = prompt.clone()
+            st.answer = .None
+        })
+        bloodpie.ai.Deltas.event("ui_dialog", ui_dialog_json(req))
+        let found: Vec<(str, bool)> = []
+        let limit_ms = if timeout_ms > 0 { timeout_ms } else { 300_000 }
+        let waited_ms: u64 = 0
         loop (guard: u64 = 0) {
-            if guard > rounds { break }
+            if timeout_ms > 0 && (waited_ms >= timeout_ms || (std.sys.Clock.now() - asked_ns) / 1_000_000 >= timeout_ms) { break }
+            if timeout_ms == 0 && guard > 12_000 { break }
+            if waited_ms >= limit_ms { break }
             std.sync.Shared.with_mutex<UiState, ()>(ui, { mut st =>
-                match st.answer.clone() {
-                    .Some(a) => { found.push(move a); st.answer = .None; st.question = "" },
-                    .None => {},
+                let kept: Vec<(u64, str, bool)> = []
+                for entry in st.dialog_answers {
+                    if found.is_empty() && entry.0 == id {
+                        found.push(move (entry.1.clone(), !entry.2))
+                    } else {
+                        kept.push(move entry.clone())
+                    }
+                }
+                st.dialog_answers = kept
+                if found.is_empty() {
+                    match st.answer.clone() {
+                        .Some(a) => { found.push(move (a, true)); st.answer = .None },
+                        .None => {},
+                    }
                 }
             })
             if !found.is_empty() { break }
-            std.sys.Clock.sleep(std.time.millis(50))
+            std.sys.Clock.sleep(std.time.millis(25))
+            waited_ms += 25
             continue(guard + 1)
         }
-        std.sync.Shared.with_mutex<UiState, ()>(ui, { mut st => st.question = "" })
-        let answered = !found.is_empty()
-        let ans = (found.get_cloned(0) ?? "").trim().clone()
+        std.sync.Shared.with_mutex<UiState, ()>(ui, { mut st =>
+            let left: Vec<DialogReq> = []
+            for r in st.dialog_stack { if r.id != id { left.push(move r.clone()) } }
+            st.dialog_stack = left
+            st.question = if st.dialog_stack.is_empty() { "" } else {
+                let top = st.dialog_stack[st.dialog_stack.len() - 1].clone()
+                ui_prompt_text(top.method, top.title, top.message, top.options)
+            }
+        })
+        bloodpie.ai.Deltas.event("ui_dialog_close", "$id")
+        let answered = !found.is_empty() && found[0].1
+        let raw = if found.is_empty() { "" } else { found[0].0.clone() }
+        let ans = if method == "editor" { raw } else { raw.trim().clone() }
         if method == "confirm" {
-            (if ans == "y" || ans == "yes" { "true" } else { "false" }, answered)
+            let low = ans.lower()
+            (if answered && (low == "y" || low == "yes" || low == "true") { "true" } else { "false" }, answered)
         } else { (ans, answered) }
     } else if mode == "term" {
         if method == "confirm" {
