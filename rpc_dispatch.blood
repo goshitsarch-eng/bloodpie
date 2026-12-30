@@ -352,7 +352,8 @@ fn rpc_open_session(options: Args, home: str) -> (Vec<bloodpie.session.Entry>, s
     let saved = entries.len()
     if entries.is_empty() || !target.2.is_empty() {
         // New or forked: the header belongs to a file that is yet to be written.
-        let id = if target.1.is_empty() { fresh_session_id()? } else { target.1.clone() }
+        // `--no-session --session-id <id>` keeps the requested ephemeral id (D-117).
+        let id = if !target.1.is_empty() { target.1.clone() } else if !options.session_id.is_empty() { options.session_id.clone() } else { fresh_session_id()? }
         let header = bloodpie.session.Entry.Header { id, cwd: bloodpie.config.work_dir(), timestamp: now_ms(), parent: target.2.clone() }
         if entries.is_empty() { entries.push(move header) } else { entries[0] = header }
         revision = ""
@@ -593,6 +594,16 @@ fn rpc_session_files(root: str, workspace: str, everywhere: bool) -> Vec<str> ne
     files
 }
 
+test "rpc_prompt_preflight refuses missing credentials in HTTP mode (E-214)" {
+    let claude = bloodpie.ai.Model { provider: "anthropic", id: "claude-sonnet-4-5", name: "Claude Sonnet 4.5", api: .AnthropicMessages }
+    assert rpc_prompt_preflight(claude.clone(), true, false, "", []).contains("No API key found for anthropic")
+    assert rpc_prompt_preflight(claude.clone(), true, false, "", ["anthropic"]).is_empty()
+    assert rpc_prompt_preflight(claude.clone(), true, false, "sk-test", []).is_empty()
+    assert rpc_prompt_preflight(claude, false, false, "", []).is_empty()
+    assert rpc_prompt_preflight(bloodpie.ai.Model { provider: "faux", id: "faux-1", name: "Faux", api: .OpenaiCompletions }, true, false, "", []).is_empty()
+    assert rpc_prompt_preflight(bloodpie.ai.Model { provider: "llama.cpp", id: "m1", name: "Local", api: .OpenaiCompletions }, true, false, "", []).is_empty()
+}
+
 /// The descriptor that becomes readable when a watched signal arrives, or -1
 /// when signals are not being watched.
 fn rpc_signal_fd(watched: Option<std.sys.SignalWatcher>) -> i32 needs { std.sys.Signals } {
@@ -645,6 +656,14 @@ fn rpc_await(ui: std.sync.Shared<std.sync.Mutex<bloodpie.codemode.UiState>>, sig
     }
 }
 
+/// Returns an error message when an RPC `prompt` cannot run because the
+/// selected model lacks credentials (E-214), else "".
+pub fn rpc_prompt_preflight(current: bloodpie.ai.Model, rpc_http: bool, echo: bool, api_key: str, available: Vec<str>) -> str {
+    if !rpc_http || echo || !api_key.is_empty() || current.provider == "faux" { return "" }
+    if bloodpie.ai.model_is_available(current.clone(), available) { return "" }
+    "No API key found for ${current.provider}."
+}
+
 priv fn resolve_rpc_model(pool: Vec<bloodpie.ai.Model>, provider: str, pat: str, available: Vec<str>) -> (Option<bloodpie.ai.Model>, Option<bloodpie.ai.ThinkingLevel>) {
     if provider.is_empty() {
         let hit = bloodpie.ai.resolve_model_ref(pool, pat, "", available, true, "strict")
@@ -686,7 +705,12 @@ pub fn rpc_loop(model: bloodpie.ai.Model, thinking: bloodpie.ai.ThinkingLevel, o
     mcp_clients.auto_codemode = bloodpie.mcp.auto_enable_codemode_in(bloodpie.config.agent_root(home.clone()), ".", rpc_trusted)
     let rpc_exts = exts_for(options, home, ".", rpc_trusted)
     if extensions_failed(rpc_exts) { return 1 }
-    let all_models = bloodpie.catalog.resolve_model_headers(bloodpie.catalog.load_models_json(bloodpie.catalog.remote_overlay(move bloodpie.catalog.merge(bloodpie.ai.builtin_models(), bloodpie.catalog.load_catalog(home.clone())), home.clone()), "${bloodpie.config.agent_dir("", home.clone())}/models.json"))
+    let rpc_offline = options.offline || bloodpie.packages.is_offline()
+    let rpc_no_http = (std.sys.Env.var("BLOODPIE_HTTP") ?? "") == "0"
+    if !rpc_offline && !rpc_no_http {
+        let _or_refreshed = bloodpie.catalog.openrouter_refresh(home.clone())
+    }
+    let all_models = bloodpie.catalog.resolve_model_headers(bloodpie.catalog.load_models_json(bloodpie.catalog.remote_overlay(move bloodpie.catalog.merge(bloodpie.ai.builtin_models(), bloodpie.catalog.load_catalog(home.clone())), home.clone(), rpc_offline), "${bloodpie.config.agent_dir("", home.clone())}/models.json"))
     let rpc_regs = bloodpie.ext.all_provider_regs(rpc_exts.clone())
     if !rpc_regs.is_empty() { all_models = bloodpie.catalog.apply_provider_regs(all_models.clone(), rpc_regs) }
     for vm in bloodpie.ext.virtual_models(rpc_exts.clone()) { all_models.push(move vm.clone()) }
@@ -855,6 +879,13 @@ pub fn rpc_loop(model: bloodpie.ai.Model, thinking: bloodpie.ai.ThinkingLevel, o
                 }
                 std.sys.Stdio.write_out("${bloodpie.rpc.response_data(id.clone(), cmd.clone(), "{\"disposition\":\"queued\"}")}\n${bloodpie.rpc.event_json("queue_update", queued.1.clone())}\n")?
                 continue
+            }
+            if cmd == "prompt" {
+                let preflight = rpc_prompt_preflight(current, rpc_http, options.echo, options.api_key, rpc_available)
+                if !preflight.is_empty() {
+                    std.sys.Stdio.write_out("${bloodpie.rpc.response_json(id.clone(), cmd.clone(), false, preflight)}\n")?
+                    continue
+                }
             }
             std.sys.Stdio.write_out("${bloodpie.rpc.response_data(id.clone(), cmd.clone(), "{\"disposition\":\"started\"}")}\n")?
             warm_tasks = bloodpie.warming.stop_all(warm_state, move warm_tasks)
@@ -1089,15 +1120,10 @@ pub fn rpc_loop(model: bloodpie.ai.Model, thinking: bloodpie.ai.ThinkingLevel, o
                 std.sys.Stdio.write_out("${bloodpie.rpc.response_data(id, "bash", "{\"output\":\"${bloodpie.rpc.esc(bout.clone())}\",\"exitCode\":${r.exit_code},\"cancelled\":${r.cancelled},\"truncated\":${r.truncated}$fop_j}")}\n")?
             },
             "export_html" => {
-                let entries2: Vec<bloodpie.session.Entry> = [bloodpie.session.Entry.Header { id: "h", cwd: ".", timestamp: 0 }]
-                let idx: u64 = 0
-                for m in history {
-                    idx += 1
-                    entries2.push(move bloodpie.session.Entry.Message { id: "$idx", parent: "h", role: if m.role is .Assistant { "assistant" } else { "user" }, text: bloodpie.ai.message_text(m.clone()) })
-                }
                 let hexes2 = export_theme_hexes(home.clone(), rpc_trusted)
                 let out_path = { let p2 = bloodpie.rpc.str_field(line.clone(), "outputPath"); if p2.is_empty() { "./bloodpie-session.html".clone() } else { p2 } }
-                std.sys.write_text(out_path.clone(), bloodpie.session.export_html_themed(entries2, "bloodpie session", hexes2.0, hexes2.1, hexes2.2))?
+                let html = bloodpie.session.export_html_full(rpc_entries.clone(), bloodpie.session.ExportHtmlOptions { title: "bloodpie session", leaf_id: rpc_leaf.clone(), system_prompt: system.clone(), tools_json: rpc_tools_live.clone(), page_bg: hexes2.0, card_bg: hexes2.1, info_bg: hexes2.2 })
+                std.sys.write_text(out_path.clone(), html)?
                 std.sys.Stdio.write_out("${bloodpie.rpc.response_data(id, "export_html", "{\"path\":\"${bloodpie.rpc.esc(out_path.clone())}\"}")}\n")?
             },
             "compact" => {
