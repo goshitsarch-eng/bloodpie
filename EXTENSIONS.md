@@ -105,14 +105,14 @@ each session. Keep top-level code to registrations; do work in `session_start`.
   These calls pass the `tool_call` and `tool_result` handlers of the *other* loaded extensions.
   `store_get(key)` / `store_set(key, value)` is the store shared with code mode scripts.
 - `schema` builds JSON Schema tables for a tool's `parameters` and `outputSchema`, as Pi's examples
-  use TypeBox: `schema.obj(properties, options)`, `schema.str(options)`, `schema.num`, `schema.int`,
-  `schema.bool`, `schema.nul`, `schema.unknown`, `schema.lit(value)`, `schema.oneOf(values)`,
-  `schema.union(schemas)`, `schema.nullable(inner)`, `schema.arr(items, options)`,
-  `schema.tuple(items)`, `schema.map(value)`, `schema.opt(inner)` (an optional property of
-  `schema.obj`), `schema.recursive(id, build)`, `schema.list(table)`, `schema.null` and
-  `schema.json(value)` (the JSON text). `schema.obj` forbids properties it does not name unless
-  `options.open` is true; `Type.Object` in Pi allows them, so a port writes
-  `schema.obj({ … }, { open = true })`.
+  use TypeBox: `schema.obj(properties, options)`, `schema.str(options)`, `schema.num(options)`,
+  `schema.int(options)`, `schema.bool(options)`, `schema.nul(options)`, `schema.unknown(options)`,
+  `schema.lit(value, options)`, `schema.oneOf(values, options)`, `schema.union(schemas, options)`,
+  `schema.nullable(inner, options)`, `schema.arr(items, options)`, `schema.tuple(items, options)`,
+  `schema.map(value, options)`, `schema.opt(inner)` (an optional property of `schema.obj`),
+  `schema.recursive(id, build)`, `schema.list(table)`, `schema.null` and `schema.json(value)` (the
+  JSON text). `schema.obj` forbids properties it does not name unless `options.open` is true;
+  `Type.Object` in Pi allows them, so a port writes `schema.obj({ … }, { open = true })`.
 
 ## Errors
 
@@ -271,7 +271,7 @@ adds `/deploy`. `args` is the text after the command name. When two extensions r
 name, the commands are offered as `/deploy:1` and `/deploy:2` in load order. A command handler may
 use the session functions of `ctx` (`newSession`, `fork`, `navigateTree`, `switchSession`,
 `reload`). `getArgumentCompletions(prefix)` returns a list of `{ value, label, description }` (or
-`nil`); no interface asks for completions yet. Commands run in every host: typed in line mode or
+`nil`); the terminal app requests argument completions through `tuiextui.blood`. Commands run in every host: typed in line mode or
 the terminal app, given as the prompt in print mode (`bloodpie -p "/deploy prod"`), or sent as an
 RPC `prompt`; RPC `get_commands` lists them first, with `"source": "extension"`.
 
@@ -358,15 +358,15 @@ session's extensions; a handler may be registered and is never called), `agent_s
 |---|---|---|---|---|
 | Extension state | one state for the run | one for the session | one for the session | one for the session |
 | `session_start`, flags | before the first prompt | at start-up | at start-up | at start-up, in the background |
-| `session_shutdown` | after the last prompt | on `/quit` | not sent | not sent |
-| Typed line: commands and `input` | each prompt | each line | each `prompt`, `steer`, `follow_up` | each line sent while idle (not the app's own `/commands`) |
+| `session_shutdown` | after the last prompt | on `/quit` | not sent | sent via worker |
+| `typed` / `input` | each prompt | each line | each `prompt`, `steer`, `follow_up` | each line sent while idle (registered extension slash commands also run while busy) |
 | `pi.sendUserMessage` while idle | runs as the next prompt | read as the next line | read as the next `prompt` | sent as if typed |
 | How a message from `pi.sendUserMessage` is read | like a typed prompt: extension commands, the `input` event (source `interactive`), templates and skills | the same | like an RPC `prompt` (source `rpc`) | templates and skills; no extension command and no `input` event |
 | `pi.setSessionName`, `setModel`, `setThinkingLevel`, `ctx.compact`, `ctx.shutdown`, session commands | not applied | as the typed command (`/name`, `/model`, `/thinking`, `/compact`, `/quit`, `/new`, `/fork`, `/resume`) | as the RPC command | as the typed command |
-| `pi.setActiveTools` | from the next request | from the next request | from the next request | not applied |
-| A tool registered after loading (`registerTool` in a handler) | offered from the next prompt | from the next prompt | from the next prompt | not offered |
+| `pi.setActiveTools` | from the next request | from the next request | from the next request | applied via worker |
+| A tool registered after loading (`registerTool` in a handler) | offered from the next prompt | from the next prompt | from the next prompt | offered via worker |
 | Shortcuts | none | none | none | when idle |
-| Load failure | every failure, a hint, exit status 1 | the same | the same | the same |
+| Load failure | every failure, a hint, exit status 1 | the same | the same | terminal exits 1; desktop opens an error banner with `Reload`/`Dismiss` and `-ne` hint |
 
 
 ## `ctx`: the context passed to handlers
@@ -498,7 +498,9 @@ returns `{ model = "provider/id" or { provider, id }, thinkingLevel, state }`; `
 the next request of the conversation.
 
 `pi.registerMcpServer(name, config)` records an MCP server (`{ command, args, env }` or
-`{ url, headers }`). No host connects it yet: the MCP configuration is read before extensions load.
+`{ url, headers }`). The terminal and desktop apps merge these definitions into their MCP pool
+(`tuiextui.blood:merged_mcp_configs`, `tuimcp.blood`); print, line, and RPC modes read MCP
+configuration before extensions load and do not connect extension-registered servers yet.
 
 ## Rendering
 
@@ -514,11 +516,11 @@ component whose `render(width)` returns lines); `options` is `{ expanded, width 
 | `pi.registerMarkdownTransformer(fn)` | `fn(text)` returns the Markdown to show instead; transformers chain |
 
 In Pi the tool renderers are the `renderCall` and `renderResult` fields of the tool definition;
-here they are registered separately so that built-in tools can be given one too. No interface
-calls the renderers, the Markdown transformers, autocomplete providers, terminal input listeners
-or live components yet: the registrations are kept and answer when asked (the tests ask), and the
-terminal and desktop interfaces still draw their own way. Widgets, header and footer given as
-lines, status, title, notices and dialogs are shown today.
+here they are registered separately so that built-in tools can be given one too. The terminal app
+wires dialogs (with timeout countdowns), floating overlays, live components, custom
+header/footer/editor/widgets, message/entry/tool renderers, Markdown transformers, `#` and
+autocomplete providers, command argument completions, and `onTerminalInput`. The desktop app
+renders extension dialogs (with countdowns), overlays, banners, widgets, and `#` completions.
 
 ## The older global-function form
 
@@ -546,8 +548,8 @@ be used; the old function runs first.
 - A message sent with `pi.sendUserMessage` is read like typed input (see the host table): Pi sends
   it without expanding templates or running commands, and marks the `input` event with source
   `extension`.
-- `pi.getSettings()` and `ctx.getSystemPromptOptions()` answer with an empty table: no host
-  publishes settings or the parts of the system prompt yet.
+- `pi.getSettings()` and `ctx.getSystemPromptOptions()` are published by the terminal and desktop
+  worker (`tuiextui.blood`). Print, line, and RPC modes still return empty tables.
 - A provider registered after loading (`pi.registerProvider` in a handler) is recorded but the
   hosts read provider registrations at start-up only.
 - An extension cannot call a model itself (no `complete`, `classify` or image generation from
